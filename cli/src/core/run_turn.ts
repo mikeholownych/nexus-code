@@ -119,13 +119,13 @@ function formatOverflowCompactionNotice(window: number | undefined, availableFal
 function canAutoRetryCapacityOverflow(opts: {
   retriesUsed: number;
   stepsUsed: number;
-  streamedTokens: boolean;
+  anyStreamedTokens: boolean;
   err: unknown;
   execution: InferenceFailure["execution"];
 }): boolean {
   if (opts.retriesUsed >= MAX_OVERFLOW_COMPACTION_RETRIES) return false;
   if (opts.stepsUsed > 0) return false;
-  if (opts.streamedTokens) return false;
+  if (opts.anyStreamedTokens) return false;
   if (opts.err instanceof InferenceError && opts.err.partialText.length > 0) return false;
   if (opts.execution !== undefined && opts.execution !== "NOT_EXECUTED") return false;
   return true;
@@ -367,6 +367,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     // The previous step's reply was cut off at the output limit; a second one in a row ends the turn.
     let previousReplyTruncated = false;
     let overflowCompactionRetries = 0;
+    // Monotonic across provider recovery attempts: once any assistant output has been shown in this turn,
+    // automatic capacity-overflow compaction must not silently replay or discard it.
+    let anyStreamedTokens = false;
     this.noteRejectedWindow(undefined);
     let inferenceFailure: InferenceFailure | null = null;
     let interruption: InterruptionRecord | null = null;
@@ -889,6 +892,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                       this.ui.stopSpinner(true);
                       process.stdout.write(pc.bold(pc.magenta("\n💭 Assistant: ")));
                       streamedTokens = true;
+                      anyStreamedTokens = true;
                     }
                     process.stdout.write(safeTerminal(token));
                     this.observer?.onAssistantDelta?.(token);
@@ -997,7 +1001,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           if (canAutoRetryCapacityOverflow({
             retriesUsed: overflowCompactionRetries,
             stepsUsed,
-            streamedTokens,
+            anyStreamedTokens,
             err,
             execution: inferenceFailure.execution,
           })) {
@@ -1066,36 +1070,40 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               const accepted = (candidate.messages.length < original.length || this.scaledBudget(candidate.messages, this.contextLimit()).totalActiveTokens < this.scaledBudget(original, this.contextLimit()).totalActiveTokens)
                 ? candidate
                 : this.compactionCandidate(original, 0, 0);
-              for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
-              try {
-                await this.commitCompaction(original, accepted.messages, {
-                  trigger: "auto",
-                  step: currentStep,
-                  beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
-                  afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
-                  pressureOnly: false,
-                });
-              } catch (error) {
-                if (error instanceof HookLifecycleDeniedError) throw error;
-                if (error instanceof CompactionCommitError) {
-                  // Not durable: nothing more is sent, as for the admission compaction.
-                  this.ui.stopSpinner(false, `Inference error: ${err.message}`);
-                  persistenceFailure = error.outcome.message;
-                  inferenceFailure = null;
-                  stepsUsed = currentStep;
-                  endStep();
-                  break;
+              const changed = accepted.messages.length < original.length
+                || this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens < this.scaledBudget(original, this.contextLimit()).totalActiveTokens;
+              if (changed) {
+                for (const key of accepted.removedObservations) this.turnRemovedObservations.add(key);
+                try {
+                  await this.commitCompaction(original, accepted.messages, {
+                    trigger: "auto",
+                    step: currentStep,
+                    beforeTokens: this.scaledBudget(original, this.contextLimit()).totalActiveTokens,
+                    afterTokens: this.scaledBudget(accepted.messages, this.contextLimit()).totalActiveTokens,
+                    pressureOnly: false,
+                  });
+                } catch (error) {
+                  if (error instanceof HookLifecycleDeniedError) throw error;
+                  if (error instanceof CompactionCommitError) {
+                    // Not durable: nothing more is sent, as for the admission compaction.
+                    this.ui.stopSpinner(false, `Inference error: ${err.message}`);
+                    persistenceFailure = error.outcome.message;
+                    inferenceFailure = null;
+                    stepsUsed = currentStep;
+                    endStep();
+                    break;
+                  }
+                  this.messages = accepted.messages;
                 }
-                this.messages = accepted.messages;
+                const notice = formatOverflowCompactionNotice(window, availableFallbackContext);
+                this.ui.stopSpinner(true, notice);
+                this.observer?.onNotice?.(notice);
+                tracker.intervention(cumulativeStep, "capacity_rejected_retry", notice);
+                inferenceFailure = null;
+                stepsUsed = currentStep;
+                endStep();
+                continue;
               }
-              const notice = formatOverflowCompactionNotice(window, availableFallbackContext);
-              this.ui.stopSpinner(true, notice);
-              this.observer?.onNotice?.(notice);
-              tracker.intervention(cumulativeStep, "capacity_rejected_retry", notice);
-              inferenceFailure = null;
-              stepsUsed = currentStep;
-              endStep();
-              continue;
             }
           }
           this.ui.stopSpinner(false, `Inference error: ${err.message}`);

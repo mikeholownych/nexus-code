@@ -589,9 +589,9 @@ describe("heterogeneous routing pool overflow recovery (128k primary -> 64k fall
       assert.equal(r.modelStop, "FINAL_TEXT");
       assert.equal(gw.requests.length, 2, "expected 1 initial 413 and 1 compacted retry");
 
-      // Verify compacted retry prompt tokens are safely below 56k (~80% of 65536 = ~52.4k)
+      // Verify compacted retry prompt tokens respect the 80% fallback target (floor(65536 * 0.80) = 52,428)
       const retryTokens = calculateContextBudget(gw.requests[1].body.messages, gw.requests[1].body.tools ?? [], 65536).totalActiveTokens;
-      assert.ok(retryTokens <= 53_500 && retryTokens < 56_000, `expected retry tokens safely below 56k (~52k target), got ${retryTokens}`);
+      assert.ok(retryTokens <= 52_428 && retryTokens < 56_000, `expected retry tokens within the 52,428 target, got ${retryTokens}`);
 
       // Verify #1508 Compaction Truth Gate invariants in outbound retry request
       const notes = parseMemoryNotesFromOutbound(gw.requests[1].body.messages);
@@ -737,6 +737,59 @@ describe("heterogeneous routing pool overflow recovery (128k primary -> 64k fall
       assert.equal(r.execution, "FAILED");
       assert.equal(r.reason, "INFERENCE_FAILED");
       assert.equal(gw.requests.length, 2, "step 1 tool call + step 2 413 with zero silent retry after tool execution started");
+    });
+  });
+
+  test("5) output streamed before a recovery wait still blocks later capacity-overflow compaction", async () => {
+    const gw = await startGateway(
+      (n) => n === 1
+        ? { kind: "error_frame", partialText: "Partial answer before the outage", message: "temporary upstream failure" }
+        : {
+            kind: "http",
+            status: 413,
+            body: JSON.stringify({
+              error: {
+                code: "context_window_exceeded",
+                message: "Fallback worker context window exceeded",
+                available_fallback_context: 65536,
+              },
+            }),
+          },
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      const deltas: string[] = [];
+      const notices: string[] = [];
+      agent.setObserver({
+        onAssistantDelta: (delta) => deltas.push(delta),
+        onNotice: (notice) => notices.push(notice),
+      });
+      seedHistory(agent, 48);
+      const r = await agent.runTurn("Continue analysis.");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.ok(deltas.join("").includes("Partial answer before the outage"));
+      assert.equal(gw.requests.length, 2, "one streamed attempt plus the recovery resubmission; no silent capacity retry after output streamed");
+      assert.equal(agent.getHistoryCompleteness().compactions, 0, "must not compact after output had streamed earlier in the turn");
+      assert.equal(notices.some((notice) => /retrying turn/i.test(notice)), false);
+    });
+  });
+
+  test("6) named-window capacity rejection with nothing to compact does not claim a fit or resend the same request", async () => {
+    const gw = await startGateway(() => windowRejection(32768), { models: () => [{ id: "m", context_length: 131072 }] });
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      const notices: string[] = [];
+      agent.setObserver({ onNotice: (notice) => notices.push(notice) });
+      const r = await agent.runTurn("solve problem");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "an unchanged request must not be resent with a fit notice");
+      assert.equal(notices.some((notice) => /Context compacted to fit/i.test(notice)), false);
+      assert.match(r.inferenceFailure?.message || "", /Its window is 32768 tokens/);
     });
   });
 });

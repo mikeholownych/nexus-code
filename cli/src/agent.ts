@@ -4492,13 +4492,9 @@ export class AutonomousAgent {
       // detail budget, so each re-compaction is strictly stronger than the last.
       const recentTurnsList = compactionAttempts >= 2 ? [1, 0] : [2, 1, 0];
       const detailBudgetList = compactionAttempts >= 2 ? [3000, 1200, 400, 0] : [6000, 3000, 1200, 400, 0];
-      const accept = (candidate: { messages: ChatMessage[]; removedObservations: string[] }, truncatedUnseen = false, allowFallbackUpperBand = false): boolean => {
+      const accept = (candidate: { messages: ChatMessage[]; removedObservations: string[] }, truncatedUnseen = false): boolean => {
         const candidateBudget = this.scaledBudget(candidate.messages, contextLimit);
-        const admissible = allowFallbackUpperBand && targetPromptCeiling !== undefined
-          ? isContextAdmissible(candidateBudget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse)
-            && candidateBudget.totalActiveTokens <= Math.floor(contextLimit * 0.855)
-          : fitsTarget(candidateBudget.totalActiveTokens);
-        if (!admissible) return false;
+        if (!fitsTarget(candidateBudget.totalActiveTokens)) return false;
         this.messages = candidate.messages;
         for (const key of candidate.removedObservations) this.turnRemovedObservations.add(key);
         removedNow.push(...candidate.removedObservations);
@@ -4537,7 +4533,7 @@ export class AutonomousAgent {
         if (accepted) break;
       }
       if (!accepted && targetPromptCeiling !== undefined) {
-        accepted = accept(this.compactionCandidate(original, 0, 0), false, true);
+        accepted = accept(this.compactionCandidate(original, 0, 0));
       }
       if (!accepted) {
         budget = this.scaledBudget(this.messages, contextLimit);
@@ -4553,9 +4549,7 @@ export class AutonomousAgent {
       this.pendingCompaction = { original, beforeTokens: initialTokens, afterTokens: budget.totalActiveTokens, pressureOnly: initiallyAdmissible };
     }
 
-    const fallbackCeilingExceeded =
-      targetPromptCeiling !== undefined && budget.totalActiveTokens > Math.max(targetPromptCeiling, Math.floor(contextLimit * 0.855));
-    if (!isContextAdmissible(budget.totalActiveTokens, contextLimit, reserves.completion, reserves.toolResponse) || fallbackCeilingExceeded) {
+    if (!fitsTarget(budget.totalActiveTokens)) {
       if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=blocked estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
       throw new ContextBudgetError(budget.totalActiveTokens, reserves.completion, reserves.toolResponse, contextLimit);
     }
