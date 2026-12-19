@@ -231,6 +231,23 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     validEvidence(tap.res);
     assert.equal(tap.res.outcome, "INCOMPLETE");
     assert.equal(tap.res.evidence!.verdict.executed, 0);
+
+    const spacedSpec = "✔ test dir/empty.test.js (88.181899ms)\n" + nodeReport(1, 1, 0, 0, 0, 0);
+    const spaced = await exec(rawResult(spacedSpec));
+    validEvidence(spaced.res);
+    assert.equal(spaced.res.outcome, "INCOMPLETE");
+    assert.equal(spaced.res.evidence!.verdict.executed, 0);
+
+    const spacedTap = "1..1\nok 1 - test dir/empty.test.js\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n";
+    const tapSpaced = await exec(rawResult(spacedTap));
+    validEvidence(tapSpaced.res);
+    assert.equal(tapSpaced.res.outcome, "INCOMPLETE");
+    assert.equal(tapSpaced.res.evidence!.verdict.executed, 0);
+
+    const acrossStreams = await exec(rawResult("✔ empty.test.mjs (1.0ms)\n", nodeReport(1, 1, 0, 0, 0, 0)));
+    validEvidence(acrossStreams.res);
+    assert.equal(acrossStreams.res.outcome, "INCOMPLETE");
+    assert.equal(acrossStreams.res.evidence!.verdict.executed, 0);
   });
 
   it("classifies a nonzero exit as a reproducible product failure with exact counts", async () => {
@@ -491,7 +508,7 @@ describe("executeGoalCheck: capture contract and qualification", () => {
 
   it("handles huge split streams: exact counts, capped redacted excerpts, marker exclusion and a tail report", async () => {
     const secret = "sk-Qx7Km2Vb9LrTz4Wd8Ns3Hc6Yp1Jf5Ge0UaXo2RtBq9";
-    const report = nodeReport();
+    const report = "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s\n";
     const head = secret + "\n" + "x".repeat(16_000 - secret.length - 1);
     const tail = "y".repeat(16_000 - report.length - 1) + "\n" + report;
     const omitted = 8_000;
@@ -503,7 +520,9 @@ describe("executeGoalCheck: capture contract and qualification", () => {
       omitted_bytes: omitted,
       marker_offset: Buffer.byteLength(head),
     });
-    const out = await exec(rawResult(display, "", { stdoutCapture: cap }));
+    const out = await exec(rawResult(display, "", { stdoutCapture: cap }), {
+      check: check({ command: "cargo test --locked" }),
+    });
     validEvidence(out.res);
     assert.equal(out.res.qualification.qualified, true, JSON.stringify(out.res.qualification));
     assert.equal(out.res.evidence!.streams.stdout.byteCount, byteCount);
@@ -533,6 +552,27 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(stream.redactedTail.includes("sk-AAAA"), false);
     assert.equal((stream.redactedHead + stream.redactedTail).includes(secret), false);
     assert.equal((stream.redactedHead + stream.redactedTail).includes("sk-"), false);
+  });
+
+  it("fails closed when a display gap can hide Node wrapper passes from the summary", async () => {
+    const wrapper = "✔ empty.test.js (1.000ms)\n";
+    const head = wrapper.repeat(100) + "x".repeat(16_000 - wrapper.length * 100);
+    const summary = nodeReport(1020, 1020, 0, 0, 0, 0);
+    let tail = wrapper.repeat(100) + summary;
+    tail += "z".repeat(16_000 - Buffer.byteLength(tail));
+    const display = head + MARKER(1_000) + tail;
+    const cap = capture(display, {
+      byte_count: 33_000,
+      sha256: H("a"),
+      omitted_bytes: 1_000,
+      marker_offset: Buffer.byteLength(head),
+    });
+    const out = await exec(rawResult(display, "", { stdoutCapture: cap }));
+    validEvidence(out.res);
+    assert.equal(out.res.qualification.qualified, false);
+    assert.equal(out.res.evidence!.verdict.executed, null);
+    assert.equal(out.res.evidence!.verdict.status, "INCOMPLETE");
+    assert.equal(out.res.outcome, "INCOMPLETE");
   });
 
   it("never parses a report across a display gap or across stdout and stderr", async () => {

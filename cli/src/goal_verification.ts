@@ -183,10 +183,16 @@ interface ReportCounts {
   readonly skipped: number;
 }
 
+interface ReportRegion {
+  readonly stream: "stdout" | "stderr";
+  readonly text: string;
+  readonly gapped: boolean;
+}
+
 interface ExtractedStream {
   readonly evidence: StreamEvidence;
   /** Contiguous regions only: never splice across an omitted middle or across stdout/stderr. */
-  readonly parseRegions: readonly string[];
+  readonly parseRegions: readonly ReportRegion[];
 }
 
 class MarkerMismatch extends Error {}
@@ -319,11 +325,16 @@ function verifyCaptureText(display: string, capture: RawStreamCapture): void {
   }
 }
 
-function extractStream(display: string, capture: RawStreamCapture, clampNotice?: string | null): ExtractedStream {
+function extractStream(
+  stream: "stdout" | "stderr",
+  display: string,
+  capture: RawStreamCapture,
+  clampNotice?: string | null,
+): ExtractedStream {
   verifyCaptureText(display, capture);
   let rawHead: string;
   let rawTail: string;
-  let parseRegions: string[];
+  let parseRegions: ReportRegion[];
   if (capture.omitted_bytes > 0) {
     const bytes = Buffer.from(display, "utf8");
     const offset = capture.marker_offset!;
@@ -335,12 +346,15 @@ function extractStream(display: string, capture: RawStreamCapture, clampNotice?:
     rawTail = bytes.subarray(offset + marker.length).toString("utf8");
     if (clampNotice && rawHead.startsWith(clampNotice)) rawHead = rawHead.slice(clampNotice.length);
     // Never splice the two regions: a report block split by the gap must not become complete evidence.
-    parseRegions = [rawHead, rawTail];
+    parseRegions = [
+      { stream, text: rawHead, gapped: true },
+      { stream, text: rawTail, gapped: true },
+    ];
   } else {
     rawHead = display;
     rawTail = "";
     if (clampNotice && rawHead.startsWith(clampNotice)) rawHead = rawHead.slice(clampNotice.length);
-    parseRegions = [rawHead];
+    parseRegions = [{ stream, text: rawHead, gapped: false }];
   }
 
   let redactedHead: string;
@@ -430,28 +444,26 @@ function parseNodeBlocks(text: string, prefix: string): ReportCounts | null {
   return found ? { executed, passed, failed, skipped } : null;
 }
 
+interface ParsedReport {
+  readonly counts: ReportCounts;
+  readonly node: boolean;
+}
+
 /**
- * Node's reporter counts a file with no matching tests as one passing "test" wrapper. Same detector as
- * cli/src/tester.ts's hasExecutedTests; wrapper passes are not executed tests and must not mint proof.
+ * Node's reporter counts a file with no matching tests as one passing "test" wrapper. The detector extends
+ * cli/src/tester.ts's hasExecutedTests shape to file paths containing whitespace. Wrapper passes are not
+ * executed tests and must not mint proof.
  */
 function nodeFileWrappers(text: string): number {
   let wrappers = 0;
   for (const line of text.split(/\r?\n/)) {
-    if (/^(?:✔\s+|ok \d+ - )(\S+\.[cm]?[jt]sx?)(?: \([\d.]+ms\))?$/.test(line)) wrappers++;
+    if (/^(?:✔\s+|ok \d+ - )(.+\.(?:[cm]?[jt]sx?))(?: \([\d.]+ms\))?$/.test(line)) wrappers++;
   }
   return wrappers;
 }
 
-function withoutNodeWrappers(text: string, counts: ReportCounts): ReportCounts | null {
-  const wrappers = nodeFileWrappers(text);
-  if (!wrappers) return counts;
-  if (counts.passed < wrappers) return null;
-  return {
-    executed: counts.executed - wrappers,
-    passed: counts.passed - wrappers,
-    failed: counts.failed,
-    skipped: counts.skipped,
-  };
+function parsedReport(counts: ReportCounts | null, node = false): ParsedReport | null {
+  return counts ? { counts, node } : null;
 }
 
 function combineCounts(parts: Array<{ passed: number; failed: number; skipped: number }>): ReportCounts | null {
@@ -470,12 +482,12 @@ function combineCounts(parts: Array<{ passed: number; failed: number; skipped: n
 }
 
 /** Counts only complete runner summary lines. A marker-cut or prose summary is not evidence. */
-function parseTestReport(text: string): ReportCounts | null {
+function parseTestReport(text: string): ParsedReport | null {
   if (!text) return null;
   const nodeSpec = parseNodeBlocks(text, "ℹ");
-  if (nodeSpec) return withoutNodeWrappers(text, nodeSpec);
+  if (nodeSpec) return parsedReport(nodeSpec, true);
   const nodeTap = parseNodeBlocks(text, "#");
-  if (nodeTap) return withoutNodeWrappers(text, nodeTap);
+  if (nodeTap) return parsedReport(nodeTap, true);
 
   const cargo: Array<{ passed: number; failed: number; skipped: number }> = [];
   for (const match of text.matchAll(
@@ -483,7 +495,7 @@ function parseTestReport(text: string): ReportCounts | null {
   )) {
     cargo.push({ passed: Number(match[1]), failed: Number(match[2]), skipped: Number(match[3]) });
   }
-  if (cargo.length) return combineCounts(cargo);
+  if (cargo.length) return parsedReport(combineCounts(cargo));
 
   const jest: Array<{ passed: number; failed: number; skipped: number }> = [];
   for (const match of text.matchAll(/(?:^|\n)[ \t]*Tests:\s+([^\r\n]+)/g)) {
@@ -500,7 +512,7 @@ function parseTestReport(text: string): ReportCounts | null {
     if (passed + failed + skipped !== Number(totalMatch[1])) return null;
     jest.push({ passed, failed, skipped });
   }
-  if (jest.length) return combineCounts(jest);
+  if (jest.length) return parsedReport(combineCounts(jest));
 
   const vitest: Array<{ passed: number; failed: number; skipped: number }> = [];
   for (const match of text.matchAll(/(?:^|\n)[ \t]*Tests[ \t]+([^\r\n]+?)[ \t]*\((\d+)\)[ \t]*(?=\r?\n|$)/g)) {
@@ -518,7 +530,7 @@ function parseTestReport(text: string): ReportCounts | null {
     if (counts.passed + counts.failed + counts.skipped !== Number(match[2])) return null;
     vitest.push(counts);
   }
-  if (vitest.length) return combineCounts(vitest);
+  if (vitest.length) return parsedReport(combineCounts(vitest));
 
   const pytest: Array<{ passed: number; failed: number; skipped: number }> = [];
   const pytestLine = /^[ \t]*(?:=+ )?(\d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?|warnings?)(?:, \d+ (?:passed|failed|skipped|deselected|xfailed|xpassed|errors?|warnings?))*?) in \d+(?:\.\d+)?s(?: \([\d:]+\))?(?: =+)?[ \t]*$/gm;
@@ -535,7 +547,7 @@ function parseTestReport(text: string): ReportCounts | null {
     }
     pytest.push(counts);
   }
-  if (pytest.length) return combineCounts(pytest);
+  if (pytest.length) return parsedReport(combineCounts(pytest));
 
   const unittest: Array<{ passed: number; failed: number; skipped: number }> = [];
   const unittestLine = /^Ran (\d+) tests? in [\d.]+s\r?\n(?:\r?\n)*(OK|FAILED)(?: \(([^)\r\n]*)\))?$/gm;
@@ -550,13 +562,13 @@ function parseTestReport(text: string): ReportCounts | null {
     if (passed < 0) return null;
     unittest.push({ passed, failed, skipped });
   }
-  if (unittest.length) return combineCounts(unittest);
+  if (unittest.length) return parsedReport(combineCounts(unittest));
 
   const mochaPassed = [...text.matchAll(/^[ \t]*(\d+)\s+passing(?: \([^)\r\n]+\))?[ \t]*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
   const mochaFailed = [...text.matchAll(/^[ \t]*(\d+)\s+failing(?: \([^)\r\n]+\))?[ \t]*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
   const mochaPending = [...text.matchAll(/^[ \t]*(\d+)\s+pending(?: \([^)\r\n]+\))?[ \t]*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
   if (mochaPassed || mochaFailed || mochaPending) {
-    return combineCounts([{ passed: mochaPassed, failed: mochaFailed, skipped: mochaPending }]);
+    return parsedReport(combineCounts([{ passed: mochaPassed, failed: mochaFailed, skipped: mochaPending }]));
   }
 
   const go: Array<{ passed: number; failed: number; skipped: number }> = [];
@@ -567,28 +579,49 @@ function parseTestReport(text: string): ReportCounts | null {
       skipped: match[1] === "SKIP" ? 1 : 0,
     });
   }
-  if (go.length) return combineCounts(go);
+  if (go.length) return parsedReport(combineCounts(go));
   return null;
 }
 
-/** Counts from contiguous regions only; stdout and stderr and the two sides of a display gap stay separate. */
-function parseTestReportRegions(regions: readonly string[]): ReportCounts | null {
-  let executed = 0;
-  let passed = 0;
-  let failed = 0;
-  let skipped = 0;
-  let found = false;
+/**
+ * Counts from contiguous regions only; stdout and stderr and the two sides of a display gap stay separate.
+ * Node wrapper passes are subtracted across every available region of their stream, and a Node report in a
+ * stream with a display gap fails closed because wrappers hidden in the omitted middle cannot be counted.
+ */
+function parseTestReportRegions(regions: readonly ReportRegion[]): ReportCounts | null {
+  let node = { executed: 0, passed: 0, failed: 0, skipped: 0 };
+  let other = { executed: 0, passed: 0, failed: 0, skipped: 0 };
+  let nodeFound = false;
+  let otherFound = false;
   for (const region of regions) {
-    const counts = parseTestReport(region);
-    if (!counts) continue;
-    found = true;
-    executed += counts.executed;
-    passed += counts.passed;
-    failed += counts.failed;
-    skipped += counts.skipped;
+    const parsed = parseTestReport(region.text);
+    if (!parsed) continue;
+    const target = parsed.node ? node : other;
+    if (parsed.node) {
+      if (regions.some((candidate) => candidate.stream === region.stream && candidate.gapped)) return null;
+      nodeFound = true;
+    } else {
+      otherFound = true;
+    }
+    target.executed += parsed.counts.executed;
+    target.passed += parsed.counts.passed;
+    target.failed += parsed.counts.failed;
+    target.skipped += parsed.counts.skipped;
   }
-  return found && isCount(executed) && isCount(passed) && isCount(failed) && isCount(skipped)
-    ? { executed, passed, failed, skipped }
+  if (!nodeFound && !otherFound) return null;
+  if (nodeFound) {
+    const wrappers = regions.reduce((sum, region) => sum + nodeFileWrappers(region.text), 0);
+    if (node.passed < wrappers || node.executed < wrappers) return null;
+    node = { ...node, executed: node.executed - wrappers, passed: node.passed - wrappers };
+  }
+  const totals = otherFound ? {
+    executed: node.executed + other.executed,
+    passed: node.passed + other.passed,
+    failed: node.failed + other.failed,
+    skipped: node.skipped + other.skipped,
+  } : node;
+  return isCount(totals.executed) && isCount(totals.passed) && isCount(totals.failed) && isCount(totals.skipped)
+    ? totals
     : null;
 }
 
@@ -829,8 +862,8 @@ async function executeValidated(
   let stdoutExtracted: ExtractedStream;
   let stderrExtracted: ExtractedStream;
   try {
-    stdoutExtracted = extractStream(raw.stdout, raw.streams.stdout, raw.streams.clamp_notice);
-    stderrExtracted = extractStream(raw.stderr, raw.streams.stderr, raw.streams.clamp_notice);
+    stdoutExtracted = extractStream("stdout", raw.stdout, raw.streams.stdout, raw.streams.clamp_notice);
+    stderrExtracted = extractStream("stderr", raw.stderr, raw.streams.stderr, raw.streams.clamp_notice);
   } catch (error) {
     if (error instanceof MarkerMismatch) return noEvidenceResult(check, target, "MARKER_MISMATCH");
     if (error instanceof CaptureMismatch) return noEvidenceResult(check, target, "INVALID_CAPTURE");
