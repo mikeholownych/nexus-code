@@ -55,7 +55,7 @@ import { comparableEndpoint, persistableEndpoint } from "./core/endpoint_identit
 import { SynthesizerEngine } from "./synthesizer.js";
 import { BrowserDriver } from "./browser.js";
 import { KnowledgeGraph } from "./knowledge.js";
-import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult } from "./core/state.js";
+import { DurableStateManager, DurableTaskState, TaskRecoveryOptions, TaskRecoveryResult, isUnresolvedOperation, type InFlightOperationRecord, type OperationDecisionHistoryRecord } from "./core/state.js";
 import { InformationFlowBoundary } from "./core/egress.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/durable_file.js";
@@ -65,6 +65,8 @@ import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
+import type { SessionApprovalSink } from "./core/denied_approvals.js";
+import { defaultSessionsDir } from "./session.js";
 import {
   EngineeringReviewStore,
   runIndependentEngineeringReview,
@@ -83,7 +85,7 @@ import { TurnEvidence, TurnReason } from "./core/turn.js";
 import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
-import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
+import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
 import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
 import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
@@ -177,6 +179,12 @@ export class AutonomousAgent {
   private recoveredOperation?: DurableTaskState["operation"];
   /** Last durable tool operation whose result has not been durably recorded yet. */
   private unresolvedOperation: NonNullable<DurableTaskState["currentOperation"]> | null = null;
+  /** Persisted unresolved operations, including the last-known record for interactive resume gating. */
+  private unresolvedOperations: InFlightOperationRecord[] = [];
+  /** Operator decisions that resolved or authorized an unresolved operation. */
+  private decisionHistory: OperationDecisionHistoryRecord[] = [];
+  /** Synthetic unresolved calls reconstructed from an unresulted assistant tool call while restoring. */
+  private lastUnsettledOperations: InFlightOperationRecord[] = [];
   /** A tool call interrupted before its result was durable; an identical replay needs an operator decision. */
   private interruptedCall?: { toolName: string; argsHash?: string };
   private extensionPosture?: { workspace: string; readOnly: boolean };
@@ -326,6 +334,7 @@ export class AutonomousAgent {
   private worktreeDelegatedTurnInProgress: boolean = false;
   private managedWorktreeWorkspaceSwitch: boolean = false;
   private flightRecorder?: FlightRecorder;
+  private approvalSink?: SessionApprovalSink;
   private traceRecorder?: LocalTraceRecorder;
   private traceSessionId?: string;
   private traceContextSessionId?: string;
@@ -893,6 +902,67 @@ export class AutonomousAgent {
     return this.currentTaskId;
   }
 
+  /** The active or restored operation whose durable result is unknown/missing, if any. */
+  public getCurrentOperation(): InFlightOperationRecord | null {
+    return this.unresolvedOperation ?? null;
+  }
+
+  public getUnresolvedOperation(): InFlightOperationRecord | null {
+    return this.unresolvedOperation ?? null;
+  }
+
+  public getUnresolvedOperations(): InFlightOperationRecord[] {
+    return this.unresolvedOperations.map((operation) => ({ ...operation }));
+  }
+
+  public getDecisionHistory(): OperationDecisionHistoryRecord[] {
+    return this.decisionHistory.map((entry) => ({ ...entry }));
+  }
+
+  public setUnresolvedOperation(operation: InFlightOperationRecord | null): void {
+    if (!operation || !isUnresolvedOperation(operation)) {
+      this.unresolvedOperation = null;
+      this.unresolvedOperations = [];
+      this.interruptedCall = undefined;
+      return;
+    }
+    this.unresolvedOperation = { ...operation };
+    this.unresolvedOperations = [{ ...operation }];
+    this.interruptedCall = {
+      toolName: typeof operation.toolName === "string" && operation.toolName ? operation.toolName : "*",
+      ...(typeof operation.argsHash === "string" && /^[0-9a-f]{64}$/i.test(operation.argsHash) ? { argsHash: operation.argsHash } : {}),
+    };
+  }
+
+  public syncDecisionHistory(decisionHistory: readonly OperationDecisionHistoryRecord[] | undefined): void {
+    if (!Array.isArray(decisionHistory)) return;
+    const merged = new Map<string, OperationDecisionHistoryRecord>();
+    for (const entry of [...this.decisionHistory, ...decisionHistory]) {
+      if (entry && typeof entry.decisionId === "string" && entry.decisionId) merged.set(entry.decisionId, { ...entry });
+    }
+    this.decisionHistory = [...merged.values()];
+  }
+
+  private restoreUnresolvedOperation(
+    current: InFlightOperationRecord | null | undefined,
+    operations: readonly InFlightOperationRecord[] | undefined,
+    decisionHistory: readonly OperationDecisionHistoryRecord[] | undefined,
+  ): void {
+    this.syncDecisionHistory(decisionHistory);
+    const listed = (operations ?? []).filter(isUnresolvedOperation).map((operation) => ({ ...operation }));
+    const primary = isUnresolvedOperation(current)
+      ? { ...current }
+      : listed.at(-1);
+    this.unresolvedOperation = primary ?? null;
+    this.unresolvedOperations = listed.length ? listed : primary ? [{ ...primary }] : [];
+    this.interruptedCall = primary
+      ? {
+          toolName: typeof primary.toolName === "string" && primary.toolName ? primary.toolName : "*",
+          ...(typeof primary.argsHash === "string" && /^[0-9a-f]{64}$/i.test(primary.argsHash) ? { argsHash: primary.argsHash } : {}),
+        }
+      : undefined;
+  }
+
   public setApprovalPolicy(policy: ApprovalPolicy): void {
     this.approvalPolicy = policy;
   }
@@ -1067,6 +1137,8 @@ export class AutonomousAgent {
       validationReceipts: this.activeValidationReceipt ? [this.activeValidationReceipt] : [],
       messages: this.messages,
       currentOperation: this.unresolvedOperation,
+      unresolvedOperations: this.unresolvedOperations.length ? this.unresolvedOperations : undefined,
+      decisionHistory: this.decisionHistory.length ? this.decisionHistory : undefined,
       inferenceContextManifests: this.inferenceContextManifests,
       unverifiedChangesPending: this.hasPendingModifications,
       verificationConfigAttempts: this.bridge.getSecurityManager().getVerificationAttempts(),
@@ -1117,6 +1189,16 @@ export class AutonomousAgent {
         if (state.changeBaseline === undefined && existing.changeBaseline !== undefined) {
           state.changeBaseline = existing.changeBaseline;
         }
+        // Operator reconciliations and operation/decision history survive every checkpoint, compaction and restart.
+        if (existing.lastNoEffectReconciliation !== undefined) {
+          state.lastNoEffectReconciliation = existing.lastNoEffectReconciliation;
+        }
+        if (existing.operationHistory !== undefined) {
+          state.operationHistory = [...existing.operationHistory];
+        }
+        if (existing.decisionHistory !== undefined) {
+          state.decisionHistory = [...existing.decisionHistory];
+        }
       } catch {}
     }
 
@@ -1161,6 +1243,7 @@ export class AutonomousAgent {
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(state.messages || []);
+    this.rehydratePersistedCompactionProvenance(state.compactionProvenance);
     this.restoreFindings(state.findings);
     this.objective = state.objective ?? undefined;
     // A ledger written by an earlier version lacks newer tracking fields (recovery, coverage): complete it now, before
@@ -1170,15 +1253,11 @@ export class AutonomousAgent {
     this.recoveredOperation = state.operation;
     const interruptedOp = recoveryResult.interruptedOperation
       ?? (state.currentOperation?.status === "interrupted" ? state.currentOperation : undefined);
-    this.unresolvedOperation = state.currentOperation ?? null;
-    this.interruptedCall = interruptedOp
-      ? {
-          toolName: typeof interruptedOp.toolName === "string" && interruptedOp.toolName ? interruptedOp.toolName : "*",
-          ...(typeof interruptedOp.argsHash === "string" && /^[0-9a-f]{64}$/i.test(interruptedOp.argsHash)
-            ? { argsHash: interruptedOp.argsHash }
-            : {}),
-        }
-      : undefined;
+    this.restoreUnresolvedOperation(
+      state.currentOperation ?? interruptedOp,
+      state.unresolvedOperations ?? (interruptedOp ? [interruptedOp] : []),
+      state.decisionHistory,
+    );
     this.rememberResumedProviderWait(state.lastTurn);
     this.adoptRecordedModel(state.model, state.endpoint);
     // Durable task state is writable by the same local user who can run candidate
@@ -1198,6 +1277,9 @@ export class AutonomousAgent {
     this.restoreArchive(archived.messages);
     this.recoveryArchiveNotice = describeArchiveRead(archived);
     this.settleUnrecordedToolCalls();
+    if (!this.unresolvedOperation && this.lastUnsettledOperations.length) {
+      this.restoreUnresolvedOperation(this.lastUnsettledOperations.at(-1), this.lastUnsettledOperations, state.decisionHistory);
+    }
     // Resumed work is the same unit: what compaction removed before the restart is still not in context.
     this.carriedRemovedObservations = unreacquiredRemovals(this.messages);
     // Durable task fields and the ordinary candidate hash are writable by the same local identity as candidate
@@ -1698,18 +1780,67 @@ export class AutonomousAgent {
     this.findingsCondensed = recorded.some((state) => state.reduced);
   }
 
+  private rehydratePersistedCompactionProvenance(
+    record: DurableTaskState["compactionProvenance"] | undefined,
+  ): void {
+    this.compactionProvenance = record ?? undefined;
+    const summaryContent = record?.summaryContent;
+    const canonicalPrefix = "[Structured Context Memory - durable task state]\n";
+    if (!record || typeof summaryContent !== "string" || !summaryContent.startsWith(canonicalPrefix)) return;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(summaryContent.slice(canonicalPrefix.length));
+    } catch {
+      return;
+    }
+    if (!parsed || typeof parsed !== "object") return;
+    const candidate = parsed as {
+      version?: unknown;
+      notes?: unknown;
+      currentPlanStates?: unknown;
+      retainedObservations?: unknown;
+    };
+    if (candidate.version !== 2 || !Array.isArray(candidate.notes)) return;
+    const notes = candidate.notes.filter((entry): entry is string => typeof entry === "string");
+    const planStates = Array.isArray(candidate.currentPlanStates)
+      ? (candidate.currentPlanStates as DurablePlanState[])
+      : [];
+    const retainedObservations = Array.isArray(candidate.retainedObservations)
+      ? candidate.retainedObservations.filter(
+          (entry): entry is [number, string] => Array.isArray(entry) && Number.isInteger(entry[0]) && typeof entry[1] === "string",
+        )
+      : [];
+    const provenance: CanonicalDurableProvenance = {
+      recordId: record.recordId,
+      predecessorIds: Array.isArray(record.predecessorIds) ? [...record.predecessorIds] : [],
+      supersededPlanStateIds: Array.isArray(record.supersededPlanStateIds) ? [...record.supersededPlanStateIds] : [],
+      notes,
+      planStates,
+      content: summaryContent,
+      retainedObservations,
+    };
+    const store = canonicalDurableProvenance.get(this);
+    if (!store) return;
+    this.messages.forEach((msg, index) => {
+      if (index > 0 && msg.role === "system" && msg.content === summaryContent) {
+        store.set(msg, provenance);
+      }
+    });
+  }
+
   public restoreSession(
     msgs: ChatMessage[],
     unverifiedChangesPending?: boolean,
     objective?: ObjectiveLedger | null,
     findings?: readonly string[] | null,
-    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests">,
+    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests" | "compactionProvenance" | "currentOperation" | "unresolvedOperations" | "decisionHistory" | "operationHistory">,
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(msgs);
+    this.rehydratePersistedCompactionProvenance(recovery?.compactionProvenance);
     this.restoreFindings(findings);
     this.objective = objective ?? undefined;
     this.typecheckBaseline.clear();
@@ -1721,6 +1852,13 @@ export class AutonomousAgent {
       this.objective.continuation = { ...this.objective.continuation, segments: 1, lastProgressStep: 0 };
     }
     this.settleUnrecordedToolCalls();
+    const recoveredCurrent = isUnresolvedOperation(recovery?.currentOperation) ? recovery?.currentOperation : undefined;
+    const recoveredList = (recovery?.unresolvedOperations ?? []).filter(isUnresolvedOperation);
+    this.restoreUnresolvedOperation(
+      recoveredCurrent ?? recoveredList.at(-1) ?? this.lastUnsettledOperations.at(-1),
+      recoveredList.length ? recoveredList : this.lastUnsettledOperations,
+      recovery?.decisionHistory,
+    );
     this.activeProviderRecovery = recovery?.providerRecovery ?? null;
     this.inferenceContextManifests = markInterruptedInferenceManifestsUnknown((recovery?.inferenceContextManifests ?? []).filter(isInferenceContextManifest).slice(-24));
     this.inferenceContextSequence = this.inferenceContextManifests.reduce((max, manifest) => Math.max(max, manifest.sequence), 0);
@@ -1990,6 +2128,7 @@ export class AutonomousAgent {
    * that its outcome is unknown. Returns the tools of those calls.
    */
   private settleUnrecordedToolCalls(): string[] {
+    this.lastUnsettledOperations = [];
     let last = -1;
     for (let i = this.messages.length - 1; i >= 0; i--) {
       if (this.messages[i].role === "assistant" && this.messages[i].tool_calls?.length) {
@@ -2008,6 +2147,22 @@ export class AutonomousAgent {
         name: call.function.name,
         content: "No result was recorded for this call: Nexus stopped before it finished or before its result was saved. Its effects, if any, are unknown; check them before relying on them.",
       });
+      if (this.mayWrite(call.function.name)) {
+        let parsedArgs: unknown = call.function.arguments;
+        if (typeof call.function.arguments === "string") {
+          try { parsedArgs = JSON.parse(call.function.arguments); }
+          catch { parsedArgs = { raw: call.function.arguments }; }
+        }
+        this.lastUnsettledOperations.push({
+          invocationId: call.id,
+          toolName: call.function.name,
+          argsSummary: String(call.function.arguments ?? "").slice(0, 200),
+          ...(argsFingerprint(call.function.name, parsedArgs) ? { argsHash: argsFingerprint(call.function.name, parsedArgs) } : {}),
+          startedAt: new Date().toISOString(),
+          status: "interrupted",
+          outcomeUnknown: true,
+        });
+      }
     }
     return unsettled.map((call) => call.function.name);
   }
@@ -2412,6 +2567,12 @@ export class AutonomousAgent {
   /** Bind the durable session diff ledger to the active session ID and sessions directory. */
   public bindSessionDiff(sessionId: string, sessionsDir?: string): void {
     if (sessionsDir) this.sessionsDirOverride = sessionsDir;
+    const resolvedDir = sessionsDir ?? this.sessionsDirOverride ?? defaultSessionsDir();
+    this.approvalSink = {
+      sessionId,
+      sessionsDir: resolvedDir,
+      seq: this.approvalSink?.sessionId === sessionId ? this.approvalSink.seq : 0,
+    };
     this.sessionDiff.rebind(sessionId, sessionsDir);
     this.engineeringReviewStore?.rebind(sessionId, sessionsDir);
     this.bridge.getConcurrencyCoordinator().setSessionId(sessionId, sessionsDir);
@@ -2811,6 +2972,9 @@ export class AutonomousAgent {
       providerRecovery?: DurableTaskState["providerRecovery"];
       operation?: DurableTaskState["operation"];
       changeBaseline?: DurableTaskState["changeBaseline"];
+      currentOperation?: DurableTaskState["currentOperation"];
+      unresolvedOperations?: DurableTaskState["unresolvedOperations"];
+      decisionHistory?: DurableTaskState["decisionHistory"];
       lastTurn?: TurnResult | null;
       verificationConfigAttempts?: DurableTaskState["verificationConfigAttempts"];
       commandRuleDecisions?: DurableTaskState["commandRuleDecisions"];
@@ -3467,6 +3631,7 @@ export class AutonomousAgent {
   private summarizeDiscardedHistory(messages: ChatMessage[], detailBudgetChars: number, unseen: ReadonlySet<ChatMessage> = new Set(this.unseenToolResults(messages).map((index) => messages[index]))): CanonicalDurableSummary {
     const filesRead = new Set<string>();
     const filesModified = new Set<string>();
+    const uncertainOperations = new Set<string>();
     const commandsExecuted: string[] = [];
     const reconstructibleCalls = new Map<string, { name: string; serializedArgs: string }>();
     const callKeys = new Map<string, string>();
@@ -3486,6 +3651,11 @@ export class AutonomousAgent {
     // Call order of each path's latest write and each observation's latest call: a source changed after it was observed.
     const lastWrite = new Map<string, number>();
     const lastCall = new Map<string, number>();
+    // A write counts as made only once its own result shows it succeeded: a denied, refused, failed or unanswered call changed nothing,
+    // while an unknown or unsettled mutating outcome is recorded explicitly under Uncertain / unverified operations.
+    const pendingMutations = new Map<string, { tool: string; target: string; rawCommand?: string; writesFile: boolean; order: number }>();
+    const mutatingTools = new Set(["write_file", "edit_file", "patch_file", "delete_file", "run_command", "spawn_subagent", "manage_knowledge"]);
+    const fileWriteTools = new Set(["write_file", "edit_file", "patch_file"]);
     let callOrder = 0;
     const toolCallCounts = new Map<string, number>();
     const toolResultCounts = new Map<string, number>();
@@ -3614,11 +3784,26 @@ export class AutonomousAgent {
           }
           if (["read_file", "file_info"].includes(name) && args.path) filesRead.add(String(args.path));
           if (name === "batch_read" && Array.isArray(args.paths)) args.paths.forEach((value: string) => filesRead.add(String(value)));
-          if (["write_file", "edit_file", "patch_file"].includes(name) && args.path) {
-            filesModified.add(String(args.path));
-            lastWrite.set(String(args.path), callOrder);
+          if (mutatingTools.has(name)) {
+            const rawTarget = fileWriteTools.has(name) || name === "delete_file"
+              ? String(args.path ?? args.file_path ?? args.target_file ?? "").trim()
+              : name === "run_command"
+                ? String(args.command ?? "").replace(/\s+/g, " ").trim().slice(0, 120)
+                : name === "spawn_subagent"
+                  ? String(args.profile ?? "subagent").trim()
+                  : String(args.action ?? "knowledge").trim();
+            if (id && toolCallCounts.get(id) === 1) {
+              pendingMutations.set(id, {
+                tool: name,
+                target: rawTarget,
+                ...(name === "run_command" && args.command ? { rawCommand: String(args.command) } : {}),
+                writesFile: fileWriteTools.has(name),
+                order: callOrder,
+              });
+            } else {
+              uncertainOperations.add(`${name}${rawTarget ? ` ${rawTarget}` : ""} (ambiguous tool_call_id — outcome unverified)`);
+            }
           }
-          if (name === "run_command" && args.command) commandsExecuted.push(String(args.command));
         }
       }
       if (message.role === "assistant" && contentText) {
@@ -3629,10 +3814,43 @@ export class AutonomousAgent {
         const key = id ? callKeys.get(id) : undefined;
         // A step's notices were for that step: a durable note keeps only what the tool returned.
         const outputText = withoutStepNotices(contentText);
+        const pendingMutation = id ? pendingMutations.get(id) : undefined;
+        const isUnknownOutcome =
+          outputText.startsWith("No result was recorded for this call:")
+          || outputText.startsWith("Operator reconciliation:")
+          || /\bOUTCOME UNKNOWN\b/i.test(outputText)
+          || /\boutcome (?:is |remains |may be )?unknown\b/i.test(outputText)
+          || /\beffects?,? if any,? (?:are|may be) unknown\b/i.test(outputText)
+          || /\bcould not be durably recorded\b/i.test(outputText)
+          || /\bfiles may have changed\b/i.test(outputText)
+          || /\bexecution=UNKNOWN\b/.test(outputText)
+          || (outputText.startsWith("Error executing ") && /\b(?:timed out|exceeded its deadline|EPIPE|worker exited|transport dropped|connection reset|socket hang up|ECONNRESET)\b/i.test(outputText));
+        const isDeniedOrNotExecuted =
+          outputText.startsWith(RECOVERY_REFUSAL_PREFIX)
+          || outputText.startsWith("Not executed:")
+          || outputText.startsWith("Cancelled by operator before execution.")
+          || (outputText.startsWith("Error executing ") && /\b(?:Execution was rejected by the user|User cancelled execution|requires operator approval|matches one interrupted with an unknown outcome)\b/i.test(outputText));
+        const isFailed = isDeniedOrNotExecuted || outputText.startsWith("Error executing ");
+        if (id && pendingMutation) {
+          pendingMutations.delete(id);
+          if (isUnknownOutcome) {
+            uncertainOperations.add(`${pendingMutation.tool}${pendingMutation.target ? ` ${pendingMutation.target}` : ""} (outcome unknown — unverified)`);
+          } else if (!isFailed) {
+            if (pendingMutation.writesFile && pendingMutation.target) {
+              filesModified.add(pendingMutation.target);
+              lastWrite.set(pendingMutation.target, pendingMutation.order);
+            }
+            if (pendingMutation.tool === "run_command" && pendingMutation.rawCommand) {
+              commandsExecuted.push(pendingMutation.rawCommand);
+            }
+          } else if (pendingMutation.tool === "run_command" && !isDeniedOrNotExecuted && pendingMutation.rawCommand) {
+            commandsExecuted.push(pendingMutation.rawCommand);
+          }
+        }
         if (key) (unseen.has(message) ? unseenKeys : seenKeys).add(key);
         if (key && isTruncatedObservation(message)) {
           partialObservations.add(key);
-        } else if (key && outputText.length && !outputText.startsWith("Error executing ")) {
+        } else if (key && outputText.length && !isFailed && !isUnknownOutcome) {
           carriesObservation(`Earlier ${message.name || "tool"} output: ${outputText}`, key);
         }
         const reconstructibleCall = id ? reconstructibleCalls.get(id) : undefined;
@@ -3642,6 +3860,9 @@ export class AutonomousAgent {
         }
         if (outputText.length) addDurableNote(`Earlier ${message.name || "tool"} output: ${outputText}`);
       }
+    }
+    for (const unsettled of pendingMutations.values()) {
+      uncertainOperations.add(`${unsettled.tool}${unsettled.target ? ` ${unsettled.target}` : ""} (unsettled — no recorded tool result)`);
     }
 
     // One version of each finding, oldest first: the copy this conversation keeps over a condensed or indexed copy an
@@ -3734,6 +3955,7 @@ export class AutonomousAgent {
     const freshSections: Array<[string, string[]]> = [
       ["Earlier task requests", priorTasks],
       ["Modified files", Array.from(filesModified)],
+      ["Uncertain / unverified operations", Array.from(uncertainOperations)],
       ["Inspected files", Array.from(filesRead)],
       ["Recent commands", commandsExecuted],
     ];
@@ -3894,9 +4116,16 @@ export class AutonomousAgent {
     const summary = this.summarizeDiscardedHistory(messagesToSummarize.map(({ message }) => message), detailBudgetChars, new Set(this.unseenToolResults(source).map((index) => source[index])));
     const compacted: ChatMessage[] = [system];
     if (messagesToSummarize.length) {
-      const summaryMessage: ChatMessage = { role: "system", content: summary.content };
-      canonicalDurableProvenance.get(this)?.set(summaryMessage, summary.provenance);
-      compacted.push(summaryMessage);
+      const existingSingle = messagesToSummarize.length === 1 ? messagesToSummarize[0].message : undefined;
+      const existingProv = existingSingle ? canonicalDurableProvenance.get(this)?.get(existingSingle) : undefined;
+      if (existingSingle && existingProv && existingSingle.content === summary.content) {
+        canonicalDurableProvenance.get(this)?.set(existingSingle, summary.provenance);
+        compacted.push(existingSingle);
+      } else {
+        const summaryMessage: ChatMessage = { role: "system", content: summary.content };
+        canonicalDurableProvenance.get(this)?.set(summaryMessage, summary.provenance);
+        compacted.push(summaryMessage);
+      }
     }
     const selected = new Map<number, ChatMessage>();
     for (const item of retained) selected.set(item.index, item.message);
@@ -4418,11 +4647,15 @@ export class AutonomousAgent {
     this.committedCompactions.push(id);
     this.archiveForReading.push(...replaced);
     if (this.archiveForReading.length > ARCHIVE_FOR_READING) this.archiveForReading.splice(0, this.archiveForReading.length - ARCHIVE_FOR_READING);
+    const insertedSummary = compacted.find(
+      (m, idx) => idx > 0 && m.role === "system" && typeof m.content === "string" && m.content.startsWith("[Structured Context Memory - durable task state]\n"),
+    );
+    const resolvedSummaryContent = meta.summary ?? (typeof insertedSummary?.content === "string" ? insertedSummary.content : undefined);
     this.compactionProvenance = {
       recordId: id,
       predecessorIds: this.committedCompactions.slice(-17, -1),
       supersededPlanStateIds: [],
-      ...(meta.summary ? { summaryContent: meta.summary } : {}),
+      ...(resolvedSummaryContent ? { summaryContent: resolvedSummaryContent } : {}),
     };
     const event = tracker?.compaction({ id, step: tracker.data.cumulativeSteps, trigger: meta.trigger, beforeTokens: meta.beforeTokens, afterTokens: meta.afterTokens, archivedMessages: replaced.length, committed: true }, window, meta.pressureOnly);
     if (event?.lowYield && tracker && tracker.data.lowYieldCompactions >= LOW_YIELD_COMPACTIONS_BEFORE_HOLD) {
@@ -4550,6 +4783,14 @@ export class AutonomousAgent {
     }
   }
 
+  private replaceCompactedSummaryIfEdited(compacted: ChatMessage[], original: ChatMessage[], summaryText: string): void {
+    const trimmed = summaryText.trim();
+    const summaryIndex = compacted.findIndex((message) => message.role === "system" && message !== original[0]);
+    if (summaryIndex >= 0 && compacted[summaryIndex].content !== trimmed) {
+      compacted[summaryIndex] = { role: "system", content: trimmed };
+    }
+  }
+
   private async compactNowImpl(useLlm: boolean, signal?: AbortSignal, step = 0): Promise<{ ok: boolean; durable: boolean; message: string; outcome?: CompactionOutcome }> {
     if (this.messages.length <= 2) {
       return { ok: true, durable: true, message: "Conversation is already compact." };
@@ -4558,7 +4799,11 @@ export class AutonomousAgent {
     const compacted = this.compactedMessages(original, 1, 6000);
     const retainedMessages = new Set(compacted);
     const discarded = original.filter((message, index) => index > 0 && !retainedMessages.has(message));
-    if (!discarded.length) return { ok: true, durable: true, message: "Conversation is already compact: nothing earlier can be condensed." };
+    if (!discarded.length) {
+      const lost = this.ledgerMissingFrom(original);
+      if (lost.length) return { ok: false, durable: false, message: `Not compacted: the request would no longer carry gating requirement(s) ${lost.join(", ")}; the conversation is unchanged.` };
+      return { ok: true, durable: true, message: "Conversation is already compact: nothing earlier can be condensed." };
+    }
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
 
@@ -4598,8 +4843,7 @@ export class AutonomousAgent {
     }
     if (this.messages !== original) return { ok: false, durable: false, message: "The conversation changed while the summary was prepared; not compacted." };
 
-    const summaryIndex = compacted.findIndex((message) => message.role === "system" && message !== original[0]);
-    if (summaryIndex >= 0) compacted[summaryIndex] = { role: "system", content: summaryText.trim() };
+    this.replaceCompactedSummaryIfEdited(compacted, original, summaryText);
     const lost = this.ledgerMissingFrom(compacted);
     if (lost.length) return { ok: false, durable: false, message: `Not compacted: the request would no longer carry gating requirement(s) ${lost.join(", ")}; the conversation is unchanged.${llmNote}` };
     const limit = this.contextLimit();
@@ -5824,6 +6068,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.traceSessionId = this.traceContextSessionId;
     this.traceDisabled = parent.traceDisabled;
     this.activeTraceSpanId = parent.activeTraceSpanId;
+    this.approvalSink = parent.approvalSink;
   }
 
   private safeEndTraceSpan(span: SpanHandle | undefined, status: TraceStatus, attributes?: TraceAttributes): void {

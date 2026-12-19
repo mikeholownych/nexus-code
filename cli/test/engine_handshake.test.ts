@@ -154,33 +154,58 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
     }
   });
 
-  test("a mutating RPC disconnect has an explicit unknown outcome", async () => {
-    const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-handshake-outcome-unknown-"));
-    cleanupDirs.push(ws);
-
-    const mockScript = makeMockEngine(`
-const readline = require('node:readline');
-const rl = readline.createInterface({ input: process.stdin });
-rl.on('line', (line) => {
-  const req = JSON.parse(line);
-  if (req.method === 'hello') {
-    process.stdout.write(JSON.stringify({ id: req.id, result: { version: '${getBuildIdentity().version}', protocol: ${CORE_PROTOCOL_VERSION} } }) + '\\n');
-  } else if (req.method === 'write_file') {
-    // The executor may have performed a side effect before its response was lost.
-    process.exit(0);
-  }
+  for (const tool of ["write_file", "edit_file"] as const) {
+    for (const mode of ["before", "after", "peer"] as const) {
+      test(`DR148 reconciles ${tool} after disconnect (${mode}) without duplicate effects`, async () => {
+        const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-handshake-outcome-"));
+        cleanupDirs.push(ws);
+        const mockScript = makeMockEngine(`
+const fs = require("node:fs");
+const root = ${JSON.stringify(ws)};
+const mode = ${JSON.stringify(mode)};
+const target = root + "/partial.txt";
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method, params } = JSON.parse(line);
+  const reply = result => console.log(JSON.stringify({ id, result }));
+  if (method === "hello") return reply({ version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION} });
+  const first = !fs.existsSync(root + "/requests");
+  fs.appendFileSync(root + "/requests", "r");
+  if (first && mode === "before") process.exit(0);
+  const text = method === "write_file" ? params.content :
+    fs.readFileSync(target, "utf8").replace(params.old_content, params.new_content);
+  fs.writeFileSync(target, text);
+  fs.appendFileSync(root + "/writes", "w");
+  if (first) process.exit(0);
+  reply({ path: params.path, content_sha256: require("node:crypto").createHash("sha256").update(text).digest("hex") });
 });
 `);
-    cleanupDirs.push(path.dirname(mockScript));
-
-    const bridge = new RustCoreBridge(ws, "bash", mockScript);
-    activeBridges.push(bridge);
-
-    const result = await bridge.executeTool("write_file", { path: "partial.txt", content: "possibly written" });
-    assert.equal(result.success, false);
-    assert.equal(result.outcomeUnknown, true);
-    assert.match(result.error || "", /RPC daemon disconnected/);
-  });
+        cleanupDirs.push(path.dirname(mockScript));
+        const bridge = new RustCoreBridge(ws, "bash", mockScript);
+        activeBridges.push(bridge);
+        const file = path.join(ws, "partial.txt");
+        fs.writeFileSync(file, "peer");
+        const args = tool === "write_file"
+          ? { path: "partial.txt", content: "peer2", overwrite: true }
+          : { path: "partial.txt", old_content: "peer", new_content: "peer2" };
+        const first = await bridge.executeTool(tool, args);
+        assert.equal(first.success, false);
+        assert.equal(first.outcomeUnknown, true);
+        assert.match(first.error || "", /RPC daemon disconnected/);
+        assert.equal(fs.readFileSync(file, "utf8"), mode === "before" ? "peer" : "peer2");
+        if (mode === "peer") fs.writeFileSync(file, "someone");
+        const second = await bridge.executeTool(tool, args);
+        assert.equal(second.success, mode !== "peer", second.error);
+        if (mode === "after") assert.equal(JSON.parse(second.output).outcome, "ALREADY_APPLIED");
+        if (mode === "peer") {
+          if (tool === "edit_file") assert.equal(second.outcomeUnknown, true);
+          else assert.equal(second.denialReason, "CONFLICT_STALE_READ");
+        }
+        assert.equal(fs.readFileSync(path.join(ws, "requests"), "utf8"), mode === "before" ? "rr" : "r");
+        assert.equal(fs.readFileSync(path.join(ws, "writes"), "utf8"), "w");
+        assert.equal(fs.readFileSync(file, "utf8"), mode === "peer" ? "someone" : "peer2");
+      });
+    }
+  }
 
   test("handshake fails actionably when protocol mismatches", async () => {
     const ws = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-handshake-proto-"));

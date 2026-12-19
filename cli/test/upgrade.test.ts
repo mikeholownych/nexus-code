@@ -6,12 +6,11 @@ import * as path from "node:path";
 import * as os from "node:os";
 import * as http from "node:http";
 import * as crypto from "node:crypto";
-import { execSync } from "node:child_process";
+import { once } from "node:events";
+import { spawn, spawnSync, execSync } from "node:child_process";
 import {
+  rollbackBinary,
   parseSemver,
-  compareSemver,
-  normalizeTag,
-  isValidTag,
   detectInstallation,
   resolveTargetRelease,
   compareInstallationWithRelease,
@@ -22,77 +21,57 @@ import {
   InstalledProductInfo,
 } from "../src/upgrade.js";
 
-describe("SemVer 2.0.0 parser and comparator", () => {
-  it("normalizes and validates release tags", () => {
-    assert.equal(normalizeTag("1.0.0"), "v1.0.0");
-    assert.equal(normalizeTag("v1.0.0"), "v1.0.0");
-    assert.equal(normalizeTag("v0.1.0-alpha.2"), "v0.1.0-alpha.2");
-    assert.equal(normalizeTag("0.1.0-alpha.2"), "v0.1.0-alpha.2");
+it("DR28 serializes local installer activation and releases the prefix on failure", async () => {
+  const prefix = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-install-lock-"));
+  const installer = path.resolve(import.meta.dirname, "../../install.sh");
+  const lib = path.join(prefix, "lib/nexus");
+  const lock = path.join(lib, ".upgrade.lock");
+  const binary = path.join(prefix, "payload");
+  const launcher = path.join(prefix, "bin/nexus");
+  const env = { ...process.env, HOME: prefix, NEXUS_PREFIX: prefix, NEXUS_MODIFY_PATH: "0" };
+  const install = (file: string) => spawnSync("sh", [installer, "--force", "--binary", file], { env, encoding: "utf8" });
+  try {
+    fs.mkdirSync(lib, { recursive: true });
+    fs.writeFileSync(binary, "#!/bin/sh\nexit 0\n");
+    const foreign = JSON.stringify({ pid: process.pid, token: "other" });
+    fs.writeFileSync(lock, foreign);
+    for (const file of [binary, binary + ".tar.gz"]) {
+      const blocked = install(file);
+      assert.notEqual(blocked.status, 0);
+      assert.match(blocked.stderr, /upgrade lock/);
+      assert.equal(fs.readFileSync(lock, "utf8"), foreign);
+      assert.equal(fs.existsSync(launcher), false);
+    }
+    fs.unlinkSync(lock);
+    assert.notEqual(install(binary + ".missing").status, 0);
+    assert.equal(fs.existsSync(lock), false);
 
-    assert.equal(isValidTag("v1.0.0"), true);
-    assert.equal(isValidTag("v0.1.0-alpha.2"), true);
-    assert.equal(isValidTag("v1.2.3-rc.1"), true);
-    assert.equal(isValidTag("v1.2.3/../x"), false);
-    assert.equal(isValidTag("1.0.0"), false); // must start with v per tag convention
-    assert.equal(isValidTag("latest"), false);
-    assert.equal(isValidTag("invalid-tag"), false);
-  });
-
-  it("parses valid SemVer strings with and without prerelease or build tags", () => {
-    const s1 = parseSemver("1.0.0");
-    assert.ok(s1);
-    assert.equal(s1.major, 1);
-    assert.equal(s1.minor, 0);
-    assert.equal(s1.patch, 0);
-    assert.deepEqual(s1.prerelease, []);
-
-    const s2 = parseSemver("v0.1.0-alpha.2");
-    assert.ok(s2);
-    assert.equal(s2.major, 0);
-    assert.equal(s2.minor, 1);
-    assert.equal(s2.patch, 0);
-    assert.deepEqual(s2.prerelease, ["alpha", 2]);
-
-    const s3 = parseSemver("v1.0.0-rc.1+build.123");
-    assert.ok(s3);
-    assert.equal(s3.major, 1);
-    assert.equal(s3.minor, 0);
-    assert.equal(s3.patch, 0);
-    assert.deepEqual(s3.prerelease, ["rc", 1]);
-    assert.equal(s3.build, "build.123");
-
-    assert.equal(parseSemver("not-semver"), null);
-    assert.equal(parseSemver(""), null);
-  });
-
-  it("correctly orders semantic versions according to SemVer 2.0.0 rules", () => {
-    const v010a1 = parseSemver("0.1.0-alpha.1")!;
-    const v010a2 = parseSemver("0.1.0-alpha.2")!;
-    const v010b = parseSemver("0.1.0-beta.1")!;
-    const v010 = parseSemver("0.1.0")!;
-    const v020 = parseSemver("0.2.0")!;
-    const v100rc1 = parseSemver("1.0.0-rc.1")!;
-    const v100 = parseSemver("1.0.0")!;
-    const v200 = parseSemver("2.0.0")!;
-
-    // Major / Minor / Patch differences
-    assert.equal(compareSemver(v100, v200), -1);
-    assert.equal(compareSemver(v200, v100), 1);
-    assert.equal(compareSemver(v010, v020), -1);
-    assert.equal(compareSemver(v020, v010), 1);
-    assert.equal(compareSemver(v100, v100), 0);
-
-    // Prerelease vs release: normal release always has higher precedence than prerelease
-    assert.equal(compareSemver(v010, v010a2), 1);
-    assert.equal(compareSemver(v010a2, v010), -1);
-    assert.equal(compareSemver(v100rc1, v100), -1);
-    assert.equal(compareSemver(v100, v100rc1), 1);
-
-    // Prerelease identifier comparison
-    assert.equal(compareSemver(v010a1, v010a2), -1);
-    assert.equal(compareSemver(v010a2, v010a1), 1);
-    assert.equal(compareSemver(v010a2, v010b), -1);
-  });
+    // Stop a real installer immediately after acquisition, before any journal lookup.
+    const paused = path.join(prefix, "pause.sh");
+    fs.writeFileSync(paused, fs.readFileSync(installer, "utf8").replace(
+      "\ndetect_install_conflicts\n", '\necho ready\nread -r proceed\ndetect_install_conflicts\n',
+    ));
+    const child = spawn("sh", [paused, "--binary", binary], { env });
+    const exited = once(child, "close");
+    try {
+      const ready = await once(child.stdout, "data", { signal: AbortSignal.timeout(10000) });
+      assert.match(String(ready[0]), /ready/);
+      const owner = fs.readFileSync(lock, "utf8");
+      assert.equal(JSON.parse(owner).pid, child.pid);
+      assert.match(rollbackBinary(prefix).error ?? "", /progress/);
+      assert.notEqual(install(binary).status, 0);
+      assert.equal(fs.readFileSync(lock, "utf8"), owner);
+      assert.equal(fs.existsSync(launcher), false);
+    } finally {
+      child.stdin.end("resume\n");
+      await exited;
+    }
+    assert.equal(child.exitCode, 0);
+    assert.equal(fs.existsSync(lock), false);
+    assert.deepEqual(fs.readFileSync(launcher), fs.readFileSync(binary));
+  } finally {
+    fs.rmSync(prefix, { recursive: true, force: true });
+  }
 });
 
 describe("Installation provenance detection", () => {

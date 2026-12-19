@@ -106,11 +106,15 @@ export function ensurePrivateDir(dirPath: string): void {
   }
 }
 
-/** Create only `dirPath`, mode 0700 after umask. Throws if it already exists. Parents must exist. */
-export function createNewPrivateDir(dirPath: string): void {
-  fs.mkdirSync(dirPath, { mode: 0o700 });
+/**
+ * Creates a brand-new private directory (0700) without `recursive: true`, throwing `EEXIST`
+ * if the path already exists so callers can claim exclusive ownership before populating it.
+ */
+export function createExclusivePrivateDir(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  fs.mkdirSync(resolved, { mode: 0o700 });
   try {
-    fs.chmodSync(dirPath, 0o700);
+    fs.chmodSync(resolved, 0o700);
   } catch {
     // Ignore on filesystems that do not support POSIX chmod
   }
