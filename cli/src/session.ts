@@ -253,6 +253,9 @@ export class SessionManager {
       candidateIdentity: session.candidateIdentity || null,
       validationReceipts: session.validationReceipts || [],
       currentOperation: session.currentOperation || null,
+      ...(Array.isArray(session.unresolvedOperations) ? { unresolvedOperations: session.unresolvedOperations } : {}),
+      ...(Array.isArray(session.decisionHistory) ? { decisionHistory: session.decisionHistory } : {}),
+      ...(Array.isArray(session.operationHistory) ? { operationHistory: session.operationHistory } : {}),
       // Present-or-absent, not defaulted: an explicit null is a recorded "none", and absence must not invent a value.
       ...(session.providerRecovery !== undefined ? { providerRecovery: session.providerRecovery } : {}),
       ...(session.operation !== undefined ? { operation: session.operation } : {}),

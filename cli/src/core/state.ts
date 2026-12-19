@@ -245,6 +245,8 @@ export interface DurableTaskState {
 
   /** Most recent operator-confirmed no-effect reconciliation for an unresolved tool operation. */
   lastNoEffectReconciliation?: NoEffectReconciliationRecord | null;
+  /** Persisted unresolved operations for interactive resume and replay gating. */
+  unresolvedOperations?: InFlightOperationRecord[];
   /** Append-only history of prior operation records kept after reconciliation or an authorized retry. */
   operationHistory?: InFlightOperationRecord[];
   /** Append-only operator decisions for unresolved operations (no-effect, retry, continue, abandon). */
@@ -905,11 +907,12 @@ export class DurableStateManager {
       argsHash?: string;
       /** Present only when an operator explicitly authorized retrying this exact unresolved operation. */
       retryAuthorization?: { actor?: string; reason?: string; decisionId?: string };
+      retryOfOperation?: InFlightOperationRecord;
     }
   ): DurableTaskState {
     return withStateStoreGuard(this.baseDir, () => {
       const state = this.loadTaskStateLocked(taskId, undefined, this.workspacePaths, false);
-      const prior = state.currentOperation;
+      const prior = state.currentOperation ?? operation.retryOfOperation;
       if (prior && isUnresolvedOperation(prior)) {
         appendOperationHistory(state, prior);
         if (operation.retryAuthorization) {
@@ -937,6 +940,7 @@ export class DurableStateManager {
         startedAt: new Date().toISOString(),
         status: "in_flight",
       };
+      state.unresolvedOperations = [{ ...state.currentOperation }];
       state.status = "in_progress";
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
@@ -978,6 +982,7 @@ export class DurableStateManager {
         op.completedAt = new Date().toISOString();
         if (result.outcomeUnknown) op.outcomeUnknown = true;
         op.error = result.error;
+        state.unresolvedOperations = isUnresolvedOperation(op) ? [{ ...op }] : [];
       }
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
@@ -1023,6 +1028,7 @@ export class DurableStateManager {
         decidedAt,
       });
       state.currentOperation = null;
+      state.unresolvedOperations = [];
       if (state.status === "interrupted") state.status = "in_progress";
       return this.saveTaskStateLocked(state, this.workspacePaths);
     });
@@ -1203,6 +1209,7 @@ export class DurableStateManager {
           : `Operation ${priorStatus === "failed" ? "failed" : "finished"}, but its result was not recorded before the process stopped.`;
       op.status = "interrupted";
       appendOperationHistory(state, op);
+      state.unresolvedOperations = [{ ...op }];
       interruptedOp = { ...op };
       state.status = "interrupted";
       diagnostics.push(
