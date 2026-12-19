@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { AutonomousAgent } from "./agent.js";
 import { HarnessConfig, MAX_CONTINUATION_STEPS } from "./types.js";
-import { hasExecutedTests, runTestSuiteWithExecutor } from "./tester.js";
+import { hasExecutedTests, runTestSuiteWithExecutor, verifierTimeoutSecs } from "./tester.js";
 import { WorktreeManager, WorktreeCreateResult } from "./worktree.js";
 import pc from "picocolors";
 import { redactDiagnosticForOutput } from "./core/persistence_protection.js";
@@ -299,7 +299,7 @@ export class BenchmarkEvaluator {
         evalWorkspace,
         (command) => bridge.executeTool("run_command", {
           command,
-          ...(config.verifierTimeoutSecs !== undefined ? { timeout_secs: config.verifierTimeoutSecs } : {}),
+          timeout_secs: verifierTimeoutSecs(config.verifierTimeoutSecs),
         }),
       );
       const testOutput = testRes.rawOutput || "";

@@ -397,3 +397,36 @@ for (const scenario of ["older", "omitted", "untracked", "no-op", "unavailable"]
     assert.equal(git(repo, "write-tree"), expected);
   });
 }
+
+for (const [scenario, configured, env, expected] of [
+  ["default", undefined, undefined, 300], ["configured", 45, undefined, 45], ["environment", undefined, "90", 90],
+] as const) {
+  test("DR19 verifier timeout: " + scenario, async t => {
+    const repo = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "benchmark-timeout-")));
+    const priorEnv = process.env.NEXUS_VERIFIER_TIMEOUT_SECS;
+    t.after(() => {
+      if (priorEnv === undefined) delete process.env.NEXUS_VERIFIER_TIMEOUT_SECS; else process.env.NEXUS_VERIFIER_TIMEOUT_SECS = priorEnv;
+      fs.rmSync(repo, { recursive: true, force: true });
+    });
+    if (env === undefined) delete process.env.NEXUS_VERIFIER_TIMEOUT_SECS; else process.env.NEXUS_VERIFIER_TIMEOUT_SECS = env;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8" });
+    git("init", "-q", "-b", "main");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.invalid");
+    fs.writeFileSync(path.join(repo, "Makefile"), "test:\n\ttrue\n");
+    git("add", "-A");
+    git("commit", "-qm", "base");
+    const seen: Record<string, unknown>[] = [];
+    t.mock.method(AutonomousAgent.prototype, "run", async function (this: AutonomousAgent) {
+      t.mock.method(this.getBridge(), "executeTool", async (_name: string, args: Record<string, unknown>) => {
+        seen.push(args);
+        return { success: true, output: JSON.stringify({ exit_code: 0, stdout: "ok 1 - answer\n# tests 1\n# pass 1\n# fail 0\n" }) };
+      });
+      return { execution: "COMPLETED" };
+    });
+    const config = buildConfig({ workspace: repo, model: "fixture", endpoint: "http://127.0.0.1:1/v1", sandbox: "auto" });
+    if (configured !== undefined) config.verifierTimeoutSecs = configured;
+    await new BenchmarkEvaluator(repo).runBenchmark([{ instance_id: "sample", repo: "fixture", problem_statement: "edit" }], config);
+    assert.deepEqual(seen.map(args => args.timeout_secs), [expected]);
+  });
+}
