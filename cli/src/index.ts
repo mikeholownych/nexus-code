@@ -996,9 +996,9 @@ dependency installation, TLS change or service restart.`,
 doctorOptions(program.command("doctor").description("Diagnose configuration, endpoint, credentials, engine, shell, state and extensions without starting an agent"));
 doctorOptions(program.command("check").description("Compatibility alias for `doctor` (the former health check)"));
 
-program
+const sessionsCommand = program
   .command("sessions")
-  .description("List past interactive sessions and saved transcripts")
+  .description("List past interactive sessions and saved transcripts; `sessions delete <id>` removes one")
   .action(() => {
     const sm = new SessionManager();
     const list = sm.listSessions();
@@ -1013,6 +1013,30 @@ program
       console.log(`  Workspace: ${pc.dim(s.workspace)} | Messages: ${s.messageCount}\n`);
     }
     console.log(pc.dim("Resume any session with: harness repl --resume <session_id>\n"));
+  });
+
+sessionsCommand
+  .command("delete")
+  .argument("<sessionId>", "The exact id of a saved session")
+  .description("Delete one saved session and everything kept beside it (messages, archive, denied-approval records, diffs)")
+  .action((sessionId: string) => {
+    if (!/^[A-Za-z0-9._-]{1,160}$/.test(sessionId) || sessionId === "." || sessionId === ".." || sessionId === "index" || sessionId === "index.json") {
+      console.error(`error: ${JSON.stringify(sessionId.slice(0, 80))} is not a session id (letters, digits, '.', '_' and '-' only).`);
+      process.exitCode = 2;
+      return;
+    }
+    try {
+      const removed = new SessionManager().deleteSession(sessionId);
+      if (!removed) {
+        console.error(`error: no saved session has the id ${sessionId}.`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Deleted session ${sessionId} and its companion files.`);
+    } catch (err: unknown) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    }
   });
 
 program
