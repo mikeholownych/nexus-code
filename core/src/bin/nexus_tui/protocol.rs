@@ -233,6 +233,11 @@ pub struct HistoryMessage {
     pub text: String,
     #[serde(default)]
     pub tool: Option<String>,
+    /// `denied` when the operator declined the call at its approval prompt (absent from older sidecars).
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default, rename = "approvalId")]
+    pub approval_id: Option<String>,
     #[serde(default)]
     pub heading: Option<String>,
     #[serde(default)]
