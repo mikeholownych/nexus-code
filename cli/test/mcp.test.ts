@@ -411,3 +411,55 @@ describe("DR50 MCP discovery", () => {
     assert.equal(clientVersion, version);
   });
 });
+
+for (const order of [["alpha", "alpha__beta"], ["alpha__beta", "alpha"]]) {
+  test("DR51 route by owner in order " + order.join(", "), async t => {
+    const manager = new McpClientManager(process.cwd());
+    t.after(() => manager.shutdownAll());
+    const calls: string[] = [];
+    const ambiguous = "mcp__alpha__beta__echo";
+    const connections = new Map<string, McpConnection>();
+    for (const owner of order) {
+      const c = new McpConnection(owner, { command: "fixture" });
+      c.connected = true;
+      connections.set(owner, c);
+      c.getTools().push({ name: owner === "alpha" ? "beta__echo" : "echo" }, { name: "unique" });
+      c.getResources().push({ name: "note", uri: "test://note" });
+      c.getPrompts().push({ name: "intro" });
+      t.mock.method(c, "callTool", async () => { calls.push(owner); return { success: true, output: owner }; });
+      t.mock.method(c, "readResource", async () => { calls.push(owner); return owner; });
+      t.mock.method(c, "getPrompt", async () => { calls.push(owner); return { description: owner, messages: [] }; });
+      manager.addConnection(owner, c);
+    }
+    assert.equal(manager.isMcpTool(ambiguous), false);
+    assert.equal(manager.getToolServer(ambiguous), undefined);
+    assert.ok(!manager.getToolDefinitions().some(d => d.function.name === ambiguous));
+    assert.match((await manager.executeMcpTool(ambiguous, {})).error ?? "", /ambiguous/i);
+    assert.match((await manager.readResource("test://note")).error ?? "", /ambiguous/i);
+    assert.match((await manager.getPrompt("intro")).error ?? "", /ambiguous/i);
+    assert.equal((await manager.readResource("test://note", "absent")).success, false);
+    assert.equal((await manager.getPrompt("intro", {}, "absent")).success, false);
+    assert.deepEqual(calls, []);
+    const { EXTENSION_HANDLERS } = await import("../src/slash/extension_commands.js");
+    const host = { app: { getAgent: () => ({ initExtensibility: async () => {}, getMcpManager: () => manager }) } };
+    const invoke = (args: string) => EXTENSION_HANDLERS.mcp({
+      host: host as unknown as import("../src/slash/catalog.js").SlashHost, args, signal: new AbortController().signal,
+    });
+    for (const owner of order) {
+      assert.equal((await manager.executeMcpTool("mcp__" + owner + "__unique", {})).output, owner);
+      assert.equal((await manager.readResource("test://note", owner)).content, owner);
+      assert.equal((await manager.getPrompt("intro", {}, owner)).description, owner);
+      await invoke("resource --server " + owner + " test://note");
+      await invoke("prompt --server " + owner + " intro");
+      assert.deepEqual(calls.splice(0), Array(5).fill(owner));
+    }
+    const first = connections.get(order[0])!;
+    await manager.loadAndConnect();
+    first.connected = true;
+    manager.addConnection(order[0], first);
+    assert.equal((await manager.executeMcpTool(ambiguous, {})).output, order[0]);
+    assert.equal((await manager.readResource("test://note")).content, order[0]);
+    assert.equal((await manager.getPrompt("intro")).description, order[0]);
+    assert.deepEqual(calls, Array(3).fill(order[0]));
+  });
+}

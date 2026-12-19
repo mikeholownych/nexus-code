@@ -739,6 +739,7 @@ export class McpClientManager {
   private readOnly: boolean;
   private trusted: boolean;
   private connections: Map<string, McpConnection> = new Map();
+  private readonly ambiguousTools = new Set<string>();
   private toolToServerMap: Map<string, { server: McpConnection; originalName: string; serverName: string }> = new Map();
   private sanitizedToolSchemas: Map<string, Record<string, any>> = new Map();
   private rejectedToolSchemas: Map<string, string> = new Map();
@@ -945,12 +946,24 @@ export class McpClientManager {
     this.toolToServerMap.clear();
     this.sanitizedToolSchemas.clear();
     this.rejectedToolSchemas.clear();
+    this.ambiguousTools.clear();
+    const seen = new Set<string>();
 
     for (const [serverName, conn] of this.connections.entries()) {
       if (!conn.connected) continue;
 
       for (const t of conn.getTools()) {
         const qualifiedName = `mcp__${serverName}__${t.name}`;
+        // Identity must be unique even if one definition fails schema validation.
+        if (seen.has(qualifiedName)) {
+          this.ambiguousTools.add(qualifiedName);
+          this.toolToServerMap.delete(qualifiedName);
+          this.sanitizedToolSchemas.delete(qualifiedName);
+          this.rejectedToolSchemas.delete(qualifiedName);
+          this.notify(`Ambiguous MCP tool '${qualifiedName}' excluded`);
+          continue;
+        }
+        seen.add(qualifiedName);
         // F-07: Preserve supported JSON Schema semantics losslessly; reject unsupported/invalid schemas
         // with an explicit diagnostic rather than silently stripping items/enum/nested constraints.
         const sanitized = sanitizeToolParametersSchema(t.inputSchema, qualifiedName);
@@ -1010,6 +1023,9 @@ export class McpClientManager {
   }
 
   public async executeMcpTool(toolName: string, args: Record<string, any>, signal?: AbortSignal): Promise<ExecutionResult> {
+    if (this.ambiguousTools.has(toolName)) {
+      return { success: false, output: "", error: `Ambiguous MCP tool: ${toolName}` };
+    }
     const rejected = this.rejectedToolSchemas.get(toolName);
     if (rejected) {
       return { success: false, output: "", error: `MCP tool '${toolName}' unavailable due to unsupported/invalid schema: ${rejected}` };
@@ -1083,20 +1099,17 @@ export class McpClientManager {
   /**
    * Read resource content by URI from the appropriate connected server (Candidate #37)
    */
-  public async readResource(uri: string): Promise<{ success: boolean; content?: string; error?: string }> {
-    for (const conn of this.connections.values()) {
-      if (!conn.connected) continue;
-      const found = conn.getResources().find((r) => r.uri === uri);
-      if (found) {
-        try {
-          const content = await conn.readResource(uri);
-          return { success: true, content };
-        } catch (err: any) {
-          return { success: false, error: err.message };
-        }
-      }
+  public async readResource(uri: string, server?: string): Promise<{ success: boolean; content?: string; error?: string }> {
+    const owners = this.listResources().filter(item => item.uri === uri &&
+      (server === undefined || item.server === server));
+    if (owners.length > 1) return { success: false, error: `Ambiguous resource: ${uri}. Select a server with --server.` };
+    const conn = owners.length ? this.connections.get(owners[0].server) : undefined;
+    if (!conn) return { success: false, error: `Resource not found: ${uri}` };
+    try {
+      return { success: true, content: await conn.readResource(uri) };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
-    return { success: false, error: `Resource not found: ${uri}` };
   }
 
   /**
@@ -1121,20 +1134,17 @@ export class McpClientManager {
   /**
    * Get prompt template contents by name from the appropriate server (Candidate #37)
    */
-  public async getPrompt(name: string, args: Record<string, string> = {}): Promise<{ success: boolean; description?: string; messages?: any[]; error?: string }> {
-    for (const conn of this.connections.values()) {
-      if (!conn.connected) continue;
-      const found = conn.getPrompts().find((p) => p.name === name);
-      if (found) {
-        try {
-          const res = await conn.getPrompt(name, args);
-          return { success: true, description: res.description, messages: res.messages };
-        } catch (err: any) {
-          return { success: false, error: err.message };
-        }
-      }
+  public async getPrompt(name: string, args: Record<string, string> = {}, server?: string): Promise<{ success: boolean; description?: string; messages?: Awaited<ReturnType<McpConnection["getPrompt"]>>["messages"]; error?: string }> {
+    const owners = this.listPrompts().filter(item => item.name === name &&
+      (server === undefined || item.server === server));
+    if (owners.length > 1) return { success: false, error: `Ambiguous prompt: ${name}. Select a server with --server.` };
+    const conn = owners.length ? this.connections.get(owners[0].server) : undefined;
+    if (!conn) return { success: false, error: `Prompt not found: ${name}` };
+    try {
+      return { success: true, ...await conn.getPrompt(name, args) };
+    } catch (error) {
+      return { success: false, error: error instanceof Error ? error.message : String(error) };
     }
-    return { success: false, error: `Prompt not found: ${name}` };
   }
 
   public shutdownAll(): void {
@@ -1145,7 +1155,7 @@ export class McpClientManager {
       conn.disconnect();
     }
     this.connections.clear();
-    this.toolToServerMap.clear();
+    this.rebuildToolMap();
     McpClientManager.activeManagers.delete(this);
   }
 }

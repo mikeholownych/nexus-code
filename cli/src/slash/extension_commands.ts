@@ -146,12 +146,13 @@ async function mcp({ host, args }: SlashContext): Promise<SlashOutcome> {
       const resources = manager.listResources();
       if (!resources.length) return reply("mcp", "Connected servers expose no resources.");
       const rows = resources.map((r) => `• ${r.name} (${r.uri}) [${r.server}]${r.description ? `\n    ${r.description}` : ""}`);
-      return reply("mcp", [...rows, "", "Read one with /mcp resource <uri>."].join("\n"));
+      return reply("mcp", [...rows, "", "Read one with /mcp resource [--server <server>] <uri>."].join("\n"));
     }
     case "resource": {
-      const uri = words.slice(1).join(" ");
-      if (!uri) return reply("mcp", "Usage: /mcp resource <uri>", false);
-      const result = await manager.readResource(uri);
+      const server = words[1] === "--server" ? words[2] : undefined;
+      const uri = words.slice(words[1] === "--server" ? 3 : 1).join(" ").trim();
+      if (!uri) return reply("mcp", "Usage: /mcp resource [--server <server>] <uri>", false);
+      const result = await manager.readResource(uri, server);
       return result.success ? reply("mcp", result.content || "(empty)") : reply("mcp", `Could not read ${uri}: ${result.error}`, false);
     }
     case "prompts": {
@@ -161,12 +162,13 @@ async function mcp({ host, args }: SlashContext): Promise<SlashOutcome> {
         const params = p.arguments?.length ? ` (args: ${p.arguments.map((a: any) => a.name).join(", ")})` : "";
         return `• ${p.name}${params} [${p.server}]${p.description ? `\n    ${p.description}` : ""}`;
       });
-      return reply("mcp", [...rows, "", "Show one with /mcp prompt <name>."].join("\n"));
+      return reply("mcp", [...rows, "", "Show one with /mcp prompt [--server <server>] <name>."].join("\n"));
     }
     case "prompt": {
-      const name = words[1];
-      if (!name) return reply("mcp", "Usage: /mcp prompt <name>", false);
-      const result = await manager.getPrompt(name);
+      const server = words[1] === "--server" ? words[2] : undefined;
+      const name = words.slice(words[1] === "--server" ? 3 : 1).join(" ").trim();
+      if (!name) return reply("mcp", "Usage: /mcp prompt [--server <server>] <name>", false);
+      const result = await manager.getPrompt(name, {}, server);
       return result.success
         ? reply("mcp", [result.description ?? "", JSON.stringify(result.messages, null, 2)].filter(Boolean).join("\n\n"))
         : reply("mcp", `Could not fetch ${name}: ${result.error}`, false);
