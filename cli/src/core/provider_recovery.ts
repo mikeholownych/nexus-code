@@ -94,11 +94,23 @@ const NOT_EXECUTED_CODES = new Set(["pre_generation", "gateway_restarting", "poo
  * LM Studio and Ollama "context size/window of N". Undefined when the text names none (or something implausible).
  */
 export function rejectedContextWindow(text: string): number | undefined {
-  const match = /\bn_ctx["']?\s*[:=]\s*(\d+)/i.exec(text)
-    ?? /maximum context length (?:is|of) (\d+)/i.exec(text)
-    ?? /context (?:size|window|length)\s*(?:\(|of|is|:)\s*(\d+)/i.exec(text);
-  const n = match ? Number(match[1]) : NaN;
-  return Number.isSafeInteger(n) && n >= 256 && n <= 100_000_000 ? n : undefined;
+  // A request's context length is not a capacity. Prefer explicit limits
+  // over generic size/window wording and reject conflicting limits.
+  const explicit = /\b(?:n_ctx["']?\s*[:=]|(?:maximum|available|loaded) context (?:length|window|size)\s*(?:is|of|:|\())\s*/gi;
+  const generic = /\b(?<!requested |request )context (?:size|window)\s*(?:\(|of|is|:)\s*/gi;
+  let window: number | undefined;
+  for (const label of text.matchAll(text.search(explicit) >= 0 ? explicit : generic)) {
+    const rest = text.slice(label.index + label[0].length);
+    const digits = /^(?:\d{1,3}(?:,\d{3})+|\d+)/.exec(rest)?.[0];
+    if (!digits) continue;
+    // Reject partial matches of malformed groups, decimals, units and ranges.
+    if (/^\w|^[,.]\d|^\s*(?:[-/–]|or\b|\d|[kmg]i?\b)/i.test(rest.slice(digits.length))) return undefined;
+    const n = Number(digits.replaceAll(",", ""));
+    if (!Number.isSafeInteger(n) || n < 256 || n > 100_000_000 || (window !== undefined && n !== window))
+      return undefined;
+    window = n;
+  }
+  return window;
 }
 
 /**

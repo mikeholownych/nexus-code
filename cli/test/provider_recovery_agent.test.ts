@@ -492,3 +492,32 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
     });
   });
 });
+
+test("DR25 only the worker's explicit window caps one retry and informs final guidance", async () => {
+  const observed: number[] = [];
+  let limit = () => 0;
+  const gw = await startGateway(n => {
+    observed.push(limit());
+    if (n > 2) return { kind: "text", content: "next turn" };
+    return {
+      kind: "http", status: 400,
+      body: "context length (51000) exceeds the available context size (32,768 tokens)",
+    };
+  });
+  await withAgent([gw], fakeClock(), async agent => {
+    limit = () => (agent as unknown as AgentInternals).contextLimit();
+    const configured = limit();
+    assert.ok(configured > 32768);
+    seedHistory(agent, 20);
+    const result = await agent.runTurn("continue");
+    assert.deepEqual(observed, [configured, 32768]);
+    assert.equal(result.execution, "FAILED");
+    assert.match(result.inferenceFailure?.message ?? "", /Its window is 32768 tokens/);
+    assert.match(result.inferenceFailure?.message ?? "", /Set --context-limit 32768/);
+    assert.equal(agent.rejectedContextWindow(), undefined);
+    assert.equal(limit(), configured);
+    const next = await agent.runTurn("next");
+    assert.equal(next.execution, "COMPLETED");
+    assert.deepEqual(observed, [configured, 32768, configured]);
+  });
+});
