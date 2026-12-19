@@ -178,6 +178,30 @@ test("DR26 reports unrepresentable raw Git filenames explicitly", { skip: proces
   }
 });
 
+test("DR26 keeps a tracked file/symlink type change as one review entry", { skip: process.platform === "win32" }, t => {
+  const repo = makeTempDir("git-typechange-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "target"), "target\n");
+  fs.writeFileSync(path.join(repo, "was-file"), "plain\n");
+  fs.symlinkSync("target", path.join(repo, "was-link"));
+  commitAll(repo, "base");
+  const tracker = new SessionDiffTracker(repo, "typechange", path.join(repo, ".nexus"));
+  fs.rmSync(path.join(repo, "was-file"));
+  fs.symlinkSync("target", path.join(repo, "was-file"));
+  fs.rmSync(path.join(repo, "was-link"));
+  fs.writeFileSync(path.join(repo, "was-link"), "now a file\n");
+  for (const scope of ["working", "base"] as const) {
+    const review = tracker.buildReviewSnapshot(scope);
+    assert.deepEqual(review.errors, [], scope);
+    assert.deepEqual(review.files.map(file => file.path).sort(), ["was-file", "was-link"], scope);
+    for (const file of review.files) {
+      assert.equal(file.status, "modified", `${scope} ${file.path}`);
+      assert.equal((file.diff.match(/^diff --git /gm) ?? []).length, 2, `${scope} ${file.path}`);
+    }
+  }
+});
+
 describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
   test("isolates Nexus session edits from pre-existing user changes and annotates external work in working/base scopes", () => {
     const repo = makeTempDir("nexus-diff-iso-");
