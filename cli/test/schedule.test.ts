@@ -5,7 +5,7 @@
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { cronNextAfter, describeTrigger, MAX_SLOT_SCAN, nextAfter, parseCron, parseEvery, parseOnceAt, scanSlots, ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "../src/core/schedule.js";
+import { cronMinGapMinutes, cronNextAfter, describeTrigger, MAX_SLOT_SCAN, nextAfter, parseCron, parseEvery, parseOnceAt, scanSlots, ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "../src/core/schedule.js";
 
 const at = (iso: string) => Date.parse(iso);
 const iso = (ms: number | undefined) => (ms === undefined ? undefined : new Date(ms).toISOString());
@@ -192,4 +192,44 @@ test("descriptions", () => {
   assert.equal(describeTrigger({ kind: "every", seconds: 7200 }), "every 2h");
   assert.equal(describeTrigger({ kind: "every", seconds: 90_000 }), "every 25h");
   assert.equal(describeTrigger({ kind: "once", at: "2026-12-01T03:00:00.000Z" }), "once at 2026-12-01T03:00:00.000Z");
+});
+
+test("DR07 sparse UTC schedules match an independent daily oracle", () => {
+  const day = 86_400_000;
+  for (const [expr, matches] of [
+    ["0 0 */30 2 5", (d: Date) => d.getUTCMonth() === 1 && d.getUTCDate() === 1 && d.getUTCDay() === 5],
+    ["0 0 29 2 *", (d: Date) => d.getUTCMonth() === 1 && d.getUTCDate() === 29],
+    ["0 0 31 2 7", (d: Date) => d.getUTCMonth() === 1 && d.getUTCDay() === 0],
+  ] as const) {
+    const spec = parseCron(expr);
+    assert.doesNotThrow(() => validateTrigger(cron(expr)));
+    let cursor = Date.UTC(2024, 0, 1);
+    for (let count = 0; count < 40; count++) {
+      let expected = cursor + day;
+      while (expected < cursor + 40 * 366 * day && !matches(new Date(expected))) expected += day;
+      assert.equal(cronNextAfter(spec, cursor), expected);
+      assert.equal(cronNextAfter(spec, expected - 1), expected);
+      cursor = expected;
+    }
+  }
+  assert.equal(next("0 0 */30 2 5", "2024-01-01T00:00:00Z"), "2030-02-01T00:00:00.000Z");
+  assert.equal(next("0 0 29 2 *", "2096-02-29T00:00:00Z"), "2104-02-29T00:00:00.000Z");
+  assert.equal(next("0 0 1 1 *", "0098-12-31T23:00:00Z"), "0099-01-01T00:00:00.000Z");
+});
+
+test("DR07 minimum gaps include calendar spacing and invalid dates stay bounded", () => {
+  assert.equal(cronMinGapMinutes(parseCron("0 0 29 2 *")), 1461 * 1440);
+  assert.equal(cronMinGapMinutes(parseCron("0 0 * * 1")), 7 * 1440);
+  assert.equal(cronMinGapMinutes(parseCron("0,59 0,23 31 2 *")), Infinity);
+  assert.throws(() => validateTrigger(cron("0 0 31 2 *")), /never matches/);
+  assert.throws(() => validateTrigger(cron("0,59 0,23 * * *")), /at least 5/);
+  assert.doesNotThrow(() => validateTrigger(cron("0,55 0,23 * * *")));
+  const spec = parseCron("0 0 31 2 *");
+  let checks = 0;
+  const allowed = spec.dayOfMonth.allowed;
+  const has = allowed.has.bind(allowed);
+  Object.assign(allowed, { has(n: number) { checks++; return has(n); } });
+  assert.equal(cronNextAfter(spec, 0), undefined);
+  assert.ok(checks <= 400 * 29);
+  assert.equal(cronNextAfter(parseCron("* * * * *"), Number.NEGATIVE_INFINITY), undefined);
 });
