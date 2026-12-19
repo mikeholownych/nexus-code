@@ -61,6 +61,111 @@ function applyEdit(
   });
 }
 
+for (const quoted of [true, false]) {
+  test(`DR26 both Git reviews retain exact names, ownership and metadata with core.quotePath=${quoted}`, { skip: process.platform === "win32" }, t => {
+    const repo = makeTempDir("git-review-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    initGitRepo(repo);
+    const workspace = path.join(repo, "nested");
+    fs.mkdirSync(workspace);
+    const write = (name: string, content: string) => fs.writeFileSync(path.join(workspace, name), content);
+    const git = (args: string) => execSync("git " + args, { cwd: workspace, encoding: "utf8" });
+    git("config core.quotePath " + quoted);
+    git("config core.filemode true");
+    write("café", "before\n");
+    write("image", "a\0b");
+    write("mode", "script\n");
+    write("old", "rename me\n");
+    write("deleted", "gone\n");
+    commitAll(repo, "base");
+    const tracker = new SessionDiffTracker(workspace, "review", path.join(repo, "sessions"));
+    applyEdit(tracker, workspace, "café", "edited\n", "t", "1");
+    applyEdit(tracker, workspace, "añ", "untracked\n", "t", "2");
+    write("image", "a\0c");
+    fs.chmodSync(path.join(workspace, "mode"), 0o755);
+    git("mv old renamed");
+    git("rm -q deleted");
+    write("staged", "added\n");
+    git("add staged");
+    const unusual = ['"quoted"', "tab\tname", "trailing ", "line\nbreak"];
+    for (const name of unusual) write(name, "payload\n");
+    fs.writeFileSync(path.join(repo, "outside"), "outside");
+    const tracked = git("diff --relative --name-status -z -M HEAD").split("\0");
+    assert.ok(tracked.includes("R100"));
+    assert.ok(tracked.includes("image") && tracked.includes("mode"));
+    const untracked = git("ls-files --others --exclude-standard -z").split("\0").filter(Boolean);
+    const names = ["café", "image", "mode", "renamed", "deleted", "staged", ...untracked].sort();
+    for (const scope of ["working", "base"] as const) {
+      const review = tracker.buildReviewSnapshot(scope);
+      assert.deepEqual(review.errors, []);
+      assert.deepEqual(review.files.map(f => f.path).sort(), names);
+      assert.equal(review.summary.fileCount, names.length);
+      const file = (name: string) => review.files.find(f => f.path === name)!;
+      assert.equal(file("image").binary, true);
+      for (const name of ["image", "mode", "renamed"]) {
+        assert.equal(file(name).added + file(name).removed + file(name).hunks, 0);
+      }
+      assert.match(file("mode").diff, /old mode 100644\nnew mode 100755/);
+      assert.equal(file("renamed").oldPath, "old");
+      assert.equal(file("renamed").status, "renamed");
+      assert.equal(file("deleted").status, "deleted");
+      assert.equal(file("staged").status, "added");
+      for (const name of ["café", "añ"]) {
+        assert.equal(file(name).ownership, "session");
+        assert.equal(file(name).conflict, false);
+        assert.equal(file(name).added, 1);
+      }
+      for (const name of unusual) assert.match(file(name).diff, /\+payload/);
+      const display = formatSessionDiffText(review);
+      assert.match(display, /café/);
+      assert.match(display, /binary file/);
+      assert.doesNotMatch(display, /line\nbreak/);
+    }
+  });
+}
+
+test("DR26 reports unrepresentable raw Git filenames explicitly", { skip: process.platform === "win32" }, t => {
+  const repo = makeTempDir("git-invalid-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "base"), "base");
+  commitAll(repo, "base");
+  const tracker = new SessionDiffTracker(repo, "invalid", path.join(repo, ".nexus"));
+  fs.writeFileSync(Buffer.concat([Buffer.from(repo + "/"), Buffer.from([0x81])]), "invalid");
+  for (const staged of [false, true]) {
+    if (staged) execSync("git add -A", { cwd: repo });
+    for (const scope of ["working", "base"] as const) {
+      const review = tracker.buildReviewSnapshot(scope);
+      assert.match(review.errors.join(" "), /UTF-8/);
+      assert.equal(review.files.some(file => file.path.includes("\ufffd")), false);
+    }
+  }
+});
+
+test("DR26 keeps a tracked file/symlink type change as one review entry", { skip: process.platform === "win32" }, t => {
+  const repo = makeTempDir("git-typechange-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  initGitRepo(repo);
+  fs.writeFileSync(path.join(repo, "target"), "target\n");
+  fs.writeFileSync(path.join(repo, "was-file"), "plain\n");
+  fs.symlinkSync("target", path.join(repo, "was-link"));
+  commitAll(repo, "base");
+  const tracker = new SessionDiffTracker(repo, "typechange", path.join(repo, ".nexus"));
+  fs.rmSync(path.join(repo, "was-file"));
+  fs.symlinkSync("target", path.join(repo, "was-file"));
+  fs.rmSync(path.join(repo, "was-link"));
+  fs.writeFileSync(path.join(repo, "was-link"), "now a file\n");
+  for (const scope of ["working", "base"] as const) {
+    const review = tracker.buildReviewSnapshot(scope);
+    assert.deepEqual(review.errors, [], scope);
+    assert.deepEqual(review.files.map(file => file.path).sort(), ["was-file", "was-link"], scope);
+    for (const file of review.files) {
+      assert.equal(file.status, "modified", `${scope} ${file.path}`);
+      assert.equal((file.diff.match(/^diff --git /gm) ?? []).length, 2, `${scope} ${file.path}`);
+    }
+  }
+});
+
 describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
   test("isolates Nexus session edits from pre-existing user changes and annotates external work in working/base scopes", () => {
     const repo = makeTempDir("nexus-diff-iso-");
