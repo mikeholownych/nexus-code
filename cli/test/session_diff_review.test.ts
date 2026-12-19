@@ -9,7 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionDiffTracker, formatSessionDiffText } from "../src/core/session_diff.js";
-import { describeChange, snapshot, MAX_SNAPSHOT_BYTES } from "../src/file_diff.js";
+import { describeChange, snapshot, MAX_SNAPSHOT_BYTES, unifiedDiff } from "../src/file_diff.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer, readOnlySlashAllowed } from "../src/sidecar.js";
 import { InteractiveRepl, replReadOnlyAllowed } from "../src/repl.js";
@@ -750,4 +750,49 @@ test("DR11 distinct malformed byte sequences remain distinct in the review and a
   fs.writeFileSync(file, Buffer.from([0x83, 10]));
   assert.equal(tracker.revertFile("example").code, "CONFLICT_USER_EDITS");
   assert.deepEqual(fs.readFileSync(file), Buffer.from([0x83, 10]));
+});
+
+test("DR13 bounded Myers trace produces an exact replacement in operation and session diffs", t => {
+  const repo = makeTempDir("trace-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const file = path.join(repo, "text");
+  const before = "old\n".repeat(1000);
+  const after = "new\n".repeat(1000);
+  fs.writeFileSync(file, before);
+  const tracker = new SessionDiffTracker(repo, "trace", path.join(repo, "records"));
+  const initial = snapshot(file);
+  fs.writeFileSync(file, after);
+  const final = snapshot(file);
+  const budget = 8 * 1024 * 1024;
+  let bytes = 0;
+  const slice = Int32Array.prototype.slice;
+  t.mock.method(Int32Array.prototype, "slice", function (this: Int32Array) {
+    bytes += this.byteLength;
+    assert.ok(bytes + this.byteLength <= budget, "frontier and retained copies must fit before cloning");
+    return slice.call(this);
+  });
+  const change = describeChange("text", initial, final)!;
+  const verify = (result: { added: number; removed: number; diff: string }) => {
+    assert.ok(bytes > 0);
+    assert.equal(result.added, 1000);
+    assert.equal(result.removed, 1000);
+    const rows = result.diff.split("\n").slice(3);
+    assert.equal(rows.filter(r => r.startsWith("-")).map(r => r.slice(1) + "\n").join(""), before);
+    assert.equal(rows.filter(r => r.startsWith("+")).map(r => r.slice(1) + "\n").join(""), after);
+  };
+  verify(change);
+  tracker.recordEdit({ filePath: file, turnId: "t", callId: "1", tool: "write_file", before: initial, after: final, change });
+  bytes = 0;
+  verify(tracker.buildReviewSnapshot("session").files[0]);
+});
+
+test("DR13 large similar files keep small hunks and distinguish final newlines", () => {
+  const prefix = "context\n".repeat(19_999);
+  const original = prefix + "end\n";
+  assert.equal(unifiedDiff("text", original, original).diff, "");
+  const changed = unifiedDiff("text", original, prefix + "end");
+  assert.equal(changed.added, 1);
+  assert.equal(changed.removed, 1);
+  assert.match(changed.diff, /-end\n\+end\n\\ No newline at end of file$/);
+  assert.ok(changed.diff.length < 200);
 });
