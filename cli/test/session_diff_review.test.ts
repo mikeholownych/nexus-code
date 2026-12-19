@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { describe, test } from "node:test";
 import { Interface } from "node:readline/promises";
 import { routeSlash } from "../src/slash/router.js";
@@ -8,7 +9,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionDiffTracker, formatSessionDiffText } from "../src/core/session_diff.js";
-import { describeChange, snapshot } from "../src/file_diff.js";
+import { describeChange, snapshot, MAX_SNAPSHOT_BYTES } from "../src/file_diff.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer, readOnlySlashAllowed } from "../src/sidecar.js";
 import { InteractiveRepl, replReadOnlyAllowed } from "../src/repl.js";
@@ -590,3 +591,58 @@ for (const surface of ["slash", "repl"]) {
     });
   }
 }
+
+for (const [label, bytes, restorable] of [
+  ["lone continuation", Buffer.from([0x81, 10]), false],
+  ["truncated", Buffer.from([0xe2, 0x82]), false],
+  ["overlong", Buffer.from([0xc0, 0xaf]), false],
+  ["binary", Buffer.from([0, 1, 2]), false],
+  ["replacement character", Buffer.from("\ufffd\n"), true],
+  ["BOM and CRLF", Buffer.from("\ufeffbefore\r\n"), true],
+  ["inline limit", Buffer.alloc(512 * 1024, 65), true],
+  ["above inline limit", Buffer.alloc(512 * 1024 + 1, 65), false],
+  ["above read limit", Buffer.alloc(MAX_SNAPSHOT_BYTES + 1, 65), false],
+] as const) {
+  test(`DR11 restart and revert preserve exact bytes or refuse: ${label}`, t => {
+    const repo = makeTempDir("snapshot-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const file = path.join(repo, "example");
+    fs.writeFileSync(file, bytes);
+    const open = () => new SessionDiffTracker(repo, "dr11", path.join(repo, "records"));
+    applyEdit(open(), repo, "example", "after\n", "t", "1");
+    const tracker = open();
+    const baseline = tracker.getRecord("example")!.baseline;
+    if (bytes.length <= MAX_SNAPSHOT_BYTES) {
+      assert.ok("sha256" in baseline);
+      assert.equal(baseline.sha256, createHash("sha256").update(bytes).digest("hex"));
+    }
+    const result = tracker.revertFile("example");
+    assert.equal(result.code, restorable ? "REVERTED" : "MISSING_BASELINE");
+    assert.deepEqual(fs.readFileSync(file), restorable ? bytes : Buffer.from("after\n"));
+    assert.equal(!!open().getRecord("example"), !restorable);
+  });
+}
+
+test("DR11 distinct malformed byte sequences remain distinct in the review and after restart", t => {
+  const repo = makeTempDir("snapshot-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const file = path.join(repo, "example");
+  const open = () => new SessionDiffTracker(repo, "dr11", path.join(repo, "records"));
+  fs.writeFileSync(file, Buffer.from([0x81, 10]));
+  const before = snapshot(file);
+  fs.writeFileSync(file, Buffer.from([0x82, 10]));
+  const after = snapshot(file);
+  const change = describeChange("example", before, after);
+  assert.ok(change);
+  assert.equal(change.diff, "");
+  assert.equal(describeChange("example", after, snapshot(file)), undefined);
+  open().recordEdit({ turnId: "t", callId: "1", tool: "write_file", filePath: file, before, after, change });
+  const tracker = open();
+  const review = tracker.buildReviewSnapshot("session");
+  assert.equal(review.files.length, 1);
+  assert.equal(review.files[0].binary, true);
+  assert.equal(review.files[0].conflict, false);
+  fs.writeFileSync(file, Buffer.from([0x83, 10]));
+  assert.equal(tracker.revertFile("example").code, "CONFLICT_USER_EDITS");
+  assert.deepEqual(fs.readFileSync(file), Buffer.from([0x83, 10]));
+});

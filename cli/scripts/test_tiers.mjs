@@ -36,6 +36,7 @@ export const UNIT_FILES = [
   "test/goal_options.test.ts",
   "test/goal_command_wiring.test.ts",
   "test/goal_check_evidence.test.ts",
+  "test/audit_publication_durability.test.ts",
   "test/audit_flight_health.test.ts",
   "test/checkpoint_identity.test.ts",
   "test/memory_schema.test.ts",

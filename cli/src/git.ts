@@ -359,22 +359,33 @@ export function commitChanges(
       }
 
       if (Array.isArray(options.paths)) {
-        const owned = [...new Set(options.paths.map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean))];
+        const owned = [...new Set(options.paths.map(p => p.split(path.sep).join("/").replace(/^\.\//, "")))];
+        if (owned.some(p => path.isAbsolute(p) || p.split("/").some(part => !part || part === "." || part === "..") ||
+          p === ".nexus" || p.startsWith(".nexus/"))) {
+          return { success: false, code: "INVALID_OWNED_PATH", error: "Expected workspace-relative file paths outside Nexus state." };
+        }
         if (owned.length === 0) {
           return { success: false, code: "NO_OWNED_PATHS", error: "No owned paths provided to commit." };
         }
         if (options.rejectUnownedStaged !== false) {
-          let stagedPaths: string[] = [];
+          // diff emits repository-relative names even below the root. Keep the
+          // entire repository in view so staged siblings cannot be overlooked.
+          const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+          const readGit = (args: string[]) => decoder.decode(execFileSync("git", [...pin, ...args], {
+            cwd: workspace,
+            env: gitEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          }));
+          let stagedPaths: string[];
+          let prefix: string;
           try {
-            const stagedRaw = execFileSync("git", [...pin, "diff", "--cached", "--name-only"], {
-              cwd: workspace,
-              env: gitEnv,
-              encoding: "utf-8",
-              stdio: ["ignore", "pipe", "pipe"],
-            }).trim();
-            stagedPaths = stagedRaw ? stagedRaw.split("\n").map((s) => s.trim()).filter(Boolean) : [];
-          } catch {}
-          const ownedSet = new Set(owned);
+            prefix = readGit(["rev-parse", "--show-prefix"]).replace(/\n$/, "");
+            const raw = readGit(["diff", "--cached", "--no-relative", "--no-renames", "--name-only", "-z"]);
+            stagedPaths = raw.split("\0").filter(Boolean);
+          } catch {
+            return { success: false, code: "STAGED_PATHS_UNAVAILABLE", error: "Commit refused: could not enumerate staged files." };
+          }
+          const ownedSet = new Set(owned.map(p => prefix + p));
           const unownedStaged = stagedPaths.filter((p) => !ownedSet.has(p));
           if (unownedStaged.length > 0) {
             return {
@@ -384,12 +395,13 @@ export function commitChanges(
             };
           }
         }
-        execFileSync("git", [...pin, "add", "-A", "--", ...owned], {
+        execFileSync("git", [...pin, "--literal-pathspecs", "add", "-A", "--", ...owned], {
           cwd: workspace,
           env: gitEnv,
           stdio: ["pipe", "pipe", "pipe"],
         });
-        execFileSync("git", [...pin, "commit", "-m", message, "--", ...owned], {
+        execFileSync("git", [...pin, "--literal-pathspecs", "commit", "-m", message, "--", ...owned], {
+          env: gitEnv,
           cwd: workspace,
           encoding: "utf-8",
           stdio: ["pipe", "pipe", "pipe"],

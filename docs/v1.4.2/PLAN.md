@@ -16,6 +16,14 @@ DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plu
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[DONE - codex] [owner: codex] DR49 D87–89, D95, D102** Follow DR48 at `2eb55b15e`. Scope `cli/src/mcp.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Decode child output incrementally, drain stderr, settle pending requests on transport loss and dispose rejected or replaced connections. Implementation ed427bcfc.
+
+Six initial regressions failed on the parent. Three MCP suites passed 48/48 per Node 22.24.0 and 24.11.1. Explicit any policy and CLI build exit 0. Combined Rust tree 26cb5be73 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[DONE - codex] [owner: codex] DR48 D84–86, D103** Scope `cli/src/mcp.ts`, `cli/test/mcp_http_delivery.test.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Select the message or direct POST endpoint during initialization and reuse it for effects and notifications. Require a matching JSON-RPC reply with supported content for success. Matching errors reject. Lost or invalid effect replies are uncertain and must not trigger a retry. Handle inbound pings separately. Implementation 58a863add and 7335902b8.
+
+Fourteen of eighteen initial cases failed before the fix. An initial type error was corrected in 7335902b8. CLI build and explicit any gate passed. The three MCP suites passed 40/40 on each Node 22.24.0 and 24.11.1. Combined Rust tree d147af445 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR166 D332–334** Follow DR165. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Verify production dependency edges and derive deterministic identity from the retained inventory and release. Implementation a48cee704.
 
 Node 22 and 24 passed 12/12 security gates each. Build and two real merged CycloneDX validations exited 0 with 140 components and identical SHA-256 58793f4ba5d3fbf3d3698bac896a100ee8c9727147488a8fc5a6bd9c9ed0fce8 at epoch 1700000000. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -207,6 +215,14 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 Both handlers passed 22/22 focused checks. Four suites passed 90/90 per Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree b58baf85a passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
+**[DONE - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation. Implementation e8af9799f.
+
+Five cases failed before the fix. All ten focused checks passed. Seven suites on Node 22.24.0 passed 99/99, exit 0. Node 24.11.1 passed 98/99, exit 1 on the 20-second D-18 steer queue wait in cli/test/sidecar_steering_diff.test.ts:135. The isolated Node 24 replay passed 1/1, exit 0. CLI build exit 0. Combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[IN_PROGRESS - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration.
+
+**[IN_PROGRESS - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration.
+
 **[IN_PROGRESS - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status.
 
 **[DONE - codex] [owner: codex] DR33 D59, D60** Scope `scripts/package-linux.sh`, `cli/test/multiplatform_packaging.test.ts`, `docs/v1.4.2/PLAN.md`. Select both executables reported by the host Cargo build and require native Linux architecture agreement before staging. Preserve the pinned container path. Implementation 98691644c.
@@ -326,6 +342,8 @@ Combined 2262fd435 passed app and doctor 75/75 on Node 22 and 24 with a fresh lo
 
 - **Q3 · P2 · stages 3–4, after Q2 candidate binding.** Connect `TUI/diff_view.rs`, `TUI/live.rs`, `TUI/live_state.rs` and `TUI/protocol.rs` to `sidecar.ts`, `core/session_diff.ts`, `checkpoint.ts` and `worktrunk/verification.ts`. Review, comment on and reject individual hunks before signing. Demonstrate precise reversal, conflict refusal, safe undo and fresh verification after edits.
 
+**[IN_PROGRESS - codex] [owner: codex] DR239 D468, D469** Scope `cli/src/audit_export.ts`, `cli/src/core/audit_bundle.ts`, `cli/test/audit_export.test.ts`, `docs/AUDIT.md`, `docs/v1.4.2/PLAN.md`. Preserve the existing manifest schema. Refuse a bounded copy that conceals an observed source failure. Record indeterminate selection separately from known out-of-window flights.
+
 **[DONE - codex] [owner: codex] DR239 D468, D469** Scope `cli/src/audit_export.ts`, `cli/src/core/audit_bundle.ts`, `cli/test/audit_export.test.ts`, `docs/AUDIT.md`, `docs/v1.4.2/PLAN.md`. Preserve the existing manifest schema. Refuse a bounded copy that conceals an observed source failure. Record indeterminate selection separately from known out-of-window flights. Implementation d75e12baa.
 
 The two new regressions failed in an isolated temporary directory before implementation. Each Node version passed 64/64 audit tests. CLI build exit 0. The internal hasFlightRecordingGap helper is shared between export and verification. No new schema fields. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -341,6 +359,8 @@ The two new regressions failed in an isolated temporary directory before impleme
 **[IN_PROGRESS - codex] [owner: codex] DR63 · D120–121** from `b8f23fc22`. Integrate after #1398 which joins retained bytes for D119. Scope `core/src/runner.rs`, `core/tests/runner_pty.rs`, `docs/v1.4.2/PLAN.md` and DR63 evidence. Preserve PTY exit codes and report an explicit tool clamp once. Tool deadlines remain independent of unlimited agent time and turns. CI follow-up for #1405 includes `cli/test/doctor.test.ts` to isolate the CS-10 worker location assertion from host Docker availability.
 
 Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 against those contracts, integrate M2–3 and DX1–2, then complete [C3, DX3, DX4 and Q3](../DURABLE_MEMORY_V1_4_2.md#inference-delegation-and-review) as their dependencies land. Rerun [all 13 cases](ACCEPTANCE.md#continuity-and-quality-qualification) in stage 5. Keep each case linked to GOAL, RULES and relevant DR evidence without closing unrelated defects.
+
+**[IN_PROGRESS - codex] [owner: codex] DR240 D470, D471** Follow DR239 at `d75e12baa`. Scope `cli/src/audit_export.ts`, `cli/src/security.ts`, `cli/test/audit_export.test.ts`, `cli/test/audit_command.test.ts`, `docs/v1.4.2/PLAN.md`. New receipt imports require the current v4 result envelope and matching verdict and exit fields. Earlier schemas give sandbox and review fields different meanings under `docs/protocol/VERIFY_RESULT_VERSIONS.json`. Verification of existing bundles is unchanged. Apply persistence protection before linking new attempts. Never re-sign history.
 
 **[IN_PROGRESS - codex] [owner: codex] DM1 · DR91 · D182–183** after #1434 at `42db7a301`. Scope `cli/src/session.ts`, `cli/test/session_fork.test.ts`, `docs/v1.4.2/PLAN.md`. Validate retained exchanges and compaction evidence before creating a fork. At `c9985f683`, boundary probes passed 24/24 (base 9/24) and metadata checks 10/10 per Node version. Refuse ambiguous partial history and retain readable whole legacy archives. Automated execution pending.
 
@@ -383,12 +403,15 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
 
+**[DONE - codex] [owner: codex] DR241 D472** Follow DR240 at `36f1a52f2`. Scope `cli/src/core/audit_bundle.ts`, `cli/test/audit_bundle.test.ts`, `cli/test/audit_command.test.ts`, `docs/v1.4.2/PLAN.md`. Rename publishes the directory. A failed parent sync must leave it available for inspection and report uncertain durability with its path. Implementation 3b2f473e6.
+
+Library and CLI publication tests reproduced the misleading failure. Both affected suites passed 35/35 per Node 22.24.0 and 24.11.1, build exit 0. Combined Rust tree 335674f1e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
+
 **[DONE - codex] [owner: codex] DR32 D55** Exact upgrade version comparison after DR28 at `90e99cb3c`. Scope `cli/src/upgrade.ts`, `cli/test/upgrade.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 4e3bcf128.
 
 Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe core numbers and keep oversized numeric prerelease identifiers in the existing string union for lossless comparison. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
-
-**[IN_PROGRESS - codex] [owner: codex] DR58 · D109** from `da4ac8588`. Integrate after DR56 (#1424) and DR57 (#1425). Scope `core/src/file_ops.rs` with inline tests, `docs/evidence/v1.4.2/defects/DR58/` and this plan. Recognize JS and TS regular expression delimiters without hiding unmatched syntax in division or JSX. Check refusal before writes.
-## Rollback and stop conditions
 
 **[IN_PROGRESS - codex] [owner: codex] DR60 · D112–114, D116** from `b8f23fc22`. Scope `core/src/git_ops.rs`, `docs/v1.4.2/PLAN.md` and DR60 evidence. Add `GitStatusResult.conflicted: Vec<String>` only on the wire when nonempty because neither staged nor modified identifies unresolved paths. Include these entries in total_changes. Use Git-style quoted octal bytes for non-UTF-8 paths and escape leading double quotes to keep string paths reversible without changing ordinary Unicode names.
 
