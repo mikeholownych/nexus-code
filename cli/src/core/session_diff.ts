@@ -325,11 +325,16 @@ function readGitChanges(raw: Buffer, changes: Map<string, GitChange>): void {
   const records = gitNames(raw.subarray(0, end));
   const patches = raw.subarray(end + 2).toString("utf8").split(/(?=^diff --git )/m);
   let i = 0;
-  for (const block of patches) {
+  let b = 0;
+  while (i < records.length) {
     const code = records[i++]?.split(" ").at(-1)?.[0];
     const oldPath = records[i++];
     const name = code === "R" ? records[i++] : oldPath;
-    if (!code || !name || !oldPath || !block.startsWith("diff --git ")) {
+    // A type change (file <-> symlink) is one raw record but two patch blocks:
+    // git emits the delete and the create separately.
+    const block = code === "T" ? `${patches[b] ?? ""}${patches[b + 1] ?? ""}` : patches[b];
+    b += code === "T" ? 2 : 1;
+    if (!code || !name || !oldPath || !block?.startsWith("diff --git ") || (code === "T" && !patches[b - 1])) {
       throw new Error("Git raw identity and patch counts disagree");
     }
     const status = code === "R" ? "renamed" : code === "D" ? "deleted" : code === "A" ? "added" : "modified";
@@ -340,7 +345,7 @@ function readGitChanges(raw: Buffer, changes: Map<string, GitChange>): void {
       binary: /^(Binary files |GIT binary patch)/m.test(block),
     });
   }
-  if (i !== records.length) throw new Error("Git raw identity and patch counts disagree");
+  if (b !== patches.length) throw new Error("Git raw identity and patch counts disagree");
 }
 
 function countDiffStats(diff: string): { added: number; removed: number; hunks: number } {
