@@ -515,7 +515,7 @@ function parseTestReport(text: string): ParsedReport | null {
   if (jest.length) return parsedReport(combineCounts(jest));
 
   const vitest: Array<{ passed: number; failed: number; skipped: number }> = [];
-  for (const match of text.matchAll(/(?:^|\n)[ \t]*Tests[ \t]+([^\r\n]+?)[ \t]*\((\d+)\)[ \t]*(?=\r?\n|$)/g)) {
+  for (const match of vitestSummaryLines(text)) {
     if (!/\b(?:passed|failed|skipped|todo)\b/.test(match[1]!)) continue;
     const counts = { passed: 0, failed: 0, skipped: 0 };
     let recognized = false;
@@ -947,6 +947,32 @@ async function executeValidated(
     ? "PASSED"
     : reproducibleProductFailure(evidence, target) ? "FAILED" : "INCOMPLETE";
   return { checkId: check.id, ordinal: target.ordinal, outcome, evidence, qualification, adapterFailure: null };
+}
+
+/** A real Vitest summary line is short; a longer line is never one, and is not scanned. */
+const MAX_SUMMARY_LINE_CHARS = 1024;
+
+/**
+ * The `Tests  <counts> (<total>)` lines of a Vitest report as [line, counts, total]. Linear in the input: one pass over
+ * the lines, no backtracking pattern, so output that is hostile (very long whitespace runs) costs time proportional to
+ * its size only.
+ */
+function vitestSummaryLines(text: string): Array<[string, string, string]> {
+  const found: Array<[string, string, string]> = [];
+  for (const raw of text.split("\n")) {
+    if (raw.length > MAX_SUMMARY_LINE_CHARS) continue;
+    const line = raw.endsWith("\r") ? raw.slice(0, -1) : raw;
+    const trimmed = line.trim();
+    if (!trimmed.startsWith("Tests") || !/^[ \t]/.test(trimmed.slice(5)) || !trimmed.endsWith(")")) continue;
+    const open = trimmed.lastIndexOf("(");
+    if (open < 6) continue;
+    const total = trimmed.slice(open + 1, -1);
+    if (!/^\d+$/.test(total)) continue;
+    const counts = trimmed.slice(5, open).trim();
+    if (counts === "") continue;
+    found.push([line, counts, total]);
+  }
+  return found;
 }
 
 export async function executeGoalCheck(options: GoalCheckExecutionOptions): Promise<GoalCheckResult> {

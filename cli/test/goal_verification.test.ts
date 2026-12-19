@@ -298,6 +298,18 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(hasReason(out.res, "CLEANUP_INCOMPLETE"), true);
   });
 
+  it("scans an adversarial summary line in bounded time (no cubic vitest-summary regex)", async () => {
+    // A 16 KB whitespace run after "Tests" made the old summary pattern cubic: 4000 spaces took about 38 s.
+    const hostile = ` ✓ test/a.test.ts\nTests${" ".repeat(16_000)}x\n`;
+    const started = Date.now();
+    const out = await exec(rawResult(hostile), { check: check({ command: "vitest run" }) });
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 2000, `the report scan took ${elapsed} ms`);
+    assert.equal(out.res.qualification.qualified, false);
+    const real = await exec(rawResult(" ✓ test/a.test.ts\n Tests  2 passed (2)\n"), { check: check({ command: "vitest run" }) });
+    assert.equal(real.res.qualification.qualified, true, JSON.stringify(real.res.qualification));
+  });
+
   it("parses Node 22 TAP and common runner summaries with policy skipped counts", async () => {
     const tap = "1..2\n# tests 2\n# suites 1\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 12.3\n";
     const tapOut = await exec(rawResult(tap));
@@ -500,6 +512,22 @@ describe("executeGoalCheck: capture contract and qualification", () => {
       sha256: H("a"),
       omitted_bytes: 50_000,
       marker_offset: Buffer.byteLength(fullHead),
+    });
+    const out = await exec(rawResult(display, "", { stdoutCapture: cap }));
+    assert.equal(out.res.evidence, null);
+    assert.equal(out.res.adapterFailure, "MARKER_MISMATCH");
+  });
+
+  it("rejects a marker of the right length whose omitted-byte count disagrees with the capture", async () => {
+    // Same width as the true marker (8000 vs 8001), so only the byte comparison can tell them apart.
+    const head = "head\n";
+    const tail = "tail\n";
+    const display = `${head}${MARKER(8_000)}${tail}`;
+    const cap = capture(display, {
+      byte_count: 16_000,
+      sha256: H("a"),
+      omitted_bytes: 8_001,
+      marker_offset: Buffer.byteLength(head),
     });
     const out = await exec(rawResult(display, "", { stdoutCapture: cap }));
     assert.equal(out.res.evidence, null);
