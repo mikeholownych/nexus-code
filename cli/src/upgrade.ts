@@ -25,12 +25,14 @@ import { CURRENT_STATE_SCHEMA_VERSION } from "./core/state.js";
 import { formatDiagnosticForOutput } from "./ui.js";
 import {
   UpgradeJournalEntry,
+  isSameRealPath,
   readJournal,
   writeJournal,
   clearJournal,
   createPreMigrationBackup,
   restoreConfigBackup,
   recoverUpgrade,
+  withUpgradeLock,
   getJournalPath,
   syncDirectory,
   acquireReclaimGuard,
@@ -163,14 +165,16 @@ export function parseSemver(input: string): SemVer | null {
   const regex = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$/;
   const match = clean.match(regex);
   if (!match) return null;
-  const major = parseInt(match[1], 10);
-  const minor = parseInt(match[2], 10);
-  const patch = parseInt(match[3], 10);
+  const core = match.slice(1, 4);
+  if (core.some(part => /^0\d/.test(part) || !Number.isSafeInteger(Number(part)))) return null;
+  const [major, minor, patch] = core.map(Number);
+  if (match[5]?.split(".").includes("")) return null;
   const prerelease: Array<string | number> = [];
   if (match[4]) {
     for (const part of match[4].split(".")) {
-      if (/^\d+$/.test(part)) {
-        prerelease.push(parseInt(part, 10));
+      if (!part || /^0\d+$/.test(part)) return null;
+      if (/^\d+$/.test(part) && Number.isSafeInteger(Number(part))) {
+        prerelease.push(Number(part));
       } else {
         prerelease.push(part);
       }
@@ -201,12 +205,16 @@ export function compareSemver(a: SemVer, b: SemVer): number {
     const idA = a.prerelease[i];
     const idB = b.prerelease[i];
     if (idA === idB) continue;
-    const isNumA = typeof idA === "number";
-    const isNumB = typeof idB === "number";
-    if (isNumA && !isNumB) return -1;
-    if (!isNumA && isNumB) return 1;
-    if (isNumA && isNumB) return (idA as number) > (idB as number) ? 1 : -1;
-    return String(idA) > String(idB) ? 1 : -1;
+    // Oversized numeric identifiers stay decimal strings. With leading
+    // zeros excluded, length then digit order gives their exact precedence.
+    const left = String(idA);
+    const right = String(idB);
+    if (left === right) continue;
+    const isNumA = /^\d+$/.test(left);
+    const isNumB = /^\d+$/.test(right);
+    if (isNumA !== isNumB) return isNumA ? -1 : 1;
+    if (isNumA && left.length !== right.length) return left.length > right.length ? 1 : -1;
+    return left > right ? 1 : -1;
   }
   if (a.prerelease.length !== b.prerelease.length) {
     return a.prerelease.length > b.prerelease.length ? 1 : -1;
@@ -222,8 +230,12 @@ export function normalizeTag(tag: string): string {
   return `v${trimmed}`;
 }
 
+function parseReleaseTag(tag: string): SemVer | null {
+  return /^v[0-9]+\.[0-9]+\.[0-9]+(-[-0-9A-Za-z.]+)?$/.test(tag) ? parseSemver(tag) : null;
+}
+
 export function isValidTag(tag: string): boolean {
-  return /^v[0-9]+\.[0-9]+\.[0-9]+(-[-0-9A-Za-z.]+)?$/.test(tag);
+  return parseReleaseTag(tag) !== null;
 }
 
 // -----------------------------------------------------------------------------
@@ -567,7 +579,7 @@ export function compareInstallationWithRelease(
   options?: { force?: boolean }
 ): UpgradeComparison {
   const targetTag = normalizeTag(target.tag_name);
-  const targetSem = parseSemver(targetTag);
+  const targetSem = parseReleaseTag(targetTag);
   if (!targetSem) {
     throw new Error(`Target release tag ${target.tag_name} is not valid SemVer.`);
   }
@@ -943,11 +955,16 @@ export function detectPathShadowing(binDir: string): { shadowed: boolean; preced
 }
 
 export function rollbackBinary(prefix: string): { success: boolean; revertedTo?: string; error?: string } {
+  const outcome = withUpgradeLock(prefix, () => rollbackBinaryLocked(prefix));
+  return "success" in outcome ? outcome : { success: false, error: outcome.details };
+}
+
+function rollbackBinaryLocked(prefix: string): ReturnType<typeof rollbackBinary> {
   const recorded = readJournal(prefix);
   if (fs.existsSync(getJournalPath(prefix))) {
     if (!recorded) return { success:false, error:"Invalid upgrade journal; no rollback was attempted." };
     if (recorded.state !== "complete") return { success:false, error:"Resolve the pending upgrade with --recover before binary rollback." };
-    const outcome = recoverUpgrade(prefix, { forceRollback:true });
+    const outcome = recoverUpgrade(prefix, { forceRollback:true, lockHeld:true });
     return outcome.recovered ? { success:true, revertedTo:recorded.sourceVersion } : { success:false, error:outcome.details };
   }
   const libNexus = path.join(prefix, "lib", "nexus");
@@ -1041,7 +1058,7 @@ export async function performUpgrade(
 
   fs.mkdirSync(libNexus, { recursive: true });
   fs.mkdirSync(binDir, { recursive: true });
-  if (fs.realpathSync(libNexus) !== path.resolve(libNexus) || fs.realpathSync(binDir) !== path.resolve(binDir)) throw new Error("Managed installation roots must not be redirected by symlinks.");
+  if (!isSameRealPath(libNexus, prefix) || !isSameRealPath(binDir, prefix)) throw new Error("Managed installation roots must not be redirected by symlinks.");
 
   // 1. Concurrency lock
   const lockFile = path.join(libNexus, ".upgrade.lock");
@@ -1059,7 +1076,7 @@ export async function performUpgrade(
   } catch (err: any) {
     if (err.code === "EEXIST") {
       try {
-        if (!fs.lstatSync(lockFile).isFile() || fs.realpathSync(lockFile) !== path.resolve(lockFile)) throw new Error("Upgrade lock path is redirected");
+        if (!fs.lstatSync(lockFile).isFile() || !isSameRealPath(lockFile, prefix)) throw new Error("Upgrade lock path is redirected");
         const existing = JSON.parse(fs.readFileSync(lockFile, "utf8"));
         if (!Number.isSafeInteger(existing.pid) || existing.pid < 1) throw new Error("Upgrade lock owner is invalid");
         const staleStat = fs.lstatSync(lockFile), staleIno = staleStat.ino;

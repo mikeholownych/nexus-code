@@ -59,7 +59,7 @@ def main():
             # Explicitly continue without adding this workspace to the trust store.
             session.send(b"\x1b[B\r", settle=0.5)
 
-        ready = "enter send" if plan["surface"] == "tui" else "❯"
+        ready = "Enter send" if plan["surface"] == "tui" else "❯"
         session.wait_text(ready, timeout=30)
         if plan.get("kind") == "verifier":
             test_output_offset = len(session.out)

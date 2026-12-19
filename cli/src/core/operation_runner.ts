@@ -119,6 +119,9 @@ export interface WorkUnitExecutor {
   probe?(resource: ResourceDescriptor, signal?: AbortSignal): Promise<{ available: boolean; failure?: InferenceFailure }>;
   /** Re-reads provider catalogs, if enabled. */
   refresh?(registry: ResourceRegistry, signal?: AbortSignal): Promise<void>;
+  /** Whether a persisted unit task still holds an unresolved operation requiring operator authorization. */
+  taskHasUnresolvedOperation?(taskId: string): boolean;
+  taskUnresolvedOperationDetails?(taskId: string): { toolName?: string; completedAt?: string } | undefined;
 }
 
 export interface OperationRunnerOptions {
@@ -513,7 +516,18 @@ export class OperationRunner {
     await this.recoverPendingIntegrations(signal);
     if (this.preservePendingProviderRequestOnPause || this.operationBudgetAdmissionPaused) return this.state;
     this.reconcileIntegrated();
-    this.scheduler.reconcileInterruptedRuns();
+    this.scheduler.reconcileInterruptedRuns((unit) => {
+      if (!unit.agentTaskId) return false;
+      if (unit.pendingDecision && (unit.pendingDecision.restart || /^continue after inspection$/i.test(unit.pendingDecision.label))) return false;
+      try {
+        const unresolved = this.opts.executor.taskHasUnresolvedOperation?.(unit.agentTaskId) === true
+          || this.opts.executor.taskUnresolvedOperationDetails?.(unit.agentTaskId) !== undefined;
+        if (!unresolved) return false;
+        return this.opts.executor.taskUnresolvedOperationDetails?.(unit.agentTaskId) ?? true;
+      } catch {
+        return false;
+      }
+    });
     // Persist every interrupted-run accounting transition before the first revalidation await.
     this.save();
     if (this.state.policy.maxInferenceCalls !== undefined && !this.state.historyKnown) {

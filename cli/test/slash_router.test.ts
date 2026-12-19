@@ -344,6 +344,30 @@ describe("slash router: workspace commands", () => {
     });
   });
 
+  test("DR118 checkpoint diff never reports a changed draft or unverified coverage as unchanged", async () => {
+    await withRig(async ({ reply, repo, host }) => {
+      const draft = path.join(repo, "draft");
+      fs.writeFileSync(draft, "v1");
+      const manager = host.checkpoints();
+      const first = manager.createCheckpoint("first");
+      fs.writeFileSync(draft, "v2");
+      const second = manager.createCheckpoint("second");
+      for (const args of [first.id, `${second.id} ${first.id}`]) {
+        const result = await reply("checkpoint", "diff " + args);
+        assert.equal(result.format, "diff");
+        assert.match(result.output, /modified.*draft/);
+      }
+      const file = path.join(manager.getCheckpointDir(), second.id + ".json");
+      const legacy = JSON.parse(fs.readFileSync(file, "utf8"));
+      delete legacy.schemaVersion;
+      delete legacy.snapshotManifest;
+      fs.writeFileSync(file, JSON.stringify(legacy));
+      const partial = await reply("checkpoint", "diff " + second.id);
+      assert.match(partial.output, /incomplete/i);
+      assert.doesNotMatch(partial.output, /No changes/);
+    });
+  });
+
   test("checkpoint, checkpoints, checkpoint diff and undo", async () => {
     await withRig(async ({ reply, repo }) => {
       assert.equal((await reply("checkpoints")).output, "No saved checkpoints.");

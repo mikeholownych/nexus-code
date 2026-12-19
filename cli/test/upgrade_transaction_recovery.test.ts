@@ -53,6 +53,52 @@ describe("durable same-version transaction recovery",()=>{
     fs.mkdirSync(entry.stagingDir!);fs.writeFileSync(path.join(entry.stagingDir!,"canary"),"keep until safe");
   });
   afterEach(()=>fs.rmSync(prefix,{recursive:true,force:true}));
+  it("DR28 refuses a live installer before journal creation and reclaims an interrupted owner", () => {
+    const lib = path.join(prefix, "lib/nexus");
+    const lock = path.join(lib, ".upgrade.lock");
+    const foreign = JSON.stringify({ pid: process.pid, token: "other" });
+    runtime(path.join(lib, "v0.9.0"), "v0.9.0");
+    fs.writeFileSync(lock, foreign, { mode: 0o600 });
+    const before = fs.readlinkSync(entry.binPath);
+    assert.equal(rollbackBinary(prefix).success, false);
+    assert.equal(fs.readlinkSync(entry.binPath), before);
+    assert.equal(fs.readFileSync(lock, "utf8"), foreign);
+    assert.equal(readJournal(prefix), null);
+    fs.writeFileSync(lock, JSON.stringify({ pid: 2147483647, token: "interrupted" }));
+    assert.equal(recoverUpgrade(prefix).action, "none");
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(rollbackBinary(prefix).revertedTo, "v0.9.0");
+    assert.equal(fs.existsSync(lock), false);
+    assert.equal(fs.readlinkSync(entry.binPath), path.join(lib, "v0.9.0/bin/nexus"));
+  });
+
+  it("DR28 releases a failed rollback and preserves a foreign replacement lock", () => {
+    const lock = path.join(prefix, "lib/nexus/.upgrade.lock");
+    assert.equal(rollbackBinary(prefix).success, false);
+    assert.equal(fs.existsSync(lock), false);
+    const replacement = JSON.stringify({ pid: process.pid, token: "replacement" });
+    const list = fsDefault.readdirSync;
+    let observed = false;
+    fsDefault.readdirSync = ((dir: fs.PathLike, ...args: unknown[]) => {
+      if (dir === path.dirname(lock) && !observed) {
+        observed = true;
+        assert.equal(JSON.parse(fs.readFileSync(lock, "utf8")).pid, process.pid);
+        fs.unlinkSync(lock);
+        fs.writeFileSync(lock, replacement);
+      }
+      return Reflect.apply(list, fsDefault, [dir, ...args]);
+    }) as typeof fs.readdirSync;
+    syncBuiltinESMExports();
+    try {
+      assert.equal(rollbackBinary(prefix).success, false);
+      assert.equal(observed, true);
+      assert.equal(fs.readFileSync(lock, "utf8"), replacement);
+    } finally {
+      fsDefault.readdirSync = list;
+      syncBuiltinESMExports();
+    }
+  });
+
   for(const window of ["before-old-move","after-old-move","after-new-move","after-provenance","after-link","after-failed-displacement"]){
     it(`preserves the only working package after crash ${window}`,()=>{
       if(window!=="before-old-move") fs.renameSync(entry.sourceInstallDir,entry.replacementBackupDir!);
