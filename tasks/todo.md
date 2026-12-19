@@ -78,3 +78,17 @@ Branch `chore/housekeeping-post-v113` from main 46fd5045 (v1.1.3 stable, publish
       distinct heads bundled in `orphan-heads.bundle`); missing orphan fixes recorded as v1.1.4 WP-1306 (local anchors `recovery/orphan-*`)
 - [x] Issue #69 (Harness2) review written: `docs/v1.1.4/HARNESS2-REVIEW.md` on PR #404 (WP-1307)
 - [ ] Open: 47 remote branches that are not ancestors of main (4 have merged PRs); issue #69 stays open until the write-up merges
+
+# v1.4.2 release drive (status 2026-12-19)
+
+Release branch `release/v1.4.2`. Not ready to land; nothing is merged to `main`, tagged or published from here.
+
+- [x] Unbounded execution (A) merged
+- [x] Eval, MCP, git/diff, audit, provider-recovery takeover slices reviewed independently and merged
+- [x] Slice PRs stop editing `docs/v1.4.2/PLAN.md` (process change, #1517)
+- [ ] CI on 24.04 stable: `live_view.rs` frame-time test (#1502), flakes #1505, #1507, #1515, #1518
+- [ ] `test-shard` back on self-hosted runners; consider 26.04 only after 24.04 is green
+- [ ] Remaining defect slices (F), `/goal` redesign (B), rules (C), operator priorities (D), Desktop (E)
+- [ ] Installed-artifact and live qualification (G)
+- [ ] One docs PR regenerating `docs/v1.4.2/PLAN.md` and the ledger from merged PRs
+- [ ] Post-landing review of the process docs and every CI job (#1517)

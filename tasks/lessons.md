@@ -59,3 +59,18 @@
   it ("cannot silently enable limits"): an explicit operator setting that disappears fails open. (5) Run test files one at a
   time with a matching built core and a throwaway `HOME`; concurrent files give false "State store is busy" failures. (6)
   zsh needs `${=var}` to split; a `pgrep -f` waiter matches itself and never exits.
+
+- 2026-12-19 (v1.4.2 merge drive): (1) Never `git stash`, and never kill by name; stop only your own processes by pid.
+  (2) Read each required check at the exact head SHA: an empty, queued, in-progress or cancelled check is not success, and
+  `mergeable` can be stale. (3) Slice PRs must not edit a shared plan or ledger file: every merge appended to
+  `docs/v1.4.2/PLAN.md` and conflicted every other open PR, costing a re-sync plus a ~20 minute CI cycle each time. Status
+  and evidence belong in the PR body; one docs PR regenerates the plan at the end. (4) Before pushing to a branch another
+  session also writes, `git fetch` and read `git log <head>..origin/<branch>`: a PR can gain commits (here a context-overflow
+  change that broke two existing tests) after its independent review; review the new head, not the one you remember.
+  (5) Time only the property under test: a regex `.*` between literal alternatives on an uncapped upstream error body is
+  quadratic (426 KB took 33 s); bound the gap and add a timing regression test. (6) Run rustfmt before pushing Rust, run
+  test files under `FORCE_COLOR=1` as well as plain, and use a temp dir outside any git repo for checkout-trust tests (a
+  stray repository above the temp dir makes a checkout look untrusted). (7) Assertions on text that passes through the
+  secret redactor must not include random temp paths (they are masked as high-entropy strings); assert the stable part.
+  (8) When a hypothesis about a flake is not reproduced by a standalone experiment, say so on the issue and capture
+  evidence in CI instead of changing a timeout.
