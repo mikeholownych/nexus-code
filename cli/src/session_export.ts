@@ -5,8 +5,10 @@
  * replaced by summaries (the replaced originals are included from the session's archive when it exists).
  */
 import type { SessionData, SessionManager } from "./session.js";
+import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
+import { redactForPersistence } from "./core/persistence_protection.js";
 import { buildSessionContextInventory, isContextInventorySnapshot, isInferenceContextManifest, markPersistedContextFreshnessUnknown, mergeContextInventorySnapshots, type ContextInventorySnapshot } from "./core/context_inventory.js";
-import { safeOperatorText } from "./protocol.js";
+import { capText, safeOperatorText, toolSubject } from "./protocol.js";
 import type { ChatMessage } from "./types.js";
 import { gatingRequirements, requirementDone } from "./core/objective.js";
 import { describeChain, verifyChain } from "./core/hash_chain.js";
@@ -74,6 +76,12 @@ export function buildSessionExport(manager: SessionManager, session: SessionData
   try {
     archived = manager.readArchivedHistory(session.id);
   } catch {}
+  let deniedApprovals: DeniedApprovalRecord[] = [];
+  try {
+    if (typeof manager?.readDeniedApprovals === "function") {
+      deniedApprovals = manager.readDeniedApprovals(session.id);
+    }
+  } catch {}
   const history = historyCompleteness(session, archived);
   const reconstructedInventory = buildSessionContextInventory(session, archived, capturedAt, false);
   const savedInventory = isContextInventorySnapshot(session.contextInventory) ? markPersistedContextFreshnessUnknown(session.contextInventory) : undefined;
@@ -103,6 +111,7 @@ export function buildSessionExport(manager: SessionManager, session: SessionData
       history,
       ...(knowledgeSuggestions?.length ? { knowledgeSuggestions } : {}),
       ...(knowledgeSuggestionsUnavailable ? { knowledgeSuggestionsStatus: "unavailable" } : {}),
+      ...(deniedApprovals.length ? { deniedApprovals } : {}),
       taskState: {
         status: session.status,
         outcome: lastTurn ? { execution: lastTurn.execution, outcome: lastTurn.outcome, reason: lastTurn.reason ?? null, detail: lastTurn.detail ?? null } : null,
@@ -124,7 +133,26 @@ export function buildSessionExport(manager: SessionManager, session: SessionData
     },
     archivedHistory: archived.messages,
   };
-  return { json, markdown: markdownExport(exportSession, history, archived.messages, contextInventory, knowledgeSuggestions, knowledgeSuggestionsUnavailable) };
+  return { json, markdown: markdownExport(exportSession, history, archived.messages, contextInventory, knowledgeSuggestions, knowledgeSuggestionsUnavailable, deniedApprovals) };
+}
+
+function summarizeToolCallArguments(toolName: string, rawArguments: string | undefined): string {
+  if (!rawArguments || !rawArguments.trim()) return "";
+  try {
+    const parsed = JSON.parse(rawArguments) as unknown;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return capText(safeOperatorText(String(redactForPersistence(rawArguments))), 200);
+    }
+    const redacted = redactForPersistence(parsed) as Record<string, unknown>;
+    const subject = toolSubject(redacted, toolName);
+    const keys = Object.keys(redacted).filter((k) => !["content", "new_content", "old_content", "patch"].includes(k));
+    const compact: Record<string, unknown> = {};
+    for (const k of keys.slice(0, 6)) compact[k] = redacted[k];
+    const encoded = Object.keys(compact).length ? JSON.stringify(compact) : subject;
+    return capText(safeOperatorText(encoded || subject), 240);
+  } catch {
+    return capText(safeOperatorText(String(redactForPersistence(rawArguments))), 200);
+  }
 }
 
 /**
@@ -147,6 +175,7 @@ function markdownExport(
   contextInventory?: ContextInventorySnapshot,
   knowledgeSuggestions?: ReturnType<typeof knowledgeSuggestionAudit>,
   knowledgeSuggestionsUnavailable = false,
+  deniedApprovals: DeniedApprovalRecord[] = [],
 ): string {
   const out: string[] = [
     "# Nexus Code Session Export",
@@ -235,6 +264,26 @@ function markdownExport(
     }
     out.push("");
   }
+  const deniedByCallId = new Map<string, DeniedApprovalRecord>();
+  for (const record of deniedApprovals) {
+    deniedByCallId.set(record.callId, record);
+  }
+  if (deniedApprovals.length) {
+    out.push("## Denied approval proposals", "");
+    for (const record of deniedApprovals) {
+      const actorLabel = record.actor === "subagent" && record.subagentProfile
+        ? `subagent:${record.subagentProfile}`
+        : record.actor;
+      const hashNote = record.beforeSha256 ? `; beforeSha256=\`${record.beforeSha256.slice(0, 16)}…\`` : "";
+      const truncNote = record.truncated ? " _(truncated to 64 KiB record bound)_" : "";
+      out.push(`- \`${record.approvalId}\` ${record.decidedAt} [${actorLabel}] \`${record.tool}\` \`${safeOperatorText(record.targetPath)}\` (call \`${record.callId}\`${hashNote})${truncNote}`);
+      if (record.proposedDiffPreview !== undefined && record.proposedDiffPreview.length > 0) {
+        const fence = record.proposedDiffPreview.includes("```") ? "````" : "```";
+        out.push("", `${fence}diff`, record.proposedDiffPreview, fence, "");
+      }
+    }
+    out.push("");
+  }
   out.push("---", "");
   const render = (m: ChatMessage, archivedMessage: boolean) => {
     if (m.role === "system") {
@@ -244,9 +293,30 @@ function markdownExport(
       return;
     }
     const who = m.role === "user" ? "User" : m.role === "assistant" ? "Nexus" : `Tool (${m.name})`;
-    const calls = m.tool_calls?.length ? `\n\n_tool calls: ${m.tool_calls.map((c) => `${c.function.name} [${c.id}]`).join(", ")}_` : "";
+    let calls = "";
+    const deniedBlocks: string[] = [];
+    if (m.tool_calls?.length) {
+      const items = m.tool_calls.map((c) => {
+        const summary = summarizeToolCallArguments(c.function.name, c.function.arguments);
+        const denied = deniedByCallId.get(c.id);
+        if (denied?.proposedDiffPreview) {
+          const fence = denied.proposedDiffPreview.includes("```") ? "````" : "```";
+          deniedBlocks.push(
+            `**Denied proposal (\`${denied.approvalId}\` · \`${c.function.name}\` \`${safeOperatorText(denied.targetPath)}\`):**`,
+            "",
+            `${fence}diff`,
+            denied.proposedDiffPreview,
+            fence,
+          );
+        }
+        const badge = denied ? ` [DENIED · ${denied.approvalId}]` : "";
+        return `${c.function.name} [${c.id}]${badge}${summary ? ` \`${summary.replace(/`/g, "'")}\`` : ""}`;
+      });
+      calls = `\n\n_tool calls: ${items.join(", ")}_`;
+    }
     const ref = m.role === "tool" && m.tool_call_id ? ` [${m.tool_call_id}]` : "";
-    out.push(`### ${archivedMessage ? "(archived) " : ""}${who}${ref}`, "", `${contentText(m)}${calls}`, "", "---", "");
+    const extraDiff = deniedBlocks.length ? `\n\n${deniedBlocks.join("\n")}` : "";
+    out.push(`### ${archivedMessage ? "(archived) " : ""}${who}${ref}`, "", `${contentText(m)}${calls}${extraDiff}`, "", "---", "");
   };
   if (archived.length) {
     out.push("## Archived history (replaced in context by summaries)", "");

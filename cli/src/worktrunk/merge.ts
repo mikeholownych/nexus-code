@@ -38,7 +38,11 @@ const NON_INTERACTIVE = { GIT_EDITOR: "true", GIT_SEQUENCE_EDITOR: "true" };
  * target not checked out, operation in progress, dirty target, unresolved conflicts) and before anything is backed up,
  * committed, squashed or rebased. Exposed as an object so tests can observe it; not an extension point for callers.
  */
-export const mergeSeams: { preMerge?: (info: { branch: string; target: string }) => void } = {};
+export const mergeSeams: {
+  preMerge?: (info: { branch: string; target: string }) => void;
+  preFastForward?: (info: { branch: string; target: string }) => void;
+  postFastForward?: (info: { branch: string; target: string }) => void;
+} = {};
 
 /** The initialised submodules of the worktree (one `git submodule status --recursive` call). */
 function initializedSubmodules(dir: string): string[] {
@@ -125,6 +129,23 @@ export function writesCommitMessage(mctx: MergeContextInfo, options: MergeOption
   return (mctx.ahead > 1 && !options.noSquash) || (mctx.ahead === 1 && options.amendSingleCommit === true);
 }
 
+function requireIdleCheckout(dir: string, label: string): void {
+  const busy = inProgress(gitOut(dir, ["rev-parse", "--absolute-git-dir"]));
+  if (busy) throw new WorktreeError(`a ${busy.op} is already in progress in ${label}; finish it (${busy.cmd}) and run merge again`);
+}
+
+function checkedTip(dir: string, label: string, branch: string, expected?: string): string {
+  const ref = git(dir, ["symbolic-ref", "--quiet", "HEAD"], { allowFailure: true });
+  if (ref.status !== 0 || ref.stdout.trim() !== `refs/heads/${branch}`) {
+    throw new WorktreeError(`the ${label} checkout is no longer on ${shownBranch(branch)}; inspect both checkouts before retrying`);
+  }
+  const head = gitOut(dir, ["rev-parse", "--verify", "HEAD"]);
+  if (expected && head !== expected) {
+    throw new WorktreeError(`the ${label} moved while merging; inspect both checkouts before retrying`);
+  }
+  return head;
+}
+
 export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions = {}): MergeContextInfo {
   const repo = openRepo(ctx.cwd);
   const source = currentEntry(repo);
@@ -146,9 +167,8 @@ export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions 
     throw new WorktreeError(`target ${shownBranch(targetName)} is a speculative task worktree; speculative worktrees cannot be merged into`);
   }
 
-  const gitDir = gitOut(source.path, ["rev-parse", "--path-format=absolute", "--git-dir"]);
-  const busy = inProgress(gitDir);
-  if (busy) throw new WorktreeError(`a ${busy.op} is already in progress in this worktree; finish it (${busy.cmd}) and run merge again`);
+  requireIdleCheckout(source.path, "this worktree");
+  requireIdleCheckout(targetEntry.path, "the target worktree");
   const targetState = statusOf(targetEntry.path);
   if (targetState.total > 0) throw new WorktreeError(`the target worktree (${shownBranch(targetName)}) has uncommitted changes; commit or stash them first`);
 
@@ -210,6 +230,17 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
   const dirty = state.total > 0;
 
   mergeSeams.preMerge?.({ branch, target: targetName });
+
+  // The receipt authorizes a snapshot. Neither it nor a waiver authorizes another checkout.
+  const checkTarget = () => {
+    checkedTip(targetEntry.path, "target", targetName, targetSha);
+    requireIdleCheckout(targetEntry.path, "the target worktree");
+    if (statusOf(targetEntry.path).total) throw new WorktreeError("the target worktree has uncommitted changes");
+  };
+  checkTarget();
+  requireIdleCheckout(source.path, "this worktree");
+  checkedTip(source.path, "source", branch, gateState.head);
+  if (gateState.head !== source.head) throw new WorktreeError("the source moved during verification; run merge again");
 
   if (!dirty && ahead === 0) {
     notes.push(`Nothing to merge: ${shownBranch(branch)} has no commits beyond ${shownBranch(targetName)}.`);
@@ -287,16 +318,23 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
     notes.push(`Rebased onto ${shownBranch(targetName)}.`);
   }
 
+  let postMergeDrift: string | undefined;
   if (!cancelled && !nothingToMerge) {
-    // Another terminal may have switched the target checkout since it was chosen: never advance another branch under this name.
-    const targetRef = git(targetEntry.path, ["symbolic-ref", "--quiet", "HEAD"], { allowFailure: true }).stdout.trim();
-    if (targetRef !== `refs/heads/${targetName}`) {
-      const targetNow = targetRef.replace(/^refs\/heads\//, "");
-      throw new WorktreeError(`the target checkout ${shownPath(ctx.home, targetEntry.path)} is no longer on ${shownBranch(targetName)} (it is on ${targetNow ? shownBranch(targetNow) : "a detached HEAD"}); nothing was fast-forwarded. The source branch is intact and backed up at ${backupRef(branch)}; switch the target back and run merge again`);
+    mergeSeams.preFastForward?.({ branch, target: targetName });
+    let prepared: string;
+    try {
+      checkTarget();
+      // Pin the prepared commit even if another writer moves the branch during fast-forward.
+      prepared = checkedTip(source.path, "source", branch);
+    } catch (err) {
+      // The backup exists by now (something to merge means something was backed up): say so and how to recover.
+      if (err instanceof WorktreeError) {
+        throw new WorktreeError(`${err.message}; nothing was fast-forwarded. The source branch is intact and backed up at ${backupRef(branch)}; fix the checkouts and run merge again`);
+      }
+      throw err;
     }
-    // `refs/heads/<branch>`, not the short name: a tag of the same name would otherwise be what gets merged.
     // `--no-overwrite-ignore` prevents fast-forwarding over an untracked ignored file in the target.
-    const ff = git(targetEntry.path, ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--end-of-options", `refs/heads/${branch}`], { allowFailure: true, env: NON_INTERACTIVE });
+    const ff = git(targetEntry.path, ["merge", "--ff-only", "--no-edit", "--no-overwrite-ignore", "--end-of-options", prepared], { allowFailure: true, env: NON_INTERACTIVE });
     if (ff.status !== 0) {
       const errDetail = ff.stderr ? printable(redactSecrets(ff.stderr.trim().split("\n")[0] ?? "")) : "";
       if (errDetail && (errDetail.toLowerCase().includes("overwrite") || errDetail.toLowerCase().includes("untracked working tree file"))) {
@@ -305,6 +343,19 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
       throw new WorktreeError(`could not fast-forward ${shownBranch(targetName)} to ${shownBranch(branch)}: ${options.noRebase ? "the branch is not a descendant of the target (merge without --no-rebase)" : "the target moved while merging; run merge again"}`);
     }
     notes.push(`Fast-forwarded ${shownBranch(targetName)}.`);
+    // The target has advanced: from here the merge is done and must be reported as done. A checkout that drifted since
+    // is a warning (and keeps the source worktree), never a refusal that would also skip the waiver record below.
+    try {
+      mergeSeams.postFastForward?.({ branch, target: targetName });
+      checkedTip(targetEntry.path, "target", targetName, prepared);
+      checkedTip(source.path, "source", branch, prepared);
+    } catch (err) {
+      if (!(err instanceof WorktreeError)) throw err;
+      postMergeDrift = err.message;
+      // The check's own wording advises retrying; after a fast-forward a retry would be wrong.
+      const drift = err.message.replace(/; inspect both checkouts before retrying$/, "");
+      notes.push(`Warning: ${drift} after the fast-forward; inspect both checkouts. The merge itself is done.`);
+    }
   }
 
   if (waiver !== undefined) {
@@ -319,7 +370,9 @@ export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}):
     }
   }
 
-  if (!options.noRemove) {
+  if (postMergeDrift !== undefined) {
+    notes.push(`Kept the worktree ${shownPath(ctx.home, source.path)}: nothing was deleted.`);
+  } else if (!options.noRemove) {
     // The merged work is on the target. Only ignored output (build caches) may still be in the worktree; it goes with
     // it. Anything else left (edits inside a submodule cannot be committed from here, for one) is never forced away.
     let left: ReturnType<typeof statusOf> | undefined; // undefined: the inspection itself failed

@@ -839,4 +839,86 @@ describe("D. optional provider capabilities and truthful token accounting", () =
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  test("compaction excludes denied and failed file mutations from Modified files while retaining approved edits", { timeout: 60_000 }, async () => {
+    const repo = makeRepo();
+    fs.mkdirSync(path.join(repo, "src"), { recursive: true });
+    fs.writeFileSync(path.join(repo, "src", "quota_ledger.ts"), "export const quotaLimit = 10;\n");
+    fs.writeFileSync(path.join(repo, "src", "tariff_table.ts"), "export const baseTariff = 20;\n");
+
+    const gw = await startGateway((n) => {
+      if (n === 1) {
+        return {
+          kind: "tools",
+          calls: [
+            { name: "read_file", args: { path: "src/tariff_table.ts" } },
+            {
+              name: "edit_file",
+              args: {
+                path: "src/quota_ledger.ts",
+                old_content: "export const quotaLimit = 10;\n",
+                new_content: "export const quotaLimit = 25;\n",
+              },
+            },
+            {
+              name: "edit_file",
+              args: {
+                path: "src/tariff_table.ts",
+                old_content: "export const baseTariff = 20;\n",
+                new_content: "export const baseTariff = 99;\n",
+              },
+            },
+            {
+              name: "write_file",
+              args: {
+                path: "src/invoice_draft.ts",
+                content: "export const draftTotal = 0;\n",
+              },
+            },
+            {
+              name: "edit_file",
+              args: {
+                path: "src/missing_schedule.ts",
+                old_content: "export const slots = 1;\n",
+                new_content: "export const slots = 2;\n",
+              },
+            },
+          ],
+        };
+      }
+      if (n === 2) return text("Initial edits processed.");
+      if (n === 3) return read("src/quota_ledger.ts");
+      return text("Follow-up inspection complete.");
+    });
+
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { approvalMode: "review", fullAccess: false })));
+    try {
+      const confirm = async (_tool: string, args: Record<string, unknown>) => {
+        const target = String(args.path ?? "");
+        return target === "src/quota_ledger.ts" || target === "src/missing_schedule.ts";
+      };
+      await agent.runTurn("Update quota_ledger and propose tariff_table changes.", confirm);
+      await agent.runTurn("Read back quota_ledger.", confirm);
+
+      assert.equal(fs.readFileSync(path.join(repo, "src", "quota_ledger.ts"), "utf8"), "export const quotaLimit = 25;\n");
+      assert.equal(fs.readFileSync(path.join(repo, "src", "tariff_table.ts"), "utf8"), "export const baseTariff = 20;\n");
+      assert.equal(fs.existsSync(path.join(repo, "src", "invoice_draft.ts")), false);
+
+      const compacted = await agent.compactNow(false);
+      assert.equal(compacted.ok, true, compacted.message);
+
+      const memoryMsg = agent.getMessages().find(
+        (m) => m.role === "system" && typeof m.content === "string" && m.content.startsWith("[Structured Context Memory - durable task state]\n"),
+      );
+      assert.ok(memoryMsg && typeof memoryMsg.content === "string", "expected a structured compaction memory message");
+      const payload = JSON.parse(memoryMsg.content.slice("[Structured Context Memory - durable task state]\n".length)) as { notes: string[] };
+      const modifiedNotes = payload.notes.filter((note) => note.startsWith("Modified files: "));
+
+      assert.deepEqual(modifiedNotes, ["Modified files: src/quota_ledger.ts"]);
+    } finally {
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

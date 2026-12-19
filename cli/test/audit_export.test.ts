@@ -17,6 +17,8 @@ import { computeCandidateIdentitySync } from "../src/core/candidate.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import { FlightRecorder } from "../src/flight.js";
+import { ApplicationCore } from "../src/core/app.js";
+import { SidecarServer } from "../src/sidecar.js";
 import { sandboxDenialEvent } from "../src/sandbox_events.js";
 import {
   FIXED_NOW,
@@ -768,6 +770,77 @@ test("a workspace with a submodule is not hashed: a program its own configuratio
   assert.equal(fs.existsSync(marker), false, "the submodule's configured command ran");
   assert.equal(binding.status, "unavailable");
   assert.equal(binding.unavailable_reason, "workspace_configures_git_programs");
+});
+
+test("a multi-save sidecar session preserves createdAt across saves so audit export automatically includes its flight log", async () => {
+  const subject = savedSubject({ store: "sessions", flight: false });
+  const previousHome = process.env.HOME;
+  process.env.HOME = path.join(subject.root, "sidecar-home");
+  fs.mkdirSync(process.env.HOME, { recursive: true });
+  let app: ApplicationCore | undefined;
+  if (!fs.existsSync(path.join(subject.workspace, ".git"))) git(subject.workspace, "init", "-q");
+  try {
+    app = new ApplicationCore({
+      endpoint: "http://127.0.0.1:9/v1",
+      model: "m",
+      maxSteps: 4,
+      temperature: 0,
+      workspace: subject.workspace,
+      shell: "bash",
+      approvalMode: "review",
+      fullAccess: false,
+      recordFlight: true,
+    });
+    const server = new SidecarServer({ app, mode: "review", write: () => {} });
+    await new Promise((resolve) => setTimeout(resolve, 15));
+
+    const recorder = app.getAgent().getFlightRecorder();
+    assert.ok(recorder, "expected flight recorder when recordFlight is enabled");
+    recorder.startSession({ model: "m", endpoint: "http://127.0.0.1:9/v1", taskPrompt: "audit ledger check" });
+    recorder.recordTurnStart(1, "audit ledger check");
+
+    const agent = app.getAgent();
+    (agent as unknown as { messages: Array<{ role: string; content: string }> }).messages.push({ role: "user", content: "audit ledger check" }, { role: "assistant", content: "checked turn one" });
+    const internal = server as unknown as {
+      sessionId: string;
+      saveSession: (title?: string) => boolean;
+    };
+    assert.equal(internal.saveSession("Turn one"), true);
+
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    recorder.recordTurnStart(2, "second audit check");
+    recorder.recordSessionEnd("completed two turns", true);
+    (agent as unknown as { messages: Array<{ role: string; content: string }> }).messages.push({ role: "user", content: "second audit check" }, { role: "assistant", content: "checked turn two" });
+    assert.equal(internal.saveSession("Turn two"), true);
+
+    const sessionsDir = app.getSessionManager().getSessionsDir();
+    const rawSaved = JSON.parse(fs.readFileSync(path.join(sessionsDir, `${internal.sessionId}.json`), "utf8")) as {
+      createdAt: string;
+      updatedAt: string;
+    };
+    assert.ok(
+      Date.parse(rawSaved.createdAt) < Date.parse(rawSaved.updatedAt),
+      `expected createdAt (${rawSaved.createdAt}) < updatedAt (${rawSaved.updatedAt})`,
+    );
+
+    const exported = exportChecked({
+      id: internal.sessionId,
+      store: "sessions",
+      sessionsDir,
+      tasksDir: subject.tasks,
+      out: subject.out("sidecar-auto-flight"),
+      now: FIXED_NOW,
+      durable: false,
+    });
+    const manifest = readManifest(exported.written.dir);
+    const flightLogs = manifest.chained_logs.filter((log) => log.kind === "flight");
+    assert.equal(flightLogs.length, 1, "expected the session flight log to be automatically selected by time window");
+    assert.equal(flightLogs[0].selection, "time_window");
+  } finally {
+    app?.shutdown();
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+  }
 });
 
 function git(cwd: string, ...args: string[]): string {

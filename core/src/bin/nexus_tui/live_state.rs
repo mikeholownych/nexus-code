@@ -81,6 +81,8 @@ pub enum Entry {
     EarlierTool {
         tool: String,
         subject: String,
+        /// The operator declined this call; it never ran.
+        denied: bool,
     },
     /// What a command reported. `diff` asks for unified-diff colouring.
     Output {
@@ -1991,6 +1993,7 @@ impl LiveState {
                 for message in messages {
                     match (message.role.as_str(), message.turn) {
                         ("tool", _) => self.transcript.push(Entry::EarlierTool {
+                            denied: message.status.as_deref() == Some("denied"),
                             subject: if message.tool.as_deref() == Some("run_command") {
                                 message
                                     .display_title
