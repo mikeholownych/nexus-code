@@ -529,7 +529,6 @@ export function writeAuditBundle(input: AuditBundleInput, options: WriteAuditBun
     reserved = true;
     fs.renameSync(partial, out);
     reserved = false;
-    if (durable) fsyncDirectoryDurably(path.dirname(out));
   } catch (err) {
     if (created) fs.rmSync(partial, { recursive: true, force: true });
     if (reserved) {
@@ -540,6 +539,15 @@ export function writeAuditBundle(input: AuditBundleInput, options: WriteAuditBun
       }
     }
     throw new AuditBundleError(`the audit bundle was not written: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  if (durable) {
+    try {
+      fsyncDirectoryDurably(path.dirname(out));
+    } catch (err) {
+      throw new AuditBundleError(
+        `the audit bundle was published at ${out}, but durability is uncertain because the parent directory could not be synced (${errorCode(err)}). Inspect the existing bundle before retrying.`,
+      );
+    }
   }
   return { dir: out, manifest, manifestSha256: sha256Hex(manifestBytes) };
 }
