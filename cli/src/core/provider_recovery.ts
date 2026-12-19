@@ -117,7 +117,7 @@ const CAPACITY_TYPES = new Set([
 ]);
 /** Context-overflow wording of vLLM, llama.cpp, LM Studio, Ollama and heterogeneous routing gateway error messages. */
 const CAPACITY_MESSAGE =
-  /context length|context window|maximum context|context size|exceeds the available context|prompt[\s_-]*exceeds[\s_-]*(?:max(?:imum)?[\s_-]*(?:length|tokens)|context|fallback)|input length.*exceeds|token limit exceeded|available_fallback_context|context_window_exceeded|model_context_window_exceeded|too many tokens|prompt too long/i;
+  /context length|context window|maximum context|context size|exceeds the available context|prompt[\s_-]*exceeds[\s_-]*(?:max(?:imum)?[\s_-]*(?:length|tokens)|context|fallback)|input length[^\n]{0,200}?exceeds|token limit exceeded|available_fallback_context|context_window_exceeded|model_context_window_exceeded|too many tokens|prompt too long/i;
 /** Non-context parameter validation or daily throttling wordings that contain "tokens" without being prompt context overflow. */
 const CAPACITY_EXCLUSIONS = [
   /max[_ ]tokens must be less than/i,

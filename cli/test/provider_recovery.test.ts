@@ -439,3 +439,15 @@ test("DR25 accepts complete worker counts and rejects ambiguous or requested len
     ["n_ctx: 100000001", undefined],
   ] as const) assert.equal(rejectedContextWindow(message), expected, message);
 });
+
+test("an adversarial upstream error body is classified in bounded time (no quadratic capacity-regex scan)", () => {
+  // `input length` repeated with no `exceeds` forced the unbounded `input length.*exceeds` alternative to rescan
+  // the rest of the body at every occurrence: ~34 s for a 416 KB body. The gap is now bounded.
+  const body = "input length ".repeat(32_768);
+  const started = performance.now();
+  const failure = classifyFailure(400, {}, body);
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 1000, `classifying a ${body.length}-byte body took ${Math.round(elapsed)} ms`);
+  assert.notEqual(failure.condition, "CAPACITY_REJECTED", "text without an exceeds clause is not a capacity rejection");
+  assert.equal(classifyFailure(400, {}, "input length 9000 exceeds the context").condition, "CAPACITY_REJECTED");
+});
