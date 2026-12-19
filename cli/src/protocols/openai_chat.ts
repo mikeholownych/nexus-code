@@ -8,7 +8,7 @@
  */
 import type { ChatMessage, ToolCall } from "../types.js";
 import type { UsageReport } from "../usage.js";
-import { num, ProviderStreamError, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
+import { drainStreamAfterProviderError, num, ProviderStreamError, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
 
 /** Chat Completions usage (OpenRouter adds `cost`). */
 export function chatUsage(u: any): UsageReport | undefined {
@@ -267,7 +267,10 @@ export async function readChatStream(
     throwIfAborted();
     if (buffer.trim()) parser.line(buffer);
   } catch (err) {
-    try { await reader.cancel(); } catch {}
+    const drained = err instanceof ProviderStreamError && !err.malformed && await drainStreamAfterProviderError(reader, throwIfAborted);
+    if (!drained) {
+      try { await reader.cancel(); } catch {}
+    }
     throw err;
   }
 }

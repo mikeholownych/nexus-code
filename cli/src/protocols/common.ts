@@ -63,6 +63,27 @@ export interface StreamParser {
 }
 
 /**
+ * Finish consuming a stream after a provider-reported error event before surfacing the error. A provider error is
+ * terminal for the stream's application data, but the HTTP response may still be sending its final frame; canceling
+ * mid-response tears down a keep-alive connection that a recovery replay could otherwise reuse cleanly. Returns true
+ * when EOF was reached and false when the drain failed or was aborted (the caller then cancels the reader).
+ */
+export async function drainStreamAfterProviderError(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  throwIfAborted: () => void,
+): Promise<boolean> {
+  try {
+    for (;;) {
+      throwIfAborted();
+      const { done } = await reader.read();
+      if (done) return true;
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Reads an SSE body, handing each complete event to `onEvent`. Handles CRLF, comments/heartbeats, multi-line data and
  * events split at any byte (including inside UTF-8 sequences). `[DONE]` sentinels are ignored.
  */
@@ -122,7 +143,10 @@ export async function readSse(
     if (buffer) line(buffer);
     dispatch();
   } catch (err) {
-    try { await reader.cancel(); } catch {}
+    const drained = err instanceof ProviderStreamError && !err.malformed && await drainStreamAfterProviderError(reader, throwIfAborted);
+    if (!drained) {
+      try { await reader.cancel(); } catch {}
+    }
     throw err;
   }
 }
