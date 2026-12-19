@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { McpClientManager } from "../src/mcp.js";
+import { McpClientManager, McpConnection } from "../src/mcp.js";
 
 const FAKE_SERVER = `
 const readline = require("node:readline");
@@ -143,4 +143,152 @@ describe("MCP server configuration persistence", () => {
       }
     });
   });
+});
+
+describe("DR49 MCP transport ownership", () => {
+  const command = (source: string) => ({ command: process.execPath, args: ["-e", source] });
+
+  test("decodes split UTF-8 and CRLF frames and drains the final reply before exit", async t => {
+    const server = FAKE_SERVER.replace('  const result =', `
+      if (msg.method === "tools/call") {
+        const frame = Buffer.from(JSON.stringify({jsonrpc:"2.0", id:msg.id, result:{content:[{type:"text", text:"雪🌐"}]}}) + "\\r\\n");
+        const begin = frame.indexOf(Buffer.from("雪"));
+        const split = begin + msg.params.arguments.at;
+        process.stdout.write(frame.subarray(0, split));
+        setTimeout(() => process.stdout.write(frame.subarray(split, -1)), 8);
+        setTimeout(() => process.stdout.write("\\n", () => {
+          if (msg.params.arguments.at === 6) process.exit(0);
+        }), 16);
+        return;
+      }
+      const result =`);
+    const conn = new McpConnection("split", command(server));
+    t.after(() => conn.disconnect());
+    assert.equal(await conn.connect(), true);
+    for (let at = 1; at <= 6; at++) {
+      const reply = await conn.callTool("read", { at }, 1500);
+      assert.equal(reply.output, "雪🌐", reply.error);
+    }
+  });
+
+  test("a lost child settles dispatched calls without waiting for their deadline", async t => {
+    const server = FAKE_SERVER.replace('  const result =', '  if (msg.method === "tools/call") process.exit(0); const result =');
+    const conn = new McpConnection("exit", command(server));
+    t.after(() => conn.disconnect());
+    assert.equal(await conn.connect(), true);
+    const reply = await conn.callTool("save", {}, 1000);
+    assert.equal(reply.outcomeUnknown, true);
+    assert.doesNotMatch(reply.error ?? "", /timed out/);
+    assert.equal(conn["pendingRequests"].size, 0);
+  });
+
+  test("startup drains sustained stderr without parsing it as protocol data", async t => {
+    const server = 'require("node:fs").writeFileSync(2, Buffer.alloc(1024 * 1024, 65));\n' + FAKE_SERVER;
+    const conn = new McpConnection("logging", command(server));
+    t.after(() => conn.disconnect());
+    const connecting = conn.connect();
+    const timer = setTimeout(() => conn["child"]?.stderr?.resume(), 2000);
+    t.after(() => clearTimeout(timer));
+    const drained = conn["child"]?.stderr?.readableFlowing;
+    assert.equal(await connecting, true);
+    assert.equal(drained, true);
+  });
+
+  test("failed init closes the attempt, replacement retains the old connection until success", async t => {
+    const manager = new McpClientManager(process.cwd());
+    const attempts: McpConnection[] = [];
+    const original = McpConnection.prototype.connect;
+    t.mock.method(McpConnection.prototype, "connect", function (this: McpConnection) {
+      attempts.push(this);
+      return original.call(this);
+    });
+    t.after(() => { manager.shutdownAll(); for (const c of attempts) c.disconnect(); });
+    const add = (source: string) => manager.addServer("demo", command(source), false);
+    assert.equal((await add(FAKE_SERVER)).success, true);
+    assert.equal((await add(FAKE_SERVER.replace("id: msg.id, result", "id: msg.id, result: null"))).success, false);
+    assert.equal(attempts[0].connected, true);
+    assert.equal(attempts[1]["child"] === null, true);
+    assert.equal((await add(FAKE_SERVER)).success, true);
+    assert.equal(attempts[0].connected, false);
+    assert.equal(attempts[2].connected, true);
+  });
+
+  test("reload and reuse stay registered for global shutdown and dispose displaced transports once", async t => {
+    await withHome(async home => {
+      const manager = new McpClientManager(home);
+      const counts = [0, 0, 0];
+      const add = (i: number) => {
+        const conn = new McpConnection("x", command(""));
+        t.mock.method(conn, "disconnect", () => { counts[i]++; });
+        manager.addConnection("x", conn);
+      };
+      add(0);
+      await manager.loadAndConnect();
+      add(1);
+      add(2);
+      McpClientManager.shutdownAllGlobal();
+      McpClientManager.shutdownAllGlobal();
+      assert.deepEqual(counts, [1, 1, 1]);
+    });
+  });
+
+  test("socket close settles a pending effect and stale socket callbacks cannot complete new calls", async t => {
+    class Socket {
+      onopen?: () => void;
+      onclose?: () => void;
+      onmessage?: (event: {data: string}) => void;
+      constructor() { queueMicrotask(() => this.onopen?.()); }
+      close() { this.onclose?.(); }
+      send(text: string) {
+        const msg = JSON.parse(text);
+        if (msg.method === "initialize") this.onmessage?.({ data: JSON.stringify({ jsonrpc: "2.0", id: msg.id, result: { capabilities: {} } }) });
+      }
+    }
+    const prior = Object.getOwnPropertyDescriptor(globalThis, "WebSocket");
+    Object.defineProperty(globalThis, "WebSocket", { configurable: true, value: Socket });
+    const conn = new McpConnection("socket", { url: "ws://fixture", transport: "websocket" });
+    t.after(() => {
+      conn.disconnect();
+      if (prior) Object.defineProperty(globalThis, "WebSocket", prior);
+      else Reflect.deleteProperty(globalThis, "WebSocket");
+    });
+    assert.equal(await conn.connect(), true);
+    const old: Socket = conn["ws"];
+    const pending = conn.callTool("save", {}, 500);
+    old.close();
+    const lost = await pending;
+    assert.equal(lost.outcomeUnknown, true);
+    assert.doesNotMatch(lost.error ?? "", /timed out/);
+    assert.equal(conn.connected, false);
+    assert.equal(await conn.connect(), true);
+    const next = conn.callTool("save", {}, 500);
+    const event = (result: string) => ({ data: JSON.stringify({ jsonrpc: "2.0", id: 4, result }) });
+    old.onmessage?.(event("stale"));
+    conn["ws"].onmessage(event("fresh"));
+    assert.equal((await next).output, "fresh");
+  });
+});
+
+test("DR49 reconnect discards an incomplete line and decoder state from the old child", async t => {
+  const conn = new McpConnection("fresh", {
+    command: process.execPath, args: ["-e", FAKE_SERVER.replace('  const result =', `
+      if (msg.method === "tools/call") {
+        process.stdout.write(Buffer.from([123, 34, 0xe9]), () => process.exit(0));
+        return;
+      }
+      const result =`)],
+  });
+  t.after(() => conn.disconnect());
+  assert.equal(await conn.connect(), true);
+  assert.equal((await conn.callTool("read", {}, 1000)).outcomeUnknown, true);
+  assert.equal(conn["stdoutBuffer"], "");
+  assert.equal(await conn.connect(), true);
+});
+
+test("DR49 global shutdown owns pending initialization and prevents late installation", async () => {
+  const manager = new McpClientManager(process.cwd());
+  const pending = manager.addServer("demo", { command: process.execPath, args: ["-e", FAKE_SERVER] }, false);
+  McpClientManager.shutdownAllGlobal();
+  assert.equal((await pending).success, false);
+  assert.equal(manager["connections"].size, 0);
 });
