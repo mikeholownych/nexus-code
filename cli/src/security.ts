@@ -9,6 +9,7 @@ import { clampEgressInspector, decideManagedCommand, describeSource, effectiveVe
 import type { LoadedPolicy } from "./core/managed_policy_load.js";
 import { approvalHint, emitPolicyNotice, processPolicyHost } from "./core/policy_runtime.js";
 import { FILE_EDIT_TOOLS } from "./file_diff.js";
+import { redactForPersistence } from "./core/persistence_protection.js";
 import { linkRecord, verifyChain, type ChainLink, type ChainVerdict } from "./core/hash_chain.js";
 import { runnerRoot } from "./core/runner_store.js";
 import { defaultTaskStateDir } from "./core/state.js";
@@ -850,7 +851,11 @@ export class SecurityManager {
   }
 
   public recordVerificationAttempt(rel: string, cls: VerificationClass, tool: string, decision: VerificationDecisionLabel, role?: string): void {
-    const attempt: VerificationConfigAttempt = { path: rel, class: cls, tool, decision, role: role ?? null, timestamp: new Date().toISOString() };
+    // Link the same protected fields that state persistence will store.
+    // Restored history is never re-signed, even if an older link is broken.
+    const attempt = redactForPersistence<VerificationConfigAttempt>({
+      path: rel, class: cls, tool, decision, role: role ?? null, timestamp: new Date().toISOString(),
+    });
     if (!this.attemptsChained) {
       this.verificationAttempts.push(attempt);
       return;

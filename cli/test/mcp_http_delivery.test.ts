@@ -19,8 +19,8 @@ async function withServer<T>(handler: Handler, run: (url: string, seen: Seen[]) 
     req.on("data", (chunk: Buffer) => chunks.push(chunk));
     req.on("end", () => {
       const request = { method: req.method ?? "", path: req.url ?? "" };
-      seen.push({ ...request, rpcMethod: JSON.parse(Buffer.concat(chunks).toString("utf8"))?.method });
-      handler(request, JSON.parse(Buffer.concat(chunks).toString("utf8")), req, res);
+      seen.push({ ...request, rpcMethod: JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}")?.method });
+      handler(request, JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}"), req, res);
     });
   });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -326,4 +326,85 @@ test("MCP WebSocket cancellation notifies the server and reports unknown after d
   assert.equal(writes[1].params.requestId, writes[0].id);
   assert.equal(result.success, false);
   assert.equal(result.outcomeUnknown, true);
+});
+
+for (const route of ["/", "/message"]) {
+  test("DR48 negotiate once for " + route, async () => {
+    await withServer((request, body, _req, res) => {
+      if (request.path !== route) {
+        res.writeHead(404).end();
+        return;
+      }
+      if (body.method === "notifications/initialized") return void res.writeHead(204).end();
+      const result = body.method === "initialize" ? { capabilities: { tools: {} } } :
+        body.method === "tools/list" ? { tools: [] } : { content: [] };
+      json(res, { jsonrpc: "2.0", id: body.id, result });
+    }, async (url, seen) => {
+      const connection = new McpConnection("fixture", { url, transport: "http" });
+      assert.equal(await connection.connect(), true);
+      assert.equal((await connection.callTool("save", {})).success, true);
+      assert.deepEqual(toolCalls(seen).map(c => c.path), [route]);
+      for (const method of ["notifications/initialized", "tools/list"]) {
+        assert.deepEqual(seen.filter(c => c.rpcMethod === method).map(c => c.path), [route]);
+      }
+    });
+  });
+}
+
+const good = { content: [{ type: "text", text: "saved" }] };
+const rejection = { code: -32602, message: "Rejected" };
+for (const [name, envelope, outcome] of [
+  ["foreign", { id: 99, result: good }, "unknown"],
+  ["missing ID", { result: good }, "unknown"],
+  ["string ID", { id: "1", result: good }, "unknown"],
+  ["foreign error", { id: 2, error: rejection }, "unknown"],
+  ["both", { id: 1, result: good, error: rejection }, "unknown"],
+  ["invalid error", { id: 1, error: {} }, "unknown"],
+  ["wrong version", { id: 1, jsonrpc: "1.0", result: good }, "unknown"],
+  ["null", null, "unknown"],
+  ["empty object", { id: 1, result: {} }, "unknown"],
+  ["bad text", { id: 1, result: { content: [{ type: "text" }] } }, "unknown"],
+  ["bad flag", { id: 1, result: { content: [], isError: 1 } }, "unknown"],
+  ["empty content", { id: 1, result: { content: [] } }, "ok"],
+  ["legacy text", { id: 1, result: "saved" }, "ok"],
+  ["tool failure", { id: 1, result: { ...good, isError: true } }, "failed"],
+  ["server error", { id: 1, error: rejection }, "failed"],
+] as const) {
+  test("DR48 HTTP reply " + name, async () => {
+    await withServer((_request, _body, _req, res) => {
+      json(res, envelope && { jsonrpc: "2.0", ...envelope });
+    }, async (url, seen) => {
+      const connection = new McpConnection("fixture", { url, transport: "http" });
+      const result = await connection.callTool("save", {});
+      assert.equal(toolCalls(seen).length, 1);
+      assert.equal(result.success, outcome === "ok");
+      assert.equal(Boolean(result.outcomeUnknown), outcome === "unknown");
+      if (outcome === "unknown") assert.equal(result.output, "");
+    });
+  });
+}
+
+test("DR48 inbound ping shares a pending tool ID without consuming it", async () => {
+  const connection = new McpConnection("fixture", { command: "fixture" });
+  const writes: unknown[] = [];
+  Object.assign(connection, { child: { stdin: { write(raw: string) { writes.push(JSON.parse(raw)); } } } });
+  const pending = connection.callTool("save", {});
+  connection["handleJsonRpcMessage"](JSON.stringify({ jsonrpc: "2.0", id: 1, method: "ping" }));
+  connection["handleJsonRpcMessage"](JSON.stringify({ jsonrpc: "2.0", id: 1, result: good }));
+  assert.equal((await pending).output, "saved");
+  assert.deepEqual(writes[1], { jsonrpc: "2.0", id: 1, result: {} });
+});
+
+test("DR48 never redirects a negotiated effect after route loss", async () => {
+  await withServer((_request, body, _req, res) => {
+    if (body.method === "tools/call") return void res.writeHead(404).end();
+    json(res, { jsonrpc: "2.0", id: body.id, result: { capabilities: {} } });
+  }, async (url, seen) => {
+    const connection = new McpConnection("fixture", { url, transport: "http" });
+    assert.equal(await connection.connect(), true);
+    const result = await connection.callTool("save", {});
+    assert.equal(result.success, false);
+    assert.equal(result.outcomeUnknown, true);
+    assert.deepEqual(toolCalls(seen).map(c => c.path), ["/message"]);
+  });
 });

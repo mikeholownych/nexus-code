@@ -39,6 +39,20 @@ import {
   type SubjectFixture,
 } from "./helpers/audit_fixture.js";
 
+import { BASE_FILES, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
+import { SecurityManager } from "../src/security.js";
+import type { VerifyJsonResult } from "../src/verify_contract.js";
+
+function blockedReceipt(): VerifyJsonResult {
+  return {
+    schema_version: 4, verdict: "BLOCKED", reason: "UNTRUSTED_CHECKOUT", outcome: "UNVERIFIED", exitCode: 3,
+    changedFiles: [], changedFileCount: 0, deliverables: [], approvedVerificationEdits: [], runs: [],
+    typecheck: { status: "NOT_RUN" }, guard: { status: "NOT_RUN", findings: [], complete: false },
+    review: { status: "NOT_RUN" }, linkedDependencyDirs: [], limits: { timeoutSecs: 10, maxTreeFiles: 10, maxTreeBytes: 1000 },
+    environment: [], nexusVersion: "1.4.2", startedAt: FIXED_NOW().toISOString(), durationMs: 1,
+  };
+}
+
 after(cleanTemp);
 
 /** The export is refused with this exit-code row; nothing is at the destination afterwards. */
@@ -98,7 +112,7 @@ test("a saved task exports every artefact with its role, and the bundle verifies
   const receipt = path.join(subject.root, "verify-receipt.json");
   // VR-3: a named verify receipt carries typed sandbox denials. GV-2 copies it byte for byte, so they reach the bundle.
   const sandboxEvents = [{ kind: "unavailable", engine: "bwrap", profile: "default", operation: "verify", category: "engine", reason: "Bubblewrap could not confine the run", at: FIXED_NOW().toISOString() }];
-  fs.writeFileSync(receipt, `${JSON.stringify({ schema_version: 2, verdict: "BLOCKED", exitCode: 3, sandboxEvents }, null, 2)}\n`);
+  fs.writeFileSync(receipt, `${JSON.stringify({ ...blockedReceipt(), sandboxEvents }, null, 2)}\n`);
   const exported = exportChecked(subject.request({ receiptFiles: [receipt] }));
   const manifest = readManifest(exported.written.dir);
 
@@ -386,7 +400,7 @@ test("nothing classified as a credential reaches a bundle, and exporting leaves 
     `${chainedLines([{ type: "session_start", payload: { flightId: "flight-leak", recordedAt: at(0), taskPrompt: `use ${key}` } }, { type: "session_end", payload: {} }]).join("\n")}\n`,
   );
   const receipt = path.join(subject.root, "receipt.json");
-  fs.writeFileSync(receipt, JSON.stringify({ verdict: "VERIFIED", verifier: { command: `TOKEN=${envValue} npm test` } }));
+  fs.writeFileSync(receipt, JSON.stringify({ ...blockedReceipt(), detail: `TOKEN=${envValue} npm test` }));
 
   const before = snapshot(path.join(subject.root, "legacy"));
   const workspaceBefore = snapshot(subject.workspace);
@@ -833,3 +847,105 @@ test("a multi-save sidecar session preserves createdAt across saves so audit exp
 function git(cwd: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
 }
+
+test("DR239 a bounded prefix cannot hide a real recorder gap or a broken source chain", () => {
+  const subject = savedSubject({ flight: false });
+  const id = "flight-gap";
+  const recorder = new FlightRecorder(subject.workspace, id, 2048);
+  recorder.startSession({ model: "m", endpoint: "http://localhost", taskPrompt: "test" });
+  const log = path.join(subject.workspace, ".nexus/flights", id + ".flightlog");
+  const first = fs.readFileSync(log);
+  assert.equal(verifyChain(readChainedLogRecords(first).records).status, "intact");
+  recorder.recordTurnStart(1, "x".repeat(4096));
+  const records = readChainedLogRecords(fs.readFileSync(log)).records;
+  assert.equal(records.length, 2);
+  assert.equal((records[1] as { type: string }).type, "recording_gap");
+  const full = exportChecked(subject.request({ flights: [id] }));
+  const verified = check(full.written.dir);
+  assert.equal(verified.exit, "tampered");
+  assert.ok(verified.kinds.includes("log_recording_gap_at_export"));
+  const bounded = () => subject.request({ flights: [id], flightCopyBytes: first.length });
+  refused(bounded(), "error", /recording gap/);
+
+  fs.writeFileSync(log, first);
+  new FlightRecorder(subject.workspace, id).recordSessionEnd("healthy", true);
+  const good = exportChecked(bounded());
+  assert.equal(check(good.written.dir).exit, "intact_unsigned");
+  assert.equal(bundleTexts(good.written.dir)["flights/" + id + ".flightlog"], first.toString());
+  const bytes = fs.readFileSync(log, "utf8");
+  assert.ok(bytes.includes("healthy"));
+  fs.writeFileSync(log, bytes.replace("healthy", "altered"));
+  refused(bounded(), "error", /broken chain/);
+});
+
+test("DR239 an incomplete first record is indeterminate even beside an in-window flight", () => {
+  const subject = savedSubject();
+  const dir = path.join(subject.workspace, ".nexus/flights");
+  const unknown = path.join(dir, "unknown.flightlog");
+  fs.writeFileSync(unknown, '{"type":"session_start"');
+  const withValid = exportChecked(subject.request());
+  assert.ok(withValid.written.manifest.chained_logs.some(log => log.path === FLIGHT));
+  const reasons = (out: typeof withValid) => out.document.omitted.filter(o => o.artefact === "flights").map(o => o.reason).join("\n");
+  assert.match(reasons(withValid), /start time could not be determined/);
+  const explicit = exportChecked(subject.request({ flights: ["unknown"] }));
+  assert.ok(explicit.document.omitted.some(o => o.artefact === "flights/unknown.flightlog" && /no complete record/.test(o.reason)));
+  fs.unlinkSync(path.join(dir, "flight-in-window.flightlog"));
+  const only = reasons(exportChecked(subject.request()));
+  assert.match(only, /start time could not be determined/);
+  assert.doesNotMatch(only, /no flight log in the workspace started/);
+  fs.writeFileSync(unknown, JSON.stringify({ type: "session_start", payload: { recordedAt: "2020-01-01T00:00:00Z" } }) + "\n");
+  const outside = reasons(exportChecked(subject.request()));
+  assert.match(outside, /no flight log in the workspace started/);
+  assert.doesNotMatch(outside, /could not be determined/);
+});
+
+test("DR240 validates verify result fields and copies a current CLI receipt byte for byte", async () => {
+  const subject = savedSubject({ flight: false });
+  const receipt = path.join(subject.root, "verify-result.json");
+  const request = () => subject.request({ receiptFiles: [receipt] });
+  for (const value of [
+    { verdict: "undecided" }, { ...blockedReceipt(), verdict: "undecided" },
+    { ...blockedReceipt(), schema_version: undefined }, { ...blockedReceipt(), schema_version: 5 },
+    { ...blockedReceipt(), schema_version: 3 }, { ...blockedReceipt(), guard: {} },
+    { ...blockedReceipt(), exitCode: 0 }, { ...blockedReceipt(), reason: "unknown" },
+    { ...blockedReceipt(), runs: [{}] },
+    ...["VERIFIED", "BLOCKED", "REGRESSION_FREE", "UNVERIFIED"].map(verdict => ({ schema_version: 4, verdict })),
+  ]) {
+    fs.writeFileSync(receipt, JSON.stringify(value));
+    refused(request(), "usage", /is not a `nexus verify` result document/);
+  }
+  await withRepos([BASE_FILES], async repo => {
+    const commit = head(repo);
+    const result = consumeResult(await runCli(["-w", repo, "--base", commit, "--head", commit, "--receipt", receipt, "--json"]));
+    assert.equal(result.reason, "NOTHING_TO_VERIFY");
+    const bytes = fs.readFileSync(receipt);
+    const exported = exportChecked(request());
+    assert.deepEqual(fs.readFileSync(path.join(exported.written.dir, "receipts/verify-1.json")), bytes);
+    assert.equal(check(exported.written.dir).exit, "intact_unsigned");
+  });
+});
+
+test("DR240 new attempt links survive two persistence and audit round trips", () => {
+  const subject = savedSubject({ flight: false });
+  const manager = new DurableStateManager({ baseDir: subject.storeDir, workspacePaths: [WorkspacePath.fromSelectedWorkspace(subject.workspace)] });
+  const key = ["sk", "ant", "api03"].join("-") + "-" + "Cd34".repeat(8);
+  let security = new SecurityManager(subject.workspace);
+  security.recordVerificationAttempt("package.json", "test_config", "write_file", "blocked");
+  security.recordVerificationAttempt("test/" + key + ".test.ts", "test_file", "write_file", "blocked");
+  for (let i = 0; i < 2; i++) {
+    const state = manager.loadTaskState(subject.id);
+    state.verificationConfigAttempts = security.getVerificationAttempts();
+    manager.saveTaskState(state);
+    const attempts = manager.loadTaskState(subject.id).verificationConfigAttempts!;
+    assert.equal(verifyChain(attempts).status, "intact");
+    assert.equal(attempts.length, 2 + i);
+    assert.ok(!JSON.stringify(attempts).includes(key));
+    assert.match(attempts[1].path, /REDACTED/);
+    const exported = exportChecked(subject.request());
+    assert.ok(!Object.values(bundleTexts(exported.written.dir)).some(text => text.includes(key)));
+    assert.equal(check(exported.written.dir).exit, "intact_unsigned");
+    security = new SecurityManager(subject.workspace);
+    security.restoreVerificationAttempts(attempts);
+    security.recordVerificationAttempt("Makefile", "build", "write_file", "blocked");
+  }
+});
