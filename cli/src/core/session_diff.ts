@@ -15,6 +15,7 @@
  */
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, writeFileDurably, writePrivateFile } from "./durable_file.js";
@@ -174,11 +175,11 @@ export function captureTrackedSnapshot(absPath: string): TrackedSnapshot {
       return { state: "oversized", bytes: stat.size };
     }
     const buf = fs.readFileSync(absPath);
-    if (buf.includes(0)) {
+    if (buf.includes(0) || !isUtf8(buf)) {
       return { state: "binary", sha256: sha256Buffer(buf), bytes: buf.length };
     }
     const text = buf.toString("utf8");
-    const digest = sha256Text(text);
+    const digest = sha256Buffer(buf);
     if (buf.length > MAX_STORED_TEXT_BYTES) {
       return { state: "oversized", bytes: buf.length, sha256: digest };
     }
@@ -201,6 +202,9 @@ export function fromFileSnapshot(snap: FileSnapshot | undefined, absPath?: strin
     return { state: "text", content: snap.content, sha256: digest, bytes };
   }
   if (snap.reason.includes("binary")) {
+    if (snap.sha256 && snap.bytes !== undefined) {
+      return { state: "binary", bytes: snap.bytes, sha256: snap.sha256 };
+    }
     return absPath ? captureTrackedSnapshot(absPath) : { state: "binary", bytes: 0 };
   }
   if (snap.reason.includes("larger than")) {
