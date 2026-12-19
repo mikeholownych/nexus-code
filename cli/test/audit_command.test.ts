@@ -8,6 +8,7 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
 import { BASE_FILES, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
@@ -310,9 +311,14 @@ test("`--json` prints one document of the published schema for every outcome, wi
   assert.deepEqual(fs.readdirSync(path.join(subject.root, "out")).sort(), ["json", "taken"], "no failed export left a bundle or a partial one");
 });
 
-test("DR241 CLI reports published output and uncertain durability in text and JSON", async () => {
+test("DR241 CLI reports published output and uncertain durability in text and JSON", async (t) => {
   const subject = savedSubject();
   const hook = path.join(subject.root, "parent-sync.cjs");
+  // Keep the published path token below the redactor's high-entropy threshold. A random temp-directory suffix
+  // can push the whole path over the threshold and mask the stable filename too.
+  const outRoot = path.join(os.tmpdir(), `nexus-audit-${"0".repeat(32)}-${process.pid}`);
+  fs.mkdirSync(outRoot, { recursive: true });
+  t.after(() => fs.rmSync(outRoot, { recursive: true, force: true }));
   fs.writeFileSync(hook, `
     const fs = require("node:fs");
     const sync = fs.fsyncSync;
@@ -323,16 +329,14 @@ test("DR241 CLI reports published output and uncertain durability in text and JS
     require("node:module").syncBuiltinESMExports();
   `);
   for (const json of [false, true]) {
-    const out = subject.out(json ? "published-json" : "published-text");
+    const out = path.join(outRoot, json ? "published-json" : "published-text");
     const run = await runAudit(["export", subject.id, "--out", out, ...(json ? ["--json"] : [])], {
       ...stateEnv(subject), NODE_OPTIONS: "--require=" + JSON.stringify(hook), PUBLISHED_MANIFEST: path.join(out, "manifest.json"),
     });
     assert.equal(run.code, 1, run.stderr);
     const message = json ? consume(run).error : run.stderr;
     assert.match(message, /published.*durability.*EIO/);
-    // The error text passes the secret redactor, which can mask the random temp-directory part of the path
-    // (a high-entropy string), so the stable final path segment is what proves the published output is named.
-    assert.ok(message.includes(path.basename(out)), message);
+    assert.ok(message.includes(out), message);
     assert.doesNotMatch(message, /not written/);
     assertManifestValid(readManifest(out));
   }
