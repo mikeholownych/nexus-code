@@ -20,6 +20,10 @@ DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plu
 
 Two regressions failed on the parent. CLI build, policy and 34/34 schedule, engine and missed-slot tests passed per Node 22.24.0 and 24.11.1. Combined Rust tree b5f2fcdf8 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
+**[DONE - codex] [owner: codex] DR49 D87–89, D95, D102** Follow DR48 at `2eb55b15e`. Scope `cli/src/mcp.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Decode child output incrementally, drain stderr, settle pending requests on transport loss and dispose rejected or replaced connections. Implementation ed427bcfc.
+
+Six initial regressions failed on the parent. Three MCP suites passed 48/48 per Node 22.24.0 and 24.11.1. Explicit any policy and CLI build exit 0. Combined Rust tree 26cb5be73 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR48 D84–86, D103** Scope `cli/src/mcp.ts`, `cli/test/mcp_http_delivery.test.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Select the message or direct POST endpoint during initialization and reuse it for effects and notifications. Require a matching JSON-RPC reply with supported content for success. Matching errors reject. Lost or invalid effect replies are uncertain and must not trigger a retry. Handle inbound pings separately. Implementation 58a863add and 7335902b8.
 
 Fourteen of eighteen initial cases failed before the fix. An initial type error was corrected in 7335902b8. CLI build and explicit any gate passed. The three MCP suites passed 40/40 on each Node 22.24.0 and 24.11.1. Combined Rust tree d147af445 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
