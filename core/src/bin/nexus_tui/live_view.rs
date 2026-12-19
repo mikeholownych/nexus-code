@@ -8628,7 +8628,9 @@ mod diff_tests {
         }
         let short_frame = short_total / 10;
         let per_frame = long_total / 10;
-        let ceiling = (short_frame * 25).max(std::time::Duration::from_millis(500));
+        // Ratio only: uniform CPU contention scales both timings together, while a linear regression over 100x lines
+        // still fails even when the host is slow.
+        let ceiling = short_frame * 25;
         assert!(
             per_frame <= ceiling,
             "a 5000-line frame took {per_frame:?} vs 50-line baseline {short_frame:?} (ceiling {ceiling:?})"
