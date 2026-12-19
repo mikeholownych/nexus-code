@@ -373,22 +373,25 @@ describe("validateGoalCheckEvidence: hostile input", () => {
     assert.ok(out.every((x) => Object.keys(x).sort().join() === "code,path"));
   });
   it("handles pathological inputs within a time bound", () => {
-    const t0 = Date.now();
+    // Build the hostile inputs first: allocating two 50 MB strings, a 20-million-slot array and a 200,000-deep chain
+    // is test setup, and on a slow CPU it alone can use the whole budget. Only the validator is timed.
     const huge = good();
     huge.identity.display = "x".repeat(50_000_000);
     huge.streams.stdout.redactedHead = "y".repeat(50_000_000);
-    assert.ok(has(errs(huge), "identity.display", "TOO_LONG"));
     const big = good();
     big.identity.requirementIds = new Array(20_000_000);
-    assert.ok(has(errs(big), "identity.requirementIds", "TOO_MANY"));
     const deep: any = {};
     let cur = deep;
     for (let i = 0; i < 200_000; i++) { cur.n = {}; cur = cur.n; }
     const nested = good();
     nested.verdict.status = deep;
     nested.extra = deep;
+    const t0 = Date.now();
+    assert.ok(has(errs(huge), "identity.display", "TOO_LONG"));
+    assert.ok(has(errs(big), "identity.requirementIds", "TOO_MANY"));
     assert.equal(validateGoalCheckEvidence(nested).ok, false);
-    assert.ok(Date.now() - t0 < 2000, `took ${Date.now() - t0}ms`);
+    const took = Date.now() - t0;
+    assert.ok(took < 2000, `took ${took}ms`);
   });
   it("caps the number of errors reported", () => {
     const e: Json = {};

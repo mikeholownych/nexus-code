@@ -1,3 +1,7 @@
+import { createHash } from "node:crypto";
+import { uninstallManagedInstall } from "../src/uninstall.js";
+import os from "node:os";
+import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -40,8 +44,12 @@ test("installer uses shell-conventional exit codes for SIGINT and SIGTERM", () =
   assert.ok(lines.filter((line) => line.startsWith("arm_signal_exits")).length >= 5, "signal exits are re-armed after every trap reset");
   assert.ok(!has("trap cleanup EXIT HUP INT TERM"), "cleanup traps no longer overwrite the signal exit traps");
   assert.ok(!has("trap api_cleanup EXIT HUP INT TERM"));
-  const reset = indexOf("trap - EXIT HUP INT TERM");
-  assert.ok(lines.slice(reset, reset + 2).some((line) => line.includes("arm_signal_exits")));
+  const api = indexOf("trap 'api_cleanup || true; release_install_lock || true' EXIT");
+  const reset = lines.indexOf("trap release_install_lock EXIT", api + 1);
+  const archive = indexOf("trap 'cleanup; release_install_lock' EXIT");
+  assert.ok(api < reset && reset < archive, "finishing API lookup retains installer ownership");
+  for (const trap of [api, reset, archive]) assert.equal(lines[trap + 1], "arm_signal_exits");
+  assert.ok(has("trap 'exit 129' HUP"));
 });
 
 test("installer reads an upgrade journal without modifying it and refuses pending states", () => {
@@ -73,3 +81,239 @@ test("existing package verification and unmanaged-path refusals remain in place"
   assert.ok(has("points outside the Nexus installation"));
   assert.ok(has("exists and is not a symlink"));
 });
+
+// Run each profile twice from outside the install directory. Keep the payload
+// deliberately small so these controls are offline even without a release build.
+for (const [shell, mode] of [["bash", "default"], ["bash", "env"], ["zsh", "split"], ["fish", "equals"]] as const) {
+  test(`DR30 resolves ${mode} prefix for ${shell} and GitHub PATH`, (t) => {
+    const base = fs.mkdtempSync(path.join(os.tmpdir(), "prefix-"));
+    try {
+      const home = path.join(base, "home");
+      fs.mkdirSync(home);
+      const profile = path.join(home, shell === "fish" ? ".config/fish/config.fish" : shell === "bash" ? ".bashrc" : ".zshrc");
+      fs.mkdirSync(path.dirname(profile), { recursive: true });
+      fs.writeFileSync(profile, "# fixture\n");
+      const relative = "local one's $cash [literal] \\bin";
+      const prefix = mode === "default" ? path.join(home, ".local") : path.join(base, relative);
+      const binary = path.join(base, "payload");
+      fs.writeFileSync(binary, "#!/bin/sh\necho selected\n");
+      const githubPath = path.join(base, "github-path");
+      const env = { ...process.env, HOME: home, SHELL: shell, ZDOTDIR: home, XDG_CONFIG_HOME: path.join(home, ".config"),
+        NEXUS_PREFIX: mode === "default" ? "" : mode === "env" ? relative : path.join(base, "wrong"),
+        GITHUB_ACTIONS: "true", GITHUB_PATH: githubPath };
+      const args = mode === "split" ? ["--prefix", relative] : mode === "equals" ? ["--prefix=" + relative] : [];
+      const installed = spawnSync("sh", [path.join(root, "install.sh"), "--modify-path", "--binary", binary, ...args],
+        { cwd: base, env, encoding: "utf8" });
+      assert.equal(installed.status, 0, installed.stderr);
+      assert.equal(fs.readFileSync(githubPath, "utf8"), path.join(prefix, "bin") + "\n");
+      const command = shell === "fish"
+        ? 'source "$PROFILE"; source "$PROFILE"; string join : $PATH; nexus --version'
+        : '. "$PROFILE"; . "$PROFILE"; printf "%s\\n" "$PATH"; nexus --version';
+      const flags = shell === "fish" ? ["--no-config"] : shell === "zsh" ? ["-f"] : ["--noprofile", "--norc"];
+      const result = spawnSync(shell, [...flags, "-c", command],
+        { cwd: home, env: { ...env, PROFILE: profile }, encoding: "utf8" });
+      if (result.error && (result.error as NodeJS.ErrnoException).code === "ENOENT") {
+        t.skip(shell + " is unavailable for profile execution");
+        return;
+      }
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, path.join(prefix, "bin") + ":" + process.env.PATH + "\nselected\n");
+    } finally {
+      fs.rmSync(base, { recursive: true, force: true });
+    }
+  });
+}
+
+function archiveFixture(t: import("node:test").TestContext) {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-managed-"));
+  t.after(() => fs.rmSync(home, { recursive: true, force: true }));
+  const prefix = path.join(home, "prefix");
+  const installRoot = path.join(prefix, "lib/nexus/v1.2.3");
+  const archive = path.join(home, "nexus-linux-x86_64-v1.2.3.tar.gz");
+  const pkg = path.join(home, "nexus");
+  const digest = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  const rows = ["VERSION", "bin/nexus", "lib/core/harness-core", "lib/core/nexus-tui"].map(rel => {
+    const file = path.join(pkg, rel);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, rel === "VERSION" ? "v1.2.3\n" : "#!/bin/sh\necho 1.2.3 fixture\n", { mode: 0o755 });
+    return digest(file) + "  ./" + rel;
+  });
+  function pack(entries: string[] | null, checksum = true) {
+    const manifest = path.join(pkg, "MANIFEST.sha256");
+    if (entries) fs.writeFileSync(manifest, entries.join("\n") + "\n");
+    else fs.rmSync(manifest, { force: true });
+    const tar = spawnSync("tar", ["-czf", archive, "nexus"], { cwd: home });
+    assert.equal(tar.status, 0, String(tar.stderr));
+    if (checksum) fs.writeFileSync(archive + ".sha256", digest(archive) + "\n");
+  }
+  function run(success: boolean, force = false) {
+    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", archive, "--prefix", prefix, ...(force ? ["--force"] : [])], {
+      cwd: home, env: { PATH: process.env.PATH, HOME: home, SHELL: "/bin/bash" }, encoding: "utf8",
+    });
+    const output = result.stdout + result.stderr;
+    assert.equal(result.status, success ? 0 : 1, output);
+    return output;
+  }
+  return { home, installRoot, archive, rows, pack, run, digest, link: path.join(prefix, "bin/nexus") };
+}
+
+test("DR31 reports checksum comparison separately from digest and attestation", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows, false);
+  const absent = f.run(true);
+  assert.match(absent, /skipping checksum verification/);
+  assert.match(absent, /attestation skipped/);
+  assert.doesNotMatch(absent, /verified/i);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(f.installRoot, ".provenance.json"), "utf8")).archiveSha256, f.digest(f.archive));
+  fs.writeFileSync(f.archive + ".sha256", f.digest(f.archive));
+  const match = f.run(true);
+  assert.match(match, /Verified SHA-256 checksum/);
+  assert.match(match, /attestation skipped/);
+  assert.doesNotMatch(match, /skipping checksum/);
+  fs.writeFileSync(f.archive + ".sha256", "0".repeat(64));
+  const mismatch = f.run(false);
+  assert.match(mismatch, /SHA-256 verification failed/);
+  assert.doesNotMatch(mismatch, /verified|attestation skipped|Installed Nexus/i);
+});
+
+test("DR31 rejects invalid inventories before replacing a managed package", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const launcher = fs.lstatSync(f.link).ino;
+  const manifest = path.join(f.installRoot, "MANIFEST.sha256");
+  const original = fs.readFileSync(manifest, "utf8");
+  for (const variant of [null, [], f.rows.slice(1), [...f.rows, f.rows[0]], [...f.rows, "invalid"],
+    [...f.rows, f.rows[0].replace("VERSION", "../VERSION")], [...f.rows, f.rows[0].replace("VERSION", ".provenance.json")]]) {
+    f.pack(variant);
+    assert.match(f.run(false), /manifest/i);
+    assert.equal(fs.lstatSync(f.link).ino, launcher);
+    assert.equal(fs.readFileSync(manifest, "utf8"), original);
+  }
+});
+
+test("DR31 repairs incomplete same-version inventory and supports uninstall", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const manifest = path.join(f.installRoot, "MANIFEST.sha256");
+  fs.writeFileSync(manifest, f.rows.slice(1).join("\n") + "\n");
+  f.run(true);
+  assert.equal(fs.readFileSync(manifest, "utf8"), f.rows.join("\n") + "\n");
+  assert.equal(uninstallManagedInstall({ installRoot: f.installRoot, home: f.home }).removedLauncher, true);
+  assert.equal(fs.existsSync(f.installRoot), false);
+});
+
+test("DR155 refuses an unowned destination even with force", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  fs.mkdirSync(f.installRoot, { recursive: true });
+  const note = path.join(f.installRoot, "notes.txt");
+  fs.writeFileSync(note, "user data\n");
+  fs.mkdirSync(path.dirname(f.link), { recursive: true });
+  const previous = path.resolve(f.installRoot, "../v1.2.2/bin/nexus");
+  fs.mkdirSync(path.dirname(previous), { recursive: true });
+  fs.writeFileSync(previous, "old launcher\n");
+  fs.symlinkSync(previous, f.link);
+  for (const force of [false, true]) {
+    assert.match(f.run(false, force), /ownership/);
+    assert.equal(fs.readFileSync(note, "utf8"), "user data\n");
+    assert.equal(fs.readlinkSync(f.link), previous);
+    assert.equal(fs.readFileSync(f.link, "utf8"), "old launcher\n");
+  }
+});
+
+test("DR155 repairs only managed paths and refuses mixed contents or redirected provenance", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  f.run(true);
+  const oldTarget = fs.readlinkSync(f.link);
+  const oldBytes = fs.readFileSync(f.link);
+  const inode = fs.statSync(f.link).ino;
+  f.run(true);
+  assert.equal(fs.statSync(f.link).ino, inode);
+  fs.writeFileSync(f.link, "damaged\n");
+  const note = path.join(f.installRoot, "lib/core/note");
+  fs.writeFileSync(note, "keep\n");
+  for (const force of [false, true]) {
+    assert.match(f.run(false, force), /ownership/);
+    assert.equal(fs.readFileSync(note, "utf8"), "keep\n");
+    assert.equal(fs.readlinkSync(f.link), oldTarget);
+    assert.equal(fs.readFileSync(f.link, "utf8"), "damaged\n");
+  }
+  fs.unlinkSync(note);
+  f.run(true);
+  assert.deepEqual(fs.readFileSync(f.link), oldBytes);
+  const provenance = path.join(f.installRoot, ".provenance.json");
+  const outside = path.join(f.home, "metadata");
+  fs.renameSync(provenance, outside);
+  fs.symlinkSync(outside, provenance);
+  const bytes = fs.readFileSync(outside);
+  assert.match(f.run(false), /ownership/);
+  assert.deepEqual(fs.readFileSync(outside), bytes);
+  assert.equal(fs.readlinkSync(provenance), outside);
+  assert.equal(fs.readlinkSync(f.link), oldTarget);
+});
+
+test("DR155 recovers a stale installer lock held by a dead process and the next install succeeds", t => {
+  const f = archiveFixture(t);
+  f.pack(f.rows);
+  const lock = path.join(path.dirname(f.installRoot), ".upgrade.lock");
+  const deadPid = Number(spawnSync("sh", ["-c", "echo $$"], { encoding: "utf8", env: { ...process.env, HOME: f.home } }).stdout.trim());
+  fs.mkdirSync(path.dirname(lock), { recursive: true });
+  fs.writeFileSync(lock, JSON.stringify({ pid: deadPid, token: "stale-token", boot: "stale-boot" }));
+  f.run(true);
+  assert.equal(fs.existsSync(lock), false, "the successful installer releases its recovery lock");
+  f.run(true);
+  assert.equal(fs.existsSync(lock), false, "a subsequent install also succeeds");
+});
+
+for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
+  test("DR156 restores the working install after " + fault + " failure and supports retry", t => {
+    const f = archiveFixture(t);
+    f.pack(f.rows);
+    f.run(true);
+    const oldTarget = fs.readlinkSync(f.link);
+    const oldInode = fs.statSync(f.link).ino;
+    const launcher = fs.readFileSync(f.link);
+    const original = fs.readFileSync(path.join(f.installRoot, ".provenance.json"));
+    const wrapper = path.join(f.home, "commands");
+    fs.mkdirSync(wrapper);
+    const realMove = spawnSync("sh", ["-c", "command -v mv"], { encoding: "utf8" }).stdout.trim();
+    const move = path.join(wrapper, "mv");
+    const injection = fault === "interrupt" ? '"$REAL_MOVE" "$@" || exit 18; kill -TERM "$PPID"; exit 0' : "exit 19";
+    fs.writeFileSync(move, [
+      "#!/bin/sh",
+      'for arg do dest=$arg; done',
+      'if [ "$dest" = "$FAULT_DEST" ]; then ' + injection + '; fi',
+      'exec "$REAL_MOVE" "$@"', "",
+    ].join("\n"), { mode: 0o755 });
+    const preload = path.join(f.home, "fail-provenance.cjs");
+    fs.writeFileSync(preload, [
+      'const fs = require("node:fs");',
+      'const write = fs.writeFileSync;',
+      'fs.writeFileSync = function(file, ...args) {',
+      '  if (String(file).endsWith("/.provenance.json")) throw new Error("injected provenance failure");',
+      '  return write.call(this, file, ...args);',
+      '};',
+    ].join("\n"));
+    const result = spawnSync("sh", [path.join(root, "install.sh"), "--binary", f.archive, "--prefix",
+      path.dirname(path.dirname(f.link)), "--force"], {
+      cwd: f.home, encoding: "utf8", env: {
+        HOME: f.home, PATH: wrapper + ":" + process.env.PATH, REAL_MOVE: realMove,
+        FAULT_DEST: fault === "launcher" ? f.link : fault === "provenance" ? "" : f.installRoot,
+        NODE_OPTIONS: fault === "provenance" ? "--require=" + preload : "",
+      },
+    });
+    assert.equal(result.status, fault === "interrupt" ? 143 : fault === "provenance" ? 1 : 19, result.stderr);
+    assert.equal(fs.readlinkSync(f.link), oldTarget);
+    assert.deepEqual(fs.readFileSync(f.link), launcher);
+    assert.equal(fs.statSync(f.link).ino, oldInode);
+    assert.deepEqual(fs.readFileSync(path.join(f.installRoot, ".provenance.json")), original);
+    assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
+    assert.deepEqual(fs.readdirSync(path.dirname(f.installRoot)), ["v1.2.3"]);
+    assert.deepEqual(fs.readdirSync(path.dirname(f.link)), ["nexus"]);
+    f.run(true, true);
+    assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
+  });
+}

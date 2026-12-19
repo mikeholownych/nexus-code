@@ -266,3 +266,31 @@ test("WorktreeManager anchors on the git common dir from inside a linked worktre
     assert.equal(mgr.getWorktreesBaseDir(), path.join(f.repo, ".nexus", "worktrees"));
   } finally { f.cleanup(); }
 });
+
+test("DR96: unavailable checkouts never become the previous branch or a usable path", () => {
+  for (const locked of [false, true]) {
+    const f = fixture();
+    try {
+      const created = wt(f, f.repo, ["switch", "-c", "offline", "--no-copy"]);
+      assert.equal(created.success, true, created.output);
+      const dir = path.join(f.repo, ".nexus", "worktrees", "offline");
+      const common = path.join(f.repo, ".git");
+      if (locked) git(f.repo, "worktree", "lock", dir);
+      const registry = readRegistry(common).registry;
+      writeRegistry(common, { ...registry, previous: "saved" });
+      fs.renameSync(dir, dir + "-away");
+      for (const action of ["switch", "path"]) {
+        const missing = wt(f, f.repo, [action, "offline"]);
+        assert.equal(missing.success, false, missing.output);
+        assert.equal(readRegistry(common).registry.previous, "saved");
+      }
+      fs.mkdirSync(dir);
+      assert.equal(wt(f, f.repo, ["switch", "offline"]).success, false);
+      fs.rmdirSync(dir);
+      fs.renameSync(dir + "-away", dir);
+      assert.equal(wt(f, f.repo, ["path", "offline"]).output, dir);
+      assert.equal(wt(f, f.repo, ["switch", "offline"]).success, true);
+      assert.equal(readRegistry(common).registry.previous, "main");
+    } finally { f.cleanup(); }
+  }
+});
