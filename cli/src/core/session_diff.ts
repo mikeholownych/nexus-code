@@ -297,59 +297,55 @@ function computeDiffBetween(displayPath: string, before: TrackedSnapshot, after:
   };
 }
 
-function runGit(cwd: string, args: string[]): string {
+function gitBytes(cwd: string, args: string[]): Buffer {
   return execFileSync("git", [...trustedGitArgs(cwd), ...args], {
     cwd,
-    encoding: "utf-8",
     stdio: ["ignore", "pipe", "pipe"],
     maxBuffer: 64 * 1024 * 1024,
   });
 }
 
-function splitGitUnifiedDiffByFile(rawDiff: string): Map<string, { oldPath?: string; status: DiffFileStatus; diff: string; binary: boolean }> {
-  const result = new Map<string, { oldPath?: string; status: DiffFileStatus; diff: string; binary: boolean }>();
-  if (!rawDiff.trim()) return result;
-  const blocks = rawDiff.split(/(?=^diff --git )/m).filter((b) => b.trim().length > 0);
-  for (const block of blocks) {
-    const lines = block.split("\n");
-    let oldPath: string | undefined;
-    let newPath: string | undefined;
-    let status: DiffFileStatus = "modified";
-    let binary = false;
-    for (const line of lines) {
-      if (line.startsWith("rename from ")) {
-        oldPath = line.slice("rename from ".length).trim();
-        status = "renamed";
-      } else if (line.startsWith("rename to ")) {
-        newPath = line.slice("rename to ".length).trim();
-        status = "renamed";
-      } else if (line.startsWith("new file mode ")) {
-        status = "added";
-      } else if (line.startsWith("deleted file mode ")) {
-        status = "deleted";
-      } else if (line.startsWith("Binary files ") || line.startsWith("GIT binary patch")) {
-        binary = true;
-      } else if (line.startsWith("--- ")) {
-        const p = line.slice(4).trim();
-        if (p === "/dev/null") status = "added";
-        else if (!oldPath) oldPath = p.startsWith("a/") ? p.slice(2) : p;
-      } else if (line.startsWith("+++ ")) {
-        const p = line.slice(4).trim();
-        if (p === "/dev/null") status = "deleted";
-        else if (!newPath) newPath = p.startsWith("b/") ? p.slice(2) : p;
-      }
+function gitNames(bytes: Buffer): string[] {
+  if (!isUtf8(bytes)) throw new Error("Git returned a filename that cannot be represented as UTF-8");
+  return bytes.length ? bytes.toString("utf8").split("\0") : [];
+}
+
+function displayPath(name: string): string {
+  return visibleControls(name).replace(/\n/g, "\\n").replace(/\t/g, "\\t");
+}
+
+type GitChange = { oldPath?: string; status: DiffFileStatus; diff: string; binary: boolean };
+
+/** --raw -z -p produces a NUL-separated identity table and patches in the
+ * same order. Git's quoted patch headers are only for display. */
+function readGitChanges(raw: Buffer, changes: Map<string, GitChange>): void {
+  if (!raw.length) return;
+  const end = raw.indexOf("\0\0");
+  if (end < 0) throw new Error("Missing Git raw diff records");
+  const records = gitNames(raw.subarray(0, end));
+  const patches = raw.subarray(end + 2).toString("utf8").split(/(?=^diff --git )/m);
+  let i = 0;
+  let b = 0;
+  while (i < records.length) {
+    const code = records[i++]?.split(" ").at(-1)?.[0];
+    const oldPath = records[i++];
+    const name = code === "R" ? records[i++] : oldPath;
+    // A type change (file <-> symlink) is one raw record but two patch blocks:
+    // git emits the delete and the create separately.
+    const block = code === "T" ? `${patches[b] ?? ""}${patches[b + 1] ?? ""}` : patches[b];
+    b += code === "T" ? 2 : 1;
+    if (!code || !name || !oldPath || !block?.startsWith("diff --git ") || (code === "T" && !patches[b - 1])) {
+      throw new Error("Git raw identity and patch counts disagree");
     }
-    const key = newPath || oldPath;
-    if (key) {
-      result.set(key, {
-        ...(oldPath && oldPath !== key ? { oldPath } : {}),
-        status,
-        diff: visibleControls(block.trimEnd()),
-        binary,
-      });
-    }
+    const status = code === "R" ? "renamed" : code === "D" ? "deleted" : code === "A" ? "added" : "modified";
+    changes.set(name, {
+      ...(code === "R" ? { oldPath } : {}),
+      status,
+      diff: visibleControls(block.trimEnd()),
+      binary: /^(Binary files |GIT binary patch)/m.test(block),
+    });
   }
-  return result;
+  if (b !== patches.length) throw new Error("Git raw identity and patch counts disagree");
 }
 
 function countDiffStats(diff: string): { added: number; removed: number; hunks: number } {
@@ -444,7 +440,7 @@ export class SessionDiffTracker {
     const info = getGitInfo(this.workspace);
     if (info.isRepo) {
       try {
-        const sha = runGit(this.workspace, ["rev-parse", "--verify", "HEAD"]).trim();
+        const sha = gitBytes(this.workspace, ["rev-parse", "--verify", "HEAD"]).toString("utf8").trim();
         if (/^[0-9a-f]{7,64}$/i.test(sha)) baseCommit = sha;
       } catch {
         // Unborn HEAD or unavailable ref; `base` scope will fall back to HEAD/working-tree diff.
@@ -910,40 +906,33 @@ export class SessionDiffTracker {
         errors.push(info.refusal || "Git metadata is unavailable in this workspace; switch to Session scope to inspect Nexus-owned changes.");
       } else {
         try {
-          const diffCandidates: string[][] =
-            scope === "base" && this.ledger.baseCommit
-              ? [
-                  ["diff", "--no-color", "-M", this.ledger.baseCommit],
-                  ["diff", "--no-color", "-M", "HEAD"],
-                ]
-              : [["diff", "--no-color", "-M", "HEAD"]];
-          let rawDiff: string | undefined;
-          for (const gitArgs of diffCandidates) {
+          const args = ["diff", "--raw", "-z", "-p", "--relative", "--no-color", "--no-ext-diff", "--no-textconv", "-M"];
+          const byFile = new Map<string, GitChange>();
+          const refs = scope === "base" && this.ledger.baseCommit ? [this.ledger.baseCommit, "HEAD"] : ["HEAD"];
+          let raw: Buffer | undefined;
+          for (const ref of refs) {
             try {
-              rawDiff = runGit(this.workspace, gitArgs);
+              raw = gitBytes(this.workspace, [...args, ref, "--"]);
               break;
             } catch {
-              // Fall back to the next candidate ref.
+              // Fall back to HEAD when the session base is no longer available.
             }
           }
-          if (rawDiff === undefined) {
-            // Unborn HEAD (no commits yet): combine cached + unstaged diffs.
-            const unstaged = runGit(this.workspace, ["diff", "--no-color", "-M"]);
-            const staged = runGit(this.workspace, ["diff", "--no-color", "--cached", "-M"]);
-            rawDiff = [staged, unstaged].filter((s) => s.trim()).join("\n");
+          if (raw === undefined) {
+            // Unborn HEAD has separate staged and unstaged patches.
+            readGitChanges(gitBytes(this.workspace, [...args, "--cached"]), byFile);
+            readGitChanges(gitBytes(this.workspace, args), byFile);
+          } else {
+            readGitChanges(raw, byFile);
           }
-          const byFile = splitGitUnifiedDiffByFile(rawDiff);
 
-          // Also include untracked files individually (-uall) so newly created files inside new dirs are NEVER hidden or collapsed!
-          const statusRaw = runGit(this.workspace, ["status", "--porcelain", "-uall"]);
-          for (const line of statusRaw.split("\n")) {
-            if (!line.startsWith("?? ")) continue;
-            const rel = line.slice(3).trim().replace(/^"(.*)"$/, "$1");
+          const others = gitBytes(this.workspace, ["ls-files", "--others", "--exclude-standard", "-z"]);
+          for (const rel of gitNames(others)) {
             if (!rel || rel === ".nexus" || rel.startsWith(".nexus/") || byFile.has(rel)) continue;
             const abs = path.resolve(this.workspace, rel);
             if (pathEscapesRoot(abs, this.workspace)) continue;
             const snap = captureTrackedSnapshot(abs);
-            const computed = computeDiffBetween(rel, { state: "absent" }, snap);
+            const computed = computeDiffBetween(displayPath(rel), { state: "absent" }, snap);
             byFile.set(rel, {
               status: "added",
               diff: computed.diff,
@@ -1134,7 +1123,7 @@ export function formatSessionDiffText(snapshot: SessionDiffReviewSnapshot): stri
         : file.ownership === "unknown"
           ? "unknown"
           : "external";
-    lines.push(`# ${rev} [${badge}] ${file.path} (+${file.added} -${file.removed}) [${own}]${file.note ? ` — ${file.note}` : ""}`);
+    lines.push(`# ${rev} [${badge}] ${displayPath(file.path)} (+${file.added} -${file.removed}) [${own}]${file.note ? ` — ${file.note}` : ""}`);
     const fileFindings = snapshot.engineeringReview?.findings.filter((f) => f.file === file.path) ?? [];
     for (const f of fileFindings) {
       const loc = f.lineStart !== undefined ? `:${f.lineStart}` : "";
