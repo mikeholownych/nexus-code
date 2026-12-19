@@ -16,6 +16,10 @@ DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plu
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[DONE - codex] [owner: codex] DR49 D87–89, D95, D102** Follow DR48 at `2eb55b15e`. Scope `cli/src/mcp.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Decode child output incrementally, drain stderr, settle pending requests on transport loss and dispose rejected or replaced connections. Implementation ed427bcfc.
+
+Six initial regressions failed on the parent. Three MCP suites passed 48/48 per Node 22.24.0 and 24.11.1. Explicit any policy and CLI build exit 0. Combined Rust tree 26cb5be73 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR48 D84–86, D103** Scope `cli/src/mcp.ts`, `cli/test/mcp_http_delivery.test.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Select the message or direct POST endpoint during initialization and reuse it for effects and notifications. Require a matching JSON-RPC reply with supported content for success. Matching errors reject. Lost or invalid effect replies are uncertain and must not trigger a retry. Handle inbound pings separately. Implementation 58a863add and 7335902b8.
 
 Fourteen of eighteen initial cases failed before the fix. An initial type error was corrected in 7335902b8. CLI build and explicit any gate passed. The three MCP suites passed 40/40 on each Node 22.24.0 and 24.11.1. Combined Rust tree d147af445 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -216,6 +220,10 @@ Six of ten added cases failed on the parent. Session review suite passed 55/55 o
 Three new cases failed on the parent. Session review suite passed 45/45 on each Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree bbcb686fd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[IN_PROGRESS - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation.
+
+**[DONE - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation. Implementation e8af9799f.
+
+Five cases failed before the fix. All ten focused checks passed. Seven suites on Node 22.24.0 passed 99/99, exit 0. Node 24.11.1 passed 98/99, exit 1 on the 20-second D-18 steer queue wait in cli/test/sidecar_steering_diff.test.ts:135. The isolated Node 24 replay passed 1/1, exit 0. CLI build exit 0. Combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
 **[IN_PROGRESS - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration.
 
