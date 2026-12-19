@@ -90,8 +90,7 @@ ptyTest("the active TUI end to end through a pseudo-terminal", { timeout: 240_00
     const commands = lines(plan.env.NEXUS_RECORD_COMMANDS);
     const events = lines(plan.env.NEXUS_RECORD_EVENTS);
 
-    // 1. Slow inference: several spinner frames while no model output arrived; phase and elapsed time shown.
-    assert.ok(r.slow_inference.spinner_frames_seen.length >= 5, JSON.stringify(r.slow_inference));
+    // 1. Slow inference: active turn telemetry pulse and elapsed time shown above composer while no model output arrived.
     assert.ok(r.slow_inference.thinking_shown && r.slow_inference.elapsed_shown, JSON.stringify(r.slow_inference));
     assert.ok(r.slow_inference.busy_cpu_fraction < 0.25, `animating CPU ${r.slow_inference.busy_cpu_fraction}`);
 

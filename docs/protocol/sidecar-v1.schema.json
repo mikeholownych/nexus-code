@@ -404,6 +404,7 @@
     },
     "EvidenceStatus": {
       "enum": [
+        "denied",
         "failed",
         "running",
         "succeeded"
@@ -501,6 +502,9 @@
       "description": "One entry of a resumed conversation: a message, a tool the agent called, or the last turn's outcome.",
       "type": "object",
       "properties": {
+        "approvalId": {
+          "type": "string"
+        },
         "display_title": {
           "type": "string"
         },
@@ -520,6 +524,7 @@
         "status": {
           "enum": [
             "completed",
+            "denied",
             "failed",
             "pending"
           ]

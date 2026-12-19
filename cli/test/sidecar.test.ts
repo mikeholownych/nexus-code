@@ -1409,4 +1409,40 @@ describe("SidecarServer: a named worktree is established before the first turn's
       assert.equal(new CheckpointManager(repo).listCheckpoints().length, 0);
     });
   });
+
+  test("saveSession preserves initial createdAt while advancing updatedAt across multi-step turns", async () => {
+    let step = 0;
+    const multiTurnScript = (): Reply => {
+      step++;
+      if (step === 1 || step === 3) return { kind: "tools", calls: [{ name: "list_dir", args: { path: "." } }] };
+      return { kind: "text", content: `Completed turn at step ${step}.` };
+    };
+    await withSidecar(multiTurnScript, "auto", async ({ server, app, send }) => {
+      await send({ type: "prompt.submit", id: "t1", text: "inspect workspace first" });
+      await server.idle();
+
+      const manager = app.getSessionManager();
+      const listed = manager.listSessions();
+      assert.equal(listed.length, 1);
+      const sessionId = listed[0].id;
+      const sessionFile = path.join(manager.getSessionsDir(), `${sessionId}.json`);
+      const afterFirstTurn = JSON.parse(fs.readFileSync(sessionFile, "utf8")) as { createdAt: string; updatedAt: string };
+
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      await send({ type: "prompt.submit", id: "t2", text: "inspect workspace second" });
+      await server.idle();
+
+      const afterSecondTurn = JSON.parse(fs.readFileSync(sessionFile, "utf8")) as { createdAt: string; updatedAt: string };
+      assert.equal(afterSecondTurn.createdAt, afterFirstTurn.createdAt, "createdAt must remain fixed after initialization");
+      assert.ok(
+        Date.parse(afterSecondTurn.createdAt) < Date.parse(afterSecondTurn.updatedAt),
+        `expected createdAt (${afterSecondTurn.createdAt}) < updatedAt (${afterSecondTurn.updatedAt})`,
+      );
+      assert.ok(
+        Date.parse(afterFirstTurn.updatedAt) < Date.parse(afterSecondTurn.updatedAt),
+        `expected updatedAt to advance across turns (${afterFirstTurn.updatedAt} -> ${afterSecondTurn.updatedAt})`,
+      );
+    });
+  });
 });

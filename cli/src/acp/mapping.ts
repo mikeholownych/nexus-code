@@ -582,14 +582,18 @@ export function historyToReplay(event: Event<"history">): { updates: AcpSessionU
       case "tool": {
         const tool = entry.tool ?? "tool";
         const toolCallId = entry.toolCallId ?? `hist-${++tools}`;
-        updates.push({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(tool, entry.text), kind: toolKind(tool), status: entry.status ?? "completed", rawInput: { tool, subject: entry.text } });
+        const status = entry.status === "denied" ? "failed" as const : (entry.status ?? "completed");
+        updates.push({ sessionUpdate: "tool_call", toolCallId, title: toolTitle(tool, entry.text), kind: toolKind(tool), status, rawInput: { tool, subject: entry.text } });
         break;
       }
       case "tool_result": {
+        const denied = entry.status === "denied";
+        const status = entry.status === "denied" ? "failed" as const : (entry.status ?? "completed");
         updates.push({
           sessionUpdate: "tool_call_update",
           toolCallId: entry.toolCallId ?? `hist-${++tools}`,
-          status: entry.status ?? "completed",
+          status,
+          ...(denied ? { rawOutput: { denied: true } } : {}),
           ...(entry.text ? { content: [{ type: "content", content: { type: "text", text: entry.text } }] } : {}),
         });
         break;
