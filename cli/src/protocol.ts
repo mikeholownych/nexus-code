@@ -101,7 +101,8 @@ export interface HistoryEntry {
   text: string;
   tool?: string;
   toolCallId?: string;
-  status?: "pending" | "completed" | "failed";
+  status?: "pending" | "completed" | "failed" | "denied";
+  approvalId?: string;
   heading?: string;
   turn?: TurnResult;
 }

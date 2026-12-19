@@ -233,7 +233,12 @@ export function registerTriggerCommands(program: Command, deps: TriggersCliDeps 
           console.log(`Not approved: ${d.spec.id}.`);
           continue;
         }
-        approveTrigger(entryForSpec(scope, d.spec, now), { workspaceTrusted: true });
+        try {
+          approveTrigger(entryForSpec(scope, d.spec, now), { workspaceTrusted: true });
+        } catch (error) {
+          if (approved) console.log(`Approved ${approved} trigger(s) before the update failed.`);
+          return refuse(`Not approved: ${d.spec.id}: ${hookLine(error instanceof Error ? error.message : String(error), 400)}`);
+        }
         approved++;
       }
       if (approved === 0) return refuse("Not approved.", 0);
@@ -247,7 +252,14 @@ export function registerTriggerCommands(program: Command, deps: TriggersCliDeps 
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .action((id: string, options: { workspace?: string }) => {
       const workspace = workspaceOf(options);
-      const removed = revokeTrigger({ scope: realWorkspace(workspace), key: id });
+      let removed: boolean;
+      try {
+        removed = revokeTrigger({ scope: realWorkspace(workspace), key: id });
+      } catch (error) {
+        console.error(pc.red("Revocation failed: " + hookLine(error instanceof Error ? error.message : String(error), 400)));
+        process.exitCode = 1;
+        return;
+      }
       console.log(removed ? `No longer approved: trigger ${id}` : `There was no approval for trigger ${id}.`);
     });
 

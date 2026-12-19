@@ -98,16 +98,16 @@ runs:
       run: |
         set -uo pipefail
         temp="${NEXUS_VERIFY_TEMP:-${RUNNER_TEMP:-/tmp}}"
-        document="$temp/nexus-verify-result.json"
+        dir="$(mktemp -d "$temp/nexus-verify.XXXXXXXX")" || exit 2
+        document="$dir/nexus-verify-result.json"
         receipt="${NEXUS_VERIFY_RECEIPT:-}"
-        [ -n "$receipt" ] || receipt="$temp/nexus-verify-receipt.json"
+        [ -n "$receipt" ] || receipt="$dir/nexus-verify-receipt.json"
         case "$receipt" in
           *$'\n'*|*$'\r'*)
             echo "::error::receipt-path must not contain a line break."
             echo "exit-code=2" >> "${GITHUB_OUTPUT:-/dev/null}"
             exit 2 ;;
         esac
-        rm -f -- "$document" "$receipt"
         base="${NEXUS_VERIFY_BASE:-}"
         if [ -z "$base" ]; then
           # The event's base commit: a full object name and nothing else.
@@ -132,8 +132,17 @@ runs:
         [ -n "${NEXUS_VERIFY_SANDBOX:-}" ] && args+=("--sandbox=$NEXUS_VERIFY_SANDBOX")
         [ "${NEXUS_VERIFY_SANDBOX_NETWORK:-false}" = "true" ] && args+=(--sandbox-network)
         [ -n "${NEXUS_VERIFY_TIMEOUT_SECS:-}" ] && args+=("--timeout-secs=$NEXUS_VERIFY_TIMEOUT_SECS")
-        "${NEXUS:-nexus}" "${args[@]}" > "$document"
-        code=$?
+        # Never remove an explicit destination. Advertise a regular file only if the
+        # CLI created it, replaced it or updated its metadata during this invocation.
+        receipt_stamp() {
+          node -e '
+            const s = require("node:fs").lstatSync(process.argv[1], {bigint:true, throwIfNoEntry:false});
+            if (s?.isFile()) console.log([s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join(":"));
+          ' -- "$receipt"
+        }
+        prior="$(receipt_stamp)" || exit 2
+        code=0
+        "${NEXUS:-nexus}" "${args[@]}" > "$document" || code=$?
         # Only the verdict and the reason are copied out, and only when they are the plain names they should be: the
         # document also holds text that came from the repository, which never goes into an output or the summary.
         field() { node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const v=JSON.parse(d)[process.argv[1]];process.stdout.write(typeof v==="string"&&/^[A-Z_]{1,64}$/.test(v)?v:"")}catch{}})' "$1" < "$document"; }
@@ -141,7 +150,8 @@ runs:
         reason="$(field reason)"
         blocked=false
         [ "$verdict" = "BLOCKED" ] && blocked=true
-        [ -f "$receipt" ] || receipt=""
+        current="$(receipt_stamp)" || current=""
+        if [ -z "$current" ] || [ "$current" = "$prior" ]; then receipt=""; fi
         {
           echo "verdict=$verdict"
           echo "reason=$reason"

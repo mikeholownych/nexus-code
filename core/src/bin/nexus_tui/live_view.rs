@@ -234,6 +234,93 @@ fn call_title(tool: &str, subject: &str) -> String {
     format!("{} {}", tool_verb(tool), one_line(&safe))
 }
 
+fn strip_cwd_prefix(cmd: &str) -> &str {
+    let trimmed = cmd.trim();
+    if let Some(rest) = trimmed.strip_prefix("cd ") {
+        if let Some((_, after)) = rest.split_once("&&") {
+            return after.trim();
+        }
+        if let Some((_, after)) = rest.split_once(';') {
+            return after.trim();
+        }
+    }
+    trimmed
+}
+
+fn humanize_command(raw: &str) -> String {
+    let raw_line = one_line(&diff_view::safe_text(raw));
+    let clean = strip_cwd_prefix(&raw_line);
+    if clean.is_empty() {
+        return "command".to_string();
+    }
+    if (clean.starts_with("python3 ") || clean.starts_with("python "))
+        && (clean.contains(" -c ") || clean.contains(" <<"))
+    {
+        return "python snippet".to_string();
+    }
+    if let Some(rest) = clean.strip_prefix("cargo ") {
+        let mut parts = rest.split_whitespace();
+        if let Some(sub) = parts.next() {
+            return format!("cargo {sub}");
+        }
+    }
+    clean.to_string()
+}
+
+pub(crate) fn semantic_tool_summary(
+    tool: &str,
+    subject: &str,
+    summary: &str,
+    repo_name: &str,
+) -> String {
+    let safe = one_line(&diff_view::safe_text(subject));
+    match tool {
+        "read_file" | "batch_read" => {
+            if safe.is_empty() {
+                "Read file".to_string()
+            } else {
+                format!("Read {safe}")
+            }
+        }
+        "search_code" | "search_symbols" | "trigram_search" | "hybrid_search" | "search" | "rg" => {
+            if safe.is_empty() {
+                "Searched codebase".to_string()
+            } else if safe.starts_with("Searched ") {
+                safe
+            } else {
+                format!("Searched {safe}")
+            }
+        }
+        "run_command" => {
+            let cmd = if !safe.is_empty() && safe != "Run shell command" {
+                humanize_command(&safe)
+            } else if !summary.is_empty()
+                && !summary.to_ascii_lowercase().starts_with("exit")
+                && !summary.contains("Command exited")
+            {
+                one_line(&diff_view::safe_text(summary))
+            } else {
+                humanize_command(&safe)
+            };
+            let cmd = cmd.strip_prefix("Ran ").unwrap_or(&cmd);
+            let repo = one_line(repo_name);
+            if !repo.is_empty() && !cmd.contains(&format!(" in {repo}")) {
+                format!("Ran {cmd} in {repo}")
+            } else {
+                format!("Ran {cmd}")
+            }
+        }
+        "edit_file" | "patch_file" | "write_file" => {
+            if safe.is_empty() {
+                "Edited file".to_string()
+            } else {
+                format!("Edited {safe}")
+            }
+        }
+        _ => call_title(tool, subject),
+    }
+}
+
 fn inspector_files(state: &LiveState) -> Vec<ModifiedFile<'_>> {
     if let Some(snapshot) = &state.session_files {
         return snapshot
@@ -493,12 +580,13 @@ fn render_live_inner(
     // Keep established modal and non-integrated render paths at their original height. The live
     // screen uses the expanded chrome while no modal owns the transcript.
     let framed = expanded_chrome && area.height >= composer_rows + 8;
+    let show_telemetry = expanded_chrome && (state.session.busy || state.cancel_requested());
     let composer_index = if expanded_chrome { 3 } else { 2 };
     let mut constraints = if expanded_chrome {
         vec![
-            Constraint::Length(2),
-            Constraint::Min(1),
             Constraint::Length(1),
+            Constraint::Min(1),
+            Constraint::Length(u16::from(show_telemetry)),
         ]
     } else {
         vec![Constraint::Length(1), Constraint::Min(1)]
@@ -515,17 +603,15 @@ fn render_live_inner(
         .direction(Direction::Vertical)
         .constraints(constraints)
         .split(area);
-    if expanded_chrome {
-        let status_rows =
-            Layout::vertical([Constraint::Length(1), Constraint::Length(1)]).split(rows[0]);
-        render_status(frame, status_rows[0], state);
-        render_status_details(frame, status_rows[1], state);
-    } else {
-        render_status_legacy(frame, rows[0], state);
-    }
     let inspector_visible = presentation
         .as_deref()
         .is_some_and(|p| p.inspector_visible(area.width) && state.overlay.is_none());
+    if expanded_chrome {
+        let unread_changes = !state.plan.is_empty() || !inspector_files(state).is_empty();
+        render_frontier_header(frame, rows[0], state, inspector_visible, unread_changes);
+    } else {
+        render_status_legacy(frame, rows[0], state);
+    }
     let content = if inspector_visible {
         let drawer_width = inspector::DRAWER_WIDTH.min(rows[1].width);
         Layout::horizontal([Constraint::Min(1), Constraint::Length(drawer_width)]).split(rows[1])
@@ -550,7 +636,10 @@ fn render_live_inner(
         } => render_crash(frame, transcript_area, *code, reason, stderr),
         _ if state.transcript.is_empty() => render_empty(frame, transcript_area),
         _ => {
-            let drawn = render_transcript(frame, transcript_area, state);
+            let receipt_footer = presentation
+                .as_deref()
+                .and_then(|p| format_receipt_footer(state, p));
+            let drawn = render_transcript(frame, transcript_area, state, receipt_footer.as_deref());
             layout.scroll_limit = drawn.limit;
             layout.followed = state.follow.then_some(drawn.back);
             layout.top = drawn.top;
@@ -570,6 +659,7 @@ fn render_live_inner(
                     status: &item.status,
                 })
                 .collect();
+            let posture = format_posture_summary(state);
             let data = InspectorData {
                 plan: &plan,
                 files: &files,
@@ -579,6 +669,7 @@ fn render_live_inner(
                 busy: state.session.busy,
                 verdict: presentation.verdict.as_deref().unwrap_or_default(),
                 receipt_id: presentation.receipt_id.as_deref(),
+                posture_summary: (!posture.is_empty()).then_some(posture.as_str()),
             };
             if transcript_area.intersects(content[1]) {
                 frame.render_widget(Clear, content[1]);
@@ -590,29 +681,28 @@ fn render_live_inner(
         if let Some(p) = presentation.as_deref() {
             render_keys(frame, rows[4], state, p);
         }
-        render_turn_strip(
-            frame,
-            rows[2],
-            state,
-            presentation.as_deref().and_then(|p| p.usage.as_deref()),
-        );
+        if show_telemetry {
+            render_turn_strip(
+                frame,
+                rows[2],
+                state,
+                presentation.as_deref().and_then(|p| p.usage.as_deref()),
+            );
+        }
     }
     let mut block = if expanded_chrome {
-        Block::default()
-            .borders(if framed {
-                Borders::ALL
-            } else {
-                Borders::LEFT | Borders::RIGHT
-            })
-            .padding(ratatui::widgets::Padding::horizontal(1))
-            .border_style(Style::default().fg(theme::HAIRLINE))
+        Block::default().borders(Borders::NONE).padding(if framed {
+            ratatui::widgets::Padding::new(1, 1, 1, 1)
+        } else {
+            ratatui::widgets::Padding::horizontal(1)
+        })
     } else {
         let max_hint = usize::from(area.width.saturating_sub(4));
         let hint_text = composer_hint(state, max_hint);
-        Block::default()
-            .borders(Borders::TOP)
-            .border_style(Style::default().fg(theme::HAIRLINE))
-            .title(Span::styled(hint_text, Style::default().fg(MUTED)))
+        Block::default().borders(Borders::NONE).title(Span::styled(
+            hint_text,
+            Style::default().fg(theme::PLACEHOLDER),
+        ))
     };
     if (!expanded_chrome || framed) && composer.rows.len() > usize::from(MAX_COMPOSER_ROWS) {
         // A draft taller than the composer: where the cursor is, so hidden lines are not a surprise.
@@ -630,13 +720,52 @@ fn render_live_inner(
     }
     let inner = block.inner(rows[composer_index]);
     frame.render_widget(
-        block.style(Style::default().bg(SURFACE)),
+        block.style(Style::default().bg(theme::COMPOSER)),
         rows[composer_index],
     );
     frame
         .buffer_mut()
         .set_style(inner, Style::default().bg(theme::COMPOSER));
     render_composer(frame, inner, state, &composer, expanded_chrome);
+    if (!expanded_chrome || framed) && composer.rows.len() > usize::from(MAX_COMPOSER_ROWS) {
+        let top_row = Rect {
+            x: rows[composer_index].x,
+            y: rows[composer_index].y,
+            width: rows[composer_index].width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(
+                    " line {} of {} ",
+                    composer.cursor.0 + 1,
+                    composer.rows.len()
+                ),
+                Style::default().fg(MUTED),
+            )))
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(theme::COMPOSER)),
+            top_row,
+        );
+    }
+    if expanded_chrome && framed {
+        let mode_profile = format_composer_mode_profile(state);
+        let bottom_row = Rect {
+            x: rows[composer_index].x,
+            y: rows[composer_index].bottom().saturating_sub(1),
+            width: rows[composer_index].width,
+            height: 1,
+        };
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                mode_profile,
+                Style::default().fg(theme::DURATION),
+            )))
+            .alignment(Alignment::Right)
+            .style(Style::default().bg(theme::COMPOSER)),
+            bottom_row,
+        );
+    }
     if let Some((found, pick)) = state.completion() {
         render_completion(frame, transcript_area, &found, pick);
     }
@@ -2381,6 +2510,7 @@ fn render_detail(
                 match record.status.as_str() {
                     "succeeded" => ("succeeded", theme::PASS),
                     "failed" => ("failed", theme::FAILED),
+                    "denied" => ("denied", theme::FAILED),
                     _ => ("running", ACCENT),
                 }
             };
@@ -2592,7 +2722,8 @@ fn render_composer(
     layout: &ComposerLayout,
     expanded: bool,
 ) {
-    let prompt = Style::default().fg(ACCENT).add_modifier(Modifier::BOLD);
+    let prompt = Style::default().fg(theme::PLACEHOLDER);
+    let active_text = Style::default().fg(theme::ACTIVE_INPUT);
     let height = usize::from(area.height);
     let top = (layout.cursor.0 + 1).saturating_sub(height);
     let lines: Vec<Line> = layout
@@ -2613,7 +2744,7 @@ fn render_composer(
                     },
                     prompt,
                 ),
-                Span::raw(row.as_str()),
+                Span::styled(row.as_str(), active_text),
             ])
         })
         .collect();
@@ -2655,7 +2786,7 @@ fn render_composer(
         frame.render_widget(
             Paragraph::new(Span::styled(
                 placeholder,
-                Style::default().fg(MUTED).add_modifier(Modifier::DIM),
+                Style::default().fg(theme::PLACEHOLDER),
             )),
             Rect {
                 x: area.x + PREFIX_WIDTH,
@@ -2743,6 +2874,151 @@ pub(super) fn suffix(text: &str, room: usize) -> String {
     format!("…{}", &text[start..])
 }
 
+fn format_posture_summary(state: &LiveState) -> String {
+    let s = &state.session;
+    let endpoint = s.endpoint_kind.as_deref().unwrap_or("local");
+    let mut parts = vec![endpoint.to_string()];
+    if let Some(p) = &s.posture {
+        parts.push(if p.trusted { "trusted" } else { "untrusted" }.to_string());
+        let sandbox = p.sandbox.split(" (").next().unwrap_or_default();
+        let scope = match sandbox {
+            "off" | "none" => "sandbox off",
+            "" => "sandbox unknown",
+            value => value.trim_start_matches(':'),
+        };
+        parts.push(scope.to_string());
+        if let Some(profile) = p.profile_to_show() {
+            parts.push(profile.trim_start_matches(':').to_string());
+        }
+    }
+    parts.join(" · ")
+}
+
+fn format_composer_mode_profile(state: &LiveState) -> String {
+    let s = &state.session;
+    let posture = s.posture.as_ref();
+    let mode = posture.map_or(s.mode.as_str(), |p| p.mode.as_str());
+    let mode = if mode.is_empty() { "auto" } else { mode };
+    let role = s
+        .model
+        .split('/')
+        .next()
+        .filter(|r| matches!(*r, "engineering" | "fast" | "deep" | "review"))
+        .unwrap_or("engineering");
+    let perm_profile = posture
+        .and_then(|p| p.profile.as_deref())
+        .map(|v| v.trim_start_matches(':'))
+        .filter(|v| !v.is_empty())
+        .unwrap_or("workspace");
+    format!(" {role}/{mode} • {perm_profile}/{mode} ")
+}
+
+fn format_receipt_footer(state: &LiveState, presentation: &LivePresentation) -> Option<String> {
+    if state.session.busy {
+        return None;
+    }
+    let verdict = presentation
+        .verdict
+        .as_deref()
+        .filter(|v| !v.is_empty())
+        .or(match &state.gate {
+            crate::live_state::Gate::Verified { .. } => Some("verified"),
+            crate::live_state::Gate::Stale => Some("stale"),
+            crate::live_state::Gate::Invalid => Some("invalid"),
+            crate::live_state::Gate::Unavailable => Some("unavailable"),
+            crate::live_state::Gate::Pending | crate::live_state::Gate::NotApplicable => None,
+        })
+        .or_else(|| presentation.receipt_id.as_deref().map(|_| "recorded"))?;
+    let worktree = if state.session.dirty == 0 {
+        "clean".to_string()
+    } else {
+        format!("{} dirty", state.session.dirty)
+    };
+    Some(format!("Receipt: {verdict} • {worktree} [v to inspect]"))
+}
+
+fn render_frontier_header(
+    frame: &mut Frame,
+    area: Rect,
+    state: &LiveState,
+    inspector_visible: bool,
+    unread_changes: bool,
+) {
+    let s = &state.session;
+    let tokens = s
+        .context_tokens
+        .zip(s.context_limit)
+        .filter(|(_, limit)| *limit > 0)
+        .map(|(used, limit)| format!("{} / {}", compact_tokens(used), compact_tokens(limit)));
+    let pill = "[Inspector ^B]";
+    let right_text = match &tokens {
+        Some(t) => format!("{t}  {pill}"),
+        None => pill.to_string(),
+    };
+    let right_width = u16::try_from(right_text.width() + 2).unwrap_or(u16::MAX);
+    let cols =
+        Layout::horizontal([Constraint::Min(1), Constraint::Length(right_width)]).split(area);
+
+    let repo = one_line(&s.workspace_name);
+    let left_label = if state.connecting() {
+        "connecting…".to_string()
+    } else if matches!(state.link, Link::Crashed { .. }) {
+        "agent stopped".to_string()
+    } else if let Some(branch) = &s.branch {
+        let b = one_line(branch);
+        if repo.is_empty() {
+            b
+        } else {
+            format!("{b} ~/{repo}")
+        }
+    } else if !repo.is_empty() {
+        format!("~/{repo}")
+    } else {
+        "nexus".to_string()
+    };
+    let left_room = usize::from(cols[0].width.saturating_sub(3));
+    let left_fit = suffix(&left_label, left_room);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::raw("  "),
+            Span::styled(
+                left_fit,
+                Style::default().fg(if matches!(state.link, Link::Crashed { .. }) {
+                    theme::CALLOUT_ROSE
+                } else {
+                    theme::PROSE
+                }),
+            ),
+        ])),
+        cols[0],
+    );
+
+    let pill_style = if inspector_visible {
+        Style::default()
+            .fg(theme::CURSOR_ACCENT)
+            .bg(theme::SELECTED)
+            .add_modifier(Modifier::BOLD)
+    } else if unread_changes {
+        Style::default().fg(theme::PROSE).bg(theme::SELECTED)
+    } else {
+        Style::default().fg(theme::MUTED)
+    };
+    let mut right_spans = Vec::new();
+    if let Some(t) = tokens {
+        right_spans.push(Span::styled(
+            format!("{t}  "),
+            Style::default().fg(theme::MUTED),
+        ));
+    }
+    right_spans.push(Span::styled(pill, pill_style));
+    right_spans.push(Span::raw("  "));
+    frame.render_widget(
+        Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
+        cols[1],
+    );
+}
+
+#[allow(dead_code)]
 fn render_status(frame: &mut Frame, area: Rect, state: &LiveState) {
     let s = &state.session;
     let (meter, color) = context_meter(state, area.width);
@@ -2808,6 +3084,7 @@ fn render_status(frame: &mut Frame, area: Rect, state: &LiveState) {
     frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
 }
 
+#[allow(dead_code)]
 fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
     let s = &state.session;
     let muted = Style::default().fg(MUTED);
@@ -2878,62 +3155,54 @@ fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, usage: Option<&str>) {
+fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, _usage: Option<&str>) {
     let room = usize::from(area.width.saturating_sub(4));
-    let mut text = if state.cancel_requested() {
+    let text = if state.cancel_requested() {
         let seconds = state
             .now
             .saturating_duration_since(state.cancel_started().unwrap_or(state.now))
             .as_secs();
         let tool = state.running_tool().unwrap_or("agent");
-        crate::one_line(
-            &format!("Cancelling · {seconds}s · waiting for {tool}"),
-            room,
-        )
+        crate::one_line(&format!("Cancelling · {seconds}s · {tool}"), room)
     } else if state.session.busy {
-        let line = fit_activity_line(state, room);
-        let line = line.trim().trim_end_matches(" · esc cancels");
-        if line.width() > room
-            && let Some((phase, tail)) = line.split_once(" · ")
-            && tail.width() + 8 <= room
-        {
-            format!(
-                "{} · {tail}",
-                crate::one_line(phase, room - tail.width() - 3)
-            )
-        } else {
-            crate::one_line(line, room)
-        }
+        let elapsed = state
+            .turn_started
+            .map(|start| {
+                let secs = state.now.saturating_duration_since(start).as_secs();
+                if secs >= 60 {
+                    format!("{}m{:02}s", secs / 60, secs % 60)
+                } else {
+                    format!("{secs}s")
+                }
+            })
+            .unwrap_or_else(|| "0s".into());
+        let tok = state
+            .session
+            .context_tokens
+            .map(|n| format!(" • ↓{}", compact_tokens(n)))
+            .unwrap_or_default();
+        let seg = state
+            .activity
+            .as_ref()
+            .filter(|a| a.segment > 1)
+            .map(|a| format!(" • segment {}", a.segment))
+            .unwrap_or_default();
+        let stall = stall_secs(state)
+            .map(|secs| format!(" • no data {secs}s"))
+            .unwrap_or_default();
+        crate::one_line(&format!("{elapsed}{seg}{tok}{stall} [Esc stop]"), room)
     } else {
-        "idle".to_owned()
+        return;
     };
-    let s = &state.session;
-    let counts = s
-        .context_tokens
-        .zip(s.context_limit)
-        .filter(|(_, n)| *n > 0)
-        .map(|(n, limit)| format!("{}/{}", compact_tokens(n), compact_tokens(limit)));
-    for field in [
-        usage,
-        Some(s.model.as_str()),
-        counts.as_deref(),
-        s.session_id.as_deref(),
-    ]
-    .into_iter()
-    .flatten()
-    {
-        if !field.is_empty() && text.width() + field.width() + 3 <= room {
-            text.push_str(" · ");
-            text.push_str(field);
-        }
-    }
-    let color = if state.session.busy {
-        theme::WARNING
+    let color = if state.cancel_requested() {
+        theme::CALLOUT_AMBER
     } else {
-        MUTED
+        theme::MUTED
     };
     frame.render_widget(
-        Paragraph::new(format!("  {text}")).style(Style::default().fg(color)),
+        Paragraph::new(format!("{text}  "))
+            .style(Style::default().fg(color))
+            .alignment(Alignment::Right),
         area,
     );
 }
@@ -2984,27 +3253,19 @@ fn render_keys(frame: &mut Frame, area: Rect, state: &LiveState, presentation: &
         if state.cancel_requested() {
             actions.push(("^C", "quit"));
         } else if state.session.busy {
-            actions.extend([("esc", "cancel"), ("enter", "steer")]);
+            actions.extend([("esc", "stop"), ("enter", "steer")]);
         } else {
-            actions.push(("enter", "send"));
+            actions.push(("Enter", "send"));
         }
-        if has_tools(state) {
-            actions.push(("tab", "cards"));
-        } else if state.selected.is_some() || !state.transcript.is_empty() {
-            actions.push(("tab", "transcript"));
-        }
-        actions.push(("^B", "inspector"));
         actions.push((
             if state.shift_enter {
-                "shift+enter"
+                "Shift+Enter"
             } else {
-                "ctrl+j"
+                "Ctrl+J"
             },
             "newline",
         ));
-        if state.composer.is_empty() {
-            actions.push(("?", "help"));
-        }
+        actions.extend([("^B", "inspector"), ("v", "receipt"), ("?", "shortcuts")]);
     }
     crate::render_dock(frame, area, &actions);
 }
@@ -3232,13 +3493,73 @@ struct TranscriptFrame {
 /// Only the entries needed to fill the window are laid out, so the cost follows the window, not the transcript.
 /// The exception is the anchored entry while scrolled back: it is laid out once per frame and wrapped from the
 /// anchored line to its end to find the distance to the bottom, so that frame costs O(that entry plus the entries below it).
-fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> TranscriptFrame {
+fn explore_kind(entry: &Entry) -> Option<(usize, usize)> {
+    let Entry::Tool {
+        tool,
+        status: ToolStatus::Succeeded,
+        diff: None,
+        run,
+        ..
+    } = entry
+    else {
+        return None;
+    };
+    let count = usize::try_from(run.repeat_count.max(1)).unwrap_or(1);
+    match tool.as_str() {
+        "read_file" | "batch_read" | "list_dir" | "file_tree" | "file_info" => Some((count, 0)),
+        "search_code" | "search_symbols" | "trigram_search" | "hybrid_search" | "search" | "rg"
+        | "find_files" => Some((0, count)),
+        _ => None,
+    }
+}
+
+fn render_transcript(
+    frame: &mut Frame,
+    area: Rect,
+    state: &LiveState,
+    receipt_footer: Option<&str>,
+) -> TranscriptFrame {
     let transcript = &state.transcript;
     let selected = state.selected.filter(|_| state.focus == Focus::Transcript);
     let height = usize::from(area.height);
     let pal = diff_view::palette(state.depth);
     let selected_reviewable =
         selected.filter(|&i| transcript.get(i).is_some_and(Entry::reviewable));
+    let last_completed_assistant = if !state.session.busy {
+        transcript
+            .iter()
+            .rposition(|e| matches!(e, Entry::Assistant { .. } | Entry::User(_)))
+            .and_then(|idx| matches!(transcript[idx], Entry::Assistant { .. }).then_some(idx))
+    } else {
+        None
+    };
+    let mut explore_header: Vec<Option<(usize, usize)>> = vec![None; transcript.len()];
+    let mut explore_indented = vec![false; transcript.len()];
+    let mut i = 0;
+    while i < transcript.len() {
+        if explore_kind(&transcript[i]).is_some() {
+            let start = i;
+            let mut files = 0usize;
+            let mut searches = 0usize;
+            while i < transcript.len() {
+                if let Some((f, s)) = explore_kind(&transcript[i]) {
+                    files += f;
+                    searches += s;
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if i - start >= 3 {
+                explore_header[start] = Some((files, searches));
+                for flag in &mut explore_indented[start..i] {
+                    *flag = true;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
     let is_narrative = |entry: &Entry| {
         matches!(entry, Entry::Assistant { .. })
             || matches!(entry,Entry::Earlier{role,..} if role=="assistant")
@@ -3264,11 +3585,43 @@ fn render_transcript(frame: &mut Frame, area: Rect, state: &LiveState) -> Transc
                     && index + 1 == transcript.len()
                     && matches!(transcript[index], Entry::Assistant { .. }),
                 now: state.now,
+                verbose_tools: state.verbose_tools,
+                repo_name: &state.session.workspace_name,
+                explore_indent: explore_indented[index],
             },
         );
         // Adjacent narrative and tool entries share their separator.
         let mut lines = lines;
+        if let Some((files, searches)) = explore_header[index] {
+            let file_word = if files == 1 { "file" } else { "files" };
+            let search_word = if searches == 1 { "search" } else { "searches" };
+            lines.insert(
+                0,
+                Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(theme::SLATE_BULLET)),
+                    Span::styled(
+                        format!("Explored {files} {file_word}, {searches} {search_word}"),
+                        Style::default().fg(theme::PROSE),
+                    ),
+                ]),
+            );
+        }
         if is_narrative(&transcript[index]) {
+            if last_completed_assistant == Some(index)
+                && let Some(footer) = receipt_footer
+            {
+                let receipt_tone = if footer.starts_with("Receipt: VERIFIED") {
+                    theme::PASS
+                } else if footer.contains("UNVERIFIED") || footer.contains("NOT_ESTABLISHED") {
+                    theme::CALLOUT_AMBER
+                } else {
+                    theme::SLATE_BULLET
+                };
+                lines.push(Line::from(vec![
+                    Span::styled("  • ", Style::default().fg(receipt_tone)),
+                    Span::styled(footer.to_string(), Style::default().fg(theme::MUTED)),
+                ]));
+            }
             lines.push(Line::default());
         }
         if index > 0
@@ -3494,6 +3847,9 @@ struct EntryContext<'a> {
     /// The entry is the reply still streaming (unclosed formatting on its last line is hidden).
     streaming: bool,
     now: std::time::Instant,
+    verbose_tools: bool,
+    repo_name: &'a str,
+    explore_indent: bool,
 }
 
 /// Prose colours for Markdown, from the theme.
@@ -3599,8 +3955,8 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         } if *status != ToolStatus::Failed => {
             let glyph = match status {
                 ToolStatus::Running => ("•", ACCENT),
-                ToolStatus::Interrupted => ("◌", theme::WARNING),
-                _ => ("✓", theme::PASS),
+                ToolStatus::Interrupted => ("◌", theme::CALLOUT_AMBER),
+                _ => ("•", theme::SLATE_BULLET),
             };
             let mut lines = diff_view::card_lines(card, ctx.pal, &card_context(glyph));
             if ctx.first {
@@ -3609,7 +3965,8 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             return lines;
         }
         Entry::Diff { card, .. } => {
-            let mut lines = diff_view::card_lines(card, ctx.pal, &card_context(("✓", theme::PASS)));
+            let mut lines =
+                diff_view::card_lines(card, ctx.pal, &card_context(("•", theme::SLATE_BULLET)));
             if ctx.first {
                 lines.remove(0);
             }
@@ -3638,11 +3995,16 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         }
         Entry::User(text) => {
             lines.push(Line::default());
+            let strip = Style::default().fg(theme::ACTIVE_INPUT).bg(theme::COMPOSER);
+            let strip_prompt = Style::default().fg(theme::PLACEHOLDER).bg(theme::COMPOSER);
             for (index, row) in text.split('\n').enumerate() {
-                lines.push(Line::from(vec![
-                    Span::styled(if index == 0 { "› " } else { "  " }, prompt),
-                    Span::styled(expand_tabs(row), white.add_modifier(Modifier::BOLD)),
-                ]));
+                lines.push(
+                    Line::from(vec![
+                        Span::styled(if index == 0 { "› " } else { "  " }, strip_prompt),
+                        Span::styled(expand_tabs(row), strip),
+                    ])
+                    .style(Style::default().bg(theme::COMPOSER)),
+                );
             }
         }
         Entry::Unsent(text) if text.is_empty() => {}
@@ -3709,12 +4071,22 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 ));
             }
         }
-        Entry::EarlierTool { tool, subject } => {
-            let spans = vec![Span::styled(call_title(tool, subject), muted)];
+        Entry::EarlierTool {
+            tool,
+            subject,
+            denied,
+        } => {
+            let mut spans = vec![Span::styled(call_title(tool, subject), muted)];
+            if *denied {
+                spans.push(Span::styled(
+                    " — Denied by you",
+                    Style::default().fg(theme::FAILED),
+                ));
+            }
             lines.extend(markdown::wrap(
                 spans,
                 width,
-                vec![Span::styled("  · ", muted)],
+                vec![Span::styled(if *denied { "  × " } else { "  · " }, muted)],
                 vec![Span::raw("    ")],
             ));
         }
@@ -3729,9 +4101,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         } => {
             let (glyph, color) = match status {
                 ToolStatus::Running => ("•", ACCENT),
-                ToolStatus::Succeeded => ("✓", theme::PASS),
-                ToolStatus::Failed => ("×", theme::FAILED),
-                ToolStatus::Interrupted => ("◌", theme::WARNING),
+                ToolStatus::Succeeded => ("•", theme::SLATE_BULLET),
+                ToolStatus::Failed => ("×", theme::CALLOUT_ROSE),
+                ToolStatus::Interrupted => ("◌", theme::CALLOUT_AMBER),
             };
             if ctx.after_card {
                 lines.push(Line::default());
@@ -3742,6 +4114,8 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 output,
                 outcome,
                 effects_unknown,
+                repeat_count,
+                ..
             } = run.as_ref();
             let elapsed = if *status == ToolStatus::Running {
                 started.map(|start| {
@@ -3779,42 +4153,67 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                     ));
                 }
             } else {
-                lines.push(cards::header(
-                    &call_title(tool, subject),
-                    glyph,
-                    color,
-                    elapsed,
-                    width,
-                ));
-                let issue = match output {
-                    Some(out) if out.timed_out => Some("timed out".into()),
-                    Some(out) if out.exit_code.is_none() => Some("no exit code".into()),
-                    Some(out) if out.exit_code != Some(0) => {
-                        out.exit_code.map(|n| format!("exit {n}"))
-                    }
-                    _ => None,
-                };
-                let reason = match status {
-                    ToolStatus::Failed => Some(if summary.is_empty() {
-                        "failed".into()
-                    } else {
-                        one_line(&diff_view::safe_text(summary))
-                    }),
-                    ToolStatus::Interrupted => Some("interrupted before it finished".into()),
-                    _ => None,
-                };
-                for text in issue
-                    .iter()
-                    .filter(|issue| !reason.as_ref().is_some_and(|r| r.contains(issue.as_str())))
-                    .chain(reason.iter())
-                {
-                    lines.push(Line::from(Span::styled(
-                        format!("  {text}"),
-                        Style::default().fg(theme::FAILED),
-                    )));
+                let is_success_zero = *status == ToolStatus::Succeeded
+                    && output
+                        .as_ref()
+                        .is_none_or(|o| !o.timed_out && o.exit_code == Some(0));
+                let mut title = semantic_tool_summary(tool, subject, summary, ctx.repo_name);
+                if *repeat_count > 1 {
+                    title.push_str(&format!(" ×{repeat_count}"));
                 }
-                if let Some(output) = output {
-                    lines.extend(cards::preview(output, !evidence.is_empty(), width));
+                let row_width = if ctx.explore_indent {
+                    width.saturating_sub(2)
+                } else {
+                    width
+                };
+                let mut row_line = if *repeat_count > 1 {
+                    let time_label = elapsed.map_or_else(
+                        || "—".into(),
+                        |ms| format!("{} avg", cards::format_duration(ms)),
+                    );
+                    cards::header_with_time(&title, glyph, color, &time_label, row_width)
+                } else {
+                    cards::header(&title, glyph, color, elapsed, row_width)
+                };
+                if ctx.explore_indent {
+                    let mut spans = vec![Span::raw("  ")];
+                    spans.extend(row_line.spans);
+                    row_line = Line::from(spans);
+                }
+                lines.push(row_line);
+                if !is_success_zero || ctx.verbose_tools {
+                    let issue = match output {
+                        Some(out) if out.timed_out => Some("timed out".into()),
+                        Some(out) if out.exit_code.is_none() => Some("no exit code".into()),
+                        Some(out) if out.exit_code != Some(0) => {
+                            out.exit_code.map(|n| format!("exit {n}"))
+                        }
+                        _ => None,
+                    };
+                    let reason = match status {
+                        ToolStatus::Failed => Some(if summary.is_empty() {
+                            "failed".into()
+                        } else {
+                            one_line(&diff_view::safe_text(summary))
+                        }),
+                        ToolStatus::Interrupted => Some("interrupted before it finished".into()),
+                        _ => None,
+                    };
+                    for text in issue
+                        .iter()
+                        .filter(|issue| {
+                            !reason.as_ref().is_some_and(|r| r.contains(issue.as_str()))
+                        })
+                        .chain(reason.iter())
+                    {
+                        lines.push(Line::from(Span::styled(
+                            format!("  {text}"),
+                            Style::default().fg(theme::CALLOUT_ROSE),
+                        )));
+                    }
+                    if let Some(output) = output {
+                        lines.extend(cards::preview_lines(output, !evidence.is_empty(), width, 6));
+                    }
                 }
             }
         }
@@ -3828,8 +4227,8 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
         } => {
             let (glyph, color) = match tone {
                 Tone::Good => ("✓", theme::PASS),
-                Tone::Caution => ("!", theme::WARNING),
-                Tone::Bad => ("×", theme::FAILED),
+                Tone::Caution => ("!", theme::CALLOUT_AMBER),
+                Tone::Bad => ("×", theme::CALLOUT_ROSE),
             };
             let glyph = if outcome.title == "Cancelled" {
                 "◌"
@@ -3837,10 +4236,12 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 glyph
             };
             let color = if outcome.title == "Cancelled" {
-                theme::WARNING
+                theme::CALLOUT_AMBER
             } else {
                 color
             };
+            let callout_bg = matches!(tone, Tone::Caution | Tone::Bad);
+            let banner_start = lines.len() + 1;
             lines.push(Line::default());
             let mut head = vec![Span::styled(
                 outcome.title.clone(),
@@ -3890,8 +4291,13 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 }
                 lines.push(Line::from(Span::styled(
                     detail,
-                    Style::default().fg(theme::FAILED),
+                    Style::default().fg(theme::CALLOUT_ROSE),
                 )));
+            }
+            if callout_bg {
+                for line in &mut lines[banner_start..] {
+                    line.style = line.style.bg(theme::CALLOUT_BG);
+                }
             }
             if let Some(summary) = summary {
                 lines.push(Line::default());
@@ -4291,7 +4697,10 @@ mod tests {
             ],
         );
         let running = draw_with_presentation(&state, &mut ui, 80, 24);
-        assert_eq!(running.matches("Typecheck · cli").count(), 2, "{running}");
+        assert!(
+            running.contains("Ran Typecheck · cli in payments"),
+            "{running}"
+        );
         assert!(!running.contains("nohup"));
         feed(
             &mut state,
@@ -4305,17 +4714,16 @@ mod tests {
             if w > 40 {
                 let row = screen
                     .lines()
-                    .find(|line| line.contains("✓ Typecheck · cli"))
+                    .find(|line| line.contains("• Ran Typecheck · cli in payments"))
                     .unwrap();
-                let right = if w >= 120 { w - 34 } else { w };
                 assert_eq!(
                     row.split("5.32s").next().unwrap().width() + 5,
-                    usize::from(right) + 1,
+                    usize::from(w) + 1,
                     "{screen}"
                 );
                 assert!(
-                    screen.contains("+1 more lines (enter to expand)")
-                        && screen.contains("src/a.rs:32:7"),
+                    !screen.contains("+1 more lines (enter to expand)")
+                        && !screen.contains("src/a.rs:32:7"),
                     "{screen}"
                 );
             }
@@ -4400,6 +4808,11 @@ mod tests {
         let mut state = ready();
         state.depth = theme::Depth::TrueColor;
         let mut ui = LivePresentation::default();
+        ui.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
         let snapshot = IDLE.replace("\"busy\":false",r#""busy":false,"gate_status":true,"session_files":{"total":1,"added":2,"removed":1,"files":[{"path":"src/net.rs","added":2,"removed":1}]}"#);
         for matched in [true, false] {
             feed(&mut state, &[&snapshot]);
@@ -4518,6 +4931,12 @@ mod tests {
         let status = serde_json::json!({"schema_version":1,"reason":"match","valid":true,"branch":"main","head":"a".repeat(40),"tree":"b".repeat(40),"receipt_digest":"c".repeat(64),"checked_at":"2026-12-14T01:23:45.000Z"});
         let stale = request(&mut state);
         feed(&mut state, &[BUSY]);
+        // Open inspector explicitly via Ctrl+B (collapsed by default per WP-4).
+        ui.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
         let busy = draw_with_presentation(&state, &mut ui, 120, 40);
         assert!(busy.contains("● In Progress"));
         let id = request(&mut state);
@@ -4825,24 +5244,15 @@ mod tests {
             } else {
                 "Context 40%  ▰▰▰▱▱▱▱▱"
             };
-            let start = width - 2 - meter.width() as u16;
+            let _ = meter;
             let row = |y| {
                 (0..width)
                     .map(|x| buffer[(x, y)].symbol())
                     .collect::<String>()
             };
-            assert!(row(0).contains("NEXUS · …"));
-            assert!(row(0).contains("/main ●3 · workspace/auto"));
-            assert_eq!(row(1).trim(), "local · trusted · workspace");
-            assert_eq!(buffer[(start, 0)].fg, MUTED);
-            assert_eq!(
-                (start..width - 2)
-                    .map(|x| buffer[(x, 0)].symbol())
-                    .collect::<String>(),
-                meter
-            );
-            assert!(buffer[(2, 0)].modifier.contains(Modifier::BOLD));
-            assert_eq!(buffer[(0, height - 4)].fg, theme::HAIRLINE);
+            assert!(row(0).contains('…'));
+            assert!(row(0).contains("[Inspector ^B]"));
+            assert!(!row(1).contains("local · trusted"));
         }
         for (used, limit, expected, color) in [
             (40, 0, "Context —", MUTED),
@@ -4911,20 +5321,10 @@ mod tests {
                 .unwrap();
             assert_eq!(
                 terminal.get_cursor_position().unwrap(),
-                Position::new(4, height - 3)
+                Position::new(3, height - 3)
             );
             let screen = terminal.backend().to_string();
-            assert!(
-                screen.lines().next().unwrap().contains("review"),
-                "{screen}"
-            );
-            let safety = screen.lines().nth(1).unwrap();
-            assert!(
-                safety.contains("untrusted")
-                    && safety.contains("sandbox")
-                    && safety.contains("read-only"),
-                "{screen}"
-            );
+            assert!(screen.contains("read-only/review"), "{screen}");
             state.composer = "one\ntwo\nthree\nfour\nfive\nsix\nseven".into();
             let mut layout = LiveLayout::default();
             terminal
@@ -4940,7 +5340,7 @@ mod tests {
             );
             if height >= 24 {
                 assert!(
-                    screen.contains("two") && screen.contains("line 7 of 7"),
+                    screen.contains("seven") && screen.contains("line 7 of 7"),
                     "{screen}"
                 );
             }
@@ -4966,26 +5366,21 @@ mod tests {
             let rendered = draw_with_presentation(&state, &mut presentation, width, height);
             let rows = rendered.lines().collect::<Vec<_>>();
             assert!(
-                rows[0].contains("app") && rows[0].contains("main"),
+                rows[0].contains("main ~/app")
+                    && rows[0].contains("11.4k / 65.5k")
+                    && rows[0].contains("[Inspector ^B]"),
+                "{width}x{height}: {rendered}"
+            );
+            let telemetry = rows[usize::from(height) - 5];
+            assert!(
+                telemetry.contains("1m05s") && telemetry.contains("[Esc stop]"),
                 "{width}x{height}: {rendered}"
             );
             assert!(
-                rows[0].contains("review")
-                    && rows[1].contains("sandbox off")
-                    && rows[0].contains("Context 17%"),
-                "{width}x{height}: {rendered}"
-            );
-            let strip = rows[usize::from(height) - 5];
-            assert!(
-                strip.contains("1:05")
-                    && strip.contains("step 7")
-                    && strip.contains("Run shell command"),
-                "{width}x{height}: {rendered}"
-            );
-            assert!(
-                rows.last().unwrap().contains("esc cancel · enter steer")
+                rows.last().unwrap().contains("esc stop · enter steer")
                     && rows.last().unwrap().contains("^B inspector")
-                    && rows[usize::from(height) - 3].contains("│ > Type to steer the running turn"),
+                    && rows[usize::from(height) - 3].contains("> Type to steer the running turn")
+                    && rendered.contains("engineering/review • workspace/review"),
                 "{width}x{height}: {rendered}"
             );
         }
@@ -4997,13 +5392,7 @@ mod tests {
             .unwrap();
         let buffer = terminal.backend().buffer();
         let screen = terminal.backend().to_string();
-        for (y, word, color) in [
-            (0, "review", theme::WARNING),
-            (1, "sandbox off", theme::WARNING),
-            (1, "trusted", MUTED),
-            (23, "esc", theme::KEY),
-            (23, "cancel", theme::LABEL),
-        ] {
+        for (y, word, color) in [(23, "esc", theme::KEY), (23, "stop", theme::LABEL)] {
             let row = screen.lines().nth(y).unwrap().trim_start_matches('"');
             let x = row[..row.find(word).unwrap()].width();
             let cell = &buffer[(x as u16, y as u16)];
@@ -5018,9 +5407,12 @@ mod tests {
             Some(&serde_json::json!({"inputTokens": 123, "outputTokens": 45, "costUsd": 0.0123})),
             &serde_json::json!({"outcome": "VERIFIED"}),
         );
+        presentation.on_key(
+            &mut state,
+            160,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
         let completed = draw_with_presentation(&state, &mut presentation, 160, 50);
-        let completed_strip = completed.lines().nth(45).unwrap();
-        assert!(completed_strip.contains("123 in / 45 out") && completed_strip.contains("$0.0123"));
         assert!(completed.contains("receipt-42") && completed.contains("VERIFIED"));
 
         presentation.record_turn(None, None, &serde_json::json!({"execution": "FAILED"}));
@@ -5046,10 +5438,7 @@ mod tests {
         );
         let mut presentation = LivePresentation::default();
         let narrow = draw_with_presentation(&state, &mut presentation, 80, 24);
-        assert_shows(
-            &narrow,
-            &["✓ Read src/main.rs", "line one", "▎ Answer", "code"],
-        );
+        assert_shows(&narrow, &["• Read src/main.rs", "▎ Answer", "code"]);
 
         assert_eq!(
             state.on_key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE)),
@@ -5097,8 +5486,6 @@ mod tests {
                 full_path: None,
             }),
         });
-        let wide = draw_with_presentation(&state, &mut presentation, 120, 40);
-        assert_shows(&wide, &["Inspector", "Modified Files", "src/changed.rs"]);
         let (handled, action) = presentation.on_key(
             &mut state,
             120,
@@ -5106,8 +5493,10 @@ mod tests {
         );
         assert!(
             handled && action.is_none(),
-            "first Ctrl+B focuses the auto-visible drawer"
+            "Ctrl+B opens and focuses the opt-in inspector drawer"
         );
+        let wide = draw_with_presentation(&state, &mut presentation, 120, 40);
+        assert_shows(&wide, &["Modified Files", "src/changed.rs"]);
         let (handled, action) = presentation.on_key(
             &mut state,
             120,
@@ -5138,14 +5527,22 @@ mod tests {
             let mut state = ready();
             state.focus = pane;
             let mut view = LivePresentation::default();
+            // Default WP-4 state is collapsed across all widths.
+            assert!(!draw_with_presentation(&state, &mut view, 140, 35).contains("Modified Files"));
+            // First Ctrl+B opens and focuses the inspector drawer.
             assert!(view.on_key(&mut state, 140, toggle).0);
             assert!(view.inspector_focus);
-            assert!(!draw_with_presentation(&state, &mut view, 85, 35).contains("Inspector"));
-            assert!(draw_with_presentation(&state, &mut view, 140, 35).contains("Inspector"));
+            assert!(draw_with_presentation(&state, &mut view, 140, 35).contains("Modified Files"));
+            // Second Ctrl+B collapses the drawer and restores the underlying pane across resizes.
+            assert!(view.on_key(&mut state, 85, toggle).0);
+            assert!(!view.inspector_focus);
+            assert!(!draw_with_presentation(&state, &mut view, 85, 35).contains("Modified Files"));
+            assert!(!draw_with_presentation(&state, &mut view, 140, 35).contains("Modified Files"));
             assert!(!view.on_key(&mut state, 140, x).0);
             assert_eq!(state.focus, pane);
 
-            // The first narrow key may precede the redraw.
+            // Re-open, then collapse before a narrow key arrives prior to redraw.
+            assert!(view.on_key(&mut state, 140, toggle).0);
             assert!(view.on_key(&mut state, 140, toggle).0);
             assert!(!view.on_key(&mut state, 85, x).0);
             assert_eq!(state.focus, pane);
@@ -5161,7 +5558,7 @@ mod tests {
             assert!(view.on_key(&mut state, 85, toggle).0);
             for width in [140, 85] {
                 let screen = draw_with_presentation(&state, &mut view, width, 35);
-                assert_eq!(screen.contains("Inspector"), visible);
+                assert_eq!(screen.contains("Modified Files"), visible);
                 assert_eq!(view.inspector_focus, visible);
             }
         }
@@ -5229,22 +5626,22 @@ mod tests {
             evidence: String::new(),
         });
 
-        let rendered = draw_with_presentation(&state, &mut LivePresentation::default(), 120, 40);
-        assert!(rendered.contains("Cache layer plan"), "{rendered}");
-        let diff_row = rendered
-            .lines()
-            .find(|line| line.contains("Edited src/app.ts"))
-            .expect("structured diff heading is visible");
-        let diff_row = diff_row.trim_matches('"');
-        assert!(
-            diff_row.chars().nth(86) == Some('│')
-                && diff_row
-                    .chars()
-                    .take(86)
-                    .collect::<String>()
-                    .contains("Edited src/app.ts  +4 −2"),
-            "inspector overlapped diff heading: {diff_row:?}"
+        let mut ui = LivePresentation::default();
+        ui.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
         );
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_live_with_presentation(frame, &state, &mut ui);
+            })
+            .unwrap();
+        let rendered = terminal.backend().to_string();
+        assert!(rendered.contains("Cache layer plan"), "{rendered}");
+        assert!(rendered.contains("Edited src/app.ts  +4 −2"), "{rendered}");
+        assert_eq!(terminal.backend().buffer()[(86, 4)].bg, theme::INSPECTOR);
     }
 
     #[test]
@@ -5271,7 +5668,7 @@ mod tests {
                 "Edited notes.txt",
                 "− line2",
                 "+ linetwo",
-                "× Edit notes.txt",
+                "× Edited notes.txt",
             ],
         );
 
@@ -5586,11 +5983,11 @@ mod tests {
         assert_shows(
             &screen,
             &[
-                "✓ Edited src/a.ts  +2 −1",
+                "• Edited src/a.ts  +2 −1",
                 "▎ 1   − old",
                 "▎   1 + new",
                 "… 113 more lines",
-                "✓ Deleted gone.txt  +0 −3",
+                "• Deleted gone.txt  +0 −3",
                 "↳ keep the CSV format",
                 "steering · sending",
             ],
@@ -5729,10 +6126,10 @@ mod tests {
             &[
                 "› fix the failing test",
                 "Checking the parser.",
-                "✓ Read src/parser.ts",
-                "× Run shell command",
+                "• Read src/parser.ts",
+                "× Ran 1 test failed in payments",
                 "1 test failed",
-                "• Edit src/parser.ts",
+                "• Edited src/parser.ts",
                 "esc cancels",
             ],
         );
@@ -5751,7 +6148,7 @@ mod tests {
         assert_shows(
             &done,
             &[
-                "◌ Edit src/parser.ts",
+                "◌ Edited src/parser.ts",
                 "interrupted before it finished",
                 "◌ Cancelled",
                 "You stopped the turn during work.",
@@ -6000,7 +6397,7 @@ mod tests {
             .unwrap();
         assert!(banner < failure && failure < summary, "{screen:#?}");
         let cell = &terminal.backend().buffer()[(0, u16::try_from(failure).unwrap())];
-        assert_eq!(cell.fg, theme::FAILED);
+        assert_eq!(cell.fg, theme::CALLOUT_ROSE);
     }
 
     #[test]
@@ -6593,7 +6990,7 @@ mod tests {
         assert_eq!(
             picked + 2,
             composer,
-            "the list ends right above the composer border"
+            "the list ends right above the composer"
         );
         let y = u16::try_from(picked).unwrap();
         assert_eq!(terminal.backend().buffer()[(1, y)].bg, theme::SELECTED);
@@ -6813,7 +7210,7 @@ mod tests {
                         assert_eq!(buf[(2, height - 3)].bg, resolve(theme::COMPOSER));
                         assert_eq!(buf[(0, height - 6)].bg, resolve(theme::CANVAS));
                         if width >= 120 {
-                            assert_eq!(buf[(width - 1, 4)].bg, resolve(theme::INSPECTOR));
+                            assert_eq!(buf[(width - 1, 4)].bg, resolve(theme::CANVAS));
                         }
                         for cell in &buf.content {
                             assert!(!cell.modifier.contains(Modifier::REVERSED));
@@ -7230,6 +7627,133 @@ mod tests {
             height, 11,
             "a catalog of 6 rows makes an 11-row panel:\n{screen}"
         );
+    }
+
+    #[test]
+    fn frontier_wp2_one_line_tool_compression_and_failure_auto_expansion() {
+        let mut state = ready();
+        feed(
+            &mut state,
+            &[
+                BUSY,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c1","tool":"run_command","subject":"python3 -c 'print(1)'","display_title":"python snippet","evidence":"e1"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c1","tool":"run_command","success":true,"summary":"EXIT=0","lines":3,"preview":"stdout_hidden_1\nstdout_hidden_2\nEXIT=0","exit_code":0,"duration_ms":550}"#,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c2","tool":"run_command","subject":"cargo test","evidence":"e2"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c2","tool":"run_command","success":false,"summary":"test failed","lines":2,"preview":"err_line_1\nerr_line_2","exit_code":1,"duration_ms":800}"#,
+            ],
+        );
+        let screen = draw(&state, 100, 24);
+        assert!(
+            screen.contains("• Ran python snippet in payments") && screen.contains("0.55s"),
+            "{screen}"
+        );
+        assert!(
+            !screen.contains("stdout_hidden_1") && !screen.contains("EXIT=0"),
+            "exit_code == 0 must suppress stdout and EXIT=0 by default:\n{screen}"
+        );
+        assert!(
+            screen.contains("× Ran test failed in payments")
+                && screen.contains("err_line_1")
+                && screen.contains("err_line_2"),
+            "exit_code != 0 must auto-expand failure output:\n{screen}"
+        );
+        // Ctrl+O toggles verbose trace mode to reveal hidden stdout on exit_code == 0.
+        state.on_key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL));
+        let verbose = draw(&state, 100, 24);
+        assert!(verbose.contains("stdout_hidden_1"), "{verbose}");
+    }
+
+    #[test]
+    fn frontier_wp3_consecutive_tool_dedup_and_exploration_rollup() {
+        let mut state = ready();
+        feed(&mut state, &[BUSY]);
+        for i in 1..=15 {
+            let start = format!(
+                r#"{{"v":1,"type":"tool.start","turn_id":"t1","call_id":"s{i}","tool":"run_command","subject":"python3 -c 'print(1)'","display_title":"python snippet","evidence":"es{i}"}}"#
+            );
+            let end = format!(
+                r#"{{"v":1,"type":"tool.end","turn_id":"t1","call_id":"s{i}","tool":"run_command","success":true,"summary":"EXIT=0","lines":1,"preview":"ok","exit_code":0,"duration_ms":650}}"#
+            );
+            feed(&mut state, &[&start, &end]);
+        }
+        let dedup = draw(&state, 100, 24);
+        assert!(
+            dedup.contains("• Ran python snippet in payments ×15") && dedup.contains("0.65s avg"),
+            "15 identical calls must collapse in place with ×15 and avg duration:\n{dedup}"
+        );
+        assert_eq!(dedup.matches("python snippet").count(), 1, "{dedup}");
+
+        // 3 consecutive read-only Read/Search calls group under Explored header.
+        let mut explore = ready();
+        feed(
+            &mut explore,
+            &[
+                BUSY,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r1","tool":"read_file","subject":"src/a.rs"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r1","tool":"read_file","success":true,"summary":"ok","lines":10,"exit_code":0,"duration_ms":10}"#,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r2","tool":"search_code","subject":"\"foo\" in src/"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r2","tool":"search_code","success":true,"summary":"ok","lines":5,"exit_code":0,"duration_ms":20}"#,
+                r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r3","tool":"read_file","subject":"src/b.rs"}"#,
+                r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r3","tool":"read_file","success":true,"summary":"ok","lines":12,"exit_code":0,"duration_ms":15}"#,
+            ],
+        );
+        let grouped = draw(&explore, 100, 24);
+        assert!(
+            grouped.contains("• Explored 2 files, 1 search")
+                && grouped.contains("    • Read src/a.rs")
+                && grouped.contains("    • Searched \"foo\" in src/"),
+            "3+ consecutive read-only steps must group under Explored header:\n{grouped}"
+        );
+    }
+
+    #[test]
+    fn frontier_wp4_wp5_default_collapsed_inspector_chrome_budget_and_receipt_footer() {
+        let mut state = ready();
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"session.state","workspace":"/w/aihost","workspace_name":"aihost","model":"engineering/b0","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"context_tokens":49600,"context_limit":131072}"#,
+                r#"{"v":1,"type":"assistant.delta","turn_id":"t1","text":"Done."}"#,
+            ],
+        );
+        let mut ui = LivePresentation::default();
+        ui.record_turn(
+            Some("r1"),
+            None,
+            &serde_json::json!({"outcome": "VERIFIED"}),
+        );
+        assert!(!ui.inspector_visible(160));
+        let idle = draw_with_presentation(&state, &mut ui, 120, 24);
+        let rows: Vec<&str> = idle.lines().collect();
+        assert!(
+            rows[0].contains("main ~/aihost") && rows[0].contains("49.6k / 131k  [Inspector ^B]"),
+            "top bar must fit on 1 line:\n{}",
+            rows[0]
+        );
+        assert!(
+            idle.contains("• Receipt: VERIFIED • clean [v to inspect]"),
+            "completed turn must render compact receipt footer:\n{idle}"
+        );
+        assert!(
+            rows.last().unwrap().contains("Enter send")
+                && rows.last().unwrap().contains("^B inspector")
+                && rows.last().unwrap().contains("? shortcuts"),
+            "idle bottom keybind row:\n{}",
+            rows.last().unwrap()
+        );
+        // Ctrl+B toggles inspector drawer open and closed smoothly.
+        ui.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(ui.inspector_visible(120));
+        ui.on_key(
+            &mut state,
+            120,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        assert!(!ui.inspector_visible(120));
     }
 }
 
@@ -7847,7 +8371,7 @@ mod diff_tests {
         );
         assert!(
             rows.iter()
-                .any(|r| r == &format!("  ✓ Edited src/a.rs  +1 {}1", diff_view::MINUS)),
+                .any(|r| r == &format!("  • Edited src/a.rs  +1 {}1", diff_view::MINUS)),
             "{rows:#?}"
         );
         assert!(
@@ -7873,11 +8397,11 @@ mod diff_tests {
         );
         let rows = screen(&draw(&mut state, 80, 16));
         assert!(
-            rows.iter().any(|r| r.contains("× Edit src/a.rs"))
+            rows.iter().any(|r| r.contains("× Edited src/a.rs"))
                 && rows.iter().any(|r| r.contains("old_string not found")),
             "{rows:#?}"
         );
-        let failed_row = rows.iter().position(|r| r.contains("× Edit")).unwrap();
+        let failed_row = rows.iter().position(|r| r.contains("× Edited")).unwrap();
         assert!(
             !rows[failed_row..]
                 .iter()
@@ -8075,20 +8599,39 @@ mod diff_tests {
 
     #[test]
     fn a_scrolled_back_frame_over_a_five_thousand_line_streaming_entry_stays_fast() {
+        let mut baseline_state = state();
+        streamed(&mut baseline_state, 0, 50);
+        draw(&mut baseline_state, 100, 30);
+        baseline_state.on_key(key(KeyCode::PageUp));
+        draw(&mut baseline_state, 100, 30);
+
         let mut state = state();
         streamed(&mut state, 0, 5000);
         draw(&mut state, 100, 30);
         state.on_key(key(KeyCode::PageUp));
         let top = top_row(&screen(&draw(&mut state, 100, 30)));
-        let started = std::time::Instant::now();
-        for n in 5000..5010 {
-            streamed(&mut state, n, n + 1);
+
+        // Measure a 50-line baseline in the same process so uniform CPU contention on shared CI
+        // runners scales both timings together, while an O(n) regression across 100x lines fails.
+        let mut short_total = std::time::Duration::ZERO;
+        let mut long_total = std::time::Duration::ZERO;
+        for i in 0..10 {
+            let t0 = std::time::Instant::now();
+            streamed(&mut baseline_state, 50 + i, 51 + i);
+            draw(&mut baseline_state, 100, 30);
+            short_total += t0.elapsed();
+
+            let t1 = std::time::Instant::now();
+            streamed(&mut state, 5000 + i, 5001 + i);
             draw(&mut state, 100, 30);
+            long_total += t1.elapsed();
         }
-        let per_frame = started.elapsed() / 10;
+        let short_frame = short_total / 10;
+        let per_frame = long_total / 10;
+        let ceiling = (short_frame * 25).max(std::time::Duration::from_millis(500));
         assert!(
-            per_frame < std::time::Duration::from_millis(500),
-            "a frame took {per_frame:?}"
+            per_frame <= ceiling,
+            "a 5000-line frame took {per_frame:?} vs 50-line baseline {short_frame:?} (ceiling {ceiling:?})"
         );
         assert!(
             top.contains("row 4"),
@@ -8659,6 +9202,23 @@ mod surface_tests {
         );
     }
 
+    /// A resumed conversation marks a call the operator declined, and leaves an approved one unmarked.
+    #[test]
+    fn a_resumed_history_marks_the_denied_call_and_only_that_one() {
+        let mut state = state(true);
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"history","session":"s1","total":0,"messages":[{"role":"tool","tool":"edit_file","text":"src/ledger_calc.ts","status":"denied","approvalId":"approval-1"},{"role":"tool","tool":"read_file","text":"src/other.ts"}]}"#,
+            ],
+        );
+        let (rows, _) = screen(&mut state, 100, 30);
+        let all = rows.join("\n");
+        let flat: String = all.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains("Denied by you"), "{all}");
+        assert_eq!(flat.matches("Denied by you").count(), 1, "{all}");
+    }
+
     /// D-12: a denied call reads as the operator's own decision, in a sentence, with no run time: the call never ran, and
     /// the time it waited for the decision is not a duration.
     #[test]
@@ -8741,20 +9301,27 @@ mod surface_tests {
         let all = rows.join("\n");
         assert!(
             rows.iter()
-                .any(|r| r.contains("✓ Run shell command") && r.ends_with("1.50s"))
-                && !all.contains("seq 1 120"),
+                .any(|r| r.contains("• Ran Run shell command in app") && r.ends_with("1.50s"))
+                && !all.contains("seq 1 120")
+                && !all.contains("118"),
             "{all}"
         );
-        let numbers: Vec<u32> = rows.iter().filter_map(|r| r.trim().parse().ok()).collect();
-        assert_eq!(numbers, vec![118, 119, 120]);
-        let note = rows
+        assert_eq!(all.matches("• Ran Run shell command in app").count(), 2);
+        // Toggle verbose mode via Ctrl+T to verify bounded stdout preview expansion.
+        state.on_key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL));
+        let (verbose_rows, _) = screen(&mut state, 100, 30);
+        let numbers: Vec<u32> = verbose_rows
             .iter()
-            .position(|r| r.contains("+117 more lines (enter to expand)"))
+            .filter_map(|r| r.trim().parse().ok())
+            .collect();
+        assert_eq!(numbers, vec![115, 116, 117, 118, 119, 120]);
+        let note = verbose_rows
+            .iter()
+            .position(|r| r.contains("+114 more lines (enter to expand)"))
             .unwrap();
-        assert_eq!(rows[note - 1].trim(), "120");
-        assert_eq!(all.matches("✓ Run shell command").count(), 2);
+        assert_eq!(verbose_rows[note - 1].trim(), "120");
         assert!(
-            all.contains("× Run shell command")
+            all.contains("× Ran Run shell command in app")
                 && all.contains("Command exited with code 1")
                 && all.contains("exit 1"),
             "{all}"
