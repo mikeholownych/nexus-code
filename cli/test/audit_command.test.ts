@@ -10,6 +10,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { generateKeyPairSync } from "node:crypto";
+import { BASE_FILES, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
 import { AUDIT_EXIT_CODES } from "../src/audit_contract.js";
 import { AUDIT_STANDARD_REDACTION_NOTE } from "../src/audit_export.js";
 import { AUDIT_UNSIGNED_CAVEAT } from "../src/core/audit_bundle.js";
@@ -76,7 +77,11 @@ test("the manual's audit exit-code table is the exported table, and points at do
 test("the round trip through the commands: export a saved task, verify it, alter one byte of each kind of payload", async () => {
   const subject = savedSubject();
   const receipt = path.join(subject.root, "verify-receipt.json");
-  fs.writeFileSync(receipt, `${JSON.stringify({ schema_version: 1, verdict: "VERIFIED", exitCode: 0 }, null, 2)}\n`);
+  await withRepos([BASE_FILES], async repo => {
+    const commit = head(repo);
+    const result = consumeResult(await runCli(["-w", repo, "--base", commit, "--head", commit, "--receipt", receipt, "--json"]));
+    assert.equal(result.reason, "NOTHING_TO_VERIFY");
+  });
   const before = snapshot(path.join(subject.root, "state"));
   const dir = subject.out("exported");
   const exported = await runAudit(["export", subject.id, "--out", dir, "--receipt-file", receipt], stateEnv(subject));
@@ -303,4 +308,30 @@ test("`--json` prints one document of the published schema for every outcome, wi
   assert.deepEqual([unknownText.code, unknownText.stdout], [2, ""]);
   assert.match(unknownText.stderr, /^error: no task or session has the id no-such-task/);
   assert.deepEqual(fs.readdirSync(path.join(subject.root, "out")).sort(), ["json", "taken"], "no failed export left a bundle or a partial one");
+});
+
+test("DR241 CLI reports published output and uncertain durability in text and JSON", async () => {
+  const subject = savedSubject();
+  const hook = path.join(subject.root, "parent-sync.cjs");
+  fs.writeFileSync(hook, `
+    const fs = require("node:fs");
+    const sync = fs.fsyncSync;
+    fs.fsyncSync = fd => {
+      if (fs.existsSync(process.env.PUBLISHED_MANIFEST)) throw Object.assign(new Error("sync failed"), { code: "EIO" });
+      sync(fd);
+    };
+    require("node:module").syncBuiltinESMExports();
+  `);
+  for (const json of [false, true]) {
+    const out = subject.out(json ? "published-json" : "published-text");
+    const run = await runAudit(["export", subject.id, "--out", out, ...(json ? ["--json"] : [])], {
+      ...stateEnv(subject), NODE_OPTIONS: "--require=" + JSON.stringify(hook), PUBLISHED_MANIFEST: path.join(out, "manifest.json"),
+    });
+    assert.equal(run.code, 1, run.stderr);
+    const message = json ? consume(run).error : run.stderr;
+    assert.match(message, /published.*durability.*EIO/);
+    assert.ok(message.includes(out), message);
+    assert.doesNotMatch(message, /not written/);
+    assertManifestValid(readManifest(out));
+  }
 });
