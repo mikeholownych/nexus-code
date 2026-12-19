@@ -31,8 +31,7 @@ case "$mode" in
   *) echo "usage: run.sh [file|webhook]" >&2; exit 2 ;;
 esac
 
-if ! "$nexus_bin" triggers status "$id" | grep -q "may run: yes"; then
-  "$nexus_bin" triggers status "$id" || true
+if ! status="$("$nexus_bin" triggers status "$id")" || ! grep -qx "  may run: yes" <<<"$status"; then
   echo "$id is not approved here: read .nexus/triggers.json, then run \`nexus triggers approve\` in a terminal (see the top of this script)." >&2
   exit 3
 fi
@@ -47,28 +46,85 @@ if ! "$nexus_bin" runner status >/dev/null 2>&1; then
   done
 fi
 
-# The runner records what it has armed; wait until this trigger is ready.
+# Parse one status response. Never combine a count from one firing with
+# a job ID from another, or print an unrelated job when delivery fails.
+uncertain() {
+  echo "Cannot identify a fresh firing of $id: $1" >&2
+  exit 1
+}
+
+read_firing() {
+  grep -qx "  may run: yes" <<<"$status" || uncertain "trigger refused"
+  grep -q "^  armed: yes" <<<"$status" || uncertain "trigger disarmed"
+  local line fired_line="" refused_line=""
+  local pattern='^  fired: ([1-9][0-9]{0,14}); last [^ ]+ job (job-[0-9a-f]{12}) event ((fc|wh)-[0-9a-f]{24})$'
+  while IFS= read -r line; do
+    case "$line" in
+      "  fired:"*) [[ -z "$fired_line" ]] || uncertain "duplicate count"; fired_line=$line ;;
+      "  refused:"*) [[ -z "$refused_line" ]] || uncertain "duplicate refusal"; refused_line=$line ;;
+    esac
+  done <<<"$status"
+  if [[ "$fired_line" == "  fired: 0" ]]; then
+    fired=0 job="" event=""
+  elif [[ "$fired_line" =~ $pattern ]]; then
+    fired=${BASH_REMATCH[1]} job=${BASH_REMATCH[2]} event=${BASH_REMATCH[3]}
+    [[ "$mode:$event" == file:fc-* || "$mode:$event" == webhook:wh-* ]] || uncertain "wrong event kind"
+  else
+    uncertain "invalid firing status"
+  fi
+  [[ "$refused_line" =~ ^"  refused: "(0|[1-9][0-9]{0,14})("; last ".+)?$ ]] || uncertain "invalid refusal status"
+  refused=${BASH_REMATCH[1]}
+}
+
+# Capture the armed baseline immediately before delivery.
+# A webhook trigger is recorded as armed before its listener is written,
+# so wait for that listener and take the firing baseline from the same snapshot.
+ready=0
 for _ in {1..300}; do
-  if "$nexus_bin" triggers status "$id" | grep -q "armed: yes"; then break; fi
+  status="$("$nexus_bin" triggers status "$id")" || uncertain "status unavailable"
+  if grep -q "^  armed: yes" <<<"$status"; then
+    if [[ "$mode" != webhook ]] || grep -Eq '^[[:space:]]*webhook: POST /hook/[^ ]+ on ' <<<"$status"; then
+      ready=1
+      break
+    fi
+  fi
   sleep 0.2
 done
-"$nexus_bin" triggers status "$id" | grep -q "armed: yes" || { "$nexus_bin" triggers status "$id" >&2; echo "the runner did not arm $id" >&2; exit 1; }
+if [[ "$ready" != 1 ]]; then
+  if [[ "$mode" == webhook ]] && grep -q "^  armed: yes" <<<"$status"; then
+    uncertain "runner did not open the webhook listener"
+  fi
+  uncertain "runner did not arm the trigger"
+fi
+read_firing
+prior_count=$fired prior_job=$job prior_event=$event prior_refused=$refused
 
 if [[ "$mode" == file ]]; then
   printf 'Triggered by the example at %s.\n' "$(date -u +%FT%TZ)" >>README.md
 else
-  url="$("$nexus_bin" triggers status "$id" | sed -n 's/^ *webhook: POST \(\/hook\/[^ ]*\) on \(.*\)$/http:\/\/\2\1/p')"
+  url="$(sed -n 's/^ *webhook: POST \(\/hook\/[^ ]*\) on \(.*\)$/http:\/\/\2\1/p' <<<"$status")"
   [[ -n "$url" ]] || { echo "the runner has no webhook listener open" >&2; exit 1; }
   node "$here/deliver.mjs" "$url" '{"event":"example"}'
 fi
 
+# Delivery returns no event ID. A single new job/event pair is the
+# strongest evidence in status. Multiple firings are ambiguous.
 for _ in {1..600}; do
-  if "$nexus_bin" triggers status "$id" | grep -q "^  fired: [1-9]"; then break; fi
+  status="$("$nexus_bin" triggers status "$id")" || uncertain "status unavailable"
+  read_firing
+  [[ "$refused" == "$prior_refused" ]] || uncertain "refusal count changed"
+  if (( fired == prior_count )); then
+    [[ "$job" == "$prior_job" && "$event" == "$prior_event" ]] || uncertain "inconsistent status"
+  elif (( fired == prior_count + 1 )); then
+    [[ "$job" != "$prior_job" && "$event" != "$prior_event" ]] || uncertain "reused job or event"
+    break
+  else
+    uncertain "concurrent firings or count reset"
+  fi
   sleep 0.2
 done
-job="$("$nexus_bin" triggers status "$id" | sed -n 's/^  fired: .* job \(job-[0-9a-f]*\) .*/\1/p')"
-[[ -n "$job" ]] || { echo "the trigger did not fire" >&2; "$nexus_bin" triggers status "$id" >&2; exit 1; }
+(( fired == prior_count + 1 )) || uncertain "delivery timed out"
 echo "started $job"
 "$nexus_bin" job logs --follow "$job" >/dev/null
 "$nexus_bin" job status "$job"
-"$nexus_bin" triggers status "$id"
+printf '%s\n' "$status"
