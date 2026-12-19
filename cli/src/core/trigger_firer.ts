@@ -77,6 +77,9 @@ export type FireResult = { started: true; jobId: string } | { started: false; re
 const ISO = (ms: number) => new Date(ms).toISOString();
 const oneLine = (text: string) => text.replace(/[\u0000-\u001f\u007f-\u009f]/g, " ").slice(0, 480);
 
+/** What one scan concluded about one approved trigger. */
+type ScanOutcome = { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string };
+
 export class TriggerFirer {
   private readonly statePaths;
   private readonly armed = new Map<string, Armed>();
@@ -92,6 +95,7 @@ export class TriggerFirer {
   private starting: Promise<void> | undefined;
   private lastScan: number | undefined;
   private dirty = false;
+  private capacityNoted = false;
   private closed = false;
   private trustProblem: string | undefined;
 
@@ -155,12 +159,23 @@ export class TriggerFirer {
     const seen = new Set<string>();
     const scopes = new Map<string, typeof entries>();
     for (const entry of entries) scopes.set(entry.scope, [...(scopes.get(entry.scope) ?? []), entry]);
+    const settled: Array<{ scope: string; id: string; key: string; outcome: ScanOutcome }> = [];
     for (const [scope, scoped] of scopes) {
-      const outcomes = this.scanWorkspace(scope, scoped);
-      for (const [id, outcome] of outcomes) {
-        seen.add(triggerKey(scope, id));
-        this.settle(scope, id, outcome);
-      }
+      for (const [id, outcome] of this.scanWorkspace(scope, scoped)) settled.push({ scope, id, key: triggerKey(scope, id), outcome });
+    }
+    // Records the runner already holds keep their slot (counters, last fire, outcome cursor); a new approval needs a free
+    // slot and waits for the next scan when all 256 are live, whatever order the approvals are read in.
+    const wanted = new Set(settled.map((s) => s.key));
+    let deferred = 0;
+    for (const item of [...settled.filter((s) => this.runtime.has(s.key)), ...settled.filter((s) => !this.runtime.has(s.key))]) {
+      if (!this.runtime.has(item.key) && !this.makeRoom(wanted)) { deferred++; continue; }
+      seen.add(item.key);
+      this.settle(item.scope, item.id, item.outcome);
+    }
+    if (deferred === 0) this.capacityNoted = false;
+    else if (!this.capacityNoted) {
+      this.capacityNoted = true;
+      this.options.log(`triggers: the runner tracks at most ${MAX_TRACKED_TRIGGERS} triggers (capacity ${MAX_TRACKED_TRIGGERS} is full of live approvals), so ${deferred} approved trigger(s) wait until a slot is released`);
     }
     // An approval that is gone: revoked (or never seen) triggers stop at once.
     for (const key of [...this.armed.keys()]) if (!seen.has(key)) this.disarm(key);
@@ -169,9 +184,21 @@ export class TriggerFirer {
       if (rt.seenApproved && rt.status !== "revoked") this.updateRuntime(rt, { status: "revoked", armed: false, note: "the approval was withdrawn" });
       else if (!rt.seenApproved && !this.armed.has(key)) this.runtime.delete(key);
     }
-    while (this.runtime.size > MAX_TRACKED_TRIGGERS) this.runtime.delete(this.runtime.keys().next().value as string);
     this.reconcileListener();
     this.reapFailures();
+  }
+
+  /** A free runtime slot for a new approval: evicts the oldest record that is no longer approved (withdrawn history) when full. False when every record is live. */
+  private makeRoom(wanted: ReadonlySet<string>): boolean {
+    if (this.runtime.size < MAX_TRACKED_TRIGGERS) return true;
+    for (const key of this.runtime.keys()) {
+      if (wanted.has(key)) continue;
+      this.disarm(key);
+      this.runtime.delete(key);
+      this.dirty = true;
+      return true;
+    }
+    return false;
   }
 
   private readEntries() {
@@ -184,8 +211,8 @@ export class TriggerFirer {
   }
 
   /** The status and arming of every approved trigger of one workspace, from one read of its spec file. */
-  private scanWorkspace(scope: string, entries: ReturnType<TriggerFirer["readEntries"]>): Map<string, { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string }> {
-    const out = new Map<string, { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string }>();
+  private scanWorkspace(scope: string, entries: ReturnType<TriggerFirer["readEntries"]>): Map<string, ScanOutcome> {
+    const out = new Map<string, ScanOutcome>();
     const all = (status: TriggerStatus, note: string) => { for (const e of entries) out.set(e.key, { status, note }); return out; };
     let real: string;
     try {
@@ -208,7 +235,7 @@ export class TriggerFirer {
     return out;
   }
 
-  private settle(scope: string, id: string, outcome: { status: TriggerStatus; spec?: TriggerSpec; sha?: string; note?: string }): void {
+  private settle(scope: string, id: string, outcome: ScanOutcome): void {
     const key = triggerKey(scope, id);
     const kind = outcome.spec?.event.kind ?? this.runtime.get(key)?.kind ?? "file-change";
     const rt = this.runtimeFor(scope, id, kind);
