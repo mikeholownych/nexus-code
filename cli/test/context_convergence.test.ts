@@ -43,6 +43,10 @@ async function gateway(script: (req: Req) => Reply, checkpoint: (req: Req) => st
   const gw: Gw = { url: "", origin: "", requests: [], issued: [], checkpoints: [], close: async () => {} };
   let ids = 0;
   const server = http.createServer((req, res) => {
+    // This fixture maps request ordinals to scripted steps, so it must not let a reused keep-alive socket race the
+    // server's idle timeout: a POST lost on such a socket is correctly unknown and provider recovery retries it,
+    // shifting every later ordinal. One connection per response keeps the script deterministic under load.
+    res.setHeader("connection", "close");
     if (req.url?.endsWith("/models")) {
       res.setHeader("content-type", "application/json");
       return void res.end('{"data":[{"id":"m"}]}');
