@@ -25,6 +25,10 @@ Seven of twelve new cases failed on the parent. Includes a real sandbox run and 
 
 Ten of twelve new cases initially failed. Pre-build runs failed 7/41 per Node with the CLI missing. After build one legacy fixture failed on both versions. Committing its base preserved the original request-count assertion. Final evaluator, redaction, legacy CLI and experimental suites passed 41/41 on each Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree 7a07871cd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
+**[DONE - codex] [owner: codex] DR07 D11** After merged DR03. Scope `cli/src/core/schedule.ts`, `cli/test/schedule.test.ts`, `docs/v1.4.2/PLAN.md`. Search one Gregorian cycle for valid dates and minimum gaps. Preserve UTC, weekday semantics and the five-minute floor. Implementation f08a33273.
+
+Two regressions failed on the parent. CLI build, policy and 34/34 schedule, engine and missed-slot tests passed per Node 22.24.0 and 24.11.1. Combined Rust tree b5f2fcdf8 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR49 D87–89, D95, D102** Follow DR48 at `2eb55b15e`. Scope `cli/src/mcp.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Decode child output incrementally, drain stderr, settle pending requests on transport loss and dispose rejected or replaced connections. Implementation ed427bcfc.
 
 Six initial regressions failed on the parent. Three MCP suites passed 48/48 per Node 22.24.0 and 24.11.1. Explicit any policy and CLI build exit 0. Combined Rust tree 26cb5be73 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -220,6 +224,24 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration. Implementation d216a86eb.
+
+Both handlers passed 22/22 focused checks. Four suites passed 90/90 per Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree b58baf85a passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[DONE - codex] [owner: codex] DR25 D41** Scope `cli/src/core/provider_recovery.ts`, `cli/test/provider_recovery.test.ts`, `cli/test/provider_recovery_agent.test.ts`, `docs/v1.4.2/PLAN.md`. Require complete token counts and explicit worker capacity before lowering the retry budget. Ambiguous counts leave the existing generic compaction fallback in control. Keep one retry and clear the cap after the turn. Implementation 09c535764.
+
+Provider recovery and agent suites passed 50/50 on each Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree d214c558d passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[DONE - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation. Implementation e8af9799f.
+
+Five cases failed before the fix. All ten focused checks passed. Seven suites on Node 22.24.0 passed 99/99, exit 0. Node 24.11.1 passed 98/99, exit 1 on the 20-second D-18 steer queue wait in cli/test/sidecar_steering_diff.test.ts:135. The isolated Node 24 replay passed 1/1, exit 0. CLI build exit 0. Combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
+**[IN_PROGRESS - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration.
+
+**[IN_PROGRESS - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration.
+
+**[IN_PROGRESS - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status.
+
 **[DONE - codex] [owner: codex] DR33 D59, D60** Scope `scripts/package-linux.sh`, `cli/test/multiplatform_packaging.test.ts`, `docs/v1.4.2/PLAN.md`. Select both executables reported by the host Cargo build and require native Linux architecture agreement before staging. Preserve the pinned container path. Implementation 98691644c.
 
 The stale target hash reproduced D59. Both selected hashes matched in the synthetic stage, with and without stale defaults. Distribution tests passed 24/24 each on Node 22.24.0 and 24.11.1. CLI build and bash syntax exit 0. Host archive, container and macOS qualification pending. Combined Rust tree 335674f1e passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -397,6 +419,8 @@ Stage 0 freezes M1 identities and Q2 evidence fixtures. Build C1, C2 and Q1 agai
 3. Follow [repository instructions](../../AGENTS.md) and [claims](../v1.0.0/CONCURRENCY.md). Use one dedicated claimed worktree per slice. Serialize shared files, especially sidecar, protocol, agent, CLI routing, operation Git, TUI, test tiers, CI and packaging. Register new shared schemas and lockfiles before parallel writes. Coordinate resource-heavy suites and inference separately.
 4. Start each PR with the requirement IDs, exact base, write boundary, failing behavior, reference decisions, expected controls, rollback and reviewers. End with command outputs, build identity, skipped cases, independent dispositions, current merge candidate and target CI. Recheck head ownership before committing. Merge target updates into pushed slices without rebasing or force pushing.
 5. After each integration, update the relevant evidence only, re-run downstream consumers and record changed assumptions. For each candidate report all D IDs by status and severity, WP, DSK, GOAL, RULES and priority enhancement coverage, local versus SSH cells, inherited blockers and next unblocked slices. A missing reviewer, failed check or unavailable host remains visible.
+
+**[IN_PROGRESS - codex] [owner: codex] Native release evidence inventory** from `b8f23fc22`. Reconcile open Rust PRs and source dependencies in `docs/v1.4.2/LEDGER.md` and this plan. Preserve independent review and qualification gates. The release integrator retains `DEFECTS.csv` and `READINESS.csv`.
 
 **[DONE - codex] [owner: codex] DR241 D472** Follow DR240 at `36f1a52f2`. Scope `cli/src/core/audit_bundle.ts`, `cli/test/audit_bundle.test.ts`, `cli/test/audit_command.test.ts`, `docs/v1.4.2/PLAN.md`. Rename publishes the directory. A failed parent sync must leave it available for inspection and report uncertain durability with its path. Implementation 3b2f473e6.
 

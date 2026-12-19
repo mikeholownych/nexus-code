@@ -16,8 +16,8 @@ export type ScheduleTrigger =
 export const MIN_EVERY_SECONDS = 300;
 export const MAX_EVERY_SECONDS = 30 * 24 * 60 * 60;
 export const MAX_CRON_LENGTH = 100;
-/** How far a cron expression is searched for its next slot. Four years and a day: enough for 29 February. */
-export const CRON_HORIZON_MS = 1462 * 24 * 60 * 60 * 1000;
+/** Gregorian dates and weekdays repeat together after 400 years. */
+export const CRON_HORIZON_MS = 146097 * 24 * 60 * 60 * 1000;
 /** The most slots one scan counts; a longer gap is reported as "at least" this many. */
 export const MAX_SLOT_SCAN = 20_000;
 
@@ -106,28 +106,37 @@ export function parseCron(expr: string): CronSpec {
   return { minute, hour, dayOfMonth, month, dayOfWeek };
 }
 
-/**
- * The smallest gap, in minutes, between two slots: within a day, and across midnight between any two consecutive
- * calendar days that both match (checked over four years, 2024 to 2027, so month ends, 29 February and year ends are all
- * seen). A trigger must not fire more often than `every` may: five minutes.
- */
+/** The smallest gap within a matching day or between the last and first
+ * slots of successive matching days, including the cycle boundary. */
 export function cronMinGapMinutes(spec: CronSpec): number {
   const slots: number[] = [];
-  for (const hour of [...spec.hour.allowed].sort((a, b) => a - b)) for (const minute of [...spec.minute.allowed].sort((a, b) => a - b)) slots.push(hour * 60 + minute);
+  for (const hour of spec.hour.allowed) for (const minute of spec.minute.allowed) slots.push(hour * 60 + minute);
+  if (!slots.length) return Infinity;
+  slots.sort((a, b) => a - b);
   let gap = Infinity;
   for (let i = 1; i < slots.length; i++) gap = Math.min(gap, slots[i] - slots[i - 1]);
-  const matches = (day: number) => {
-    const d = new Date(day);
-    return spec.month.allowed.has(d.getUTCMonth() + 1) && dayMatches(spec, d);
-  };
-  const start = Date.UTC(2024, 0, 1);
-  for (let i = 0; i < 1461 && slots.length > 0; i++) {
-    if (matches(start + i * 86_400_000) && matches(start + (i + 1) * 86_400_000)) {
-      gap = Math.min(gap, 1440 + slots[0] - slots[slots.length - 1]);
-      break;
+  const span = slots[slots.length - 1] - slots[0];
+  const start = Date.UTC(2000, 0, 1);
+  const end = start + CRON_HORIZON_MS;
+  let first: number | undefined;
+  let previous: number | undefined;
+  const date = new Date(start);
+  while (date.getTime() < end) {
+    if (!spec.month.allowed.has(date.getUTCMonth() + 1)) {
+      date.setUTCMonth(date.getUTCMonth() + 1, 1);
+      continue;
     }
+    if (dayMatches(spec, date)) {
+      const at = date.getTime();
+      first ??= at;
+      if (previous !== undefined) gap = Math.min(gap, (at - previous) / MINUTE - span);
+      if (gap <= 1440 - span) return gap; // Even consecutive dates cannot lower it.
+      previous = at;
+    }
+    date.setUTCDate(date.getUTCDate() + 1);
   }
-  return gap;
+  if (first === undefined || previous === undefined) return Infinity;
+  return Math.min(gap, (first + CRON_HORIZON_MS - previous) / MINUTE - span);
 }
 
 function dayMatches(spec: CronSpec, date: Date): boolean {
@@ -139,16 +148,21 @@ function dayMatches(spec: CronSpec, date: Date): boolean {
 
 /** The first minute strictly after `afterMs` that `spec` names, or undefined when none falls within the horizon. */
 export function cronNextAfter(spec: CronSpec, afterMs: number): number | undefined {
+  if (!Number.isFinite(afterMs)) return undefined;
   const limit = afterMs + CRON_HORIZON_MS;
-  let at = Math.floor(afterMs / MINUTE) * MINUTE + MINUTE;
-  while (at <= limit) {
-    const d = new Date(at);
-    const [y, m, day, h] = [d.getUTCFullYear(), d.getUTCMonth(), d.getUTCDate(), d.getUTCHours()];
-    if (!spec.month.allowed.has(m + 1)) at = Date.UTC(y, m + 1, 1);
-    else if (!dayMatches(spec, d)) at = Date.UTC(y, m, day + 1);
-    else if (!spec.hour.allowed.has(h)) at = Date.UTC(y, m, day, h + 1);
-    else if (!spec.minute.allowed.has(d.getUTCMinutes())) at += MINUTE;
-    else return at;
+  const date = new Date(Math.floor(afterMs / MINUTE) * MINUTE + MINUTE);
+  while (date.getTime() <= limit) {
+    // Date.UTC would map years 0 through 99 to 1900 through 1999.
+    if (!spec.month.allowed.has(date.getUTCMonth() + 1)) {
+      date.setUTCMonth(date.getUTCMonth() + 1, 1);
+      date.setUTCHours(0, 0);
+    } else if (!dayMatches(spec, date)) {
+      date.setUTCHours(24, 0);
+    } else if (!spec.hour.allowed.has(date.getUTCHours())) {
+      date.setUTCHours(date.getUTCHours() + 1, 0);
+    } else if (!spec.minute.allowed.has(date.getUTCMinutes())) {
+      date.setUTCMinutes(date.getUTCMinutes() + 1);
+    } else return date.getTime();
   }
   return undefined;
 }
@@ -183,8 +197,8 @@ export function parseOnceAt(text: string): string {
 export function validateTrigger(value: ScheduleTrigger): ScheduleTrigger {
   if (value.kind === "cron") {
     const spec = parseCron(value.expr);
-    if (cronNextAfter(spec, Date.UTC(2024, 0, 1) - 1) === undefined) throw new ScheduleSpecError(`cron '${value.expr.slice(0, 60)}' never matches a date (for example 31 February).`);
     const gap = cronMinGapMinutes(spec);
+    if (!Number.isFinite(gap)) throw new ScheduleSpecError(`cron '${value.expr.slice(0, 60)}' never matches a date (for example 31 February).`);
     if (gap < MIN_EVERY_SECONDS / 60) throw new ScheduleSpecError(`cron '${value.expr.slice(0, 60)}' runs every ${gap} minute${gap === 1 ? "" : "s"} at times; slots are at least ${MIN_EVERY_SECONDS / 60} minutes apart, as for --every.`);
     return { kind: "cron", expr: value.expr };
   }
@@ -241,9 +255,10 @@ export function scanSlots(trigger: ScheduleTrigger, anchorMs: number, afterMs: n
     scan.truncated = total > limit;
     return scan;
   }
+  const spec = trigger.kind === "cron" ? parseCron(trigger.expr) : undefined;
   let cursor = afterMs;
   for (;;) {
-    const slot = nextAfter(trigger, anchorMs, cursor);
+    const slot = spec ? cronNextAfter(spec, cursor) : nextAfter(trigger, anchorMs, cursor);
     if (slot === undefined || slot > uptoMs) return scan;
     if (scan.count >= limit) {
       scan.truncated = true;

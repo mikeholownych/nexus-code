@@ -3,6 +3,8 @@
  * Diffing the operation's own before/after (never `git diff`) keeps changes that were already in the working tree
  * out of what is attributed to the agent.
  */
+import { isUtf8 } from "node:buffer";
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -15,7 +17,7 @@ const CONTEXT = 3;
 export type FileSnapshot =
   | { state: "absent" }
   | { state: "text"; content: string }
-  | { state: "unreadable"; reason: string };
+  | { state: "unreadable"; reason: string; bytes?: number; sha256?: string };
 
 /** Tools whose successful result changes exactly the file named by their `path` argument. */
 export const FILE_EDIT_TOOLS: ReadonlySet<string> = new Set(["write_file", "edit_file", "patch_file", "delete_file"]);
@@ -33,7 +35,12 @@ export function snapshot(file: string): FileSnapshot {
     if (!stat.isFile()) return { state: "unreadable", reason: "not a regular file" };
     if (stat.size > MAX_SNAPSHOT_BYTES) return { state: "unreadable", reason: `larger than ${MAX_SNAPSHOT_BYTES} bytes` };
     const buffer = fs.readFileSync(file);
-    if (buffer.includes(0)) return { state: "unreadable", reason: "binary content" };
+    if (buffer.includes(0) || !isUtf8(buffer)) {
+      return {
+        state: "unreadable", reason: "binary content", bytes: buffer.length,
+        sha256: createHash("sha256").update(buffer).digest("hex"),
+      };
+    }
     return { state: "text", content: buffer.toString("utf8") };
   } catch (err: any) {
     if (err?.code === "ENOENT") return { state: "absent" };
@@ -57,6 +64,8 @@ export interface FileChange {
 export function describeChange(displayPath: string, before: FileSnapshot, after: FileSnapshot): FileChange | undefined {
   if (before.state === "absent" && after.state === "absent") return undefined;
   if (before.state === "text" && after.state === "text" && before.content === after.content) return undefined;
+  if (before.state === "unreadable" && after.state === "unreadable" &&
+      before.sha256 && before.sha256 === after.sha256) return undefined;
   const kind: FileChange["kind"] = before.state === "absent" ? "added" : after.state === "absent" ? "deleted" : "modified";
   if (before.state === "unreadable" || after.state === "unreadable") {
     const reason = before.state === "unreadable" ? before.reason : (after as { reason: string }).reason;
