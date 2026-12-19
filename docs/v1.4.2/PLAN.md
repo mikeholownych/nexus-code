@@ -25,6 +25,10 @@ Four of five cases failed on the parent. Literal exclusions also failed on ignor
 
 Ten of twelve new cases initially failed. Pre-build runs failed 7/41 per Node with the CLI missing. After build one legacy fixture failed on both versions. Committing its base preserved the original request-count assertion. Final evaluator, redaction, legacy CLI and experimental suites passed 41/41 on each Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree 7a07871cd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
+**[DONE - codex] [owner: codex] DR08 D12** After merged DR02 and DR07 source. Scope `examples/triggers/run.sh`, `cli/test/trigger_examples.test.ts`, `docs/v1.4.2/PLAN.md`. Capture a single armed baseline and require one new firing, changed job and changed event before following logs. Reject inconsistent, refused and ambiguous observations. Implementation 3248b1459.
+
+Twelve of 16 scripted cases failed before the fix. An intermediate run exposed the grep -q pipe race. All 16 scripted cases then passed. Example and trigger firer suites passed 55/55 per Node 22.24.0 and 24.11.1 including built CLI and source file and webhook modes. CLI build, bash -n and explicit any policy passed. Combined Rust tree 0a64d2fd2 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR07 D11** After merged DR03. Scope `cli/src/core/schedule.ts`, `cli/test/schedule.test.ts`, `docs/v1.4.2/PLAN.md`. Search one Gregorian cycle for valid dates and minimum gaps. Preserve UTC, weekday semantics and the five-minute floor. Implementation f08a33273.
 
 Two regressions failed on the parent. CLI build, policy and 34/34 schedule, engine and missed-slot tests passed per Node 22.24.0 and 24.11.1. Combined Rust tree b5f2fcdf8 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -224,6 +228,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration. Implementation e21c2b984.
+
+Nine of ten new tests failed on parent. All ten now pass. Four suites passed 100/100 per Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree b58baf85a passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration. Implementation d216a86eb.
 
 Both handlers passed 22/22 focused checks. Four suites passed 90/90 per Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree b58baf85a passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
@@ -239,6 +247,8 @@ Five cases failed before the fix. All ten focused checks passed. Seven suites on
 **[IN_PROGRESS - codex] [owner: codex] DR10 D16, D17** Follow DR09 at `d216a86eb`. Scope `cli/src/git.ts`, `cli/test/git_commit.test.ts`, `docs/v1.4.2/PLAN.md`. Use literal owned paths, compare NUL-delimited staged names in repository coordinates and refuse unavailable enumeration.
 
 **[IN_PROGRESS - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration.
+
+
 
 **[IN_PROGRESS - codex] [owner: codex] DR120 D244–D247** Follow DR119 at `eba5e7154`. Scope `cli/src/checkpoint.ts`, `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/test/checkpoint_git_hook.test.ts`, `cli/test/checkpoint_snapshot_confinement.test.ts`, `cli/test/checkpoint_prune.test.ts`, `docs/v1.4.2/PLAN.md`. Keep metadata through cleanup. Compare and conditionally remove refs, retain failed records, and surface failed IDs, actual retained counts and unsuccessful status.
 
