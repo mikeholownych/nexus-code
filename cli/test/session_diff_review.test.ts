@@ -61,6 +61,42 @@ function applyEdit(
   });
 }
 
+for (const [name, before, after] of [
+  ["literal deletion header", "original\n", "++ /dev/null\n"],
+  ["literal creation header", "-- /dev/null\n", "replacement\n"],
+  ["multiple hunks", "first\n" + "context\n".repeat(12) + "last\n", "++ /dev/null\n" + "context\n".repeat(12) + "++ changed\n"],
+  ["trailing spaces", "original\n", "after   \n"],
+  ["trailing tab", "original\n", "after\t\n"],
+  ["all spaces", "before\n", "    \n"],
+  ["context ends in spaces", "before\nunchanged   \n", "after\nunchanged   \n"],
+  ["empty final context", "before\n\n", "after\n\n"],
+  ["newline marker", "before\n", "after "],
+  ["whitespace-only change", "text \n", "text  \n"],
+]) {
+  test("DR27 preserve exact Git hunk payload for " + name, t => {
+    const repo = makeTempDir("review-hunk-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    initGitRepo(repo);
+    const file = path.join(repo, "example");
+    fs.writeFileSync(file, before);
+    commitAll(repo, "base");
+    const tracker = new SessionDiffTracker(repo, "hunks", path.join(repo, ".nexus"));
+    fs.writeFileSync(file, after);
+    const expected = execSync("git diff --no-color HEAD -- example", { cwd: repo, encoding: "utf8" });
+    for (const scope of ["working", "base"] as const) {
+      const review = tracker.buildReviewSnapshot(scope);
+      assert.deepEqual(review.errors, []);
+      assert.equal(review.summary.fileCount, 1);
+      const [entry] = review.files;
+      assert.equal(entry.path, "example");
+      assert.equal(entry.status, "modified");
+      assert.equal(entry.hunks, name === "multiple hunks" ? 2 : 1);
+      assert.equal(entry.diff + "\n", expected);
+      assert.ok(formatSessionDiffText(review).endsWith(entry.diff));
+    }
+  });
+}
+
 for (const quoted of [true, false]) {
   test(`DR26 both Git reviews retain exact names, ownership and metadata with core.quotePath=${quoted}`, { skip: process.platform === "win32" }, t => {
     const repo = makeTempDir("git-review-");
