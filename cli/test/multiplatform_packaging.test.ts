@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -233,4 +234,61 @@ test(".github/workflows/release.yml defines package-linux-arm64, package-macos-a
   assert.match(workflow, /^ {4}needs: \[package, package-linux-arm64, package-macos-arm64\]$/m);
   assert.ok(workflow.includes("bash scripts/package-macos.sh"), "release.yml invokes scripts/package-macos.sh");
   assert.ok(workflow.includes("NEXUS_TARGET_ARCH: aarch64"), "release.yml builds linux-arm64 via NEXUS_TARGET_ARCH");
+});
+
+test("DR33 host packaging stages only this Cargo build's native Linux executables", t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "package-linux-"));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const target = path.join(dir, "selected target");
+  const fallback = path.join(dir, "core/target/release");
+  for (const sub of ["bin", "scripts", "cli/dist", "core/target/release", "selected target/release"])
+    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  for (const file of ["package.json", "package-lock.json"]) fs.writeFileSync(path.join(dir, "cli", file), "{}");
+  const script = path.join(dir, "scripts/package-linux.sh");
+  fs.copyFileSync(packageLinuxScript, script);
+  const shim = (name: string, body: string) =>
+    fs.writeFileSync(path.join(dir, "bin", name), "#!/bin/sh\n" + body + "\n", { mode: 0o755 });
+  shim("npm", "exit 0");
+  shim("uname", 'case "$1" in -m) echo "$HOST_ARCH";; *) echo Linux;; esac');
+  shim("cargo", 'cat "$CARGO_TARGET_DIR/messages"');
+  // Stop at the first consumer of the staged binaries, before any archive or release tooling.
+  fs.writeFileSync(path.join(dir, "scripts/stage_eval_runtime.mjs"), `
+    import fs from "node:fs";
+    fs.cpSync(process.argv[3] + "/lib/core", "observed", { recursive: true });
+    process.exit(77);
+  `);
+  const names = ["harness-core", "nexus-tui"];
+  const hash = (file: string) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  function run(host: string, requested: string, machines: number[]) {
+    fs.rmSync(path.join(dir, "observed"), { recursive: true, force: true });
+    const messages = machines.map((machine, i) => {
+      const executable = path.join(target, "release", names[i]);
+      const header = Buffer.alloc(64);
+      header.set([127, 69, 76, 70, 2, 1, 1]);
+      header.writeUInt16LE(3, 16);
+      header.writeUInt16LE(machine, 18);
+      fs.writeFileSync(executable, Buffer.concat([header, Buffer.from(names[i])]), { mode: 0o755 });
+      return JSON.stringify({ reason: "compiler-artifact", target: { name: names[i], kind: ["bin"] }, executable });
+    });
+    fs.writeFileSync(path.join(target, "messages"), messages.join("\n") + "\n");
+    return spawnSync("bash", [script, "v1.4.2", "out"], {
+      cwd: dir, encoding: "utf8",
+      env: { ...process.env, PATH: path.join(dir, "bin") + ":" + process.env.PATH, HOST_ARCH: host,
+        NEXUS_TARGET_ARCH: requested, NEXUS_PACKAGE_SOURCE: "", NEXUS_BUILD_CONTAINER_IMAGE: "",
+        NEXUS_ALLOW_HOST_RUST_BUILD: "1", CARGO_TARGET_DIR: target },
+    });
+  }
+  for (const name of names) fs.writeFileSync(path.join(fallback, name), "stale");
+  for (const [host, requested, machine] of [["x86_64", "amd64", 62], ["aarch64", "arm64", 183]] as const) {
+    const result = run(host, requested, [machine, machine]);
+    assert.equal(result.status, 77, result.stderr);
+    for (const name of names)
+      assert.equal(hash(path.join(dir, "observed", name)), hash(path.join(target, "release", name)));
+    fs.rmSync(fallback, { recursive: true, force: true });
+  }
+  assert.match(run("x86_64", "arm64", [183, 183]).stderr, /host architecture/);
+  assert.match(run("x86_64", "amd64", [62, 183]).stderr, /nexus-tui.*architecture/);
+  assert.match(run("aarch64", "arm64", [62, 183]).stderr, /harness-core.*architecture/);
+  assert.match(run("x86_64", "amd64", [62]).stderr, /missing.*nexus-tui/);
+  assert.equal(fs.existsSync(path.join(dir, "observed")), false);
 });

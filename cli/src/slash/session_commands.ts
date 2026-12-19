@@ -1,4 +1,5 @@
 import { UsageLedger } from "../usage.js";
+import { forkCutNote } from "../core/fork_start.js";
 import type { AutonomousAgent } from "../agent.js";
 import { APPLIANCE, buildCatalog } from "../model_catalog.js";
 import { selectModel } from "../provider_connect.js";
@@ -438,7 +439,7 @@ function fork({ host, args }: SlashContext): SlashOutcome {
   }
   const result = host.resumeSession(forked.id);
   if (!result.ok) return reply("fork", `Forked ${source} into ${forked.id}, but it could not be opened: ${result.message}`, false);
-  return reply("fork", `Forked ${source} at message ${forked.atMessage} into ${forked.id}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.`);
+  return reply("fork", `Forked ${source} at message ${forked.atMessage} into ${forked.id}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.${forkCutNote(forked)}`);
 }
 
 function comparableDir(dir: string | undefined): string {

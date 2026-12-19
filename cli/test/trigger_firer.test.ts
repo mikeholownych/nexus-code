@@ -11,8 +11,9 @@ import path from "node:path";
 import { EventEmitter } from "node:events";
 import { triggerWorld, fileSpec, webhookSpec, signed, hookPath, post, RATE, type TriggerWorld } from "./helpers/trigger_fixture.js";
 import type { WatchFactory } from "../src/core/trigger_watch.js";
-import { readTriggerState, triggerStatePaths, queueRelease } from "../src/core/trigger_state.js";
+import { readTriggerState, triggerStatePaths, queueRelease, writeTriggerState, type TriggerStateDoc } from "../src/core/trigger_state.js";
 import type { TriggerFirer } from "../src/core/trigger_firer.js";
+import { WorkspaceRateLimiter } from "../src/core/trigger_rate_limit.js";
 import { JobRunner } from "../src/core/job_runner.js";
 import { revokeTrigger } from "../src/core/trigger_trust.js";
 import { transition } from "../src/core/runner_store.js";
@@ -268,6 +269,28 @@ test("a state write failure prevents job submission and a later successful write
     failWrites = false;
     change(world, firer, w, "again.ts");
     assert.equal(world.jobs.length, 1);
+  } finally { world.cleanup(); }
+});
+
+test("DR214 oversized accounting refuses dispatch and preserves the last saved budget", () => {
+  const world = triggerWorld();
+  const w = fakeWatch();
+  world.writeSpecs([fileSpec("lint", ["src/**/*.ts"])]);
+  world.approve("lint");
+  const paths = triggerStatePaths(world.paths);
+  let oversized = false;
+  const firer = world.firer({
+    watch: { watch: w.factory, debounceMs: 100 },
+    writeState: doc => writeTriggerState(paths, oversized ? { ...doc, limiter: "x".repeat(16 * 1024 * 1024) } : doc),
+  });
+  try {
+    world.tick(firer);
+    const before = fs.readFileSync(paths.state);
+    oversized = true;
+    change(world, firer, w);
+    assert.equal(world.jobs.length, 0);
+    assert.ok(world.log.some(line => line.includes("16 MiB")));
+    assert.deepEqual(fs.readFileSync(paths.state), before);
   } finally { world.cleanup(); }
 });
 
@@ -612,4 +635,41 @@ test("a replay of a delivery after a restart is refused: nothing signed before t
     void port;
     await second.close();
   } finally { world.cleanup(); }
+});
+
+test("DR214 large historical windows reload and an over-cap write leaves the last readable state", t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "trigger-state-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const paths = triggerStatePaths({ root });
+  const now = Date.UTC(2026, 0, 2);
+  const stamps = Array.from({ length: 1600 }, (_, i) => now - (1600 - i) * 30000);
+  const rate = { maxPerMinute: 30, maxPerHour: 300, maxPerDay: 2000 };
+  const limiter = new WorkspaceRateLimiter().snapshot();
+  for (let i = 0; i < 100; i++) {
+    limiter.perTrigger.push(["/ws/" + i + "\0lint", { rate, admittedAt: stamps, consecutiveFailures: 0 }]);
+    limiter.workspaceAdmits.push(["/ws/" + i, stamps]);
+  }
+  const doc: TriggerStateDoc = { format: "nexus-trigger-state", version: 1, updatedAt: new Date(now).toISOString(), limiter, triggers: [] };
+  writeTriggerState(paths, doc);
+  assert.ok(fs.statSync(paths.state).size > 4 * 1024 * 1024);
+  assert.ok(new WorkspaceRateLimiter().restore(readTriggerState(paths)!.limiter));
+
+  // Fill the rest with valid distinct cooldown keys. Change just one UTF-8 byte at the boundary.
+  const cap = 16 * 1024 * 1024;
+  const cooldown = { until: now + 60000, reason: "limit", failures: 3 };
+  for (let i = 0; i < 3500; i++) limiter.quarantines.push(["/cool/" + i + "\0lint", cooldown]);
+  let remaining = cap - Buffer.byteLength(JSON.stringify(doc) + "\n");
+  for (const pair of limiter.quarantines) {
+    const pad = Math.min(3800, remaining);
+    pair[0] = "x".repeat(pad) + pair[0];
+    remaining -= pad;
+  }
+  assert.equal(remaining, 0);
+  writeTriggerState(paths, doc);
+  const before = fs.readFileSync(paths.state);
+  assert.equal(before.length, cap);
+  assert.ok(new WorkspaceRateLimiter().restore(readTriggerState(paths)!.limiter));
+  limiter.quarantines[0][0] = "é" + limiter.quarantines[0][0].slice(1);
+  assert.throws(() => writeTriggerState(paths, doc), /16 MiB/);
+  assert.deepEqual(fs.readFileSync(paths.state), before);
 });

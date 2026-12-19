@@ -2,6 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { execFileSync } from "node:child_process";
+import { echoInput } from "./echo_input.js";
 import { envWithoutConfiguredHooks } from "./git_hook_guard.js";
 import { tryStateStoreGuard } from "./state_store_guard.js";
 import { ensurePrivateDir, writePrivateFile, fsyncDirectoryDurably } from "./durable_file.js";
@@ -128,6 +129,14 @@ function computeDirSize(dir: string, deadline?: number): number {
   return size;
 }
 
+function isCompanionJsonName(name: string): boolean {
+  return (
+    name.endsWith(".diff-ledger.json")
+    || name.endsWith(".review-snapshot.json")
+    || name.endsWith(".review-ledger.json")
+  );
+}
+
 /** Index companion files once; scanning all names for every task would be quadratic. */
 function recordCompanions(directory: string, names: string[], deadline?: number): {
   records: Map<string, { files: string[]; bytes: number; mtimeMs: number }>;
@@ -137,17 +146,26 @@ function recordCompanions(directory: string, names: string[], deadline?: number)
   for (const name of names) {
     if (deadline && Date.now() >= deadline) return { records, timedOut: true };
     let identity: string | undefined;
+    let directoryCompanion = false;
     if (name.endsWith(".messages.jsonl")) identity = name.slice(0, -".messages.jsonl".length);
     else if (name.endsWith(".history.jsonl")) identity = name.slice(0, -".history.jsonl".length);
-    else identity = /^(.+)\.json\.pre-migration-v(?:0|[1-9]\d*)$/.exec(name)?.[1];
+    else if (name.endsWith(".approvals.jsonl")) identity = name.slice(0, -".approvals.jsonl".length);
+    else if (name.endsWith(".diff-ledger.json")) identity = name.slice(0, -".diff-ledger.json".length);
+    else if (name.endsWith(".review-snapshot.json")) identity = name.slice(0, -".review-snapshot.json".length);
+    else if (name.endsWith(".review-ledger.json")) identity = name.slice(0, -".review-ledger.json".length);
+    else if (name.endsWith(".diffs")) {
+      identity = name.slice(0, -".diffs".length);
+      directoryCompanion = true;
+    } else identity = /^(.+)\.json\.pre-migration-v(?:0|[1-9]\d*)$/.exec(name)?.[1];
     if (!identity) continue;
     const file = path.join(directory, name);
     try {
       const stat = fs.lstatSync(file);
-      if (!stat.isFile()) continue;
+      // A per-operation diff directory is a companion; a link of that name is never followed or collected.
+      if (directoryCompanion ? !stat.isDirectory() : !stat.isFile()) continue;
       const record = records.get(identity) ?? { files: [], bytes: 0, mtimeMs: 0 };
       record.files.push(file);
-      record.bytes += stat.size;
+      record.bytes += directoryCompanion ? computeDirSize(file, deadline) : stat.size;
       record.mtimeMs = Math.max(record.mtimeMs, stat.mtimeMs);
       records.set(identity, record);
     } catch { /* A concurrently removed companion is already absent. */ }
@@ -369,7 +387,7 @@ export function scanTasks(tasksDir: string, checkTestPollution: boolean = false,
         timedOut = true;
         break;
       }
-      if (!name.endsWith(".json") || name.startsWith(".corrupt-")) continue;
+      if (!name.endsWith(".json") || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
 
       const fullPath = path.join(tasksDir, name);
       const stat = safeStat(fullPath);
@@ -442,7 +460,7 @@ export function scanSessions(
             timedOut = true;
             break;
           }
-          if (!presentNames.has(`${cleanId}.json`)) continue;
+          if (isCompanionJsonName(`${cleanId}.json`) || !presentNames.has(`${cleanId}.json`)) continue;
           const primaryFile = path.join(sessionsDir, `${cleanId}.json`);
           const stat = safeStat(primaryFile);
           if (!stat) continue;
@@ -488,7 +506,7 @@ export function scanSessions(
         timedOut = true;
         break;
       }
-      if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-")) continue;
+      if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
       const cleanId = name.replace(/\.json$/, "");
       if (knownFromIndex.has(cleanId)) continue;
 
@@ -711,7 +729,8 @@ function captureRecordIdentities(item: RetentionItem): void {
   const recordFile = item.recordFile ?? item.primaryFile;
   const stem = recordFile.replace(/\.json$/, "");
   const files = new Set([recordFile, item.primaryFile, ...item.associatedFiles,
-    `${stem}.messages.jsonl`, `${stem}.history.jsonl`,
+    `${stem}.messages.jsonl`, `${stem}.history.jsonl`, `${stem}.approvals.jsonl`, `${stem}.diff-ledger.json`,
+    `${stem}.review-snapshot.json`, `${stem}.review-ledger.json`, `${stem}.diffs`,
     `${recordFile}.pre-migration-v0`, `${recordFile}.pre-migration-v1`]);
   item.fileIdentities = Object.fromEntries([...files].map(file => [file, fileIdentity(file)]));
   // A record replaced between scan and identity capture must never inherit the
@@ -719,10 +738,40 @@ function captureRecordIdentities(item: RetentionItem): void {
   if (item.primaryIdentity !== item.fileIdentities[item.primaryFile]) item.fileIdentities[item.primaryFile] = "changed-during-scan";
 }
 
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const BYTES_PER_MIB = 1024 * 1024;
+
+function isWholeLimit(value: unknown, unit: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && Number.isSafeInteger(value * unit);
+}
+
+/** Reject a retention limit that is not a whole, non-negative number whose converted value is still a safe integer. */
+export function assertRetentionLimits(options: Pick<RetentionPolicyOptions, "maxAgeDays" | "maxSizeBytes">): void {
+  const { maxAgeDays, maxSizeBytes } = options;
+  if (maxAgeDays !== undefined && !isWholeLimit(maxAgeDays, MS_PER_DAY)) {
+    throw new RangeError(`Invalid maxAgeDays ${echoInput(maxAgeDays)}: expected a whole number of days from 0 to ${Math.floor(Number.MAX_SAFE_INTEGER / MS_PER_DAY)}.`);
+  }
+  if (maxSizeBytes !== undefined && !isWholeLimit(maxSizeBytes, 1)) {
+    throw new RangeError(`Invalid maxSizeBytes ${echoInput(maxSizeBytes)}: expected a whole number of bytes from 0 to ${Number.MAX_SAFE_INTEGER}.`);
+  }
+}
+
+/** Parse a command-line `--max-age-days` / `--max-size-mb` value: digits only, and safe once converted. */
+export function parseRetentionLimit(raw: string, unit: "days" | "mib"): number {
+  const factor = unit === "days" ? MS_PER_DAY : BYTES_PER_MIB;
+  const value = /^\d+$/.test(raw) ? Number(raw) : NaN;
+  if (!isWholeLimit(value, factor)) {
+    const max = Math.floor(Number.MAX_SAFE_INTEGER / factor);
+    throw new RangeError(`expected a whole number from 0 to ${max} ${unit === "days" ? "days" : "MiB"}`);
+  }
+  return value;
+}
+
 /**
  * Plan garbage collection according to age, size cap, and test pollution rules (REQ-PER-102, DEC-11).
  */
 export function planRetention(options: RetentionPolicyOptions = {}): RetentionPlan {
+  assertRetentionLimits(options);
   const startTime = Date.now();
   const home = options.home || os.homedir();
   const maxAgeDays = options.maxAgeDays !== undefined ? options.maxAgeDays : DEFAULT_RETENTION_MAX_AGE_DAYS;

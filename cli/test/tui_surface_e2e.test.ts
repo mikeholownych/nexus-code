@@ -89,6 +89,63 @@ const lines = (file: string) => (fs.existsSync(file) ? fs.readFileSync(file, "ut
 const squeeze = (text: string) => text.replace(/\s/g, "");
 const shows = (screen: string[], text: string) => screen.some((line) => squeeze(line).includes(squeeze(text)));
 
+ptyTest("grouped inspector keys open the same diff without submitting a draft", { timeout: 90_000 }, async () => {
+  const home = makeHome();
+  const fixture = path.join(home, "panel.mjs");
+  const writes = path.join(home, "writes");
+  try {
+    fs.writeFileSync(fixture, String.raw`import fs from "node:fs";
+import readline from "node:readline";
+readline.createInterface({ input: process.stdin }).on("line", line => {
+  fs.appendFileSync(process.env.HOME + "/writes", line + "\n");
+  if (JSON.parse(line).type === "shutdown") process.exit(0);
+});
+const emit = event => console.log(JSON.stringify({ v: 1, ...event }));
+emit({ type: "hello", protocol: 1, pid: process.pid });
+emit({ type: "session.state", workspace: "/w", workspace_name: "w", model: "m", mode: "auto", busy: false, git: null });
+for (const name of ["one", "two"]) emit({
+  type: "file.diff", turn_id: "t1", call_id: name, evidence: name, path: name + ".ts",
+  kind: "modified", added: 1, removed: 1, preview: "-before\n+after", truncated: true, total_lines: 100,
+});`);
+    const drive = String.raw`
+import json, os, sys
+from tui_diff_driver import DiffSession, has
+from tui_pty_driver import pty_env
+tui, fixture, node, draft, keys = sys.argv[1:]
+s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
+                pty_env({"TERM": "xterm-256color"}), 110, 35, [])
+try:
+    s.wait_text("Enter send", 10)
+    if draft:
+        s.send(draft)
+    s.send("\x02")
+    s.wait_screen(lambda rows: has(rows, "Inspector") and has(rows, "two.ts"), 5, "inspector")
+    for key in json.loads(keys):
+        s.send(key)
+    s.wait_screen(lambda rows: has(rows, "reviewing a diff"), 5, "diff")
+finally:
+    s.send("\x1b")
+    s.send("\t")
+    s.send("\x03\x03\x03")
+    if s.wait_exit(5) != 0:
+        raise RuntimeError("viewer did not exit cleanly")
+`;
+    for (const [draft, keys] of [["draft", ["j", "\r"]], ["draft", ["j\r"]], ["", ["jj\r"]]] as const) {
+      fs.rmSync(writes, { force: true });
+      execFileSync("python3", ["-B", "-c", drive, TUI, fixture, process.execPath, draft, JSON.stringify(keys)], {
+        cwd: path.dirname(DRIVER),
+        env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") },
+        timeout: 30_000,
+      });
+      assert.deepEqual(lines(writes).map((event) => [event.type, event.evidence]), [
+        ["tool.detail", "two"], ["shutdown", undefined],
+      ]);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 ptyTest("the whole live TUI through a pseudo-terminal", { timeout: 420_000 }, async () => {
   for (const p of [TUI, SIDECAR]) assert.ok(fs.existsSync(p), `missing ${p} (run make build)`);
   const repo = makeRepo({
@@ -172,16 +229,15 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
   assert.ok(shows(md, "Cache layer plan") && md.some((l) => l.includes("Option │ Default")) && md.some((l) => l.includes("↪")), md.join("\n"));
   // Streaming showed no raw markers either.
   assert.ok(!screens["02-streaming"].some((l) => l.includes("**") || l.includes("## ")), screens["02-streaming"].join("\n"));
-  // Tools: bounded command output with an exact count; a failed read stays failed.
+  // Tools: 1-line compression for exit_code == 0 (WP-2); a failed read stays failed.
   const tools = screens["07-tools-final"];
-  assert.ok(tools.some((l) => l.includes("✓ Run shell command")) && tools.some((l) => l.includes("+118 more lines (enter to expand)")), tools.join("\n"));
-  assert.ok(tools.some((l) => l.includes("esc:") && l.includes("end")), `the output's last line is shown: ${tools.join("\n")}`);
+  assert.ok(tools.some((l) => l.includes("Run shell command")) && !tools.some((l) => l.includes("+118 more lines")), tools.join("\n"));
   assert.ok(tools.some((l) => l.includes("× Read missing.txt")), tools.join("\n"));
   assert.equal(r.raw_has_file_escape, false, "the OSC 52 sequence printed by the command never reached the terminal");
-  // One activity indicator: the status bar never animates.
+  // One activity indicator: the status bar never animates; live pulse appears above composer.
   const spinner = /[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]/;
   for (const [name, rows] of Object.entries(screens)) assert.ok(!spinner.test(rows[0]), `${name}: status bar shows no spinner`);
-  assert.ok(spinner.test(screens["04-slow-inference"].at(-5)!) && shows(screens["04-slow-inference"], "thinking"), screens["04-slow-inference"].join("\n"));
+  assert.ok(shows(screens["04-slow-inference"].slice(-6), "[Esc stop]"), screens["04-slow-inference"].join("\n"));
   // Scrolling: position kept, new output announced.
   assert.ok(r.scroll_kept, "the reading position is kept while output arrives");
   assert.ok(shows(screens["06-scrolled-back-new-output"], "↓ new output"), screens["06-scrolled-back-new-output"].join("\n"));
@@ -204,7 +260,11 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
   // Narrow and short windows: nothing wider than the terminal; the composer line is kept.
   for (const [name, width] of [["19-narrow", 60], ["21-resize-during-stream", 64], ["20-short", 80]] as const) {
     assert.ok(screens[name].every((l) => [...l].length <= width), `${name} fits ${width} columns`);
-    assert.ok(screens[name].at(-3)!.startsWith("│ >") && screens[name].at(-1)!.includes("enter"), `${name} keeps the composer`);
+    assert.ok(
+      screens[name].slice(-5, -1).some((l) => l.trimStart().startsWith(">") || l.trimStart().startsWith("›")) &&
+      screens[name].at(-1)!.toLowerCase().includes("enter"),
+      `${name} keeps the composer`,
+    );
   }
   assert.equal(r.idle_bytes, 0, "nothing is redrawn while idle");
   // Crash: signal named, chatter dropped, draft kept; restart then /resume restores the conversation.
@@ -219,3 +279,64 @@ function assertSurface(r: any, events: any[], commands: any[], shows: (screen: s
   const results = events.filter((e) => e.type === "turn.result").map((e) => e.turn_id);
   assert.equal(new Set(results).size, results.length, "one result per turn");
 }
+
+ptyTest("resizing releases hidden focus and the inspector preserves Ctrl+C", { timeout: 60_000 }, async () => {
+  const home = makeHome();
+  const fixture = path.join(home, "interrupt.mjs");
+  const writes = path.join(home, "writes");
+  try {
+    fs.writeFileSync(fixture, String.raw`import fs from "node:fs";
+import readline from "node:readline";
+readline.createInterface({ input: process.stdin }).on("line", line => {
+  fs.appendFileSync(process.env.HOME + "/writes", line + "\n");
+  if (JSON.parse(line).type === "shutdown") process.exit(0);
+});
+const emit = event => console.log(JSON.stringify({ v: 1, ...event }));
+emit({ type: "hello", protocol: 1, pid: process.pid });
+emit({ type: "session.state", workspace: "/w", workspace_name: "w", model: "m", mode: "auto",
+       busy: process.env.FIXTURE_BUSY === "yes", git: null });`);
+    const drive = String.raw`
+import os, sys
+from tui_diff_driver import DiffSession, has
+from tui_pty_driver import pty_env
+tui, fixture, node = sys.argv[1:]
+s = DiffSession([tui, "--live", "--sidecar", fixture, "--node", node, "--", "-w", os.environ["HOME"]],
+                pty_env({"TERM": "xterm-256color"}), 140, 35, [])
+s.wait_screen(lambda rows: has(rows, "[Inspector ^B]") and not has(rows, "Modified Files"), 5, "wide default collapsed")
+if os.environ["FIXTURE_BUSY"] == "no":
+    s.send("draft")
+    s.send("\x02")
+    s.wait_screen(lambda rows: has(rows, "Modified Files"), 10, "opened")
+    s.send("\x02")
+    s.set_size(85, 35)
+    s.wait_screen(lambda rows: has(rows, "draft") and not has(rows, "Modified Files") and max((len(r) for r in rows), default=0) < 100, 10, "collapsed")
+    s.send("x")
+    s.wait_screen(lambda rows: has(rows, "draftx"), 10, "narrow typed")
+    s.set_size(140, 35)
+    s.wait_screen(lambda rows: has(rows, "draftx") and not has(rows, "Modified Files") and max((len(r) for r in rows), default=0) > 100, 10, "wide still collapsed")
+    s.send("y")
+    s.wait_screen(lambda rows: has(rows, "draftxy"), 10, "restored composer")
+else:
+    s.wait_screen(lambda rows: has(rows, "to steer"), 10, "busy session")
+s.send("\x02")
+s.wait_screen(lambda rows: has(rows, "Modified Files"), 5, "focused inspector")
+s.send("\x03")
+if os.environ["FIXTURE_BUSY"] == "no":
+    s.wait_screen(lambda rows: not has(rows, "draftxy"), 5, "cleared draft")
+s.send("\x03")
+if s.wait_exit(5) != 0:
+    raise RuntimeError("second interrupt did not quit")
+`;
+    for (const busy of ["no", "yes"]) {
+      fs.rmSync(writes, { force: true });
+      execFileSync("python3", ["-B", "-c", drive, TUI, fixture, process.execPath], {
+        cwd: path.dirname(DRIVER),
+        env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), FIXTURE_BUSY: busy },
+        timeout: 25_000,
+      });
+      assert.deepEqual(lines(writes).map((event) => event.type), busy === "yes" ? ["cancel", "shutdown"] : ["shutdown"]);
+    }
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});

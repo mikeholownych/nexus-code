@@ -81,6 +81,8 @@ pub enum Entry {
     EarlierTool {
         tool: String,
         subject: String,
+        /// The operator declined this call; it never ran.
+        denied: bool,
     },
     /// What a command reported. `diff` asks for unified-diff colouring.
     Output {
@@ -150,6 +152,14 @@ pub struct ToolRun {
     pub started: Option<Instant>,
     pub duration_ms: Option<u64>,
     pub output: Option<ToolOutput>,
+    /// Number of consecutive identical tool calls collapsed into this row (`0` or `1` = single call).
+    pub repeat_count: u32,
+    /// Cumulative duration across repeated calls for computing average duration.
+    pub total_duration_ms: u64,
+    /// Canonical `(tool_name, normalized_args_summary)` signature for consecutive deduplication.
+    pub canonical_sig: Option<(String, String)>,
+    /// Line count from the latest `tool.end`, used to distinguish `read_file` slices.
+    pub last_lines: Option<u64>,
 }
 
 impl PartialEq for ToolRun {
@@ -433,6 +443,8 @@ pub enum ReviewMutation {
 /// Multi-file session diff review state (file tree, ownership, validation linkage, safe revert).
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionReviewData {
+    /// An inspector selection must still exist in the returned ledger.
+    requested_path: Option<String>,
     pub snapshot: diff_view::SessionDiffSnapshot,
     pub selected_file: usize,
     pub file_scroll: usize,
@@ -643,6 +655,23 @@ const WHEEL_ROWS: usize = 3;
 /// Tool calls whose result the turn banner already reports.
 const HIDDEN_TOOLS: &[&str] = &["task_completed"];
 
+fn tool_signature(tool: &str, subject: &str) -> (String, String) {
+    let normalized = subject.split_whitespace().collect::<Vec<_>>().join(" ");
+    (tool.trim().to_owned(), normalized)
+}
+
+fn read_subject_has_range(subject: &str) -> bool {
+    if subject.contains('(') && subject.contains(')') {
+        return true;
+    }
+    subject.rsplit_once(':').is_some_and(|(_, tail)| {
+        !tail.is_empty()
+            && tail
+                .chars()
+                .all(|c| c.is_ascii_digit() || matches!(c, '-' | '–'))
+    })
+}
+
 /// The prompt just sent, kept until the turn is accepted: the id, the draft, and the transcript entries pushed for it
 /// (the prompt line, then the paste block when it held paste buffers).
 struct SentPrompt {
@@ -744,6 +773,7 @@ pub struct LiveState {
     gate_supported: bool,
     gate_request: Option<String>,
     pub link: Link,
+    session_received: bool,
     pub session: Session,
     pub transcript: Vec<Entry>,
     pub composer: Composer,
@@ -821,6 +851,8 @@ pub struct LiveState {
     pub quit_asked: bool,
     /// Text the live loop is to put on the terminal clipboard before the next frame (written once, then cleared).
     clipboard: Option<String>,
+    /// Verbose tool trace mode (`Ctrl+O` / `Ctrl+T`): expands stdout/stderr on successful tool calls.
+    pub verbose_tools: bool,
 }
 
 impl LiveState {
@@ -834,6 +866,7 @@ impl LiveState {
             gate_supported: false,
             gate_request: None,
             link: Link::Connecting,
+            session_received: false,
             session: Session::default(),
             transcript: Vec::new(),
             composer: Composer::default(),
@@ -876,6 +909,7 @@ impl LiveState {
             pending_approvals: std::collections::VecDeque::new(),
             submit_when_ready: false,
             session_saved: false,
+            verbose_tools: false,
         }
     }
 
@@ -1153,7 +1187,7 @@ impl LiveState {
     pub fn connecting(&self) -> bool {
         match self.link {
             Link::Connecting => true,
-            Link::Ready => self.session.workspace_name.is_empty(),
+            Link::Ready => !self.session_received,
             Link::Crashed { .. } => false,
         }
     }
@@ -1178,6 +1212,13 @@ impl LiveState {
     }
 
     pub fn apply(&mut self, event: Event) {
+        // Only locally outstanding steering can change the transcript or draft.
+        // Terminal acknowledgements remove this ID, so replays need no tombstones.
+        if let Event::SteerAck { id, .. } = &event
+            && !self.steer_texts.contains_key(id)
+        {
+            return;
+        }
         if matches!(
             event,
             Event::ToolStart { .. } | Event::FileDiff { .. } | Event::SessionResumed { .. }
@@ -1210,7 +1251,7 @@ impl LiveState {
                 | Event::SteerAck { .. }
                 | Event::History { .. }
         );
-        self.apply_event(event);
+        self.guard_queued_draft(|state| state.apply_event(event));
         self.promote_pending_approval();
         if self.submit_when_ready && self.link == Link::Ready && !self.connecting() {
             self.submit_when_ready = false;
@@ -1320,6 +1361,7 @@ impl LiveState {
                 context_limit,
                 endpoint_kind,
             } => {
+                self.session_received = true;
                 self.workspace = workspace;
                 self.plan = plan;
                 self.session_files = session_files.filter(|f| !busy && f.total >= f.files.len());
@@ -1433,7 +1475,7 @@ impl LiveState {
                 id,
                 status,
                 message,
-                text,
+                ..
             } => {
                 let state = SteerState::from_ack(&status);
                 if let Some(Entry::Steer {
@@ -1446,15 +1488,20 @@ impl LiveState {
                     .rev()
                     .find(|entry| matches!(entry, Entry::Steer { id: sent, .. } if *sent == id))
                 {
-                    *slot = state;
-                    *note = message.clone();
-                }
-                if !state.open() {
-                    let kept = self.steer_texts.remove(&id);
-                    if matches!(state, SteerState::Cancelled | SteerState::Rejected) {
-                        let returned = text.or(kept).unwrap_or_default();
-                        self.restore_draft(&returned);
+                    // A resend can produce queued -> duplicate -> applied.
+                    // The duplicate concerns the resend, not the pending original.
+                    if state == SteerState::Duplicate && *slot != SteerState::Sending {
+                        return;
                     }
+                    *slot = state;
+                    *note = message;
+                }
+                if !state.open()
+                    && let Some(original) = self.steer_texts.remove(&id)
+                    && matches!(state, SteerState::Cancelled | SteerState::Rejected)
+                {
+                    // The wire echo is sanitized and may have been truncated.
+                    self.restore_draft(&original);
                 }
             }
             // One entry per model reply: text after a new step (a tool call, a continuation) starts a new one.
@@ -1482,6 +1529,7 @@ impl LiveState {
                 evidence,
             } => {
                 if !HIDDEN_TOOLS.contains(&tool.as_str()) {
+                    let sig = tool_signature(&tool, &subject);
                     let subject = if tool == "spawn_subagent" {
                         profile.unwrap_or(subject)
                     } else if tool == "run_command" {
@@ -1489,19 +1537,54 @@ impl LiveState {
                     } else {
                         subject
                     };
-                    self.transcript.push(Entry::Tool {
-                        call_id,
-                        tool,
-                        subject,
-                        status: ToolStatus::Running,
-                        summary: String::new(),
-                        evidence,
-                        diff: None,
-                        run: Box::new(ToolRun {
-                            started: Some(self.now.max(Instant::now())),
-                            ..ToolRun::default()
-                        }),
-                    });
+                    let collapsed = if tool != "spawn_subagent"
+                        && (tool != "read_file" || read_subject_has_range(&subject))
+                        && let Some(Entry::Tool {
+                            call_id: prev_id,
+                            tool: prev_tool,
+                            subject: prev_subject,
+                            status: prev_status,
+                            evidence: prev_evidence,
+                            diff: None,
+                            run,
+                            ..
+                        }) = self.transcript.last_mut()
+                        && *prev_status == ToolStatus::Succeeded
+                        && (run.canonical_sig.as_ref().is_some_and(|prev| prev == &sig)
+                            || (run.canonical_sig.is_none()
+                                && tool_signature(prev_tool, prev_subject) == sig))
+                    {
+                        *prev_id = call_id.clone();
+                        *prev_evidence = evidence.clone();
+                        *prev_status = ToolStatus::Running;
+                        if run.repeat_count <= 1 {
+                            run.total_duration_ms = run.duration_ms.unwrap_or(0);
+                        }
+                        run.repeat_count = run.repeat_count.max(1).saturating_add(1);
+                        run.output = None;
+                        run.last_lines = None;
+                        run.started = Some(self.now.max(Instant::now()));
+                        true
+                    } else {
+                        false
+                    };
+                    if !collapsed {
+                        self.transcript.push(Entry::Tool {
+                            call_id,
+                            tool,
+                            subject,
+                            status: ToolStatus::Running,
+                            summary: String::new(),
+                            evidence,
+                            diff: None,
+                            run: Box::new(ToolRun {
+                                started: Some(self.now.max(Instant::now())),
+                                repeat_count: 1,
+                                canonical_sig: Some(sig),
+                                ..ToolRun::default()
+                            }),
+                        });
+                    }
                 }
             }
             Event::ToolEnd {
@@ -1572,8 +1655,19 @@ impl LiveState {
                         run.duration_ms = None;
                     } else {
                         *slot = summary;
-                        run.duration_ms = duration_ms;
+                        if run.repeat_count > 1 {
+                            if let Some(ms) = duration_ms {
+                                run.total_duration_ms = run.total_duration_ms.saturating_add(ms);
+                                run.duration_ms = Some(
+                                    run.total_duration_ms / u64::from(run.repeat_count.max(1)),
+                                );
+                            }
+                        } else {
+                            run.duration_ms = duration_ms;
+                            run.total_duration_ms = duration_ms.unwrap_or(0);
+                        }
                     }
+                    run.last_lines = Some(lines);
                     if let Some(preview) = preview {
                         run.output = Some(ToolOutput {
                             detail_capped,
@@ -1582,10 +1676,80 @@ impl LiveState {
                             exit_code,
                             timed_out,
                         });
+                    } else {
+                        run.output = None;
                     }
                     // A failed call never shows a change as if it had succeeded.
                     if !success {
                         *diff = None;
+                    }
+                }
+                if tool == "read_file" && success && !denied && self.transcript.len() >= 2 {
+                    let last_idx = self.transcript.len() - 1;
+                    let should_merge =
+                        match (&self.transcript[last_idx - 1], &self.transcript[last_idx]) {
+                            (
+                                Entry::Tool {
+                                    tool: prev_tool,
+                                    subject: prev_subject,
+                                    status: ToolStatus::Succeeded,
+                                    summary: prev_summary,
+                                    diff: None,
+                                    run: prev_run,
+                                    ..
+                                },
+                                Entry::Tool {
+                                    call_id: cur_id,
+                                    tool: cur_tool,
+                                    subject: cur_subject,
+                                    status: ToolStatus::Succeeded,
+                                    summary: cur_summary,
+                                    diff: None,
+                                    run: cur_run,
+                                    ..
+                                },
+                            ) => {
+                                cur_id == &call_id
+                                    && prev_tool == "read_file"
+                                    && cur_tool == "read_file"
+                                    && cur_run.repeat_count <= 1
+                                    && tool_signature(prev_tool, prev_subject)
+                                        == tool_signature(cur_tool, cur_subject)
+                                    && prev_summary == cur_summary
+                                    && prev_run.last_lines == cur_run.last_lines
+                            }
+                            _ => false,
+                        };
+                    if should_merge
+                        && let Some(Entry::Tool {
+                            call_id: cur_id,
+                            evidence: cur_evidence,
+                            run: cur_run,
+                            ..
+                        }) = self.transcript.pop()
+                        && let Some(Entry::Tool {
+                            call_id: prev_id,
+                            evidence: prev_evidence,
+                            run: prev_run,
+                            ..
+                        }) = self.transcript.last_mut()
+                    {
+                        *prev_id = cur_id;
+                        *prev_evidence = cur_evidence;
+                        if prev_run.repeat_count <= 1 {
+                            prev_run.total_duration_ms = prev_run.duration_ms.unwrap_or(0);
+                        }
+                        prev_run.repeat_count = prev_run.repeat_count.max(1).saturating_add(1);
+                        if let Some(ms) = cur_run.duration_ms {
+                            prev_run.total_duration_ms =
+                                prev_run.total_duration_ms.saturating_add(ms);
+                            prev_run.duration_ms = Some(
+                                prev_run.total_duration_ms
+                                    / u64::from(prev_run.repeat_count.max(1)),
+                            );
+                        }
+                        prev_run.output = cur_run.output;
+                        prev_run.last_lines = cur_run.last_lines;
                     }
                 }
             }
@@ -1736,12 +1900,13 @@ impl LiveState {
                 }
                 if code == "NO_PROVIDER" {
                     // The sidecar refused a prompt that could only fail: the message says why, and the draft is not lost.
-                    if let Some(sent) = self.sent_prompt.take() {
-                        if id.as_deref() == Some(sent.id.as_str()) {
-                            self.mark_unsent(&sent);
-                            if self.composer.is_empty() {
-                                self.composer.restore_draft(&sent.draft);
-                            }
+                    if let Some(sent) = self
+                        .sent_prompt
+                        .take_if(|sent| id.as_ref() == Some(&sent.id))
+                    {
+                        self.mark_unsent(&sent);
+                        if self.composer.is_empty() {
+                            self.composer.restore_draft(&sent.draft);
                         }
                     }
                     self.transcript.push(Entry::Notice(message));
@@ -1828,6 +1993,7 @@ impl LiveState {
                 for message in messages {
                     match (message.role.as_str(), message.turn) {
                         ("tool", _) => self.transcript.push(Entry::EarlierTool {
+                            denied: message.status.as_deref() == Some("denied"),
                             subject: if message.tool.as_deref() == Some("run_command") {
                                 message
                                     .display_title
@@ -2056,7 +2222,15 @@ impl LiveState {
         self.session_saved = false;
         self.quit_asked = false;
         self.link = Link::Connecting;
-        self.session.busy = false;
+        self.session_received = false;
+        self.session = Session::default();
+        self.session_files = None;
+        self.commands.clear();
+        self.pending = None;
+        self.sent_prompt = None;
+        self.submit_when_ready = false;
+        self.outbox.clear();
+        self.stall = None;
         self.cancel_requested = false;
         self.cancel_started = None;
         self.transcript.push(Entry::Notice(
@@ -2068,7 +2242,28 @@ impl LiveState {
         self.on_paste_at(text, Instant::now());
     }
 
+    // An early Enter confirms only the draft as it stood then. Compare on every
+    // edit, so undoing a change cannot silently re-arm the original Enter.
+    // Cursor movement leaves the draft intact. No copy on the normal ready path.
+    fn guard_queued_draft<T>(&mut self, change: impl FnOnce(&mut Self) -> T) -> T {
+        if !std::mem::take(&mut self.submit_when_ready) {
+            return change(self);
+        }
+        let before = self.composer.text().to_owned();
+        let result = change(self);
+        // An explicit submit during completion confirms the new draft itself.
+        // A protocol failure cancels the queue even when the text is unchanged.
+        if !matches!(self.link, Link::Crashed { .. }) {
+            self.submit_when_ready |= self.composer.text() == before;
+        }
+        result
+    }
+
     pub fn on_paste_at(&mut self, text: &str, now: Instant) {
+        self.guard_queued_draft(|state| state.handle_paste(text, now));
+    }
+
+    fn handle_paste(&mut self, text: &str, now: Instant) {
         // A paste is input just like typing: an approval panel that appears right after it starts with its guard on.
         self.last_key = Some(now);
         self.quit_asked = false;
@@ -2117,6 +2312,15 @@ impl LiveState {
         self.note_approval_shown(now);
         if let Some(Overlay::Approval(approval)) = &mut self.overlay {
             approval.read_all = true;
+        }
+    }
+
+    pub(super) fn note_typing_key(&mut self, key: KeyEvent, now: Instant) {
+        if matches!(
+            key.code,
+            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete
+        ) {
+            self.last_key = Some(now);
         }
     }
 
@@ -2601,15 +2805,10 @@ impl LiveState {
 
     pub fn on_key_at(&mut self, key: KeyEvent, now: Instant) -> Option<Action> {
         let before = self.scroll_back;
-        let action = self.handle_key(key, now);
+        let action = self.guard_queued_draft(|state| state.handle_key(key, now));
         // Typing keys (characters, Enter, Tab, Backspace, Delete), including the Enter that sent a prompt and the key that
         // answered an approval: an approval panel that appears right after them starts with its guard on.
-        if matches!(
-            key.code,
-            KeyCode::Char(_) | KeyCode::Enter | KeyCode::Tab | KeyCode::Backspace | KeyCode::Delete
-        ) {
-            self.last_key = Some(now);
-        }
+        self.note_typing_key(key, now);
         self.promote_pending_approval();
         // The operator moved the window: the next frame keeps their position instead of the previous anchor.
         if self.scroll_back != before {
@@ -2722,6 +2921,14 @@ impl LiveState {
                 }
             }
             KeyCode::Esc => None,
+            KeyCode::Char('t') if ctrl => {
+                self.verbose_tools = !self.verbose_tools;
+                None
+            }
+            KeyCode::Char('o') if ctrl && self.composer.paste_at_cursor().is_none() => {
+                self.verbose_tools = !self.verbose_tools;
+                None
+            }
             _ if self.focus == Focus::Transcript => self.on_transcript_key(key),
             KeyCode::Char('?') if !ctrl && self.composer.is_empty() => {
                 self.overlay = Some(Overlay::Help { scroll: 0 });
@@ -2915,7 +3122,8 @@ impl LiveState {
     }
 
     fn submit(&mut self) -> Option<Action> {
-        if self.composer.expand(self.composer.text()).trim().is_empty() {
+        let expanded = self.composer.expand();
+        if expanded.trim().is_empty() {
             return None;
         }
         if matches!(self.link, Link::Crashed { .. }) {
@@ -2927,16 +3135,23 @@ impl LiveState {
             self.submit_when_ready = true;
             return None;
         }
-        // Slash commands are read from the draft as typed: a paste buffer is data, never a command name.
-        let raw = self.composer.text().to_string();
-        let display = self.composer.display(&raw);
-        let invocation = slash::parse(&raw).map(|invocation| match invocation {
-            Invocation::Remote { command, args } => Invocation::Remote {
-                command,
-                args: self.composer.expand(&args),
-            },
-            other => other,
+        // A buffer cannot supply the command name. Check multiline eligibility
+        // against the full text, including line breaks inside buffered arguments.
+        let display = self.composer.display();
+        let name_is_typed = self.composer.before_first_paste().is_none_or(|prefix| {
+            let typed = prefix.trim_start();
+            typed.starts_with('!')
+                || (typed.starts_with('/') && typed.contains(char::is_whitespace))
         });
+        let invocation = if name_is_typed {
+            // Quit has no arguments. Never silently discard a buffered objective.
+            slash::parse(&expanded).filter(|command| {
+                !matches!(command, Invocation::Quit) || self.composer.before_first_paste().is_none()
+            })
+        } else {
+            None
+        };
+        drop(expanded);
         if self.session.busy {
             return self.submit_while_busy(display, invocation);
         }
@@ -3240,6 +3455,16 @@ impl LiveState {
         self.open_session_review_with_banner(scope, refresh, None)
     }
 
+    pub(super) fn open_inspector_review(&mut self, path: String) -> Option<Action> {
+        let action = self.open_session_review(SessionScope::Session, false);
+        if let Some(Overlay::Review(review)) = &mut self.overlay
+            && let Some(session) = &mut review.session
+        {
+            session.requested_path = Some(path);
+        }
+        action
+    }
+
     fn open_session_review_with_banner(
         &mut self,
         scope: SessionScope,
@@ -3255,6 +3480,19 @@ impl LiveState {
             ),
             _ => (false, DiffViewMode::Unified, false, true),
         };
+        // Refresh replaces the request ID, but an unresolved inspector selection
+        // still belongs to the session that supplied it, even after reconnect.
+        let mut session_id = self.session.session_id.clone().unwrap_or_default();
+        let mut requested_path = None;
+        if refresh
+            && scope == SessionScope::Session
+            && let Some(Overlay::Review(review)) = &self.overlay
+            && let Some(session) = &review.session
+            && let Some(path) = &session.requested_path
+        {
+            requested_path = Some(path.clone());
+            session_id.clone_from(&session.snapshot.session_id);
+        }
         self.panel_seq += 1;
         let request = format!("d{}", self.panel_seq);
         let unavailable = self.link != Link::Ready;
@@ -3274,10 +3512,11 @@ impl LiveState {
             view_mode,
             compact_context,
             session: Some(Box::new(SessionReviewData {
+                requested_path,
                 snapshot: diff_view::SessionDiffSnapshot {
                     version: 1,
                     scope: scope.as_arg().into(),
-                    session_id: self.session.session_id.clone().unwrap_or_default(),
+                    session_id,
                     turn_id: None,
                     workspace: self.session.workspace_name.clone(),
                     freshness: if self.session.busy {
@@ -3348,10 +3587,64 @@ impl LiveState {
             }
             match diff_view::parse_session_diff_snapshot(output) {
                 Ok(snapshot) => {
-                    let selected_file = prev_path
-                        .as_deref()
-                        .and_then(|p| snapshot.files.iter().position(|f| f.path == p))
-                        .unwrap_or(0);
+                    let requested = review.session.as_ref().and_then(|s| {
+                        s.requested_path
+                            .as_ref()
+                            .map(|path| (path, &s.snapshot.session_id))
+                    });
+                    let selected_file = if let Some((path, original)) = requested {
+                        if snapshot.scope != "session"
+                            || (!original.is_empty() && *original != snapshot.session_id)
+                            || self
+                                .session
+                                .session_id
+                                .as_ref()
+                                .is_some_and(|id| *id != snapshot.session_id)
+                        {
+                            review.content = Loaded::Failed("Session changed. Reopen the inspector to review the current changes.".into());
+                            return true;
+                        }
+                        // The sidecar projects session paths through capText at 512
+                        // UTF-16 units. A prefix and length cannot identify a file.
+                        if path
+                            .rsplit_once("…[truncated ")
+                            .is_some_and(|(prefix, suffix)| {
+                                prefix.encode_utf16().count() == 512
+                                    && suffix
+                                        .strip_suffix(" chars]")
+                                        .is_some_and(|n| n.parse::<usize>().is_ok())
+                            })
+                        {
+                            review.content = Loaded::Failed(
+                                "Inspector path was truncated. Open /diff to select the full path."
+                                    .into(),
+                            );
+                            return true;
+                        }
+                        let mut matches = snapshot
+                            .files
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, f)| f.path == *path);
+                        let Some((index, _)) = matches.next() else {
+                            review.content = Loaded::Failed(format!(
+                                "File no longer listed in the session diff: {path}"
+                            ));
+                            return true;
+                        };
+                        if matches.next().is_some() {
+                            review.content = Loaded::Failed(format!(
+                                "More than one session change matches {path}. Open /diff to select one."
+                            ));
+                            return true;
+                        }
+                        index
+                    } else {
+                        prev_path
+                            .as_deref()
+                            .and_then(|p| snapshot.files.iter().position(|f| f.path == p))
+                            .unwrap_or(0)
+                    };
                     let content = if let Some(entry) = snapshot.files.get(selected_file) {
                         Loaded::Ready(ReviewContent::for_session_file(
                             entry,
@@ -3369,6 +3662,7 @@ impl LiveState {
                     review.top = 0;
                     review.left = 0;
                     review.session = Some(Box::new(SessionReviewData {
+                        requested_path: None,
                         snapshot,
                         selected_file,
                         file_scroll: 0,
@@ -4548,19 +4842,69 @@ mod tests {
         state.on_key(key(KeyCode::Enter));
         state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g1","status":"cancelled","message":"Not applied","text":"stop and summarise"}"#));
         assert_eq!(steer_state(&state, "g1"), Some(SteerState::Cancelled));
-        assert_eq!(
-            state.composer.expand(state.composer.text()),
-            "stop and summarise"
-        );
+        assert_eq!(state.composer.expand(), "stop and summarise");
         state.composer.clear();
         state.on_paste("line one\nline two");
         state.on_key(key(KeyCode::Enter));
         state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g2","status":"rejected","message":"/test is running"}"#));
         assert_eq!(
-            state.composer.expand(state.composer.text()),
+            state.composer.expand(),
             "line one\nline two",
             "text kept by the client when the ack carries none"
         );
+    }
+
+    #[test]
+    fn terminal_steering_restores_only_the_local_message_once() {
+        for len in [63_997, 64_000, 65_003] {
+            let mut state = busy();
+            let original = format!("{}END", "x".repeat(len - 3));
+            state.on_paste(&original);
+            state.on_key(key(KeyCode::Enter));
+            let echo = if len > 64_000 {
+                format!("{}…[truncated 1003 chars]", &original[..64_000])
+            } else {
+                original.clone()
+            };
+            let cancelled = serde_json::json!({
+                "v":1, "type":"steer.ack", "id":"g1", "status":"cancelled",
+                "message":"Not applied", "text":echo
+            })
+            .to_string();
+            for _ in 0..2 {
+                state.apply(ev(&cancelled));
+            }
+            state.apply(ev(
+                r#"{"v":1,"type":"steer.ack","id":"g1","status":"queued","message":"late"}"#,
+            ));
+            assert_eq!(steer_state(&state, "g1"), Some(SteerState::Cancelled));
+            assert_eq!(state.composer.expand(), original);
+            assert!(state.steer_texts.is_empty());
+            assert!(
+                state
+                    .transcript
+                    .iter()
+                    .any(|entry| matches!(entry, Entry::Steer {text,..} if text.len() < 100))
+            );
+        }
+    }
+
+    #[test]
+    fn duplicate_resend_does_not_settle_the_original_or_reopen_an_applied_message() {
+        let mut state = busy();
+        type_text(&mut state, "original");
+        state.on_key(key(KeyCode::Enter));
+        for status in ["queued", "duplicate", "applied", "cancelled", "deferred"] {
+            state.apply(ev(&serde_json::json!({
+                "v":1, "type":"steer.ack", "id":"g1", "status":status,
+                "message":"result", "text":"stale"
+            })
+            .to_string()));
+        }
+        state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"other","status":"rejected","message":"unknown","text":"foreign"}"#));
+        assert_eq!(steer_state(&state, "g1"), Some(SteerState::Applied));
+        assert!(state.composer.is_empty());
+        assert!(state.steer_texts.is_empty());
     }
 
     #[test]
@@ -4587,7 +4931,7 @@ mod tests {
         );
         state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g2","status":"cancelled","message":"Not applied","text":"SC:reset go"}"#));
         assert_eq!(
-            state.composer.expand(state.composer.text()),
+            state.composer.expand(),
             "SC:e500 go\nSC:reset go",
             "both are kept, one per line"
         );
@@ -4628,6 +4972,11 @@ mod tests {
         );
         assert_eq!(steer_state(&state, "g1"), Some(SteerState::Lost));
         assert_eq!(state.composer.text(), "add tests too");
+        assert!(state.steer_texts.is_empty());
+        state.restarted();
+        state.apply(ev(r#"{"v":1,"type":"steer.ack","id":"g1","status":"applied","message":"late","text":"stale"}"#));
+        assert_eq!(steer_state(&state, "g1"), Some(SteerState::Lost));
+        assert_eq!(state.composer.text(), "add tests too");
     }
 
     #[test]
@@ -4655,6 +5004,61 @@ mod tests {
         assert_eq!(state.pending.as_deref(), Some("t1"));
         assert!(state.session.busy);
         assert!(state.steer_texts.is_empty());
+    }
+
+    #[test]
+    fn segmented_multiline_objectives_do_not_dispatch_commands() {
+        for (prefix, body) in [
+            ("/exit ", "one\ntwo"),
+            ("/help ", "one\ntwo"),
+            ("!echo ", "one\ntwo"),
+            ("/ex", "it\n"),
+            ("", "/commit title\nbody"),
+        ] {
+            let mut state = ready();
+            type_text(&mut state, prefix);
+            state.on_paste(body);
+            assert_eq!(
+                state.on_key(key(KeyCode::Enter)),
+                Some(Action::Send(Command::PromptSubmit {
+                    id: "t1".into(),
+                    text: format!("{prefix}{body}"),
+                }))
+            );
+            assert!(state.composer.is_empty());
+        }
+        let mut state = busy();
+        type_text(&mut state, "/exit ");
+        state.on_paste("one\ntwo");
+        assert!(
+            matches!(state.on_key(key(KeyCode::Enter)), Some(Action::Send(Command::Steer { text, .. })) if text == "/exit one\ntwo")
+        );
+    }
+
+    #[test]
+    fn a_typed_text_body_command_accepts_buffered_arguments() {
+        let mut state = ready();
+        type_text(&mut state, "/commit ");
+        state.on_paste("title\nbody");
+        assert!(
+            matches!(state.on_key(key(KeyCode::Enter)), Some(Action::Send(Command::Slash { command, args, .. })) if command == "commit" && args == "title\nbody")
+        );
+    }
+
+    #[test]
+    fn a_buffered_single_line_after_quit_is_prompt_data() {
+        for prefix in ["/exit ", "/q ", "/quit "] {
+            let mut state = ready();
+            type_text(&mut state, prefix);
+            let body = "x".repeat(4096);
+            state.on_paste(&body);
+            assert!(state.composer.before_first_paste().is_some());
+            assert!(matches!(
+                state.on_key(key(KeyCode::Enter)),
+                Some(Action::Send(Command::PromptSubmit { text, .. }))
+                    if text == format!("{prefix}{body}")
+            ));
+        }
     }
 
     #[test]
@@ -4833,14 +5237,11 @@ mod tests {
         assert_eq!(state.on_key(key(KeyCode::Left)), None);
         state.on_paste("X\r\nY");
         // A multi-line paste is one buffer in the draft; its exact content is what gets submitted.
-        assert_eq!(state.composer.expand(state.composer.text()), "aX\nYb");
-        assert_eq!(
-            state.composer.display(state.composer.text()),
-            "a[Pasted text #1: 2 lines]b"
-        );
+        assert_eq!(state.composer.expand(), "aX\nYb");
+        assert_eq!(state.composer.display(), "a[Pasted text #1: 2 lines]b");
         state.session.busy = true;
         type_text(&mut state, "!");
-        assert_eq!(state.composer.expand(state.composer.text()), "aX\nY!b");
+        assert_eq!(state.composer.expand(), "aX\nY!b");
         // Enter while the agent works sends the draft as steering (exactly as typed and pasted).
         assert_eq!(
             state.on_key(key(KeyCode::Enter)),
@@ -4898,6 +5299,84 @@ mod tests {
                 id: "t2".into(),
                 text: "again".into()
             }))
+        );
+    }
+
+    #[test]
+    fn clearing_or_editing_a_queued_draft_requires_another_enter() {
+        for edit in [
+            ctrl('c'),
+            ctrl('l'),
+            key(KeyCode::Backspace),
+            key(KeyCode::Char('y')),
+        ] {
+            let mut state = LiveState::new();
+            type_text(&mut state, "x");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            assert!(state.submit_when_ready);
+            assert_eq!(state.on_key(edit), None);
+            assert!(!state.submit_when_ready);
+            type_text(&mut state, "unsent");
+            let draft = state.composer.text().to_owned();
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+            state.apply(ev(IDLE_STATE));
+            assert_eq!(state.composer.text(), draft);
+            assert!(state.take_outbox().is_empty());
+        }
+    }
+
+    #[test]
+    fn incompatible_hello_cancels_confirmation_across_restart() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "x");
+        state.on_key(key(KeyCode::Enter));
+        assert!(state.submit_when_ready);
+        state.apply(ev(r#"{"v":1,"type":"hello","protocol":2,"pid":1}"#));
+        assert!(matches!(state.link, Link::Crashed { .. }));
+        assert!(!state.submit_when_ready);
+        state.restarted();
+        state.apply(hello_with(&[]));
+        state.apply(ev(IDLE_STATE));
+        assert_eq!(state.composer, "x");
+        assert!(state.take_outbox().is_empty());
+    }
+
+    #[test]
+    fn enter_reconfirms_completed_slash_command_before_session_state() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "/diff");
+        state.on_key(key(KeyCode::Enter));
+        state.apply(hello_with(&[("diff", "/diff")]));
+        assert!(state.submit_when_ready);
+        assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(state.composer, "/diff ");
+        assert!(state.submit_when_ready);
+        assert!(state.take_outbox().is_empty());
+        state.apply(ev(IDLE_STATE));
+        state.apply(ev(IDLE_STATE));
+        assert!(matches!(
+            state.take_outbox().as_slice(),
+            [Action::Send(Command::Slash { command, args, .. })]
+                if command == "diff" && args.is_empty()
+        ));
+    }
+
+    #[test]
+    fn paste_disarms_startup_enter_and_reconfirmation_sends_once() {
+        let mut state = LiveState::new();
+        type_text(&mut state, "x");
+        state.on_key(key(KeyCode::Enter));
+        state.on_paste("yz");
+        assert!(!state.submit_when_ready);
+        state.on_key(key(KeyCode::Enter));
+        state.on_key(key(KeyCode::Left));
+        assert!(state.submit_when_ready);
+        state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+        state.apply(ev(IDLE_STATE));
+        state.apply(ev(IDLE_STATE));
+        let actions = state.take_outbox();
+        assert!(
+            matches!(actions.as_slice(), [Action::Send(Command::PromptSubmit { text, .. })] if text == "xyz")
         );
     }
 
@@ -6370,6 +6849,56 @@ mod tests {
     }
 
     #[test]
+    fn readiness_depends_on_session_state_even_at_filesystem_root() {
+        for json in [
+            IDLE_STATE.to_owned(),
+            IDLE_STATE.replace("/w/app", "/").replace("app", ""),
+        ] {
+            let mut state = LiveState::new();
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
+            assert!(state.connecting());
+            type_text(&mut state, "draft");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            assert!(state.take_outbox().is_empty());
+            state.apply(ev(&json));
+            assert!(!state.connecting());
+            assert!(matches!(state.take_outbox().as_slice(),
+                [Action::Send(Command::PromptSubmit {text, ..})] if text == "draft"));
+            state.apply(ev(&json));
+            assert!(state.take_outbox().is_empty());
+        }
+    }
+
+    #[test]
+    fn restart_waits_for_the_new_session_before_routing_the_draft() {
+        for busy in [false, true] {
+            let mut state = ready();
+            type_text(&mut state, "old");
+            assert!(state.on_key(key(KeyCode::Enter)).is_some());
+            assert!(state.pending.is_some());
+            type_text(&mut state, "new");
+            state.fail("exit".into(), Some(4), vec![]);
+            state.restarted();
+            assert!(state.pending.is_none() && state.sent_prompt.is_none());
+            assert_eq!(state.composer.text(), "new");
+            assert_eq!(state.on_key(key(KeyCode::Enter)), None);
+            state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":2}"#));
+            assert!(state.connecting());
+            assert!(state.take_outbox().is_empty());
+            state.apply(ev(&IDLE_STATE.replace("false", &busy.to_string())));
+            let actions = state.take_outbox();
+            match actions.as_slice() {
+                [Action::Send(Command::Steer { text, .. })] if busy => assert_eq!(text, "new"),
+                [Action::Send(Command::PromptSubmit { text, id })] if !busy => {
+                    assert_eq!(text, "new");
+                    assert_ne!(id, "t1");
+                }
+                _ => panic!("unexpected actions {actions:?}"),
+            }
+        }
+    }
+
+    #[test]
     fn a_restarted_sidecar_is_never_asked_for_the_old_sidecars_records() {
         let mut state = ready();
         tool_call(&mut state, "a", "e3");
@@ -7820,15 +8349,14 @@ mod tests {
         type_text(&mut state, "see ");
         state.on_paste("line one\nline two");
         state.on_key(key(KeyCode::Enter));
+        state.apply(ev(
+            r#"{"v":1,"type":"error","id":"other","code":"NO_PROVIDER","message":"unrelated"}"#,
+        ));
+        assert!(state.composer.is_empty());
+        assert_eq!(state.pending.as_deref(), Some("t1"));
         state.apply(ev(r#"{"v":1,"type":"error","id":"t1","code":"NO_PROVIDER","message":"No model is connected."}"#));
-        assert_eq!(
-            state.composer.display(state.composer.text()),
-            "see [Pasted text #1: 2 lines]"
-        );
-        assert_eq!(
-            state.composer.expand(state.composer.text()),
-            "see line one\nline two"
-        );
+        assert_eq!(state.composer.display(), "see [Pasted text #1: 2 lines]");
+        assert_eq!(state.composer.expand(), "see line one\nline two");
     }
 
     #[test]
@@ -7899,10 +8427,7 @@ mod tests {
             sent_at + 3,
             "marked in place, nothing removed (indices stay valid)"
         );
-        assert_eq!(
-            state.composer.display(state.composer.text()),
-            "see [Pasted text #1: 2 lines]"
-        );
+        assert_eq!(state.composer.display(), "see [Pasted text #1: 2 lines]");
     }
 
     #[test]
@@ -7955,6 +8480,90 @@ mod tests {
             r#"{"v":1,"type":"error","id":"t2","code":"INTERNAL","message":"boom"}"#,
         ));
         assert!(state.sent_prompt.is_none());
+    }
+
+    #[test]
+    fn refreshing_an_unanswered_inspector_request_preserves_its_original_session() {
+        let mut state = ready();
+        state.session.session_id = Some("s1".into());
+        let Some(Action::Send(Command::Slash { id: first, .. })) =
+            state.open_inspector_review("wanted.ts".into())
+        else {
+            panic!("missing inspector request");
+        };
+        state.session.session_id = Some("s2".into());
+        let Some(Action::Send(Command::Slash { id, args, .. })) =
+            state.on_key(key(KeyCode::Char('r')))
+        else {
+            panic!("missing refresh");
+        };
+        assert_ne!(first, id);
+        assert_eq!(args, "--review-json session --refresh");
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("review closed");
+        };
+        let session = review.session.as_ref().unwrap();
+        assert_eq!(session.requested_path.as_deref(), Some("wanted.ts"));
+        assert_eq!(session.snapshot.session_id, "s1");
+        state.open_session_review(SessionScope::Working, false);
+        let Some(Overlay::Review(review)) = &state.overlay else {
+            panic!("review closed");
+        };
+        assert!(review.session.as_ref().unwrap().requested_path.is_none());
+    }
+
+    #[test]
+    fn inspector_review_never_substitutes_another_file() {
+        let long_path = format!("{}a", "x".repeat(512));
+        for (paths, scope, session, reason) in [
+            (
+                vec![long_path.as_str()],
+                "session",
+                "s1",
+                "path was truncated",
+            ),
+            (vec!["other"], "session", "s1", "no longer listed"),
+            (vec!["a", "a"], "session", "s1", "More than one"),
+            (vec!["a"], "working", "s1", "Session changed"),
+            (vec!["a"], "session", "s2", "Session changed"),
+        ] {
+            let mut state = ready();
+            state.session.session_id = Some("s1".into());
+            let Some(Action::Send(Command::Slash { id, .. })) =
+                state.open_inspector_review(if reason == "path was truncated" {
+                    format!("{}…[truncated 1 chars]", "x".repeat(512))
+                } else {
+                    "a".into()
+                })
+            else {
+                panic!("missing session request");
+            };
+            let files: Vec<_> = paths
+                .iter()
+                .map(|path| {
+                    serde_json::json!({
+                        "path":path,"status":"modified","ownership":"session","added":1,"removed":1,
+                        "hunks":1,"reviewed":false,"revertible":true,"diff":""
+                    })
+                })
+                .collect();
+            let output = serde_json::json!({
+                "version":1,"scope":scope,"sessionId":session,"workspace":"/w","freshness":"final",
+                "summary":{"fileCount":files.len(),"sessionOwnedCount":files.len(),"externalCount":0,
+                    "reviewedCount":0,"conflictCount":0,"added":files.len(),"removed":files.len()},
+                "files":files,"validation":{"verdict":"UNVERIFIED","staleAfterEdit":false}
+            }).to_string();
+            assert!(state.handle_review_slash_result(&id, true, &output));
+            let Some(Overlay::Review(review)) = &state.overlay else {
+                panic!("review closed")
+            };
+            assert!(
+                matches!(&review.content, Loaded::Failed(message) if message.contains(reason)),
+                "{:?}",
+                review.content
+            );
+            assert!(review.session.as_ref().unwrap().snapshot.files.is_empty());
+        }
     }
 
     fn open_single_file_session_review(state: &mut LiveState, path: &str, diff: &str) {
@@ -8285,6 +8894,73 @@ mod tests {
                     && outcome.cause.as_deref() == Some("No files changed: you denied 1 action.")
             )),
             "turn.result must preserve the shared fixture denial outcome"
+        );
+    }
+
+    #[test]
+    fn read_file_distinct_ranges_stay_separate_while_identical_repeats_collapse_and_clear_stale_output()
+     {
+        let mut state = ready();
+        for ev_str in [
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r1","tool":"read_file","subject":"src/main.rs","evidence":"e1"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r1","tool":"read_file","success":true,"summary":"1: fn main() {","lines":40,"evidence":"e1","duration_ms":10}"#,
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r2","tool":"read_file","subject":"src/main.rs","evidence":"e2"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r2","tool":"read_file","success":true,"summary":"41: fn helper() {","lines":40,"evidence":"e2","duration_ms":20}"#,
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"r3","tool":"read_file","subject":"src/main.rs","evidence":"e3"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"r3","tool":"read_file","success":true,"summary":"41: fn helper() {","lines":40,"evidence":"e3","duration_ms":40}"#,
+        ] {
+            state.apply(crate::protocol::parse_event(ev_str).unwrap());
+        }
+        let tools: Vec<_> = state
+            .transcript
+            .iter()
+            .filter_map(|e| match e {
+                Entry::Tool {
+                    call_id,
+                    summary,
+                    run,
+                    ..
+                } => Some((
+                    call_id.as_str(),
+                    summary.as_str(),
+                    run.repeat_count,
+                    run.duration_ms,
+                )),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            tools,
+            vec![
+                ("r1", "1: fn main() {", 1, Some(10)),
+                ("r3", "41: fn helper() {", 2, Some(30)),
+            ],
+            "different read_file ranges must stay distinct while identical consecutive slices collapse"
+        );
+
+        // Verify a repeated command that fails without preview clears the previous call's output.
+        for ev_str in [
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c1","tool":"run_command","subject":"cargo test","display_title":"Tests","evidence":"e4"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c1","tool":"run_command","success":true,"summary":"exit 0 · 2 lines","lines":2,"preview":"ok 1\nok 2","exit_code":0,"evidence":"e4","duration_ms":50}"#,
+            r#"{"v":1,"type":"tool.start","turn_id":"t1","call_id":"c2","tool":"run_command","subject":"cargo test","display_title":"Tests","evidence":"e5"}"#,
+            r#"{"v":1,"type":"tool.end","turn_id":"t1","call_id":"c2","tool":"run_command","success":false,"summary":"worker disconnected","lines":1,"evidence":"e5","duration_ms":10}"#,
+        ] {
+            state.apply(crate::protocol::parse_event(ev_str).unwrap());
+        }
+        let Some(Entry::Tool {
+            call_id,
+            status,
+            run,
+            ..
+        }) = state.transcript.last()
+        else {
+            panic!("expected collapsed command row");
+        };
+        assert_eq!(call_id, "c2");
+        assert_eq!(*status, ToolStatus::Failed);
+        assert!(
+            run.output.is_none(),
+            "failed repeat without preview must not retain stale output"
         );
     }
 }

@@ -933,3 +933,203 @@ test("a worktree reached through a symbolic link is recognised as removed after 
     assert.equal(relocationAfter(afterMerge as any, f.repo), undefined);
   } finally { f.cleanup(); }
 });
+
+test("DR92: removal pins the integration target through branch deletion", () => {
+  for (const command of [["remove", "topic"], ["prune", "--min-age", "0s"]]) {
+    for (const when of ["beforeLock", "beforeGitRemove", "beforeBranchDeletion", "advance", "stable"] as const) {
+      const f = fixture();
+      try {
+        const dir = feature(f, "topic");
+        commitFile(dir, "topic.txt", "value", "topic");
+        git(f.repo, "merge", "--ff-only", "topic");
+        const tip = git(dir, "rev-parse", "HEAD");
+        const seam = when === "advance" ? "beforeLock" : when;
+        let moved = false;
+        if (seam !== "stable") removeSeams[seam] = () => {
+          if (when === "advance") git(f.repo, "commit", "--allow-empty", "-m", "advance");
+          else git(f.repo, "reset", "--hard", "HEAD~1");
+          moved = true;
+        };
+        const result = wt(f, f.repo, command);
+        assert.equal(moved, when !== "stable");
+        assert.equal(fs.existsSync(dir), when !== "stable" && when !== "beforeBranchDeletion", result.output);
+        if (when === "stable") assert.equal(git(f.repo, "branch", "--list", "topic"), "");
+        else assert.equal(git(f.repo, "rev-parse", "topic"), tip);
+        if (when === "beforeBranchDeletion") assert.match(result.output, /kept/);
+      } finally {
+        delete removeSeams.beforeLock;
+        delete removeSeams.beforeGitRemove;
+        delete removeSeams.beforeBranchDeletion;
+        f.cleanup();
+      }
+    }
+  }
+});
+
+test("DR93: prune honors explicit discard of late ignored output only", () => {
+  for (const allow of [false, true]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "late");
+      const cache = path.join(dir, "target", "cache");
+      removeSeams.beforeGitRemove = () => {
+        fs.mkdirSync(path.dirname(cache), { recursive: true });
+        fs.writeFileSync(cache, "local");
+      };
+      wt(f, f.repo, ["prune", "--min-age", "0s", ...(allow ? ["--discard-ignored"] : [])]);
+      assert.equal(fs.existsSync(dir), !allow);
+      if (!allow) assert.equal(fs.readFileSync(cache, "utf8"), "local");
+    } finally { delete removeSeams.beforeGitRemove; f.cleanup(); }
+  }
+});
+
+test("DR93: prune preserves an offline speculative checkout and its index", () => {
+  const f = fixture();
+  try {
+    const dir = dirOf(f, "task");
+    git(f.repo, "worktree", "add", "-b", "nexus/task", dir);
+    fs.writeFileSync(path.join(dir, "a.txt"), "staged");
+    git(dir, "add", "a.txt");
+    fs.renameSync(dir, dir + "-away");
+    for (const flags of [["--dry-run"], []]) {
+      const res = wt(f, f.repo, ["prune", "--min-age", "0s", ...flags]);
+      assert.match(res.output, /speculative task/);
+      assert.ok(git(f.repo, "worktree", "list").includes(dir));
+    }
+    fs.renameSync(dir + "-away", dir);
+    assert.equal(git(dir, "show", ":a.txt"), "staged");
+    assert.equal(git(dir, "branch", "--show-current"), "nexus/task");
+  } finally { f.cleanup(); }
+});
+
+test("DR93: remove, preview and prune keep clean checkouts with unfinished operations", () => {
+  for (const operation of ["merge", "rebase"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "pending");
+      if (operation === "merge") {
+        const side = git(f.repo, "commit-tree", "-p", "main", "-m", "empty", "main^{tree}");
+        git(dir, "merge", "--no-ff", "--no-commit", side);
+      } else {
+        git(dir, "commit", "--allow-empty", "-m", "integrated");
+        git(f.repo, "merge", "--ff-only", "pending");
+        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"));
+      }
+      assert.equal(git(dir, "status", "--porcelain"), "");
+      for (const args of [["prune", "--min-age", "0s", "--dry-run"], ["remove", dir], ["prune", "--min-age", "0s"]]) {
+        const res = wt(f, f.repo, args);
+        assert.match(res.output, new RegExp(operation + ".*in progress"));
+        const marker = operation === "merge" ? "MERGE_HEAD" : "rebase-merge";
+        assert.ok(fs.existsSync(path.join(git(dir, "rev-parse", "--absolute-git-dir"), marker)));
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
+test("DR94: rebase replays indentation-distinct patches with a receipt or waiver", async () => {
+  const { recordVerification } = await import("../src/worktrunk/verification.js");
+  for (const proof of ["receipt", "waiver"]) {
+    for (const options of [[], ["--no-squash"]]) {
+      const f = fixture();
+      try {
+        const dir = feature(f, "indent");
+        const source = "if enabled:\n    print(1)\n    print(2)";
+        const target = source.replace("    print(2)", "print(2)");
+        commitFile(dir, "program.py", source, "source");
+        commitFile(f.repo, "program.py", target, "target");
+        const before = git(f.repo, "rev-parse", "HEAD");
+        assert.match(git(f.repo, "cherry", "main", "indent"), /^-/);
+        if (proof === "receipt") assert.ok(recordVerification(dir, "fixture", undefined, f.home));
+        const result = wt(f, dir, ["merge", ...options, ...(proof === "receipt" ? [] : W)]);
+        assert.equal(result.success, false, result.output);
+        assert.match(result.output, /conflict/);
+        assert.equal(git(f.repo, "rev-parse", "HEAD"), before);
+        assert.equal(git(f.repo, "show", "HEAD:program.py"), target);
+        assert.equal(git(f.repo, "show", backupRef("indent") + ":program.py"), source);
+        git(dir, "rebase", "--abort");
+        assert.equal(fs.readFileSync(path.join(dir, "program.py"), "utf8"), source);
+      } finally { f.cleanup(); }
+    }
+  }
+});
+
+test("DR95: keep pending target operations distinct from target movement before backup", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  for (const scenario of ["pending", "late", "advance", "switch"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "topic");
+      const source = git(dir, "rev-parse", "HEAD");
+      fs.writeFileSync(path.join(dir, "local"), "staged");
+      git(dir, "add", "local");
+      const index = path.join(git(dir, "rev-parse", "--absolute-git-dir"), "index");
+      const staged = fs.readFileSync(index);
+      const side = git(f.repo, "commit-tree", "-p", "main", "-m", "pending", "main^{tree}");
+      const pending = () => git(f.repo, "merge", "--no-ff", "--no-commit", side);
+      if (scenario === "pending") pending();
+      if (scenario === "late") mergeSeams.preMerge = pending;
+      if (scenario === "advance") mergeSeams.preMerge = () => git(f.repo, "commit", "--allow-empty", "-m", "advanced");
+      if (scenario === "switch") mergeSeams.preMerge = () => git(f.repo, "switch", "-c", "other");
+      const result = wt(f, dir, ["merge", ...W]);
+      assert.equal(result.success, false, result.output);
+      if (scenario === "advance") assert.match(result.output, /target moved/);
+      else if (scenario === "switch") assert.match(result.output, /target checkout is no longer on/);
+      else {
+        assert.match(result.output, /merge is already in progress in the target/);
+        assert.equal(git(f.repo, "rev-parse", "MERGE_HEAD"), side);
+        assert.equal(git(f.repo, "rev-parse", "main"), source);
+      }
+      assert.equal(git(dir, "rev-parse", "topic"), source);
+      assert.deepEqual(fs.readFileSync(index), staged);
+      assert.equal(git(f.repo, "for-each-ref", "refs/nexus-backup"), "");
+    } finally { delete mergeSeams.preMerge; f.cleanup(); }
+  }
+});
+
+test("DR95: a target that drifts after the backup is refused with the backup-ref recovery hint", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  const f = fixture();
+  try {
+    const dir = feature(f, "topic");
+    fs.writeFileSync(path.join(dir, "t.txt"), "t\n");
+    git(dir, "add", "t.txt");
+    git(dir, "commit", "-q", "-m", "topic work");
+    const source = git(dir, "rev-parse", "HEAD");
+    mergeSeams.preFastForward = () => git(f.repo, "switch", "-c", "other");
+    const result = wt(f, dir, ["merge", ...W]);
+    assert.equal(result.success, false, result.output);
+    assert.match(result.output, /target checkout is no longer on/);
+    assert.match(result.output, /nothing was fast-forwarded/);
+    assert.ok(result.output.includes(`backed up at ${backupRef("topic")}`), result.output);
+    assert.equal(git(f.repo, "rev-parse", backupRef("topic")), source);
+    assert.notEqual(git(f.repo, "rev-parse", "main"), source);
+  } finally { delete mergeSeams.preFastForward; f.cleanup(); }
+});
+
+test("DR95: drift after the fast-forward still reports the merge, records the waiver and keeps the worktree", async () => {
+  const { mergeSeams } = await import("../src/worktrunk/merge.js");
+  for (const drift of ["detach", "advance"]) {
+    const f = fixture();
+    try {
+      const dir = feature(f, "topic");
+      fs.writeFileSync(path.join(dir, "t.txt"), "t\n");
+      git(dir, "add", "t.txt");
+      git(dir, "commit", "-q", "-m", "topic work");
+      const source = git(dir, "rev-parse", "HEAD");
+      mergeSeams.postFastForward = () => {
+        if (drift === "detach") git(dir, "switch", "--detach");
+        else git(f.repo, "commit", "--allow-empty", "-m", "advanced");
+      };
+      const result = wt(f, dir, ["merge", ...W]);
+      assert.equal(result.success, true, result.output);
+      assert.match(result.output, /Fast-forwarded/);
+      assert.match(result.output, /Warning:.*after the fast-forward.*The merge itself is done/);
+      assert.doesNotMatch(result.output, /before retrying/, "a finished merge must not tell the user to retry");
+      git(f.repo, "merge-base", "--is-ancestor", source, "main");
+      assert.ok(fs.existsSync(dir), "the source worktree is kept");
+      const reg = readRegistry(path.join(f.repo, ".git")).registry;
+      assert.equal(reg.waivers?.length, 1);
+      assert.equal(reg.waivers?.[0].branch, "topic");
+    } finally { delete mergeSeams.postFastForward; f.cleanup(); }
+  }
+});

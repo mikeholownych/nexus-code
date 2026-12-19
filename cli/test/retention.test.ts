@@ -1,11 +1,12 @@
 import { test, describe } from "node:test";
 import * as assert from "node:assert/strict";
+import * as crypto from "node:crypto";
 import * as fs from "node:fs";
 import mutableFs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync, execSync } from "node:child_process";
+import { execFileSync, execSync, spawnSync } from "node:child_process";
 import { SessionManager } from "../src/session.js";
 import { CheckpointManager } from "../src/checkpoint.js";
 import { FlightRecorder } from "../src/flight.js";
@@ -516,3 +517,203 @@ test("metadata reads remain bounded when a small envelope is replaced after stat
   }
 });
 
+
+// D02: day and MiB limits are whole, non-negative, and cannot overflow once converted. A bad value is rejected before
+// anything is planned or deleted, in real and dry-run mode, at the CLI and through the API.
+describe("D02: retention limits are validated before planning or deletion", () => {
+  const cliRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
+  const DAY = 24 * 60 * 60 * 1000;
+
+  interface Seed { home: string; pinned: string; all: string[] }
+
+  /**
+   * Disposable HOME holding every kind of record the planner can delete: sessions (one pinned), a task, a checkpoint with
+   * a snapshot, and flight logs, each old (reclaimable at the 90-day default) or recent.
+   */
+  function seed(): Seed {
+    const home = tmp("d02-home-");
+    const nexus = path.join(home, ".nexus");
+    const all: string[] = [];
+    const put = (file: string, body: string, ageDays: number): string => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, body);
+      const at = new Date(Date.now() - ageDays * DAY);
+      fs.utimesSync(file, at, at);
+      all.push(file);
+      return file;
+    };
+    const envelope = (id: string, ageDays: number, pinned = false) => JSON.stringify({
+      schemaVersion: 1, sessionId: id, taskId: id, id, title: id, workspace: "/home/user/w",
+      updatedAt: new Date(Date.now() - ageDays * DAY).toISOString(), pinned, pad: "x".repeat(2048),
+    });
+    for (const [id, age] of [["s-old-1", 120], ["s-old-2", 121], ["s-old-3", 122], ["s-new-1", 1], ["s-new-2", 2]] as const) {
+      put(path.join(nexus, "sessions", `${id}.json`), envelope(id, age), age);
+    }
+    const pinned = put(path.join(nexus, "sessions", "s-old-pinned.json"), envelope("s-old-pinned", 200, true), 200);
+    put(path.join(nexus, "tasks", "t-old.json"), envelope("t-old", 130), 130);
+    put(path.join(nexus, "tasks", "t-new.json"), envelope("t-new", 1), 1);
+    const cpDir = path.join(nexus, "checkpoints", "abc123");
+    const snapshot = path.join(cpDir, "snapshots", "cp_old");
+    put(path.join(snapshot, "file.txt"), "snapshotted bytes\n", 140);
+    put(path.join(cpDir, "cp_old.json"), JSON.stringify({ id: "cp_old", name: "old", timestamp: new Date(0).toISOString(), snapshotDir: snapshot }), 140);
+    put(path.join(nexus, "flights", "f-old.flightlog"), "old flight\n".repeat(50), 150);
+    put(path.join(nexus, "flights", "f-new.flightlog"), "new flight\n".repeat(50), 1);
+    return { home, pinned, all };
+  }
+
+  /** SHA-256 over every entry under `.nexus` (relative path plus content hash), sorted: any deletion or rewrite changes it. */
+  function treeHash(home: string): string {
+    const root = path.join(home, ".nexus");
+    const lines: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        const rel = path.relative(root, full);
+        if (entry.isDirectory()) { lines.push(`d ${rel}`); walk(full); }
+        else lines.push(`f ${rel} ${crypto.createHash("sha256").update(fs.readFileSync(full)).digest("hex")}`);
+      }
+    };
+    walk(root);
+    return crypto.createHash("sha256").update(lines.sort().join("\n")).digest("hex");
+  }
+
+  function gc(home: string, ...args: string[]): { status: number | null; stdout: string; stderr: string; out: string } {
+    const r = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", "gc", ...args], {
+      cwd: cliRoot, encoding: "utf8", timeout: 120_000,
+      env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), NODE_ENV: "test" },
+    });
+    return { status: r.status, stdout: r.stdout, stderr: r.stderr, out: `${r.stdout}${r.stderr}` };
+  }
+
+  const BAD_CLI: Array<[string, RegExp]> = [
+    ["--max-age-days=-1", /max-age-days/],
+    ["--max-age-days=1.5", /max-age-days/],
+    ["--max-age-days=12junk", /max-age-days/],
+    ["--max-age-days=", /max-age-days/],
+    ["--max-age-days=1e3", /max-age-days/],
+    ["--max-age-days=99999999999", /max-age-days/],
+    ["--max-size-mb=-1", /max-size-mb/],
+    ["--max-size-mb=0.5", /max-size-mb/],
+    ["--max-size-mb=12junk", /max-size-mb/],
+    ["--max-size-mb=", /max-size-mb/],
+    ["--max-size-mb=9007199254740991", /max-size-mb/],
+  ];
+
+  for (const dryRun of [false, true]) {
+    test(`gc ${dryRun ? "--dry-run " : ""}rejects every malformed limit with a nonzero exit and leaves the whole state tree byte-identical`, { timeout: 900_000 }, () => {
+      const fx = seed();
+      try {
+        const before = treeHash(fx.home);
+        for (const [flag, message] of BAD_CLI) {
+          const r = gc(fx.home, ...(dryRun ? ["--dry-run"] : []), flag);
+          assert.notEqual(r.status, 0, `${flag} must exit nonzero:\n${r.out}`);
+          assert.match(r.out, message, `${flag} must name the option:\n${r.out}`);
+          assert.equal(treeHash(fx.home), before, `${flag} must leave every session, task, checkpoint and flight byte-identical`);
+        }
+      } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+    });
+  }
+
+  test("gc --json prints a parseable error object on stdout, exits 1 and leaves the state tree identical", { timeout: 300_000 }, () => {
+    const fx = seed();
+    try {
+      const before = treeHash(fx.home);
+      for (const dryRun of [false, true]) for (const flag of ["--max-age-days=-1", "--max-size-mb=0.5"]) {
+        const r = gc(fx.home, "--json", ...(dryRun ? ["--dry-run"] : []), flag);
+        assert.equal(r.status, 1, r.out);
+        const parsed = JSON.parse(r.stdout);
+        assert.equal(typeof parsed.error, "string", r.stdout);
+        assert.match(parsed.error, new RegExp(flag.slice(2).split("=")[0]));
+        assert.equal(treeHash(fx.home), before);
+      }
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("echoed input is quoted, control characters never reach the terminal, and a huge argument is truncated", { timeout: 300_000 }, () => {
+    const fx = seed();
+    try {
+      const before = treeHash(fx.home);
+      for (const hostile of ["\u001b[31mred\u009b2J\u001b]0;title\u0007", "A".repeat(10 * 1024)]) {
+        for (const json of [false, true]) {
+          const r = gc(fx.home, ...(json ? ["--json"] : []), `--max-age-days=${hostile}`);
+          assert.equal(r.status, 1, r.out);
+          assert.doesNotMatch(r.out, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/, "no control character is echoed");
+          assert.ok(r.out.length < 600, `the message must not echo a huge argument in full (${r.out.length} chars)`);
+          if (hostile.length > 64) assert.match(r.out, /…/, "a truncated argument is marked with an ellipsis");
+          assert.equal(treeHash(fx.home), before);
+        }
+      }
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("the API rejects invalid day and byte limits before planning or mutation and leaves the whole state tree identical", () => {
+    const fx = seed();
+    try {
+      const before = treeHash(fx.home);
+      const bad: unknown[] = [NaN, Infinity, -Infinity, -1, 0.5, 1e300, 2 ** 53, "90", null];
+      for (const dryRun of [false, true]) for (const value of bad) {
+        for (const key of ["maxAgeDays", "maxSizeBytes"] as const) {
+          const options = { home: fx.home, dryRun, [key]: value } as any;
+          assert.throws(() => planRetention(options), RangeError, `planRetention ${key}=${String(value)}`);
+          assert.throws(() => runRetentionGc(options), RangeError, `runRetentionGc ${key}=${String(value)} dryRun=${dryRun}`);
+          assert.equal(treeHash(fx.home), before, `${key}=${String(value)} must leave the state tree identical`);
+        }
+      }
+      assert.throws(() => planRetention({ home: fx.home, maxAgeDays: Number.MAX_SAFE_INTEGER }), RangeError, "days overflow once converted to milliseconds");
+      for (const hostile of ["\u001b[2J\u001b[31m", "B".repeat(10 * 1024)]) {
+        for (const key of ["maxAgeDays", "maxSizeBytes"] as const) {
+          assert.throws(() => planRetention({ home: fx.home, [key]: hostile } as any), (error: Error) => {
+            assert.doesNotMatch(error.message, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/);
+            assert.ok(error.message.length < 400, `${error.message.length} chars`);
+            return error instanceof RangeError && error.message.startsWith(`Invalid ${key} `);
+          });
+        }
+      }
+      assert.equal(treeHash(fx.home), before);
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("controls: defaults, explicit zero, valid limits and pinned/current exclusions across every record kind", () => {
+    const fx = seed();
+    try {
+      const names = (plan: ReturnType<typeof planRetention>) => plan.reclaimableItems.map((i) => `${i.kind}:${i.id}`).sort();
+      const oldAll = ["checkpoint:cp_old", "flight:f-old", "session:s-old-1", "session:s-old-2", "session:s-old-3", "task:t-old"];
+      assert.deepEqual(names(planRetention({ home: fx.home })), oldAll, "the 90-day default reclaims every unpinned old record");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 160 })), [], "a valid age limit older than every unpinned record reclaims nothing");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 121 })), ["checkpoint:cp_old", "flight:f-old", "session:s-old-2", "session:s-old-3", "task:t-old"], "a valid age limit moves the cutoff");
+      const everything = [...oldAll, "flight:f-new", "session:s-new-1", "session:s-new-2", "task:t-new"].sort();
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 0 })), everything, "explicit zero days reclaims everything unpinned");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxAgeDays: 0, currentSessionId: "s-new-1" })), everything.filter((n) => n !== "session:s-new-1"), "the current session is excluded");
+      assert.deepEqual(names(planRetention({ home: fx.home, maxSizeBytes: 0 })), everything, "explicit zero bytes reclaims everything unpinned");
+      assert.equal(planRetention({ home: fx.home, maxSizeBytes: 1024 * 1024 * 1024 }).reclaimableCount, oldAll.length, "a generous size cap leaves only the age rule");
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("controls: CLI dry-run previews exactly what a real run on an identical fixture deletes", { timeout: 600_000 }, () => {
+    for (const limits of [[], ["--max-age-days=121"], ["--max-age-days=0"], ["--max-size-mb=0"], ["--max-age-days=0", "--max-size-mb=2048"]]) {
+      const preview = seed();
+      const real = seed();
+      try {
+        const untouched = treeHash(preview.home);
+        const dry = gc(preview.home, "--dry-run", "--json", ...limits);
+        assert.equal(dry.status, 0, dry.out);
+        const dryJson = JSON.parse(dry.stdout);
+        const run = gc(real.home, "--json", ...limits);
+        assert.equal(run.status, 0, run.out);
+        const runJson = JSON.parse(run.stdout);
+        const label = limits.join(" ") || "defaults";
+        assert.equal(dryJson.dryRun, true);
+        assert.equal(runJson.dryRun, false);
+        assert.equal(runJson.deletedCount, dryJson.deletedCount, `${label}: preview and execution agree on count`);
+        assert.equal(runJson.deletedBytes, dryJson.deletedBytes, `${label}: preview and execution agree on bytes`);
+        assert.deepEqual(runJson.byKind, dryJson.byKind, `${label}: preview and execution agree per kind`);
+        assert.ok(dryJson.deletedCount > 0, `${label}: the comparison is not vacuous`);
+        assert.equal(treeHash(preview.home), untouched, `${label}: dry-run deletes nothing`);
+        assert.equal(fs.existsSync(real.pinned), true, `${label}: pinned survives a real run`);
+      } finally {
+        fs.rmSync(preview.home, { recursive: true, force: true });
+        fs.rmSync(real.home, { recursive: true, force: true });
+      }
+    }
+  });
+});

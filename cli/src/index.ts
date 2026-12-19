@@ -996,9 +996,9 @@ dependency installation, TLS change or service restart.`,
 doctorOptions(program.command("doctor").description("Diagnose configuration, endpoint, credentials, engine, shell, state and extensions without starting an agent"));
 doctorOptions(program.command("check").description("Compatibility alias for `doctor` (the former health check)"));
 
-program
+const sessionsCommand = program
   .command("sessions")
-  .description("List past interactive sessions and saved transcripts")
+  .description("List past interactive sessions and saved transcripts; `sessions delete <id>` removes one")
   .action(() => {
     const sm = new SessionManager();
     const list = sm.listSessions();
@@ -1015,17 +1015,58 @@ program
     console.log(pc.dim("Resume any session with: harness repl --resume <session_id>\n"));
   });
 
+sessionsCommand
+  .command("delete")
+  .argument("<sessionId>", "The exact id of a saved session")
+  .description("Delete one saved session and everything kept beside it (messages, archive, denied-approval records, diffs)")
+  .action((sessionId: string) => {
+    if (!/^[A-Za-z0-9._-]{1,160}$/.test(sessionId) || sessionId === "." || sessionId === ".." || sessionId === "index" || sessionId === "index.json") {
+      console.error(`error: ${JSON.stringify(sessionId.slice(0, 80))} is not a session id (letters, digits, '.', '_' and '-' only).`);
+      process.exitCode = 2;
+      return;
+    }
+    try {
+      const removed = new SessionManager().deleteSession(sessionId);
+      if (!removed) {
+        console.error(`error: no saved session has the id ${sessionId}.`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Deleted session ${sessionId} and its companion files.`);
+    } catch (err: unknown) {
+      console.error(`error: ${err instanceof Error ? err.message : String(err)}`);
+      process.exitCode = 1;
+    }
+  });
+
 program
   .command("gc")
   .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11)")
   .option("--dry-run", "Report what would be deleted without deleting")
   .option("--only-test-pollution", "Only delete records from temporary test runs (/tmp/nexus-app-test-*)")
-  .option("--max-age-days <days>", "Retention age limit in days (default: 90)", (val) => parseInt(val, 10))
-  .option("--max-size-mb <mb>", "Retention size limit in megabytes (default: 2048)", (val) => parseInt(val, 10))
+  .option("--max-age-days <days>", "Retention age limit in whole days (default: 90)")
+  .option("--max-size-mb <mb>", "Retention size limit in whole MiB (default: 2048)")
   .option("--ack", "Acknowledge and enable automatic daily background GC")
   .option("--json", "Output results as machine-readable JSON")
   .action(async (options: any) => {
-    const { runRetentionGc, acknowledgeDailyGc } = await import("./core/retention.js");
+    const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit } = await import("./core/retention.js");
+    const { echoInput } = await import("./core/echo_input.js");
+    // Validate before anything is planned or changed, in real and dry-run mode alike.
+    let maxAgeDays: number | undefined;
+    let maxSizeMb: number | undefined;
+    for (const [flag, raw, unit] of [["--max-age-days <days>", options.maxAgeDays, "days"], ["--max-size-mb <mb>", options.maxSizeMb, "mib"]] as const) {
+      if (raw === undefined) continue;
+      try {
+        const parsed = parseRetentionLimit(String(raw), unit);
+        if (unit === "days") maxAgeDays = parsed; else maxSizeMb = parsed;
+      } catch (error) {
+        const message = `option '${flag}' argument ${echoInput(raw)} is invalid. ${error instanceof Error ? error.message : String(error)}`;
+        if (options.json) console.log(JSON.stringify({ error: message }));
+        else console.error(`error: ${message}`);
+        process.exitCode = 1;
+        return;
+      }
+    }
     if (options.ack) {
       acknowledgeDailyGc();
       if (options.json) {
@@ -1036,11 +1077,11 @@ program
       return;
     }
 
-    const maxSizeBytes = options.maxSizeMb !== undefined ? options.maxSizeMb * 1024 * 1024 : undefined;
+    const maxSizeBytes = maxSizeMb !== undefined ? maxSizeMb * 1024 * 1024 : undefined;
     const result = runRetentionGc({
       dryRun: Boolean(options.dryRun),
       onlyTestPollution: Boolean(options.onlyTestPollution),
-      maxAgeDays: options.maxAgeDays,
+      maxAgeDays,
       maxSizeBytes,
     });
 

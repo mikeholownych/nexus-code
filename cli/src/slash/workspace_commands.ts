@@ -15,6 +15,7 @@ import { providerCompleter } from "../worktrunk/provider.js";
 import { assessContextMaturity, buildContextInventory, compareWorkspaceState, inventorySourcesFromMessagesBounded, isContextInventorySnapshot, renderContextInventoryText, renderContextMaturityText, type BoundedContextSourceItems, type ContextSourceItemInput, type ContextSourceStatus, type ContextSourceOutcome } from "../core/context_inventory.js";
 import { formatContextEvidenceMap } from "../core/context_discovery.js";
 import { NOT_A_REPO, SlashContext, SlashHandler, SlashOutcome, errorText, reply } from "./catalog.js";
+import { parsePruneKeepArgs } from "../checkpoint.js";
 import { MAX_PASTE, MAX_SLASH_OUTPUT } from "../protocol.js";
 import { formatSessionDiffText, type DiffReviewScope } from "../core/session_diff.js";
 import {
@@ -316,8 +317,10 @@ function checkpoint(ctx: SlashContext): SlashOutcome {
       : reply("checkpoint", `No changes between ${id} and ${base ?? "the working tree"}.`);
   }
   if (sub?.toLowerCase() === "prune") {
-    const keep = Number.parseInt(rest[0] ?? "20", 10);
-    return reply("checkpoint", manager.pruneCheckpoints(Number.isNaN(keep) ? 20 : keep).message);
+    const parsed = parsePruneKeepArgs(rest);
+    if (!parsed.ok) return reply("checkpoint", parsed.error, false);
+    const result = manager.pruneCheckpoints(parsed.keep);
+    return reply("checkpoint", result.message, result.failedIds.length === 0);
   }
   const created = manager.createCheckpoint(ctx.args.trim() || undefined);
   return reply("checkpoint", `Checkpoint saved: ${created.name} (${created.id})`);
@@ -386,7 +389,10 @@ function audit(ctx: SlashContext): SlashOutcome {
       }
     });
   const rows = records.map((r) => {
-    const row = `${String(r.timestamp ?? "").slice(11, 19)}  ${r.success ? "PASS" : "FAIL"}  ${String(r.tool ?? "").padEnd(16)} ${String(r.duration_ms ?? 0).padStart(6)}ms`;
+    const verdict = r.status === "DENIED" ? "DENIED" : r.success ? "PASS" : "FAIL";
+    const target = typeof r.targetPath === "string" && r.targetPath ? `  ${r.targetPath}` : "";
+    const reason = typeof r.denialReason === "string" && r.denialReason ? ` (${r.denialReason})` : "";
+    const row = `${String(r.timestamp ?? "").slice(11, 19)}  ${verdict}  ${String(r.tool ?? "").padEnd(16)} ${String(r.duration_ms ?? 0).padStart(6)}ms${target}${reason}`;
     return r.error ? `${row}\n    error: ${r.error}` : row;
   });
   return reply("audit", rows.join("\n") || "No audit records yet.");

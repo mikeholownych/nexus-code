@@ -130,6 +130,87 @@ test("a branch that moved after its worktree was removed is kept, not force-dele
   } finally { f.cleanup(); }
 });
 
+test("DR96: conditional deletion retires only the deleted branch settings", async () => {
+  const { removeSeams } = await import("../src/worktrunk/core.js");
+  for (const scenario of ["deleted", "replaced", "busy"]) {
+    const f = fixture();
+    try {
+      assert.ok(wt(f, f.repo, ["switch", "-c", "topic", "--no-copy"]).success);
+      git(f.repo, "branch", "--set-upstream-to=main", "topic");
+      git(f.repo, "config", "branch.topic.description", "obsolete");
+      git(f.repo, "config", "branch.topic.extra.description", "unrelated");
+      const lock = path.join(f.repo, ".git", "config.lock");
+      if (scenario === "busy") fs.writeFileSync(lock, "held");
+      if (scenario === "replaced") removeSeams.beforeBranchDeletion = () => {
+        git(f.repo, "branch", "-D", "topic");
+        git(f.repo, "branch", "topic");
+        git(f.repo, "config", "branch.topic.description", "replacement");
+      };
+      const result = wt(f, f.repo, ["remove", "topic"]);
+      assert.ok(result.success, result.output);
+      if (scenario === "deleted") {
+        assert.ok(wt(f, f.repo, ["switch", "-c", "topic", "--no-copy"]).success);
+        assert.equal(git(f.repo, "for-each-ref", "--format=%(upstream)", "refs/heads/topic"), "");
+        assert.throws(() => git(f.repo, "config", "--get", "branch.topic.description"));
+      } else {
+        assert.match(result.output, /kept/);
+        assert.equal(git(f.repo, "branch", "--list", "topic"), "topic");
+        assert.equal(git(f.repo, "config", "branch.topic.description"), scenario === "busy" ? "obsolete" : "replacement");
+        if (scenario === "busy") assert.equal(fs.readFileSync(lock, "utf8"), "held");
+      }
+      assert.equal(git(f.repo, "config", "branch.topic.extra.description"), "unrelated");
+    } finally { delete removeSeams.beforeBranchDeletion; f.cleanup(); }
+  }
+});
+
+test("DR93: ordinary removal preserves ignored files that appear after the initial inspection", async () => {
+  const { removeSeams } = await import("../src/worktrunk/core.js");
+  for (const seam of ["beforeRemove", "beforeGitRemove"] as const) {
+    const f = fixture();
+    try {
+      const dir = path.join(f.root, "late");
+      commitFile(f.repo, ".gitignore", "cache\n", "ignore cache");
+      git(f.repo, "worktree", "add", "-b", "late", dir);
+      const local = path.join(dir, "cache");
+      removeSeams[seam] = () => fs.writeFileSync(local, "keep");
+      const removed = wt(f, f.repo, ["remove", "late"]);
+      assert.equal(removed.success, false, removed.output);
+      assert.match(removed.output, /ignored/);
+      assert.equal(fs.readFileSync(local, "utf8"), "keep");
+      assert.equal(git(dir, "branch", "--show-current"), "late");
+    } finally { delete removeSeams[seam]; f.cleanup(); }
+  }
+});
+
+test("DR92: patch-id ignores significant whitespace, so require exact integration evidence", () => {
+  const source = 'if enabled:\n    print("ab")\n    print(2)\n';
+  for (const target of [source.replace("    print(2)", "print(2)"), source.replace("ab", "a b"), source, "unrelated\n"]) {
+    const f = fixture();
+    try {
+      const dir = path.join(f.root, "topic");
+      git(f.repo, "worktree", "add", "-b", "topic", dir);
+      const tip = commitFile(dir, "code.py", source, "original");
+      const main = commitFile(f.repo, "code.py", target, "distinct metadata");
+      if (target.startsWith("if")) assert.match(git(f.repo, "cherry", "main", "topic"), /^-/);
+      const list = JSON.parse(wt(f, f.repo, ["list", "--json"]).output);
+      const item = list.items.find((row: { branch: string }) => row.branch === "topic");
+      assert.equal(item.integrated, target === source ? "same-tree" : null);
+      const preview = wt(f, f.repo, ["prune", "--min-age", "0s", "--dry-run"]);
+      assert.equal(preview.output.includes("would remove topic"), target === source);
+      assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+      const removal = wt(f, f.repo, ["remove", "topic"]);
+      assert.equal(removal.success, target === source, removal.output);
+      if (target !== source) {
+        wt(f, f.repo, ["prune", "--min-age", "0s"]);
+        assert.equal(git(dir, "rev-parse", "HEAD"), tip);
+        assert.equal(git(f.repo, "rev-parse", "topic"), tip);
+        assert.equal(fs.readFileSync(path.join(dir, "code.py"), "utf8"), source);
+      }
+      assert.equal(git(f.repo, "rev-parse", "main"), main);
+    } finally { f.cleanup(); }
+  }
+});
+
 test("patch-id integration is rejected while unmatched merge commits remain", () => {
   const f = fixture();
   try {
@@ -804,5 +885,56 @@ test("a commit that only survives in the HEAD reflog after the guard switch is k
     assert.equal(fs.existsSync(dir), true, "the worktree and its reflog are kept");
     assert.match(r.output, /reflog|nexus-removed\//);
     assert.equal(git(dir, "rev-parse", "HEAD@{1}"), lost);
+  } finally { f.cleanup(); }
+});
+
+test("DR89: retain unavailable, renamed and detached tasks in the post-turn decision", () => {
+  const f = fixture();
+  try {
+    const manager = new WorktreeManager(f.repo);
+    const task = manager.createWorktree("retain");
+    const dir = task.worktreePath;
+    const retain = () => manager.hasChanges(task.taskId);
+    assert.equal(retain(), false);
+    fs.writeFileSync(path.join(dir, "untracked"), "dirty");
+    assert.equal(retain(), true);
+    fs.unlinkSync(path.join(dir, "untracked"));
+
+    git(dir, "switch", "--detach");
+    const head = commitFile(dir, "only-here", "preserve", "detached work");
+    if (!retain()) manager.discardWorktree(task.taskId);
+    assert.equal(retain(), true);
+    assert.equal(git(dir, "rev-parse", "HEAD"), head);
+    assert.equal(fs.readFileSync(path.join(dir, "only-here"), "utf8"), "preserve");
+    const [detached] = manager.listWorktrees();
+    assert.equal(detached.isDetached, true);
+    assert.equal(detached.branch, "(detached)");
+    assert.equal(detached.headSha, head);
+
+    git(dir, "switch", "-c", "other", task.branch);
+    assert.equal(retain(), true);
+    assert.equal(manager.listWorktrees()[0].branch, "other");
+    git(dir, "switch", task.branch);
+    fs.renameSync(dir, dir + "-away");
+    assert.equal(retain(), true);
+    fs.renameSync(dir + "-away", dir);
+    assert.equal(retain(), false);
+  } finally { f.cleanup(); }
+});
+
+test("DR89: inventory reports locked direct tasks and excludes adjacent and nested paths", () => {
+  const f = fixture();
+  try {
+    const manager = new WorktreeManager(f.repo);
+    const task = manager.createWorktree("direct");
+    const base = manager.getWorktreesBaseDir();
+    git(f.repo, "worktree", "add", "--detach", path.join(base + "-other", "extra"));
+    git(f.repo, "worktree", "add", "--detach", path.join(base, "under", "nested"));
+    git(f.repo, "worktree", "lock", "--reason", "keep", task.worktreePath);
+    const entries = manager.listWorktrees();
+    assert.deepEqual(entries.map(entry => entry.taskId), [task.taskId]);
+    assert.equal(entries[0].branch, task.branch);
+    assert.equal(entries[0].isLocked, true);
+    assert.equal(entries[0].isDetached, false);
   } finally { f.cleanup(); }
 });

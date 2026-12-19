@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import os from "node:os";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -69,6 +70,147 @@ test("examples/schedules: a read-only schedule is added, run once by hand and re
 
 // Forced to the source entry, so a build in `cli/dist` cannot mask a broken loader or entry path; the child runs in a repository with spaces in its path and no node_modules.
 test("examples/schedules: the same example through the source entry, in a fixture repository with spaces in its path", { timeout: 240_000 }, () => runScheduleExample(resolveCliEntry(CLI_DIR, { forceSource: true }), true));
+
+
+// ---- D03: the example cleans up only what this invocation created ----
+
+/** Every file under `dir` (names and bytes), so any removal, change or addition shows as a different digest. */
+function treeDigest(dir: string): string {
+  if (!fs.existsSync(dir)) return "absent";
+  const hash = createHash("sha256");
+  const walk = (current: string) => {
+    for (const name of fs.readdirSync(current).sort()) {
+      const full = path.join(current, name);
+      const rel = path.relative(dir, full);
+      if (fs.statSync(full).isDirectory()) { hash.update(`d:${rel}\0`); walk(full); } else { hash.update(`f:${rel}\0`); hash.update(fs.readFileSync(full)); hash.update("\0"); }
+    }
+  };
+  walk(dir);
+  return hash.digest("hex");
+}
+
+interface ExampleRun { code: number | null; stdout: string; stderr: string; world: ReturnType<typeof runnerWorld>; repo: string; storeDir: string; before: string }
+
+/**
+ * Runs the example in a fresh world. `seed` names schedules that exist before the script starts, each with a pointer and
+ * a missed-run receipt of its own; `failOn` makes the nexus shim exit 7 for a subcommand ("trust", "job logs", ...);
+ * `runner` starts a runner before the script does. `check` runs while the world still exists.
+ */
+async function runExampleScenario(
+  options: { seed?: string[]; name?: string; failOn?: string; runner?: boolean; entry?: string[]; spaced?: boolean },
+  check: (run: ExampleRun) => void | Promise<void>,
+) {
+  const world = runnerWorld();
+  const made = makeRepo({ "README.md": "This example is run by a schedule.\n" });
+  const spacedDir = options.spaced ? intoSpacedDir(made) : undefined;
+  const repo = spacedDir?.repo ?? made;
+  const gateway = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "read_file", args: { path: "README.md" } }] }
+    : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] });
+  const real = path.join(world.root, "nexus-real");
+  fs.writeFileSync(real, `#!/usr/bin/env bash\nexec ${quote(process.execPath)} ${(options.entry ?? cliEntry()).map(quote).join(" ")} "$@"\n`, { mode: 0o700 });
+  const shim = path.join(world.root, "nexus");
+  fs.writeFileSync(shim, `#!/usr/bin/env bash\nif [[ -n "\${NEXUS_TEST_FAIL:-}" && "$*" == "$NEXUS_TEST_FAIL"* ]]; then echo "injected failure: $*" >&2; exit 7; fi\nexec ${quote(real)} "$@"\n`, { mode: 0o700 });
+  try {
+    const seedEnv = { ...world.env, NEXUS_RUNNER_ENDPOINT: gateway.url, NEXUS_RUNNER_MODEL: "m" };
+    const sh = async (args: string[]) => {
+      const done = await new Promise<number | null>((resolve, reject) => {
+        const c = spawn(real, args, { cwd: repo, env: seedEnv, stdio: "ignore" });
+        c.once("error", reject);
+        c.once("close", resolve);
+      });
+      assert.equal(done, 0, `seed ${args.join(" ")}`);
+    };
+    const storeDir = schedulePaths(world.paths).dir;
+    if (options.seed?.length) await sh(["trust", repo]);
+    for (const id of options.seed ?? []) {
+      await sh(["schedule", "add", "--name", id, "--every", "1d", "--workspace", repo, "--prompt", "Pre-existing. Do not modify files."]);
+      fs.writeFileSync(path.join(storeDir, `${id}.latest.json`), `{"pre-existing":"${id}"}\n`, { mode: 0o600 });
+      fs.writeFileSync(path.join(storeDir, `${id}.missed-20250101T000000Z.json`), `{"missed":"${id}"}\n`, { mode: 0o600 });
+    }
+    if (options.runner) await world.startRunner(["--max-jobs", "1"]);
+    const before = treeDigest(storeDir);
+    const child = spawn("bash", [path.join(ROOT, "examples", "schedules", "run.sh")], {
+      cwd: repo,
+      env: { ...seedEnv, NEXUS_BIN: shim, ...(options.name ? { NEXUS_SCHEDULE_NAME: options.name } : {}), ...(options.failOn ? { NEXUS_TEST_FAIL: options.failOn } : {}) },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout!.on("data", (chunk) => { stdout += chunk; });
+    child.stderr!.on("data", (chunk) => { stderr += chunk; });
+    try {
+      const code = await new Promise<number | null>((resolve, reject) => {
+        child.once("error", reject);
+        child.once("close", resolve);
+      });
+      await check({ code, stdout, stderr, world, repo, storeDir, before });
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill("SIGTERM");
+    }
+  } finally {
+    await world.cleanup();
+    await gateway.close();
+    fs.rmSync(repo, { recursive: true, force: true });
+    spacedDir?.cleanup();
+  }
+}
+
+const detail = (run: ExampleRun) => `${run.stdout}\n${run.stderr}`.slice(-3000);
+
+for (const [label, forceSource] of [["default entry", false], ["source entry, repository path with spaces", true]] as const) {
+  test(`examples/schedules: a schedule that already has the name is refused and kept byte-identical, with its receipts (${label})`, { timeout: 240_000 }, () =>
+    runExampleScenario({ seed: ["example-readme"], entry: forceSource ? resolveCliEntry(CLI_DIR, { forceSource: true }) : cliEntry(), spaced: forceSource }, (run) => {
+      assert.notEqual(run.code, 0, detail(run));
+      assert.match(run.stderr, /already a schedule example-readme/);
+      assert.equal(treeDigest(run.storeDir), run.before, "the pre-existing schedule and its receipts are untouched");
+      assert.equal(runnerAlive(run.world.paths), false, "the runner this script started is stopped");
+    }));
+}
+
+test("examples/schedules: a failed trust step keeps a pre-existing schedule and its receipts, and exits with the original status", { timeout: 240_000 }, () =>
+  runExampleScenario({ seed: ["example-readme"], failOn: "trust" }, (run) => {
+    assert.equal(run.code, 7, detail(run));
+    assert.equal(treeDigest(run.storeDir), run.before);
+    assert.equal(runnerAlive(run.world.paths), false, "the runner this script started is stopped");
+  }));
+
+test("examples/schedules: a custom name is the schedule that is created and removed, and a pre-existing default-named schedule is untouched", { timeout: 240_000 }, () =>
+  runExampleScenario({ seed: ["example-readme"], name: "my-nightly" }, (run) => {
+    assert.equal(run.code, 0, detail(run));
+    assert.match(run.stdout, /Schedule my-nightly/);
+    const left = listSchedules(schedulePaths(run.world.paths)).schedules.map((s) => s.id);
+    assert.deepEqual(left, ["example-readme"], "only the schedule this run created is removed");
+    assert.equal(treeDigest(run.storeDir), run.before, "the store is back to what it was, byte for byte");
+  }));
+
+test("examples/schedules: a custom name that already exists is refused and kept byte-identical", { timeout: 240_000 }, () =>
+  runExampleScenario({ seed: ["my-nightly"], name: "my-nightly" }, (run) => {
+    assert.notEqual(run.code, 0, detail(run));
+    assert.equal(treeDigest(run.storeDir), run.before);
+  }));
+
+test("examples/schedules: a failure after the schedule was created removes only that schedule and keeps the original status", { timeout: 240_000 }, () =>
+  runExampleScenario({ seed: ["other-schedule"], failOn: "job logs" }, (run) => {
+    assert.equal(run.code, 7, detail(run));
+    assert.deepEqual(listSchedules(schedulePaths(run.world.paths)).schedules.map((s) => s.id), ["other-schedule"]);
+    assert.equal(treeDigest(run.storeDir), run.before, "the created schedule is gone and the other one is untouched");
+    assert.equal(runnerAlive(run.world.paths), false, "the runner this script started is stopped");
+  }));
+
+test("examples/schedules: a runner that was already running survives a successful run", { timeout: 240_000 }, () =>
+  runExampleScenario({ runner: true }, (run) => {
+    assert.equal(run.code, 0, detail(run));
+    assert.equal(runnerAlive(run.world.paths), true, "the script did not start this runner and must not stop it");
+    assert.deepEqual(listSchedules(schedulePaths(run.world.paths)).schedules, []);
+  }));
+
+test("examples/schedules: a runner that was already running survives a failed run, which keeps its status", { timeout: 240_000 }, () =>
+  runExampleScenario({ runner: true, failOn: "job logs" }, (run) => {
+    assert.equal(run.code, 7, detail(run));
+    assert.equal(runnerAlive(run.world.paths), true);
+    assert.deepEqual(listSchedules(schedulePaths(run.world.paths)).schedules, []);
+  }));
 
 
 const COPY_PREFIX = "nexus-cli-copy-";
