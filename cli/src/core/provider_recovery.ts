@@ -140,6 +140,31 @@ function plausibleWindow(value: unknown): number | undefined {
   return Number.isSafeInteger(n) && n >= 256 && n <= 100_000_000 ? n : undefined;
 }
 
+/**
+ * The context window the prose of a capacity rejection names, in tokens: llama.cpp `n_ctx`, vLLM "maximum context
+ * length is N", LM Studio and Ollama "context size/window of N". Undefined when the text names none, names
+ * conflicting limits, or names something implausible.
+ */
+function proseContextWindow(text: string): number | undefined {
+  // A request's context length is not a capacity. Prefer explicit limits
+  // over generic size/window wording and reject conflicting limits.
+  const explicit = /\b(?:n_ctx["']?\s*[:=]|(?:maximum|available|loaded|configured) context (?:length|window|size)\s*(?:is|of|:|\())\s*/gi;
+  const generic = /\b(?<!requested |request )context (?:size|window)\s*(?:\(|of|is|:)\s*/gi;
+  let window: number | undefined;
+  for (const label of text.matchAll(text.search(explicit) >= 0 ? explicit : generic)) {
+    const rest = text.slice(label.index + label[0].length);
+    const digits = /^(?:\d{1,3}(?:,\d{3})+|\d+)/.exec(rest)?.[0];
+    if (!digits) continue;
+    // Reject partial matches of malformed groups, decimals, units and ranges.
+    if (/^\w|^[,.]\d|^\s*(?:[-/–]|or\b|\d|[kmg]i?\b)/i.test(rest.slice(digits.length))) return undefined;
+    const n = Number(digits.replaceAll(",", ""));
+    if (!Number.isSafeInteger(n) || n < 256 || n > 100_000_000 || (window !== undefined && n !== window))
+      return undefined;
+    window = n;
+  }
+  return window ?? plausibleWindow(/too large for model with (\d+) maximum context length/i.exec(text)?.[1]);
+}
+
 function plausibleTokenCount(value: unknown): number | undefined {
   const n = typeof value === "number"
     ? value
@@ -219,13 +244,7 @@ export function parseContextCeilingRejection(text: string, headers?: HeaderSourc
   }
 
   const regexFallback = plausibleWindow(/\bavailable_fallback_context["']?\s*[:=]\s*(\d+)/i.exec(text)?.[1]);
-  const regexWindowMatch =
-    /\bn_ctx["']?\s*[:=]\s*(\d+)/i.exec(text)
-    ?? /maximum context length (?:is|of) (\d+)/i.exec(text)
-    ?? /configured context (?:size|window|length) (?:is|of) (\d+)/i.exec(text)
-    ?? /too large for model with (\d+) maximum context length/i.exec(text)
-    ?? /context (?:size|window|length)\s*(?:\(|of|is|:)\s*(\d+)/i.exec(text);
-  const regexWindow = plausibleWindow(regexWindowMatch?.[1]);
+  const regexWindow = proseContextWindow(text);
   const regexPromptMatch =
     /\b(?:n_prompt_tokens|prompt_tokens|requested_tokens)["']?\s*[:=]\s*(\d+)/i.exec(text)
     ?? /you requested (\d+) tokens/i.exec(text)

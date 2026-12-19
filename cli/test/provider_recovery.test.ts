@@ -413,3 +413,29 @@ test("the context window a capacity rejection names is read from the common serv
   assert.deepEqual(classifyFailure(400, {}, "max_tokens must be less than 8192 (too many tokens)"), { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" });
   assert.deepEqual(classifyFailure(400, {}, "Too many tokens per day, please wait before retrying"), { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" });
 });
+
+test("DR25 accepts complete worker counts and rejects ambiguous or requested lengths", () => {
+  for (const [message, expected] of [
+    ["maximum context length is 262,144 tokens", 262144],
+    ["maximum context length is 512k tokens", undefined],
+    ["maximum context length is 512 k tokens", undefined],
+    ["context length (10000) exceeds the available context size (4096 tokens)", 4096],
+    ["context length (10000) exceeds capacity", undefined],
+    ["requested context size: 8192 tokens", undefined],
+    ["available context size (32,768 tokens), context length (51000)", 32768],
+    ["maximum context length is 262,14 tokens", undefined],
+    ["maximum context length is 262,144,00 tokens", undefined],
+    ["maximum context length is 1,000,000 tokens", 1000000],
+    ["maximum context length is 4096.75 tokens", undefined],
+    ["maximum context length is 4096e3", undefined],
+    ["maximum context length is 4096. Please retry.", 4096],
+    ["maximum context length is 4096, but you requested 6000", 4096],
+    ["maximum context length is 4096 or 8192 tokens", undefined],
+    ["maximum context length is 4096, maximum context length is 8192", undefined],
+    ["n_ctx = 8192, maximum context length is 8192", 8192],
+    ['{"error":{"n_ctx":32768,"n_prompt_tokens":42000}}', 32768],
+    ["n_ctx: 256", 256],
+    ["n_ctx: 255", undefined],
+    ["n_ctx: 100000001", undefined],
+  ] as const) assert.equal(rejectedContextWindow(message), expected, message);
+});
