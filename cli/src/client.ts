@@ -23,12 +23,12 @@ import {
   classifyHttpFailure,
   classifyTransportFailure,
   isTlsVerificationError,
+  parseContextCeilingRejection,
   providerHints,
   SubmissionAdmissionDenied,
   TEMPORARY_CONDITIONS,
   type ProbeResult,
   type ProviderClassification,
-  rejectedContextWindow,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
 import { readApiKey } from "./keychain.js";
@@ -333,6 +333,10 @@ function egressDenied(message: string): InferenceError {
 const MAX_PROVIDER_ERROR_CHARS = 2_000;
 const CLASSIFIED_STREAM_ERRORS = new Set([
   "context_length_exceeded",
+  "context_window_exceeded",
+  "model_context_window_exceeded",
+  "prompt_exceeds_context",
+  "fallback_context_exceeded",
   "overloaded_error",
   "rate_limit_error",
   "rate_limit_exceeded",
@@ -580,6 +584,10 @@ export class InferenceError extends Error {
   readonly truncatedCalls: TruncatedCall[];
   /** A capacity rejection only: the context window the server named, read from the complete response before it was bounded for display. Never serialized. */
   readonly contextWindow?: number;
+  /** A capacity rejection from a heterogeneous routing pool: the fallback worker context ceiling reported by the gateway. Never serialized. */
+  readonly availableFallbackContext?: number;
+  /** A capacity rejection only: the prompt token count reported by the rejecting gateway/engine. Never serialized. */
+  readonly rejectedPromptTokens?: number;
 
   constructor(
     kind: InferenceFailureKind,
@@ -596,6 +604,8 @@ export class InferenceError extends Error {
       hints?: ProviderHints;
       truncatedCalls?: TruncatedCall[];
       contextWindow?: number;
+      availableFallbackContext?: number;
+      rejectedPromptTokens?: number;
     } = {},
   ) {
     super(message);
@@ -611,6 +621,8 @@ export class InferenceError extends Error {
     this.hints = opts.hints ?? {};
     this.truncatedCalls = opts.truncatedCalls ?? [];
     this.contextWindow = opts.contextWindow;
+    this.availableFallbackContext = opts.availableFallbackContext;
+    this.rejectedPromptTokens = opts.rejectedPromptTokens;
     this.failoverEligible = opts.failoverEligible ?? (this.execution === "NOT_EXECUTED" && TEMPORARY_CONDITIONS.has(this.condition));
   }
 
@@ -2340,7 +2352,8 @@ export class LocalLlmClient {
 
   /** A `{error}` chunk inside a chat stream: only an explicit pre-generation code proves the model never ran the request. */
   private fromChatErrorFrame(e: ChatErrorFrame, requestId: string): InferenceError {
-    const hints = providerHints(undefined, JSON.stringify({ error: e.error }));
+    const rawBody = JSON.stringify({ error: e.error });
+    const hints = providerHints(undefined, rawBody);
     if (hints.errorCode === "pre_generation") {
       return new InferenceError("provider_error_frame", "provider", `Provider error frame mid-stream: ${boundedProviderText(e.message)}`, {
         requestId,
@@ -2351,7 +2364,13 @@ export class LocalLlmClient {
       });
     }
     const classifiedCode = hints.errorCode && CLASSIFIED_STREAM_ERRORS.has(hints.errorCode);
-    return this.fromStreamError(new ProviderStreamError(e.message, classifiedCode ? hints.errorCode : hints.errorType ?? hints.errorCode, e.partialText), requestId, hints, e.hasOutput);
+    return this.fromStreamError(
+      new ProviderStreamError(e.message, classifiedCode ? hints.errorCode : hints.errorType ?? hints.errorCode, e.partialText),
+      requestId,
+      hints,
+      e.hasOutput,
+      rawBody,
+    );
   }
 
   /** Egress interception (DISC-001..003, CTX-006, FAIL-003) of messages and tools bound for `currentEp`. */
@@ -2369,22 +2388,42 @@ export class LocalLlmClient {
   }
 
   /** A provider-reported stream error, typed by what it says about the provider. Partial output is not a completed response. */
-  private fromStreamError(e: ProviderStreamError, requestId: string, hints: ProviderHints = {}, hasOutput = Boolean(e.partialText)): InferenceError {
+  private fromStreamError(
+    e: ProviderStreamError,
+    requestId: string,
+    hints: ProviderHints = {},
+    hasOutput = Boolean(e.partialText),
+    rawBody?: string,
+  ): InferenceError {
     if (e.malformed) return new InferenceError("malformed_event", "provider", e.message, { requestId, partialText: e.partialText, failoverEligible: false });
     const t = e.errorType ?? "";
+    const isStreamCapacityError =
+      t === "context_length_exceeded"
+      || t === "context_window_exceeded"
+      || t === "model_context_window_exceeded"
+      || t === "prompt_exceeds_context"
+      || t === "fallback_context_exceeded";
     const classification: ProviderClassification =
-      t === "context_length_exceeded" ? { condition: "CAPACITY_REJECTED", execution: hasOutput ? "UNKNOWN" : "NOT_EXECUTED" }
+      isStreamCapacityError ? { condition: "CAPACITY_REJECTED", execution: hasOutput ? "UNKNOWN" : "NOT_EXECUTED" }
       : t === "overloaded_error" ? { condition: "OVERLOADED", execution: "UNKNOWN" }
       : t === "rate_limit_error" || t === "rate_limit_exceeded" ? { condition: "RATE_LIMITED", execution: "UNKNOWN" }
       : t === "invalid_request_error" ? { condition: "REQUEST_REJECTED", execution: "UNKNOWN" }
       : t === "authentication_error" || t === "permission_error" ? { condition: "AUTH_FAILURE", execution: "UNKNOWN" }
       : t === "billing_error" || t === "insufficient_quota" ? { condition: "QUOTA_EXHAUSTED", execution: "UNKNOWN" }
       : { condition: "TEMPORARILY_UNAVAILABLE", execution: "UNKNOWN" };
+    const ceiling = classification.condition === "CAPACITY_REJECTED"
+      ? parseContextCeilingRejection(rawBody ?? e.message)
+      : undefined;
     return new InferenceError("provider_error_frame", "provider", boundedProviderText(e.message), {
       requestId,
       partialText: e.partialText,
       hints: { ...(t ? { errorType: t } : {}), ...hints },
       ...classification,
+      ...(ceiling ? {
+        contextWindow: ceiling.contextWindow,
+        availableFallbackContext: ceiling.availableFallbackContext,
+        rejectedPromptTokens: ceiling.rejectedPromptTokens,
+      } : {}),
     });
   }
 
@@ -2581,12 +2620,19 @@ export class LocalLlmClient {
     const hints = providerHints(headers, body);
     const shown = boundedProviderText(body);
     const classification = classifyHttpFailure(status, hints, body);
+    const ceiling = classification.condition === "CAPACITY_REJECTED"
+      ? parseContextCeilingRejection(body, headers)
+      : undefined;
     return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}`, {
       httpStatus: status,
       requestId,
       hints,
       ...classification,
-      ...(classification.condition === "CAPACITY_REJECTED" ? { contextWindow: rejectedContextWindow(body) } : {}),
+      ...(ceiling ? {
+        contextWindow: ceiling.contextWindow,
+        availableFallbackContext: ceiling.availableFallbackContext,
+        rejectedPromptTokens: ceiling.rejectedPromptTokens,
+      } : {}),
     });
   }
 
