@@ -123,6 +123,130 @@ describe("SessionManager.forkSession", () => {
     assert.equal(s.forkSession(source, { atMessage: 5 }).atMessage, 5, "with its result included the exchange is complete");
   });
 
+  test("a partial cut stops at the first incomplete exchange, even when user text follows it", () => {
+    const s = mk("exchanges");
+    const a = call("a");
+    const parallel = { ...a, tool_calls: [...a.tool_calls!, ...call("b").tool_calls!] };
+    const answer = (id: string) => m("tool", "ok", { tool_call_id: id, name: "read_file" });
+    const user = m("user", "question");
+    const cases: [ChatMessage[], number, number][] = [
+      [[a, answer("a"), user], 1, 0],
+      [[a, user, user], 2, 0],
+      [[a, answer("a"), user], 2, 2],
+      [[user, a, user, user], 3, 1],
+      [[user, parallel, answer("a"), answer("b"), user], 3, 1],
+      [[user, parallel, answer("a"), answer("a"), user, user], 5, 1],
+      [[user, a, answer("b"), user], 3, 1],
+      [[answer("a"), user, user], 2, 0],
+    ];
+    for (const [messages, atMessage, expected] of cases) {
+      const id = s.generateSessionId();
+      s.saveSession({ id, workspace: dir, messages });
+      const before = files(s, id).map(digest);
+      const newId = s.generateSessionId();
+      const fork = () => s.forkSession(id, { newId, atMessage });
+      if (!expected) {
+        assert.throws(fork, /exchange/);
+        assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
+      } else {
+        const forked = fork();
+        assert.equal(forked.atMessage, expected);
+        assert.equal(forked.requested, atMessage, "the result says what was asked, so a caller can tell the user about the move");
+        const { saved, result } = audit(s, newId);
+        assert.deepEqual(saved.messages, messages.slice(0, expected));
+        assert.deepEqual(result.notes, []);
+      }
+      assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
+  test("a whole fork keeps the source conversation and trims only an unanswered tail", () => {
+    const s = mk("whole");
+    const a = call("a");
+    const parallel = { ...a, tool_calls: [...a.tool_calls!, ...call("b").tool_calls!] };
+    const answer = (id: string) => m("tool", "ok", { tool_call_id: id, name: "read_file" });
+    const user = m("user", "question");
+    const cases: [ChatMessage[], number][] = [
+      [[a, answer("a")], 2],
+      [[parallel, answer("b"), answer("a"), user], 4],
+      // A call cancelled mid-history and followed by later turns: the later work is the user's to keep.
+      [[user, a, user], 3],
+      [[a, user], 2],
+      [[user, parallel, answer("a"), answer("a"), user], 5],
+      [[answer("a"), user], 2],
+      // Only an unanswered exchange at the very end is trimmed.
+      [[user, a], 1],
+      [[user, a, answer("b")], 1],
+      [[user, parallel, answer("a")], 1],
+    ];
+    for (const [messages, expected] of cases) {
+      const id = s.generateSessionId();
+      s.saveSession({ id, workspace: dir, messages });
+      const before = files(s, id).map(digest);
+      const forked = s.forkSession(id, {});
+      assert.equal(forked.atMessage, expected, JSON.stringify(messages.map(x => x.role)));
+      assert.equal(forked.requested, messages.length);
+      assert.deepEqual(s.loadSession(forked.id)!.messages, messages.slice(0, expected));
+      // Naming the full length asks for the same whole fork.
+      assert.equal(s.forkSession(id, { atMessage: messages.length }).atMessage, expected);
+      assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
+  test("a whole fork that is only an unanswered call is refused", () => {
+    const s = mk("whole-none");
+    const id = s.generateSessionId();
+    s.saveSession({ id, workspace: dir, messages: [call("a")] });
+    assert.throws(() => s.forkSession(id, {}), /exchange/);
+  });
+
+  test("ambiguous compaction cuts never publish history or a fork, and legacy whole forks still reload", () => {
+    const s = mk("ambiguous");
+    const covered = [m("user", "original")];
+    const messages = [m("system", "sys"), SUMMARY(1), m("user", "later")];
+    const record = buildCompactionRecord({ trigger: "auto", covered, inserted: [messages[1]], insertedAt: 1, beforeTokens: 9, afterTokens: 3 });
+    for (const variant of ["missing", "legacy", "malformed", "no-block", "bad-count", "damaged", "untagged"]) {
+      const id = s.generateSessionId();
+      const newId = s.generateSessionId();
+      const ids = variant === "untagged" ? [] : ["c1-aaaa"];
+      const evidence = variant === "malformed" ? { v: 1 }
+        : variant === "no-block" ? { ...record, inserted: null }
+        : variant === "bad-count" ? { ...record, inserted: { ...record.inserted, count: -1 } }
+        : variant === "damaged" ? { ...record, coveredSha256: "0".repeat(64) }
+        : undefined;
+      if (variant !== "missing") s.appendArchivedHistory(id, covered, ids[0], evidence);
+      s.saveSession({ id, workspace: dir, messages, history: { complete: false, compactions: 1, archivedMessages: 1, committedCompactions: ids } } as any);
+      const before = files(s, id).map(digest);
+      assert.throws(() => s.forkSession(id, { atMessage: 1, newId }), /archive|compaction/i, variant);
+      assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
+      if (variant === "legacy" || variant === "untagged") {
+        const { saved, read, result } = audit(s, s.forkSession(id).id);
+        assert.deepEqual((saved.history as any).committedCompactions, ids);
+        assert.equal(saved.history?.archivedMessages, 1);
+        assert.equal(saved.history?.compactions, 1);
+        assert.equal(saved.history?.complete, false);
+        assert.deepEqual(read.messages, covered);
+        assert.deepEqual(read.missingCompactions, []);
+        assert.deepEqual(result.notes, []);
+      }
+      assert.deepEqual(files(s, id).map(digest), before);
+    }
+  });
+
+  test("malformed compaction metadata never turns into a clean fork", () => {
+    const s = mk("bad-history");
+    for (const patch of [{ compactions: "invalid" }, { committedCompactions: [null] }, { committedCompactions: ["c1-aaaa", "c1-aaaa"] }]) {
+      const id = s.generateSessionId();
+      const newId = s.generateSessionId();
+      s.appendArchivedHistory(id, [m("user", "archived")], "c1-aaaa");
+      s.saveSession({ id, workspace: dir, messages: [SUMMARY(1)], history: {
+        complete: false, archivedMessages: 1, compactions: 1, committedCompactions: ["c1-aaaa"], ...patch,
+      } } as any);
+      assert.throws(() => s.forkSession(id, { newId }), /compaction/);
+      assert.ok(files(s, newId).every(file => !fs.existsSync(file)));
+    }
+  });
+
   test("refuses an unknown source, an out-of-range point, an unsafe or existing id; nothing is created", () => {
     const s = mk("e");
     const source = s.generateSessionId();
@@ -281,5 +405,24 @@ describe("/fork", () => {
     assert.equal(s.loadSession(forks[0].id)!.messages.length, 5);
     const bad = (await routeSlash(host, "fork", "banana", new AbortController().signal)) as SlashReply;
     assert.equal(bad.success, false);
+  });
+
+  test("tells the user when the fork point was moved back to a complete tool exchange", async () => {
+    const s = mk("f-moved");
+    const source = s.generateSessionId();
+    s.saveSession({ id: source, workspace: dir, messages: [m("user", "q"), call("a"), m("user", "later"), m("user", "again")] });
+    const host = {
+      sessionId: () => source,
+      saveSession: () => {},
+      resumeSession: () => ({ ok: true, message: "" }),
+      app: { getSessionManager: () => s, getAgent: () => ({ getMessages: () => new Array(4).fill(m("user", "x")), getActiveWorktree: () => undefined }) },
+    } as unknown as SlashHost;
+    const moved = (await routeSlash(host, "fork", "3", new AbortController().signal)) as SlashReply;
+    assert.equal(moved.success, true, moved.output);
+    assert.match(moved.output, /at message 1\b/);
+    assert.match(moved.output, /moved back from message 3 to 1/);
+    const whole = (await routeSlash(host, "fork", "", new AbortController().signal)) as SlashReply;
+    assert.match(whole.output, /at message 4\b/);
+    assert.doesNotMatch(whole.output, /moved back/);
   });
 });

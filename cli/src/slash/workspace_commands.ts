@@ -377,7 +377,10 @@ function audit(ctx: SlashContext): SlashOutcome {
       }
     });
   const rows = records.map((r) => {
-    const row = `${String(r.timestamp ?? "").slice(11, 19)}  ${r.success ? "PASS" : "FAIL"}  ${String(r.tool ?? "").padEnd(16)} ${String(r.duration_ms ?? 0).padStart(6)}ms`;
+    const verdict = r.status === "DENIED" ? "DENIED" : r.success ? "PASS" : "FAIL";
+    const target = typeof r.targetPath === "string" && r.targetPath ? `  ${r.targetPath}` : "";
+    const reason = typeof r.denialReason === "string" && r.denialReason ? ` (${r.denialReason})` : "";
+    const row = `${String(r.timestamp ?? "").slice(11, 19)}  ${verdict}  ${String(r.tool ?? "").padEnd(16)} ${String(r.duration_ms ?? 0).padStart(6)}ms${target}${reason}`;
     return r.error ? `${row}\n    error: ${r.error}` : row;
   });
   return reply("audit", rows.join("\n") || "No audit records yet.");

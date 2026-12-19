@@ -12,7 +12,7 @@ import {
   redactForPersistence,
   SensitivePersistenceError,
 } from "./core/persistence_protection.js";
-import { createNewPrivateDir, ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
+import { createExclusivePrivateDir, ensurePrivateDir, fsyncDirectoryDurably, writePrivateFile } from "./core/durable_file.js";
 
 interface SnapshotEntry {
   kind: "file" | "symlink";
@@ -864,7 +864,7 @@ export class CheckpointManager {
     );
     // Checkout can change which files clean -fd may remove even without
     // a directory obstruction. Check the current rules before any mutation.
-    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--", "."], {
+    const changedPaths = gitNulEntries(execFileSync("git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-renames", "--name-only", "-z", gitRef, "--", "."], {
       cwd: this.workspace,
       encoding: "buffer",
       maxBuffer: 64 * 1024 * 1024,
@@ -878,7 +878,7 @@ export class CheckpointManager {
     // Ask Git for ignored *untracked* entries so ordinary tracked edits remain
     // restorable even when an exclude pattern now matches their names.
     const ignored = new Set(gitNulEntries(execFileSync("git", [
-      "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored",
+      "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "ls-files", "--others", "--ignored",
       "--exclude-standard", "--directory", "-z", "--", ".",
     ], { cwd: this.workspace, encoding: "buffer", maxBuffer: 64 * 1024 * 1024, env: this.hookSuppression }))
       .map(entry => entry.toString("utf8").replace(/\/$/, "")));
@@ -886,6 +886,7 @@ export class CheckpointManager {
       for (let part = target; part && part !== "."; part = path.posix.dirname(part)) {
         if (ignored.has(part)) throw new Error("Checkpoint restore refuses an ignored untracked collision at the destination; workspace was not changed");
       }
+      if (ignored.has(".")) throw new Error("Checkpoint restore refuses an ignored workspace root as a collision ancestor; workspace was not changed");
     }
 
     for (const relativePath of directoryTargets) {
@@ -1110,7 +1111,7 @@ export class CheckpointManager {
         ensurePrivateDir(parent);
         const snapTarget = path.join(parent, id);
         // Own the directory before populating it or considering it for rollback.
-        createNewPrivateDir(snapTarget);
+        createExclusivePrivateDir(snapTarget);
         snapshotDir = snapTarget;
         this.copyUntrackedEntries(untrackedPaths, this.workspace, snapTarget, allowSensitive);
         snapshotManifest.entries = this.snapshotEntries(untrackedPaths, snapTarget);
@@ -1334,18 +1335,20 @@ export class CheckpointManager {
       let tracked = "";
       if (target.gitRef) {
         const refs = base?.gitRef ? [base.gitRef, target.gitRef] : [target.gitRef];
+        const diffEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
         tracked = execFileSync("git", [
-          "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", ...refs, "--", ".",
-        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+          "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv", "--no-renames", ...refs, "--", ".",
+        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env: diffEnv });
       }
       const index = target.snapshotManifest?.git?.index;
       const baseIndex = base?.snapshotManifest?.git?.index;
       if (index && (!base || baseIndex)) {
         const refs = baseIndex ? [baseIndex, index] : ["--cached", index];
+        const stagedEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
         const staged = execFileSync("git", [
-          "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv",
+          "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false", "diff", "--no-ext-diff", "--no-textconv",
           "--no-renames", "--name-status", ...refs, "--", ".",
-        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024 });
+        ], { cwd: this.workspace, encoding: "utf8", maxBuffer: 10 * 1024 * 1024, env: stagedEnv });
         if (staged) tracked += "Staging changes:\n" + redactDiagnosticForOutput(staged);
       }
       const snapshot = base ? this.compareSnapshotFiles(base, target) : this.compareSnapshotFiles(target);
