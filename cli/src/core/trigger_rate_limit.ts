@@ -15,7 +15,7 @@
  * quarantined for a cooldown. While quarantined, every firing is denied immediately.
  *
  * Bounds (all enforced, none configurable by a spec):
- *   - a trigger's window holds at most `rate.maxPerDay` (<= 100,000) timestamps, and 24 h of them at most;
+ *   - a trigger's window holds at most 100,000 timestamps (including admissions before a rate reduction), and 24 h of them at most;
  *   - `WorkspaceRateLimiter` keeps at most 1,024 per-trigger limiters (least-recently-used eviction) and 256
  *     workspace windows. Eviction FAILS CLOSED in the way that matters: an evicted limiter restarts with an empty
  *     window (bounded by the workspace cap, which is a separate structure), but a quarantine never lives only in
@@ -244,7 +244,8 @@ export class TriggerRateLimiter {
     const rate = validTriggerRate(raw.rate);
     if (!rate) return "rate";
     const stamps = raw.admittedAt;
-    if (!Array.isArray(stamps) || stamps.length > rate.maxPerDay || stamps.length > TRIGGER_RATE_CEILING.maxPerDay)
+    // A lowered cap blocks new admissions without invalidating the previous live window.
+    if (!Array.isArray(stamps) || stamps.length > TRIGGER_RATE_CEILING.maxPerDay)
       return "admittedAt";
     if (!stamps.every(isEpoch)) return "admittedAt entry";
     const failures = raw.consecutiveFailures;

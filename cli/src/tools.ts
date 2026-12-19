@@ -2265,6 +2265,7 @@ export class RustCoreBridge {
           output: "",
           error: writePrecondition.message || `Conflict detected on '${mutationTarget}'.`,
           denialReason: writePrecondition.code,
+          ...(writePrecondition.outcome === "UNKNOWN" ? { outcomeUnknown: true } : {}),
         };
       }
       peerClaims = this.concurrency.claimPath(mutationTarget);
@@ -2304,10 +2305,13 @@ export class RustCoreBridge {
     const finalResult = applyNotice(rawResult);
 
     const requestedPath = typeof args.path === "string" ? args.path : "";
-    if (toolName === "read_file" && !finalResult.success && requestedPath) {
-      const missing = `FILE_NOT_FOUND: File does not exist: ${requestedPath}`;
-      if (finalResult.error === missing || finalResult.error === `Error executing read_file: ${missing}\n`) {
-        this.concurrency.recordWorkerVersion(requestedPath, "read", null);
+    const trimmedRequestPath = requestedPath.trim();
+    if (toolName === "read_file" && !finalResult.success && trimmedRequestPath) {
+      const missing = `FILE_NOT_FOUND: File does not exist: ${trimmedRequestPath}`;
+      const missingRaw = `FILE_NOT_FOUND: File does not exist: ${requestedPath}`;
+      if (finalResult.error === missing || finalResult.error === `Error executing read_file: ${missing}\n` ||
+          finalResult.error === missingRaw || finalResult.error === `Error executing read_file: ${missingRaw}\n`) {
+        this.concurrency.recordWorkerVersion(trimmedRequestPath, "read", null);
       }
     }
     if (finalResult.success) {
@@ -2317,7 +2321,7 @@ export class RustCoreBridge {
         const result = fileVersionReply(finalResult.output);
         const deleted = toolName === "delete_file" && result?.status === "deleted";
         this.concurrency.recordWorkerVersion(mutationTarget, "write",
-          result?.path === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
+          typeof result?.path === "string" && result.path.trim() === mutationTarget ? (deleted ? null : workerDigest(result)) : undefined);
         if (writePrecondition?.interveningExternalEdit || peerClaims.length > 0) {
           try {
             const parsed = JSON.parse(finalResult.output || "{}");
@@ -2336,8 +2340,17 @@ export class RustCoreBridge {
       }
     } else if (isFileMutation && mutationTarget && writePrecondition) {
       const errText = finalResult.error || "";
-      if (finalResult.timedOut || finalResult.cancelled || /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
-        this.concurrency.recordUncertainOutcome(mutationTarget);
+      if (finalResult.outcomeUnknown || finalResult.timedOut || finalResult.cancelled ||
+          /timed out|aborted|EPIPE|worker exited/i.test(errText)) {
+        // A blind first write has no read baseline. Preserve its pre-dispatch
+        // version so a peer change during disconnect cannot authorize replay.
+        if ((toolName === "write_file" || toolName === "delete_file") &&
+            !this.concurrency.getBaseline(mutationTarget) &&
+            (writePrecondition.expectedAbsent || writePrecondition.expectedSha256)) {
+          this.concurrency.recordWorkerVersion(mutationTarget, "read",
+            writePrecondition.expectedAbsent ? null : writePrecondition.expectedSha256);
+        }
+        this.concurrency.recordUncertainOutcome(mutationTarget, writePrecondition);
       } else {
         const classified = this.concurrency.classifyWriteFailure(toolName, mutationTarget, writePrecondition, errText);
         return {
@@ -2357,13 +2370,15 @@ export class RustCoreBridge {
       if (!Array.isArray(result?.files) || !Array.isArray(args.paths)) return;
       const requested = new Set(args.paths);
       for (const entry of result.files) {
-        if (entry?.success === true && typeof entry.path === "string" && requested.has(entry.path)) {
-          this.concurrency.recordWorkerVersion(entry.path, "read", workerDigest(entry));
+        if (entry?.success === true && typeof entry.path === "string" && requested.has(entry.path) && entry.path.trim()) {
+          this.concurrency.recordWorkerVersion(entry.path.trim(), "read", workerDigest(entry));
         }
       }
-    } else if (typeof args.path === "string" && result?.path === args.path) {
-      if (tool === "read_file") this.concurrency.recordWorkerVersion(args.path, "read", workerDigest(result));
-      else if (result.exists === false) this.concurrency.recordWorkerVersion(args.path, "read", null);
+    } else if (typeof args.path === "string" && result?.path === args.path && args.path.trim()) {
+      const key = args.path.trim();
+      if (tool === "read_file") this.concurrency.recordWorkerVersion(key, "read", workerDigest(result));
+      else if (result.exists === false) this.concurrency.recordWorkerVersion(key, "read", null);
+      else if (tool === "file_info" && result.exists === true) this.concurrency.recordWorkerVersion(key, "read", undefined);
     }
   }
 

@@ -201,3 +201,38 @@ test("shell-string call sites stay in verifier helpers and constant-command site
   const runner = fs.readFileSync(path.join(src, "ceri/runner.ts"), "utf-8");
   for (const m of runner.matchAll(/execSync\(([^,)]*)/g)) assert.match(m[1], /^"[^"$`]*"$/, "ceri/runner.ts execSync takes a constant string");
 });
+
+test("a completed verifier cleans up its process group before a retry", { skip: process.platform === "win32" }, async () => {
+  const root = tmp();
+  try {
+    for (const code of [0, 1, 137]) {
+      const run = runVerifierShell(`(sleep 0.25; touch late-${code}) & echo complete; exit ${code}`, root, 3000);
+      assert.equal(run.exitCode, code);
+      assert.equal(run.success, code === 0);
+      assert.equal(run.timedOut, false);
+      assert.equal(run.output.trim(), "complete");
+    }
+    await new Promise(resolve => setTimeout(resolve, 500));
+    assert.deepEqual(fs.readdirSync(root), []);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("exit 137 remains distinct from a real timeout even across a clock jump", t => {
+  const root = tmp();
+  try {
+    let tick = 0;
+    t.mock.method(Date, "now", () => ++tick * 10000);
+    const done = runVerifierShell("echo complete; exit 137", root, 3000);
+    assert.equal(done.exitCode, 137);
+    assert.equal(done.timedOut, false);
+    assert.match(done.output, /complete/);
+    const expired = runVerifierShell("echo partial; sleep 3", root, 1000);
+    assert.equal(expired.exitCode, 137);
+    assert.equal(expired.timedOut, true);
+    assert.match(expired.output, /partial/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

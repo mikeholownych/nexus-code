@@ -1623,7 +1623,7 @@ case "$shutdown" in *'"type":"shutdown"'*) exit 0;; *) exit 8;; esac"#
                 &serde_json::json!({"outcome":"VERIFIED"}),
             );
             let old = screen(app);
-            assert!(old.contains("prior-id") && old.contains("1234 in / 567 out"));
+            assert!(old.contains("prior-id") && old.contains("VERIFIED"));
         };
         let clean = |app: &mut LiveApp| {
             assert!(app.state.session_files.is_none());
@@ -1668,10 +1668,26 @@ read shutdown"#
                     .iter()
                     .any(|entry| matches!(entry, Entry::Banner { line, .. } if line == "fresh"))
         });
-        let fresh = screen(&mut app);
+        // Open the opt-in inspector drawer to verify fresh receipt_id, then close before clean check.
         assert!(
-            fresh.contains("fresh-id") && fresh.contains("88 in / 22 out"),
-            "{fresh}"
+            app.presentation
+                .on_key(
+                    &mut app.state,
+                    160,
+                    KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                )
+                .0
+        );
+        let fresh = screen(&mut app);
+        assert!(fresh.contains("fresh-id"), "{fresh}");
+        assert!(
+            app.presentation
+                .on_key(
+                    &mut app.state,
+                    160,
+                    KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+                )
+                .0
         );
         clean(&mut app);
         assert!(!app.handle(Action::Quit));

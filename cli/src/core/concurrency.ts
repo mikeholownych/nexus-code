@@ -63,6 +63,7 @@ export interface PeerClaimWarning {
 }
 
 export interface WritePreconditionResult {
+  editProof?: EditProof;
   allow: boolean;
   outcome: MutationOutcome;
   code?: ConflictCode | "ALREADY_APPLIED";
@@ -91,8 +92,24 @@ interface WorkspaceClaimsFile {
   claims: ActiveSessionClaim[];
 }
 
-function sha256Buffer(buf: Buffer): string {
-  return createHash("sha256").update(buf).digest("hex");
+// A file can grow after stat. Read at most the limit plus one overflow byte.
+function boundedDigest(abs: string, chunks?: Buffer[]): string | undefined {
+  const fd = fs.openSync(abs, "r");
+  try {
+    const hash = createHash("sha256");
+    const buf = Buffer.allocUnsafe(64 * 1024);
+    let remaining = MAX_HASH_BYTES;
+    while (true) {
+      const count = fs.readSync(fd, buf, 0, Math.min(buf.length, remaining + 1), null);
+      if (count === 0) return hash.digest("hex");
+      if (count > remaining) return undefined;
+      chunks?.push(Buffer.from(buf.subarray(0, count)));
+      hash.update(buf.subarray(0, count));
+      remaining -= count;
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
 }
 
 export function sha256String(text: string): string {
@@ -104,8 +121,16 @@ function normalizeRelPath(workspace: string, filePath: string): string | null {
   const abs = path.isAbsolute(filePath) ? path.normalize(filePath) : path.resolve(ws, filePath);
   if (pathEscapesRoot(abs, ws)) return null;
   const rel = path.relative(ws, abs).split(path.sep).join("/");
-  if (!rel || rel === "." || rel.startsWith("..")) return null;
+  if (!rel || rel === ".") return null;
   return rel;
+}
+
+function isDirectory(abs: string): boolean {
+  try {
+    return fs.lstatSync(abs).isDirectory();
+  } catch {
+    return false;
+  }
 }
 
 function isProcessAlive(pid: number): boolean {
@@ -123,6 +148,12 @@ export function captureFileBaseline(
   filePath: string,
   source: FileBaseline["source"] = "probe",
 ): FileBaseline | null {
+  return captureVersion(workspace, filePath, source);
+}
+
+function captureVersion(
+  workspace: string, filePath: string, source: FileBaseline["source"], chunks?: Buffer[],
+): FileBaseline | null {
   const rel = normalizeRelPath(workspace, filePath);
   if (!rel) return null;
   const abs = path.resolve(workspace, rel);
@@ -130,22 +161,10 @@ export function captureFileBaseline(
   try {
     const stat = fs.statSync(abs);
     if (!stat.isFile()) return null;
-    if (stat.size > MAX_HASH_BYTES) {
-      return {
-        relPath: rel,
-        exists: true,
-        sha256: undefined,
-        size: stat.size,
-        mtimeMs: stat.mtimeMs,
-        capturedAt,
-        source,
-      };
-    }
-    const buf = fs.readFileSync(abs);
     return {
       relPath: rel,
       exists: true,
-      sha256: sha256Buffer(buf),
+      sha256: stat.size > MAX_HASH_BYTES ? undefined : boundedDigest(abs, chunks),
       size: stat.size,
       mtimeMs: stat.mtimeMs,
       capturedAt,
@@ -166,12 +185,53 @@ export function captureFileBaseline(
   }
 }
 
+interface EditProof {
+  identity: string;
+  before?: string;
+  after?: string;
+}
+
+function editIdentity(args: Record<string, unknown>): string {
+  return sha256String(JSON.stringify([args.old_content, args.new_content, args.replace_all === true]));
+}
+
+// Mirror the worker's literal and CRLF matches. Never infer a digest for an
+// ambiguous or fuzzy match. Keep only hashes beyond this preflight.
+function editProof(args: Record<string, unknown>, before: string | undefined, chunks: Buffer[]): EditProof {
+  const proof = { identity: editIdentity(args), before };
+  if (!before || typeof args.old_content !== "string" || typeof args.new_content !== "string") return proof;
+  const original = Buffer.concat(chunks).toString("utf8");
+  if (sha256String(original) !== before || !args.old_content) return proof;
+  const crlf = original.includes("\r\n") && !original.replaceAll("\r\n", "").includes("\n");
+  const normalize = (s: string) => crlf ? s.replace(/\r?\n/g, "\r\n") : s;
+  const old = original.includes(args.old_content) ? args.old_content : normalize(args.old_content);
+  const replacement = normalize(args.new_content);
+  let pos = original.indexOf(old);
+  if (pos < 0) return proof;
+  const hash = createHash("sha256");
+  let start = 0;
+  let remaining = MAX_HASH_BYTES;
+  const replacementBytes = Buffer.byteLength(replacement);
+  while (pos >= 0) {
+    const prefix = original.slice(start, pos);
+    remaining -= Buffer.byteLength(prefix) + replacementBytes;
+    if (remaining < 0) return proof;
+    hash.update(prefix).update(replacement);
+    start = pos + old.length;
+    pos = original.indexOf(old, start);
+    if (pos >= 0 && args.replace_all !== true) return proof;
+  }
+  const suffix = original.slice(start);
+  if (Buffer.byteLength(suffix) > remaining) return proof;
+  return { ...proof, after: hash.update(suffix).digest("hex") };
+}
+
 /**
  * Detects whether a retried mutation is ALREADY present on disk (idempotent retry safety).
  */
 export function detectIdempotentRetry(
   toolName: string,
-  absPath: string,
+  _absPath: string,
   args: Record<string, any>,
   live: FileBaseline,
 ): boolean {
@@ -182,18 +242,7 @@ export function detectIdempotentRetry(
     if (!live.exists || !live.sha256) return false;
     return live.sha256 === sha256String(args.content);
   }
-  if (toolName === "edit_file" && typeof args.old_content === "string" && typeof args.new_content === "string") {
-    if (!live.exists || !args.new_content || args.old_content === args.new_content) return false;
-    try {
-      const current = fs.readFileSync(absPath, "utf8");
-      const normCurrent = current.replace(/\r\n/g, "\n");
-      const normOld = args.old_content.replace(/\r\n/g, "\n");
-      const normNew = args.new_content.replace(/\r\n/g, "\n");
-      return normCurrent.includes(normNew) && !normCurrent.includes(normOld);
-    } catch {
-      return false;
-    }
-  }
+
   return false;
 }
 
@@ -207,7 +256,7 @@ export class WorkspaceConcurrencyCoordinator {
   /** Tracks consecutive conflicts on `(relPath, currentDiskSha256)` to break infinite retry loops. */
   private conflictStreak = new Map<string, { diskKey: string; count: number }>();
   /** Paths whose most recent mutation ended in UNKNOWN outcome (eligible for idempotent retry detection). */
-  private uncertainPaths = new Set<string>();
+  private uncertainPaths = new Map<string, EditProof | undefined>();
 
   constructor(options: {
     workspace: string;
@@ -273,7 +322,7 @@ export class WorkspaceConcurrencyCoordinator {
     });
     if (!verified) return;
     this.conflictStreak.delete(relPath);
-    if (source === "write") this.uncertainPaths.delete(relPath);
+    this.uncertainPaths.delete(relPath);
   }
 
   /** Record a fresh read baseline (resets any conflict retry streak for that file). */
@@ -281,6 +330,7 @@ export class WorkspaceConcurrencyCoordinator {
     const snap = captureFileBaseline(this.workspace, filePath, "read");
     if (!snap) return null;
     this.baselines.set(snap.relPath, snap);
+    if (snap.sha256 || !snap.exists) this.uncertainPaths.delete(snap.relPath);
     this.conflictStreak.delete(snap.relPath);
     return snap;
   }
@@ -296,9 +346,9 @@ export class WorkspaceConcurrencyCoordinator {
   }
 
   /** Record that a mutation had an uncertain/unknown outcome so the next retry checks idempotency first. */
-  public recordUncertainOutcome(filePath: string): void {
+  public recordUncertainOutcome(filePath: string, request?: WritePreconditionResult): void {
     const rel = normalizeRelPath(this.workspace, filePath);
-    if (rel) this.uncertainPaths.add(rel);
+    if (rel) this.uncertainPaths.set(rel, request?.relPath === rel ? request.editProof : undefined);
   }
 
   /**
@@ -315,17 +365,40 @@ export class WorkspaceConcurrencyCoordinator {
     const rel = normalizeRelPath(this.workspace, filePath);
     if (!rel) return { allow: true, outcome: "NOT_APPLIED" };
     const abs = path.resolve(this.workspace, rel);
-    const live = captureFileBaseline(this.workspace, abs, "probe");
-    if (!live) return { allow: true, outcome: "NOT_APPLIED", relPath: rel };
-
+    const chunks = toolName === "edit_file" ? [] as Buffer[] : undefined;
+    const live = captureVersion(this.workspace, abs, "probe", chunks);
     const baseline = this.baselines.get(rel);
+    const retry = options.isRetry || this.uncertainPaths.has(rel);
+    const prior = this.uncertainPaths.get(rel);
+    const sameEdit = toolName === "edit_file" && prior && prior.identity === editIdentity(args);
+    if (retry && toolName === "edit_file" && (sameEdit || !prior || options.isRetry)) {
+      if (!sameEdit || !live?.sha256 || !prior.after ||
+          (live.sha256 !== prior.after && live.sha256 !== prior.before)) {
+        return {
+          allow: false, outcome: "UNKNOWN", relPath: rel,
+          message: `UNKNOWN: Cannot verify whether this edit of '${rel}' landed. Inspect the file before continuing.`,
+        };
+      }
+    }
+    const destructive = toolName === "write_file" || toolName === "delete_file";
+    if (!live) {
+      // Directory deletion has a separate worker contract. Never allow a
+      // directory to replace a previously observed file or missing path.
+      if (!destructive || (!baseline && toolName === "delete_file" && isDirectory(abs))) {
+        return { allow: true, outcome: "NOT_APPLIED", relPath: rel };
+      }
+      return {
+        allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel,
+        message: `CONFLICT_STALE_READ: Cannot verify the current file at '${rel}'.`,
+      };
+    }
     const diskKey = live.exists ? (live.sha256 || `size:${live.size}`) : "ABSENT";
     const peerClaims = this.getPeerClaims(rel);
 
     // 1. Idempotent retry check after an uncertain/unknown outcome or explicit retry
-    if (options.isRetry || this.uncertainPaths.has(rel)) {
-      if (detectIdempotentRetry(toolName, abs, args, live)) {
-        this.recordWriteSuccess(abs);
+    if (retry) {
+      if ((sameEdit && live.sha256 === prior.after) || detectIdempotentRetry(toolName, abs, args, live)) {
+        this.recordWorkerVersion(abs, "write", live.exists ? live.sha256 : null);
         return {
           allow: false,
           outcome: "ALREADY_APPLIED",
@@ -376,7 +449,13 @@ export class WorkspaceConcurrencyCoordinator {
       ((baseline.exists !== live.exists) || (baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256)),
     );
 
-    if (baseline?.exists && !baseline.sha256 && (toolName === "write_file" || toolName === "delete_file")) {
+    if (destructive && live.exists && !live.sha256) {
+      return {
+        allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel, peerClaims,
+        message: `CONFLICT_STALE_READ: Cannot verify '${rel}' within the ${MAX_HASH_BYTES}-byte limit.`,
+      };
+    }
+    if (destructive && baseline?.exists && !baseline.sha256) {
       return {
         allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_READ", relPath: rel, peerClaims,
         message: `CONFLICT_STALE_READ: No whole-file version was established for '${rel}'. Read the full file before modifying it.`,
@@ -437,6 +516,22 @@ export class WorkspaceConcurrencyCoordinator {
 
     // 5. Stale delete protection (`delete_file`)
     if (toolName === "delete_file") {
+      // A delete has no expected_absent worker guard. Dispatching here
+      // could remove a file created after the absence check.
+      if (!live.exists) {
+        return {
+          allow: false, outcome: "CONFLICTED", code: "CONFLICT_CONCURRENT_DELETE", relPath: rel, peerClaims,
+          message: `CONFLICT_CONCURRENT_DELETE: Path does not exist: ${rel}`,
+        };
+      }
+      if (baseline && !baseline.exists && live.exists) {
+        this.bumpConflictStreak(rel, diskKey);
+        return {
+          allow: false, outcome: "CONFLICTED", code: "CONFLICT_STALE_DELETE", relPath: rel, peerClaims,
+          currentSha256: live.sha256,
+          message: `CONFLICT_STALE_DELETE: '${rel}' was created after Nexus observed absence. Read it before deleting.`,
+        };
+      }
       if (baseline && baseline.exists && live.exists && baseline.sha256 && live.sha256 && baseline.sha256 !== live.sha256) {
         this.bumpConflictStreak(rel, diskKey);
         return {
@@ -478,6 +573,7 @@ export class WorkspaceConcurrencyCoordinator {
     }
 
     return {
+      ...(chunks ? { editProof: editProof(args, live.sha256, chunks) } : {}),
       allow: true,
       outcome: "NOT_APPLIED",
       relPath: rel,
@@ -504,7 +600,7 @@ export class WorkspaceConcurrencyCoordinator {
     const diskKey = live?.exists ? (live.sha256 || `size:${live.size}`) : "ABSENT";
 
     if (rawError.includes("PARTIAL_WRITE_DETECTED")) {
-      this.uncertainPaths.add(rel);
+      this.recordUncertainOutcome(filePath, precondition);
       return { outcome: "PARTIALLY_APPLIED", code: "PARTIAL_WRITE_DETECTED", enrichedError: rawError };
     }
     if (rawError.includes("CONFLICT_TOCTOU")) {
