@@ -306,7 +306,8 @@ export class McpConnection {
         if (!Array.isArray(entries) || !entries.every(item => rpcObject(item) &&
             typeof item.name === "string" && (kind !== "resources" || typeof item.uri === "string"))) break;
         for (const entry of entries) items.push(entry);
-        if (result.nextCursor === undefined) {
+        // An absent, null or empty cursor all mean the last page.
+        if (result.nextCursor === undefined || result.nextCursor === null || result.nextCursor === "") {
           for (const item of items) destination.push(item);
           return;
         }
