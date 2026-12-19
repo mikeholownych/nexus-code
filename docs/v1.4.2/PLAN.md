@@ -16,6 +16,10 @@ DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plu
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[DONE - codex] [owner: codex] DR48 D84–86, D103** Scope `cli/src/mcp.ts`, `cli/test/mcp_http_delivery.test.ts`, `cli/test/mcp.test.ts`, `docs/v1.4.2/PLAN.md`. Select the message or direct POST endpoint during initialization and reuse it for effects and notifications. Require a matching JSON-RPC reply with supported content for success. Matching errors reject. Lost or invalid effect replies are uncertain and must not trigger a retry. Handle inbound pings separately. Implementation 58a863add and 7335902b8.
+
+Fourteen of eighteen initial cases failed before the fix. An initial type error was corrected in 7335902b8. CLI build and explicit any gate passed. The three MCP suites passed 40/40 on each Node 22.24.0 and 24.11.1. Combined Rust tree d147af445 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR166 D332–334** Follow DR165. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Verify production dependency edges and derive deterministic identity from the retained inventory and release. Implementation a48cee704.
 
 Node 22 and 24 passed 12/12 security gates each. Build and two real merged CycloneDX validations exited 0 with 140 components and identical SHA-256 58793f4ba5d3fbf3d3698bac896a100ee8c9727147488a8fc5a6bd9c9ed0fce8 at epoch 1700000000. Combined Rust tree 89d3a1482 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
