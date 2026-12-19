@@ -1,14 +1,18 @@
+import { createHash } from "node:crypto";
 import { describe, test } from "node:test";
+import { Interface } from "node:readline/promises";
+import { routeSlash } from "../src/slash/router.js";
+import type { SlashHost } from "../src/slash/catalog.js";
 import assert from "node:assert/strict";
 import { execSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { SessionDiffTracker, formatSessionDiffText } from "../src/core/session_diff.js";
-import { describeChange, snapshot } from "../src/file_diff.js";
+import { describeChange, snapshot, MAX_SNAPSHOT_BYTES } from "../src/file_diff.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer, readOnlySlashAllowed } from "../src/sidecar.js";
-import { replReadOnlyAllowed } from "../src/repl.js";
+import { InteractiveRepl, replReadOnlyAllowed } from "../src/repl.js";
 import { buildConfig } from "../src/config.js";
 import type { SidecarEvent } from "../src/protocol.js";
 
@@ -513,4 +517,132 @@ describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
       fs.rmSync(sessionsDir, { recursive: true, force: true });
     }
   });
+});
+
+for (const surface of ["slash", "repl"]) {
+  for (const scenario of ["net zero", "review error", "pre-staged", "unstaged", "untracked", "intervening", "clean", "new", "unborn", "deleted", "explicit all"]) {
+    test(`DR09 ${surface} commit checks the first-touch baseline: ${scenario}`, async t => {
+      const repo = makeTempDir("session-commit-");
+      t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+      initGitRepo(repo);
+      const file = path.join(repo, "app.txt");
+      const notes = path.join(repo, "notes");
+      const fresh = scenario === "new" || scenario === "unborn";
+      if (scenario !== "unborn") {
+        fs.writeFileSync(fresh ? path.join(repo, "other") : file, "base\n");
+        commitAll(repo, "base");
+      }
+      fs.writeFileSync(notes, "unrelated\n");
+      const git = (args: string) => execSync("git " + args, { cwd: repo, encoding: "utf8" });
+      const app = new ApplicationCore(buildConfig({ workspace: repo, model: "test-model", endpoint: "http://127.0.0.1:1/v1" }));
+      t.after(() => app.shutdown());
+      const tracker = app.getAgent().getSessionDiffTracker();
+      tracker.rebind("dr09-" + path.basename(repo));
+      if (scenario === "untracked") {
+        git("rm --cached -q app.txt");
+        git("commit -qm untrack");
+      }
+      if (["pre-staged", "unstaged", "explicit all"].includes(scenario)) fs.appendFileSync(file, "user\n");
+      if (scenario === "pre-staged") git("add app.txt");
+      applyEdit(tracker, repo, "app.txt", scenario === "deleted" ? null : (fresh ? "" : fs.readFileSync(file, "utf8")) + "session\n", "t", "1");
+      if (scenario === "net zero") applyEdit(tracker, repo, "app.txt", "base\n", "t", "2");
+      if (scenario === "intervening") fs.appendFileSync(file, "after\n");
+      if (scenario === "review error") {
+        const snapshot = tracker.buildReviewSnapshot("session");
+        t.mock.method(tracker, "buildReviewSnapshot", () => ({ ...snapshot, errors: ["incomplete"] }));
+      }
+      const inventory = () => ({
+        head: git("rev-parse HEAD"), tree: git("ls-tree -r HEAD"), index: git("ls-files --stage"),
+        app: fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null, notes: fs.readFileSync(notes, "utf8"),
+      });
+      const before = scenario === "unborn" ? { app: "session\n", notes: "unrelated\n" } : inventory();
+      const explicit = scenario === "explicit all";
+      const success = explicit || fresh || scenario === "deleted" || scenario === "clean";
+      const message = explicit ? "--all intentional" : "session";
+      if (surface === "slash") {
+        const reply = await routeSlash({ app } as SlashHost, "commit", message, new AbortController().signal);
+        assert.equal(reply.kind, "reply");
+        assert.equal(reply.success, success, reply.output);
+        if (!success) assert.match(reply.output, /refused|nothing to commit/i);
+      } else {
+        const lines: string[] = [];
+        const inputs = ["/commit " + message, "/exit"];
+        t.mock.method(app.getAgent(), "probeStartupEndpoint", async () => undefined);
+        t.mock.method(Interface.prototype, "question", async () => inputs.shift() ?? "/exit");
+        t.mock.method(console, "log", (...args: unknown[]) => lines.push(args.join(" ")));
+        await new InteractiveRepl(app).start();
+        assert.match(lines.join("\n"), success ? /Committed changes/ : /refused|nothing to commit/i);
+      }
+      if (!success) assert.deepEqual(inventory(), before);
+      else {
+        if (scenario === "deleted") {
+          assert.equal(git("ls-tree HEAD app.txt"), "");
+          assert.equal(git("ls-files app.txt"), "");
+          assert.equal(fs.existsSync(file), false);
+        } else {
+          assert.equal(git("show HEAD:app.txt"), before.app);
+          assert.equal(git("show :app.txt"), before.app);
+          assert.equal(fs.readFileSync(file, "utf8"), before.app);
+        }
+        assert.equal(git("ls-tree --name-only HEAD notes"), explicit ? "notes\n" : "");
+        assert.equal(git("ls-files notes"), explicit ? "notes\n" : "");
+        assert.equal(fs.readFileSync(notes, "utf8"), before.notes);
+      }
+    });
+  }
+}
+
+for (const [label, bytes, restorable] of [
+  ["lone continuation", Buffer.from([0x81, 10]), false],
+  ["truncated", Buffer.from([0xe2, 0x82]), false],
+  ["overlong", Buffer.from([0xc0, 0xaf]), false],
+  ["binary", Buffer.from([0, 1, 2]), false],
+  ["replacement character", Buffer.from("\ufffd\n"), true],
+  ["BOM and CRLF", Buffer.from("\ufeffbefore\r\n"), true],
+  ["inline limit", Buffer.alloc(512 * 1024, 65), true],
+  ["above inline limit", Buffer.alloc(512 * 1024 + 1, 65), false],
+  ["above read limit", Buffer.alloc(MAX_SNAPSHOT_BYTES + 1, 65), false],
+] as const) {
+  test(`DR11 restart and revert preserve exact bytes or refuse: ${label}`, t => {
+    const repo = makeTempDir("snapshot-");
+    t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+    const file = path.join(repo, "example");
+    fs.writeFileSync(file, bytes);
+    const open = () => new SessionDiffTracker(repo, "dr11", path.join(repo, "records"));
+    applyEdit(open(), repo, "example", "after\n", "t", "1");
+    const tracker = open();
+    const baseline = tracker.getRecord("example")!.baseline;
+    if (bytes.length <= MAX_SNAPSHOT_BYTES) {
+      assert.ok("sha256" in baseline);
+      assert.equal(baseline.sha256, createHash("sha256").update(bytes).digest("hex"));
+    }
+    const result = tracker.revertFile("example");
+    assert.equal(result.code, restorable ? "REVERTED" : "MISSING_BASELINE");
+    assert.deepEqual(fs.readFileSync(file), restorable ? bytes : Buffer.from("after\n"));
+    assert.equal(!!open().getRecord("example"), !restorable);
+  });
+}
+
+test("DR11 distinct malformed byte sequences remain distinct in the review and after restart", t => {
+  const repo = makeTempDir("snapshot-");
+  t.after(() => fs.rmSync(repo, { recursive: true, force: true }));
+  const file = path.join(repo, "example");
+  const open = () => new SessionDiffTracker(repo, "dr11", path.join(repo, "records"));
+  fs.writeFileSync(file, Buffer.from([0x81, 10]));
+  const before = snapshot(file);
+  fs.writeFileSync(file, Buffer.from([0x82, 10]));
+  const after = snapshot(file);
+  const change = describeChange("example", before, after);
+  assert.ok(change);
+  assert.equal(change.diff, "");
+  assert.equal(describeChange("example", after, snapshot(file)), undefined);
+  open().recordEdit({ turnId: "t", callId: "1", tool: "write_file", filePath: file, before, after, change });
+  const tracker = open();
+  const review = tracker.buildReviewSnapshot("session");
+  assert.equal(review.files.length, 1);
+  assert.equal(review.files[0].binary, true);
+  assert.equal(review.files[0].conflict, false);
+  fs.writeFileSync(file, Buffer.from([0x83, 10]));
+  assert.equal(tracker.revertFile("example").code, "CONFLICT_USER_EDITS");
+  assert.deepEqual(fs.readFileSync(file), Buffer.from([0x83, 10]));
 });
