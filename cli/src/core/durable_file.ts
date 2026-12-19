@@ -120,6 +120,16 @@ export function createExclusivePrivateDir(dirPath: string): void {
   }
 }
 
+/** Writes every byte of `bytes` to `fd`, retrying short writes; a write that makes no progress fails instead of looping. */
+function writeFully(fd: number, bytes: Buffer, failure: string): void {
+  let offset = 0;
+  while (offset < bytes.byteLength) {
+    const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
+    if (written <= 0) throw new Error(failure);
+    offset += written;
+  }
+}
+
 export interface WritePrivateFileOptions {
   durable?: boolean;
   mode?: number;
@@ -152,12 +162,7 @@ export function writePrivateFile(
     const bytes = typeof data === "string"
       ? Buffer.from(data, options?.encoding ?? "utf8")
       : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    let offset = 0;
-    while (offset < bytes.byteLength) {
-      const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
-      if (written <= 0) throw new Error("Could not write the complete private file before rename.");
-      offset += written;
-    }
+    writeFully(fd, bytes, "Could not write the complete private file before rename.");
     if (sync) fs.fsyncSync(fd);
     fs.closeSync(fd);
     fd = undefined;
@@ -224,19 +229,31 @@ export function writeFileDurably(target: string, data: string, mode = 0o600): vo
   writePrivateFile(target, data, { durable: true, mode });
 }
 
+/** True when the file has content and its last byte is not a newline (an unterminated or torn final record). */
+function endsWithoutNewline(fd: number): boolean {
+  const size = fs.fstatSync(fd).size;
+  if (size === 0) return false;
+  const last = Buffer.alloc(1);
+  if (fs.readSync(fd, last, 0, 1, size - 1) !== 1) throw new Error("Could not inspect the end of the archive before appending.");
+  return last[0] !== 0x0a;
+}
+
 export function appendLinesDurably(target: string, lines: string[], mode = 0o600): void {
   if (!lines.length) return;
   const created = !fs.existsSync(target);
   const dir = path.dirname(target);
   ensurePrivateDir(dir);
-  const fd = fs.openSync(target, "a", mode);
+  // "a+" lets the writer look at the final byte: a torn or unterminated last record must not absorb the new group.
+  const fd = fs.openSync(target, "a+", mode);
   try {
     if (created) {
       try {
         fs.chmodSync(target, mode);
       } catch {}
     }
-    fs.writeSync(fd, `${lines.join("\n")}\n`);
+    const group = Buffer.from(`${lines.join("\n")}\n`, "utf8");
+    const separator = endsWithoutNewline(fd) ? Buffer.from("\n") : Buffer.alloc(0);
+    writeFully(fd, Buffer.concat([separator, group]), "Could not append the complete archive group.");
     fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
