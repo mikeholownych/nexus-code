@@ -150,7 +150,16 @@ function validToolContent(item: unknown): boolean {
 /** These responses identify a missing/unsupported route and allow the legacy endpoint to be tried. */
 const MCP_ROUTE_ABSENT = new Set([404, 405, 501]);
 
+type InventoryKind = "tools" | "resources" | "prompts";
+const MAX_INVENTORY_PAGES = 100;
+
 export class McpConnection {
+  private incomplete: InventoryKind[] = [];
+
+  public get discoveryIncomplete(): readonly InventoryKind[] | undefined {
+    return this.incomplete.length ? [...this.incomplete] : undefined;
+  }
+
   public serverName: string;
   public config: McpServerConfig;
   public transport: "stdio" | "sse" | "websocket" | "http" = "stdio";
@@ -197,6 +206,7 @@ export class McpConnection {
 
   public async connect(): Promise<boolean> {
     if (this.child || this.ws || this.connected || this.httpRequests.size) this.disconnect();
+    this.incomplete = [];
     this.tools = [];
     this.resources = [];
     this.prompts = [];
@@ -284,6 +294,33 @@ export class McpConnection {
     return this.ws === socket && await this.performHandshake();
   }
 
+  private async discover<T>(kind: InventoryKind, destination: T[], generation: number): Promise<void> {
+    const items: T[] = [];
+    const cursors = new Set<string>();
+    let cursor: string | undefined;
+    try {
+      for (let page = 0; page < MAX_INVENTORY_PAGES; page++) {
+        const result = await this.sendRequest(kind + "/list", cursor === undefined ? {} : { cursor }, 4000);
+        if (generation !== this.generation) return;
+        const entries = result?.[kind];
+        if (!Array.isArray(entries) || !entries.every(item => rpcObject(item) &&
+            typeof item.name === "string" && (kind !== "resources" || typeof item.uri === "string"))) break;
+        for (const entry of entries) items.push(entry);
+        // An absent, null or empty cursor all mean the last page.
+        if (result.nextCursor === undefined || result.nextCursor === null || result.nextCursor === "") {
+          for (const item of items) destination.push(item);
+          return;
+        }
+        if (typeof result.nextCursor !== "string" || cursors.has(result.nextCursor)) break;
+        cursor = result.nextCursor;
+        cursors.add(result.nextCursor);
+      }
+    } catch {
+      // Do not expose a partial inventory as the complete set of capabilities.
+    }
+    if (generation === this.generation) this.incomplete.push(kind);
+  }
+
   private async performHandshake(): Promise<boolean> {
     const generation = this.generation;
     try {
@@ -297,7 +334,7 @@ export class McpConnection {
         },
         clientInfo: {
           name: "nexus-code",
-          version: "1.2.1",
+          version: getBuildIdentity().version,
         },
       });
 
@@ -308,38 +345,18 @@ export class McpConnection {
       // Send initialized notification
       this.sendNotification("notifications/initialized", {});
 
-      // 1. Query tools
-      if (initResult.capabilities?.tools !== undefined || !initResult.capabilities) {
-        try {
-          const toolsResult = await this.sendRequest("tools/list", {}, 4000);
-          if (toolsResult && Array.isArray(toolsResult.tools)) {
-            this.tools = toolsResult.tools;
-          }
-        } catch {}
+      const capabilities = initResult.capabilities;
+      if (capabilities?.tools !== undefined || !capabilities) {
+        await this.discover("tools", this.tools, generation);
       }
-
       if (generation !== this.generation) return false;
-      // 2. Query resources (Candidate #37)
-      if (initResult.capabilities?.resources !== undefined) {
-        try {
-          const resourcesResult = await this.sendRequest("resources/list", {}, 4000);
-          if (resourcesResult && Array.isArray(resourcesResult.resources)) {
-            this.resources = resourcesResult.resources;
-          }
-        } catch {}
+      if (capabilities?.resources !== undefined) {
+        await this.discover("resources", this.resources, generation);
       }
-
       if (generation !== this.generation) return false;
-      // 3. Query prompts (Candidate #37)
-      if (initResult.capabilities?.prompts !== undefined) {
-        try {
-          const promptsResult = await this.sendRequest("prompts/list", {}, 4000);
-          if (promptsResult && Array.isArray(promptsResult.prompts)) {
-            this.prompts = promptsResult.prompts;
-          }
-        } catch {}
+      if (capabilities?.prompts !== undefined) {
+        await this.discover("prompts", this.prompts, generation);
       }
-
       return generation === this.generation;
     } catch {
       return false;
@@ -605,8 +622,9 @@ export class McpConnection {
   public async readResource(uri: string): Promise<string> {
     const res = await this.sendRequest("resources/read", { uri });
     if (res && Array.isArray(res.contents) && res.contents.length > 0) {
+      if (res.contents.length > 1) return JSON.stringify(res.contents);
       const item = res.contents[0];
-      return item.text || item.blob || JSON.stringify(item);
+      return item?.text ?? item?.blob ?? JSON.stringify(item);
     }
     return typeof res === "string" ? res : JSON.stringify(res, null, 2);
   }
@@ -1012,6 +1030,7 @@ export class McpClientManager {
     toolCount: number;
     resourceCount: number;
     promptCount: number;
+    discoveryIncomplete?: readonly InventoryKind[];
   }> {
     const list: Array<{
       name: string;
@@ -1021,11 +1040,14 @@ export class McpClientManager {
       toolCount: number;
       resourceCount: number;
       promptCount: number;
+      discoveryIncomplete?: readonly InventoryKind[];
     }> = [];
 
     for (const [name, conn] of this.connections.entries()) {
       const desc = conn.config.url || `${conn.config.command || ""} ${(conn.config.args || []).join(" ")}`.trim();
+      const incomplete = conn.discoveryIncomplete;
       list.push({
+        ...(incomplete ? { discoveryIncomplete: incomplete } : {}),
         name,
         connected: conn.connected,
         transport: conn.transport,

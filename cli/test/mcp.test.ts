@@ -7,7 +7,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { McpClientManager, McpConnection } from "../src/mcp.js";
+import { getBuildIdentity } from "../src/build_identity.js";
+import { McpClientManager, McpConnection, McpServer } from "../src/mcp.js";
 
 const FAKE_SERVER = `
 const readline = require("node:readline");
@@ -291,4 +292,122 @@ test("DR49 global shutdown owns pending initialization and prevents late install
   McpClientManager.shutdownAllGlobal();
   assert.equal((await pending).success, false);
   assert.equal(manager["connections"].size, 0);
+});
+
+describe("DR50 MCP discovery", () => {
+  for (const scenario of ["complete", "cycle", "endless", "failure", "malformed"]) {
+    test("independent inventories: " + scenario, async t => {
+      const conn = new McpConnection("inventory", { url: "http://fixture", transport: "http" });
+      const manager = new McpClientManager(process.cwd());
+      t.after(() => manager.shutdownAll());
+      const calls: Record<string, unknown[]> = { tools: [], resources: [], prompts: [] };
+      t.mock.method(conn, "sendNotification", () => {});
+      t.mock.method(conn, "sendRequest", async (method: string, params: {cursor?: string}) => {
+        if (method === "initialize") return { capabilities: { tools: {}, resources: {}, prompts: {} } };
+        const kind = method.split("/")[0];
+        const page = calls[kind].push(params.cursor);
+        if (kind === "tools" && page > 1) {
+          if (scenario === "failure") throw new Error("unavailable");
+          if (scenario === "malformed") return { tools: "invalid" };
+          if (scenario === "cycle") return { tools: [], nextCursor: "tools-1" };
+          if (scenario === "endless") {
+            if (page > 101) throw new Error("test safety stop");
+            return { tools: [], nextCursor: kind + "-" + page };
+          }
+        }
+        return {
+          [kind]: page === 2 ? [] : [{ name: kind + page, uri: "fixture:" + page, inputSchema: { type: "object" } }],
+          ...(page < 3 ? { nextCursor: kind + "-" + page } : {}),
+        };
+      });
+      assert.ok(await conn.connect());
+      manager.addConnection("inventory", conn);
+      assert.deepEqual(calls.resources, [undefined, "resources-1", "resources-2"]);
+      assert.deepEqual(calls.prompts, [undefined, "prompts-1", "prompts-2"]);
+      assert.equal(conn.getResources().length, 2);
+      assert.equal(conn.getPrompts().length, 2);
+      assert.equal(calls.tools.length, scenario === "complete" ? 3 : scenario === "endless" ? 100 : 2);
+      assert.equal(conn.getTools().length, scenario === "complete" ? 2 : 0);
+      assert.deepEqual(manager.listServers()[0].discoveryIncomplete, scenario === "complete" ? undefined : ["tools"]);
+    });
+  }
+
+  for (const terminal of [null, ""]) {
+    test("a " + JSON.stringify(terminal) + " nextCursor on the last page ends the list", async t => {
+      const conn = new McpConnection("terminal", { url: "http://fixture", transport: "http" });
+      const manager = new McpClientManager(process.cwd());
+      t.after(() => manager.shutdownAll());
+      const calls: Record<string, unknown[]> = { tools: [], resources: [], prompts: [] };
+      t.mock.method(conn, "sendNotification", () => {});
+      t.mock.method(conn, "sendRequest", async (method: string, params: {cursor?: string}) => {
+        if (method === "initialize") return { capabilities: { tools: {}, resources: {}, prompts: {} } };
+        const kind = method.split("/")[0];
+        const page = calls[kind].push(params.cursor);
+        return {
+          [kind]: [{ name: kind + page, uri: "fixture:" + page, inputSchema: { type: "object" } }],
+          nextCursor: page < 2 ? kind + "-" + page : terminal,
+        };
+      });
+      assert.ok(await conn.connect());
+      manager.addConnection("terminal", conn);
+      assert.deepEqual(calls.tools, [undefined, "tools-1"]);
+      assert.equal(conn.getTools().length, 2);
+      assert.equal(conn.getResources().length, 2);
+      assert.equal(conn.getPrompts().length, 2);
+      assert.equal(manager.listServers()[0].discoveryIncomplete, undefined);
+    });
+  }
+
+  test("a non-string, non-null nextCursor is malformed", async t => {
+    const conn = new McpConnection("badcursor", { url: "http://fixture", transport: "http" });
+    const manager = new McpClientManager(process.cwd());
+    t.after(() => manager.shutdownAll());
+    t.mock.method(conn, "sendNotification", () => {});
+    t.mock.method(conn, "sendRequest", async (method: string) => {
+      if (method === "initialize") return { capabilities: { tools: {} } };
+      return { tools: [{ name: "t", inputSchema: { type: "object" } }], nextCursor: 7 };
+    });
+    assert.ok(await conn.connect());
+    manager.addConnection("badcursor", conn);
+    assert.equal(conn.getTools().length, 0);
+    assert.deepEqual(manager.listServers()[0].discoveryIncomplete, ["tools"]);
+  });
+
+  test("ordered text, empty and binary resources", async t => {
+    const conn = new McpConnection("resource", {});
+    const text = { uri: "a", text: "first" };
+    const second = { uri: "b", text: "second" };
+    const blob = { uri: "c", blob: "AAE=" };
+    let contents: unknown[] = [];
+    t.mock.method(conn, "sendRequest", async () => ({ contents }));
+    for (const [items, expected] of [
+      [[text], "first"], [[{ text: "" }], ""], [[blob], "AAE="],
+      [[text, second], JSON.stringify([text, second])],
+      [[text, blob, second], JSON.stringify([text, blob, second])],
+    ] as const) {
+      contents = [...items];
+      assert.equal(await conn.readResource("a"), expected);
+    }
+  });
+
+  test("client and server advertise the running build", async t => {
+    const server = new McpServer(process.cwd());
+    t.after(() => server.shutdown());
+    const conn = new McpConnection("identity", { url: "http://fixture", transport: "http" });
+    t.after(() => conn.disconnect());
+    const version = getBuildIdentity().version;
+    let clientVersion: string | undefined;
+    let serverVersion: string | undefined;
+    t.mock.method(conn, "sendNotification", () => {});
+    t.mock.method(conn, "sendRequest", async (method: string, params: {clientInfo: {version: string}}) => {
+      if (method !== "initialize") return {};
+      clientVersion = params.clientInfo.version;
+      const response = await server.handleMessage({ jsonrpc: "2.0", id: 1, method, params });
+      serverVersion = response.result.serverInfo.version;
+      return response.result;
+    });
+    assert.ok(await conn.connect());
+    assert.equal(serverVersion, version);
+    assert.equal(clientVersion, version);
+  });
 });
