@@ -712,14 +712,14 @@
       "tools": "write_file,edit_file,run_command,delete_file,fetch_web,patch_file,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,mcp__demo__echo,custom__stamp",
       "asked": "asked",
       "status": "DENIED",
-      "denialReason": null,
+      "denialReason": "OPERATOR_DENIED",
       "error": "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "extraReceiptKeys": "error",
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied"
+      "extraReceiptKeys": "denialReason,error",
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > audit.log > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied"
     },
     {
       "tools": "task_completed",
@@ -2626,14 +2626,14 @@
       "status": "DENIED",
       "success": false,
       "capabilityId": "fs_write",
-      "denialReason": null,
+      "denialReason": "OPERATOR_DENIED",
       "error": "Error: Execution was rejected by the user. Ask the user for clarification or proceed with an alternative approach.",
       "output": "",
       "shouldExit": false,
       "executionDomain": "agent_orchestration",
       "simulated": false,
-      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied",
-      "extraReceiptKeys": "error"
+      "trace": "flight.toolCall > ui.printToolCall > observer.toolStart > confirm > audit.log > flight.toolResult:failed:Rejected by user > observer.toolEnd:failed:denied",
+      "extraReceiptKeys": "denialReason,error"
     },
     "verification path: write the project policy file, auto, full access, no operator": {
       "call": "write_file {\"path\":\".nexus-security.json\",\"content\":\"{}\"}",

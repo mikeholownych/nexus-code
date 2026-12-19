@@ -462,14 +462,15 @@ mod registry {
     }
 
     struct Running {
-        foreground: Option<Arc<super::Foreground>>,
+        foreground: Arc<super::Foreground>,
         pgid: libc::pid_t,
         cancelled: Arc<AtomicBool>,
     }
 
     impl Running {
         fn begin_cancel(&self, shutdown: bool, pending: &mut Vec<Arc<super::Foreground>>) -> bool {
-            if let Some(foreground) = &self.foreground {
+            {
+                let foreground = &self.foreground;
                 let mut phase = foreground.phase.lock().unwrap();
                 if !(matches!(*phase, ForegroundState::Active)
                     || shutdown && matches!(*phase, ForegroundState::Draining))
@@ -535,7 +536,7 @@ mod registry {
     pub(super) fn start(
         key: &str,
         pgid: libc::pid_t,
-        foreground: Option<Arc<super::Foreground>>,
+        foreground: Arc<super::Foreground>,
     ) -> Arc<AtomicBool> {
         let cancelled = Arc::new(AtomicBool::new(false));
         let mut st = state().lock().unwrap();
@@ -576,6 +577,38 @@ mod registry {
         result
     }
 
+    // The last startup poll and service handoff must be indivisible with
+    // respect to cancel and shutdown. Never reap during another caller's
+    // grace period, even when the leader exited on the first TERM.
+    pub(super) fn finish_startup(
+        key: &str,
+        child: &mut std::process::Child,
+        observed: std::io::Result<()>,
+    ) -> std::io::Result<Option<std::process::ExitStatus>> {
+        let mut st = state().lock().unwrap();
+        let run = &st.running[key];
+        if run.cancelled.load(Ordering::SeqCst) {
+            let owner = run.foreground.clone();
+            drop(st);
+            owner.wait_for_cleanup();
+            let status = child.wait();
+            finish(key);
+            return observed.and(status.map(Some));
+        }
+        let result = observed.and_then(|()| child.try_wait());
+        if result.is_err() {
+            let owner = run.foreground.clone();
+            owner.complete(ForegroundState::Expiring);
+            drop(st);
+            super::terminate_process_tree(child);
+            owner.complete(ForegroundState::Finished);
+            finish(key);
+        } else {
+            finish_locked(&mut st, key);
+        }
+        result
+    }
+
     pub fn finish(key: &str) {
         finish_locked(&mut state().lock().unwrap(), key);
     }
@@ -602,7 +635,17 @@ mod registry {
         let mut st = state().lock().unwrap();
         if let Some(old) = st.services.remove(name) {
             if alive(old.pgid) && old.pgid != pgid {
-                end_groups(&[old.pgid], Duration::from_millis(500));
+                // A replacement can arrive during startup cancellation. Share
+                // its escalation owner just as shutdown does.
+                let mut pending = Vec::new();
+                if st
+                    .running
+                    .values()
+                    .find(|run| run.pgid == old.pgid)
+                    .is_none_or(|run| run.begin_cancel(false, &mut pending))
+                {
+                    cancel_groups(&[old.pgid], Duration::from_millis(500), pending);
+                }
             }
         }
         st.services.insert(
@@ -737,14 +780,14 @@ mod registry {
                     if run.begin_cancel(true, &mut pending) {
                         return true;
                     }
-                    settling.extend(run.foreground.iter().cloned());
+                    settling.push((run.pgid, run.foreground.clone()));
                     false
                 })
                 .map(|run| run.pgid)
                 .collect();
             all.extend(st.lingering.drain());
             for svc in st.services.drain().map(|(_, s)| s.pgid) {
-                if !all.contains(&svc) {
+                if !all.contains(&svc) && !settling.iter().any(|(pgid, _)| *pgid == svc) {
                     all.push(svc);
                 }
             }
@@ -758,7 +801,7 @@ mod registry {
         // RPC shutdown exits the whole process immediately on return. Let an
         // existing timeout or cancel finish escalation without a second TERM.
         // Never wait under the registry lock or delay signalling other groups.
-        for foreground in settling {
+        for (_, foreground) in settling {
             foreground.wait_for_cleanup();
         }
         pgids.len()
@@ -1036,10 +1079,7 @@ fn run_with_startup_wait(
     args: RunCommandArgs,
     base_dir: &Path,
     key: Option<&str>,
-    wait: impl FnOnce(
-        &mut std::process::Child,
-        Duration,
-    ) -> std::io::Result<Option<std::process::ExitStatus>>,
+    wait: impl FnOnce(&mut std::process::Child, Duration) -> std::io::Result<()>,
 ) -> Result<RunCommandResult, String> {
     if let Some(reason) = is_dangerous_command(&args.command) {
         return Err(format!(
@@ -1179,8 +1219,7 @@ fn run_with_startup_wait(
 
     let foreground = std::sync::Arc::new(Foreground::default());
     #[cfg(unix)]
-    let cancelled =
-        key.map(|k| registry::start(k, pgid, (!args.background).then(|| foreground.clone())));
+    let cancelled = key.map(|k| registry::start(k, pgid, foreground.clone()));
 
     #[cfg(unix)]
     drop(admission);
@@ -1188,20 +1227,19 @@ fn run_with_startup_wait(
     if args.background {
         let startup = wait(&mut child, Duration::from_millis(150));
 
-        // finish and cancel serialize on the registry lock. Read the flag only
-        // after removal so an acknowledged cancellation cannot be missed.
         #[cfg(unix)]
-        let was_cancelled = match (key, cancelled) {
-            (Some(k), Some(flag)) => {
-                registry::finish(k);
-                flag.load(std::sync::atomic::Ordering::SeqCst)
-            }
-            _ => false,
+        let startup = match key {
+            Some(k) => registry::finish_startup(k, &mut child, startup),
+            None => finish_untracked_startup(&mut child, startup),
         };
+        #[cfg(unix)]
+        let was_cancelled =
+            cancelled.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::SeqCst));
+        #[cfg(not(unix))]
+        let startup = finish_untracked_startup(&mut child, startup);
         #[cfg(not(unix))]
         let was_cancelled = false;
         let early_exit = startup.map_err(|e| {
-            terminate_process_tree(&mut child);
             #[cfg(unix)]
             registry::forget_exited_group(pgid);
             format!("Error checking background process: {e}")
@@ -1413,17 +1451,26 @@ fn pipe_exit(child: &mut std::process::Child) -> std::io::Result<Option<()>> {
 fn wait_for_background_exit(
     child: &mut std::process::Child,
     startup_grace: Duration,
-) -> std::io::Result<Option<std::process::ExitStatus>> {
+) -> std::io::Result<()> {
     let poll_step = Duration::from_millis(20);
     let start_wait = Instant::now();
     while start_wait.elapsed() < startup_grace {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
+        if pipe_exit(child)?.is_some() {
+            break;
         }
         std::thread::sleep(poll_step);
     }
-    // The child may have exited during the last sleep, including when the scheduler woke us late.
-    child.try_wait()
+    // The final poll runs under the registry lock for tracked commands.
+    Ok(())
+}
+
+fn finish_untracked_startup(
+    child: &mut std::process::Child,
+    observed: std::io::Result<()>,
+) -> std::io::Result<Option<std::process::ExitStatus>> {
+    observed
+        .and_then(|()| child.try_wait())
+        .inspect_err(|_| terminate_process_tree(child))
 }
 
 /// Called with an unreaped group leader. As in the TUI sidecar, keep the leader
@@ -1575,7 +1622,7 @@ pub fn run_command_pty(
     let foreground = std::sync::Arc::new(Foreground::default());
     #[cfg(unix)]
     let cancelled = match (key, pty_pgid) {
-        (Some(k), Some(pgid)) => Some(registry::start(k, pgid, Some(foreground.clone()))),
+        (Some(k), Some(pgid)) => Some(registry::start(k, pgid, foreground.clone())),
         _ => None,
     };
     #[cfg(unix)]
@@ -2636,6 +2683,17 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn startup_observation_preserves_the_exited_leader_until_handoff() {
+        let mut child = Command::new("sh").args(["-c", "exit 7"]).spawn().unwrap();
+        wait_for_background_exit(&mut child, Duration::from_secs(5)).unwrap();
+        // Another waitid must still see the leader. A premature try_wait
+        // would have released its numeric process group before cancellation.
+        assert_eq!(pipe_exit(&mut child).unwrap(), Some(()));
+        assert_eq!(child.wait().unwrap().code(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn background_startup_preserves_exit_and_signal_status() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         for (command, expected) in [
@@ -2699,8 +2757,9 @@ mod tests {
         let status = child.wait().unwrap();
         assert_eq!(status.code(), Some(7));
 
+        let observed = wait_for_background_exit(&mut child, Duration::ZERO);
         assert_eq!(
-            wait_for_background_exit(&mut child, Duration::ZERO).unwrap(),
+            finish_untracked_startup(&mut child, observed).unwrap(),
             Some(status),
             "the final poll must observe a child that exited before startup completes"
         );

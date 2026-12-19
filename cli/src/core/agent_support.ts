@@ -28,13 +28,22 @@ export const MAY_OUTLIVE_COMMAND = /(?<![&>])&(?![&>])|\b(?:nohup|setsid|disown|
 /** Default deadline for the completion verifier (seconds); override with HarnessConfig.verifierTimeoutSecs / NEXUS_VERIFIER_TIMEOUT_SECS. */
 export const DEFAULT_VERIFIER_TIMEOUT_SECS = 300;
 
+export interface ApprovalDecisionContext {
+  approvalId: string;
+  turnId: string;
+  isOperatorDenial: () => boolean;
+}
+
 /** `signal` aborts when the question no longer applies (a decision about steering whose turn has ended). */
 export type ConfirmHandler = (
   toolName: string,
   args: Record<string, any>,
   signal?: AbortSignal,
   /** When true, approval-mode auto must still obtain a direct operator answer; headless callers must refuse. */
-  options?: { requireOperatorDecision?: boolean },
+  options?: {
+    requireOperatorDecision?: boolean;
+    onApprovalContext?: (ctx: ApprovalDecisionContext) => void;
+  },
 ) => Promise<boolean>;
 
 /** Structured projection of turn activity for non-terminal surfaces such as the TUI sidecar. Observers must not throw. */
@@ -813,6 +822,9 @@ export function logAudit(entry: {
   success: boolean;
   durationMs: number;
   error?: string;
+  status?: "DENIED";
+  denialReason?: string;
+  targetPath?: string;
 }) {
   try {
     const auditDir = path.join(os.homedir(), ".nexus");
@@ -826,6 +838,9 @@ export function logAudit(entry: {
       success: entry.success,
       duration_ms: entry.durationMs,
       error: entry.error,
+      ...(entry.status !== undefined ? { status: entry.status } : {}),
+      ...(entry.denialReason !== undefined ? { denialReason: entry.denialReason } : {}),
+      ...(entry.targetPath !== undefined ? { targetPath: entry.targetPath } : {}),
     });
     appendPrivateFile(auditPath, JSON.stringify(record) + "\n");
   } catch {

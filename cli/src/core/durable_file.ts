@@ -106,6 +106,20 @@ export function ensurePrivateDir(dirPath: string): void {
   }
 }
 
+/**
+ * Creates a brand-new private directory (0700) without `recursive: true`, throwing `EEXIST`
+ * if the path already exists so callers can claim exclusive ownership before populating it.
+ */
+export function createExclusivePrivateDir(dirPath: string): void {
+  const resolved = path.resolve(dirPath);
+  fs.mkdirSync(resolved, { mode: 0o700 });
+  try {
+    fs.chmodSync(resolved, 0o700);
+  } catch {
+    // Ignore on filesystems that do not support POSIX chmod
+  }
+}
+
 export interface WritePrivateFileOptions {
   durable?: boolean;
   mode?: number;
