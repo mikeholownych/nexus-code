@@ -9,19 +9,20 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createHash } from "node:crypto";
-import { createRequire, syncBuiltinESMExports } from "node:module";
+import { syncBuiltinESMExports } from "node:module";
 import { auditBundleSchemaFile, auditVerifyResultSchemaFile } from "../../scripts/gen_audit_schema.mjs";
 import { AUDIT_BUNDLE_SCHEMA_VERSION, AUDIT_VERIFY_RESULT_SCHEMA_VERSION, auditExitCode, type AuditExitName, type AuditManifest, type AuditVerifyOutput, type AuditVerifyResult } from "../../src/audit_contract.js";
 import { renderAuditVerifyText, verifyAuditBundle, writeAuditBundle, type AuditBundleInput, type VerifyAuditBundleOptions, type WrittenAuditBundle } from "../../src/core/audit_bundle.js";
 import { canonicalJson, linkRecord, type ChainLink } from "../../src/core/hash_chain.js";
 import { spawn } from "node:child_process";
-import { fileURLToPath, pathToFileURL } from "node:url";
 import { DurableStateManager } from "../../src/core/state.js";
 import { WorkspacePath } from "../../src/core/workspace_path.js";
 import { FlightRecorder } from "../../src/flight.js";
 import { exportAuditBundle, type AuditExport, type AuditExportRequest } from "../../src/audit_export.js";
-import { makeHome } from "./fixtures.js";
+import { CLI_DIR, cliEntry, makeHome, resolveCliEntry } from "./fixtures.js";
 import { validate, type Schema } from "./json_schema.js";
+
+export { CLI_DIR, cliEntry, resolveCliEntry };
 
 export const AUDIT_BUNDLE_SCHEMA_TEXT = fs.readFileSync(auditBundleSchemaFile(AUDIT_BUNDLE_SCHEMA_VERSION), "utf8");
 export const AUDIT_BUNDLE_SCHEMA: Schema = JSON.parse(AUDIT_BUNDLE_SCHEMA_TEXT);
@@ -239,8 +240,6 @@ export function snapshot(dir: string): { files: Record<string, string>; modes: R
 
 // ---- A saved subject (the collectors and the commands) ----
 
-export const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
-
 export interface SubjectFixture {
   /** Holds everything below; removed by `cleanTemp`. */
   root: string;
@@ -379,61 +378,12 @@ export function bundleTexts(dir: string): Record<string, string> {
   return Object.fromEntries(Object.entries(snapshot(dir).files).map(([file, hex]) => [file, Buffer.from(hex, "hex").toString("utf8")]));
 }
 
-/**
- * Newest modification time of what a build is made from: every file under `src` (a symlink counts as the file it
- * points to; one that points nowhere is skipped), `package.json` and the `tsconfig*.json` files. 0 when none exist.
- */
-function newestInputMtime(cliDir: string): number {
-  let newest = 0;
-  const consider = (file: string): void => {
-    try {
-      const stat = fs.statSync(file);
-      if (!stat.isDirectory()) newest = Math.max(newest, stat.mtimeMs);
-    } catch { /* a dangling link or a file that went away is not an input */ }
-  };
-  const src = path.join(cliDir, "src");
-  for (const entry of fs.existsSync(src) ? fs.readdirSync(src, { withFileTypes: true, recursive: true }) : []) {
-    if (!entry.isDirectory()) consider(path.join(entry.parentPath, entry.name));
-  }
-  for (const name of fs.existsSync(cliDir) ? fs.readdirSync(cliDir) : []) {
-    if (name === "package.json" || /^tsconfig.*\.json$/.test(name)) consider(path.join(cliDir, name));
-  }
-  return newest;
-}
-
-let entry: string[] | undefined;
-/**
- * How to start the CLI of the package at `cliDir`: the built entry (`dist/index.js`) when it is newer than every
- * file under `src`, `package.json` and `tsconfig*.json` (`forceSource` skips it), otherwise the source entry through tsx. The source entry loads the whole CLI through the TypeScript
- * loader on every start (about 3 s here against 0.65 s for the build), which over this suite's process starts exceeded
- * the 300 s per-file limit on a CI runner. CI builds before it tests; a checkout whose build is missing or older than
- * its source runs the source, so a stale build is never what is tested.
- *
- * The loader and the source entry are absolute and resolved from `cliDir`, so the child may run in any working
- * directory (an example's fixture repository, which has no `node_modules`).
- */
-export function resolveCliEntry(cliDir: string = CLI_DIR, options: { forceSource?: boolean } = {}): string[] {
-  const built = path.join(cliDir, "dist", "index.js");
-  if (!options.forceSource && fs.existsSync(built) && fs.statSync(built).mtimeMs > newestInputMtime(cliDir)) return [built];
-  let loader: string;
-  try {
-    loader = pathToFileURL(createRequire(path.join(cliDir, "package.json")).resolve("tsx/esm")).href;
-  } catch (error) {
-    throw new Error("tsx is not installed for the CLI package; run npm ci in cli/", { cause: error });
-  }
-  return ["--import", loader, path.join(cliDir, "src", "index.ts")];
-}
-
 /** Moves a fixture repository into a directory whose name contains spaces; `cleanup` removes it. */
 export function intoSpacedDir(repo: string): { repo: string; cleanup: () => void } {
   const parent = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-spaced-"));
   const moved = path.join(parent, "fixture repo with spaces");
   fs.renameSync(repo, moved);
   return { repo: fs.realpathSync(moved), cleanup: () => fs.rmSync(parent, { recursive: true, force: true }) };
-}
-
-export function cliEntry(): string[] {
-  return (entry ??= resolveCliEntry());
 }
 
 export interface AuditCliRun { code: number | null; stdout: string; stderr: string; leftovers: string[] }

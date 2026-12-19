@@ -5,7 +5,60 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execSync, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { trackResource } from "./leak_registry.js";
+
+export const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/**
+ * Newest modification time of what a build is made from: every file under `src` (a symlink counts as the file it
+ * points to; one that points nowhere is skipped), `package.json` and the `tsconfig*.json` files. 0 when none exist.
+ */
+function newestInputMtime(cliDir: string): number {
+  let newest = 0;
+  const consider = (file: string): void => {
+    try {
+      const stat = fs.statSync(file);
+      if (!stat.isDirectory()) newest = Math.max(newest, stat.mtimeMs);
+    } catch { /* a dangling link or a file that went away is not an input */ }
+  };
+  const src = path.join(cliDir, "src");
+  for (const entry of fs.existsSync(src) ? fs.readdirSync(src, { withFileTypes: true, recursive: true }) : []) {
+    if (!entry.isDirectory()) consider(path.join(entry.parentPath, entry.name));
+  }
+  for (const name of fs.existsSync(cliDir) ? fs.readdirSync(cliDir) : []) {
+    if (name === "package.json" || /^tsconfig.*\.json$/.test(name)) consider(path.join(cliDir, name));
+  }
+  return newest;
+}
+
+let entry: string[] | undefined;
+/**
+ * How to start the CLI of the package at `cliDir`: the built entry (`dist/index.js`) when it is newer than every
+ * file under `src`, `package.json` and `tsconfig*.json` (`forceSource` skips it), otherwise the source entry through tsx. The source entry loads the whole CLI through the TypeScript
+ * loader on every start (about 3 s here against 0.65 s for the build), which over a suite's process starts can exceed
+ * the 300 s per-file limit on a CI runner. CI builds before it tests; a checkout whose build is missing or older than
+ * its source runs the source, so a stale build is never what is tested.
+ *
+ * The loader and the source entry are absolute and resolved from `cliDir`, so the child may run in any working
+ * directory (an example's fixture repository, which has no `node_modules`).
+ */
+export function resolveCliEntry(cliDir: string = CLI_DIR, options: { forceSource?: boolean } = {}): string[] {
+  const built = path.join(cliDir, "dist", "index.js");
+  if (!options.forceSource && fs.existsSync(built) && fs.statSync(built).mtimeMs > newestInputMtime(cliDir)) return [built];
+  let loader: string;
+  try {
+    loader = pathToFileURL(createRequire(path.join(cliDir, "package.json")).resolve("tsx/esm")).href;
+  } catch (error) {
+    throw new Error("tsx is not installed for the CLI package; run npm ci in cli/", { cause: error });
+  }
+  return ["--import", loader, path.join(cliDir, "src", "index.ts")];
+}
+
+export function cliEntry(): string[] {
+  return (entry ??= resolveCliEntry());
+}
 
 export type Reply =
   /** `truncated`: the reply hits the output limit (finish_reason=length) partway through its tool calls' arguments. */
