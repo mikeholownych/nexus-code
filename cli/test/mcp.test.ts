@@ -332,6 +332,47 @@ describe("DR50 MCP discovery", () => {
     });
   }
 
+  for (const terminal of [null, ""]) {
+    test("a " + JSON.stringify(terminal) + " nextCursor on the last page ends the list", async t => {
+      const conn = new McpConnection("terminal", { url: "http://fixture", transport: "http" });
+      const manager = new McpClientManager(process.cwd());
+      t.after(() => manager.shutdownAll());
+      const calls: Record<string, unknown[]> = { tools: [], resources: [], prompts: [] };
+      t.mock.method(conn, "sendNotification", () => {});
+      t.mock.method(conn, "sendRequest", async (method: string, params: {cursor?: string}) => {
+        if (method === "initialize") return { capabilities: { tools: {}, resources: {}, prompts: {} } };
+        const kind = method.split("/")[0];
+        const page = calls[kind].push(params.cursor);
+        return {
+          [kind]: [{ name: kind + page, uri: "fixture:" + page, inputSchema: { type: "object" } }],
+          nextCursor: page < 2 ? kind + "-" + page : terminal,
+        };
+      });
+      assert.ok(await conn.connect());
+      manager.addConnection("terminal", conn);
+      assert.deepEqual(calls.tools, [undefined, "tools-1"]);
+      assert.equal(conn.getTools().length, 2);
+      assert.equal(conn.getResources().length, 2);
+      assert.equal(conn.getPrompts().length, 2);
+      assert.equal(manager.listServers()[0].discoveryIncomplete, undefined);
+    });
+  }
+
+  test("a non-string, non-null nextCursor is malformed", async t => {
+    const conn = new McpConnection("badcursor", { url: "http://fixture", transport: "http" });
+    const manager = new McpClientManager(process.cwd());
+    t.after(() => manager.shutdownAll());
+    t.mock.method(conn, "sendNotification", () => {});
+    t.mock.method(conn, "sendRequest", async (method: string) => {
+      if (method === "initialize") return { capabilities: { tools: {} } };
+      return { tools: [{ name: "t", inputSchema: { type: "object" } }], nextCursor: 7 };
+    });
+    assert.ok(await conn.connect());
+    manager.addConnection("badcursor", conn);
+    assert.equal(conn.getTools().length, 0);
+    assert.deepEqual(manager.listServers()[0].discoveryIncomplete, ["tools"]);
+  });
+
   test("ordered text, empty and binary resources", async t => {
     const conn = new McpConnection("resource", {});
     const text = { uri: "a", text: "first" };
