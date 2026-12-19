@@ -464,6 +464,7 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
       return { kind: "text", content: "completed after compact" };
     });
     await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
       const r = await agent.runTurn("solve problem");
       assert.equal(r.execution, "COMPLETED");
       assert.equal(r.modelStop, "FINAL_TEXT");
@@ -483,6 +484,7 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
       }),
     }));
     await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
       const r = await agent.runTurn("solve problem");
       assert.equal(r.execution, "FAILED");
       assert.equal(r.reason, "INFERENCE_FAILED");
