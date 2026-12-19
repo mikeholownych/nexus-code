@@ -6,12 +6,14 @@
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { AutonomousAgent, CompactionCommitError } from "../src/agent.js";
 import type { CompactionOutcome } from "../src/core/agent_support.js";
-import type { ChatMessage } from "../src/client.js";
+import { LocalLlmClient, type ChatMessage } from "../src/client.js";
+import { ProviderStreamError, readSse } from "../src/protocols/common.js";
 import { DurableStateManager } from "../src/core/state.js";
 import { projectTurn, providerRecoveryStatus } from "../src/protocol.js";
 import { DEFAULT_RECOVERY_POLICY, type RecoveryClock, type RecoveryPolicy } from "../src/core/provider_recovery.js";
@@ -823,4 +825,95 @@ test("DR25 only the worker's explicit window caps one retry and informs final gu
     assert.equal(next.execution, "COMPLETED");
     assert.deepEqual(observed, [configured, 32768, configured]);
   });
+});
+
+test("an error frame drains the remaining response before a recovery replay reuses the connection", async () => {
+  let requests = 0;
+  let abortObserved = false;
+  let settleError: (() => void) | undefined;
+  const server = http.createServer((req, res) => {
+    req.resume();
+    req.on("end", () => {
+      requests++;
+      if (requests % 2 === 1) {
+        let finished = false;
+        abortObserved = false;
+        res.writeHead(200, { "content-type": "text/event-stream" });
+        res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "partial" } }] })}\n\n`);
+        res.write(`data: ${JSON.stringify({ error: { message: "temporary upstream failure" } })}\n\n`);
+        const timer = setTimeout(() => {
+          if (!res.destroyed) res.end("data: [DONE]\n\n");
+        }, 10);
+        const settle = () => {
+          const resolve = settleError;
+          settleError = undefined;
+          resolve?.();
+        };
+        res.on("finish", () => {
+          finished = true;
+          settle();
+        });
+        res.on("close", () => {
+          clearTimeout(timer);
+          if (!finished) abortObserved = true;
+          settle();
+        });
+        return;
+      }
+      if (abortObserved) {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(200, { "content-type": "text/event-stream" });
+      res.end(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: "done" }, finish_reason: "stop" }] })}\n\ndata: [DONE]\n\n`);
+    });
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  const client = new LocalLlmClient({ model: "m", endpoint: `http://127.0.0.1:${port}/v1`, apiKey: "k" } as any);
+  try {
+    for (let iteration = 0; iteration < 50; iteration++) {
+      const errorSettled = new Promise<void>((resolve) => { settleError = resolve; });
+      await assert.rejects(
+        client.chatCompletionStream([{ role: "user", content: "hello" }], [], undefined, `error-${iteration}`),
+        /temporary upstream failure/,
+        `iteration ${iteration}: the injected error frame is the failure`,
+      );
+      await errorSettled;
+      const answer = await client.chatCompletionStream([{ role: "user", content: "again" }], [], undefined, `replay-${iteration}`);
+      assert.equal(answer.content, "done", `iteration ${iteration}: the replay completes on the drained connection`);
+      assert.equal(abortObserved, false, `iteration ${iteration}: the error frame must not cancel the in-flight response`);
+    }
+  } finally {
+    server.closeAllConnections?.();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
+
+test("an SSE provider error drains the final frame instead of canceling the response body", async () => {
+  const encoder = new TextEncoder();
+  let pulls = 0;
+  let cancelled = false;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      if (pulls === 1) controller.enqueue(encoder.encode('data: {"error":"temporary upstream failure"}\n\n'));
+      else {
+        controller.enqueue(encoder.encode("data: [DONE]\n\n"));
+        controller.close();
+      }
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  await assert.rejects(
+    readSse(body, (_event, raw) => {
+      const payload = JSON.parse(raw);
+      if (payload.error) throw new ProviderStreamError(payload.error, undefined, "", false);
+    }),
+    /temporary upstream failure/,
+  );
+  assert.equal(pulls, 2, "the response body was read to EOF after the error event");
+  assert.equal(cancelled, false, "a provider error does not cancel the connection mid-response");
 });
