@@ -12,12 +12,13 @@
 import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { ensurePrivateDir } from "./durable_file.js";
+import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import { assertPrivateDir, integer, oneOf, readPrivateJson, RunnerStoreError, strictObject, text, timestamp, writePrivateJson, type RunnerPaths } from "./runner_store.js";
 
 export const TRIGGER_STATE_VERSION = 1;
 export const MAX_TRACKED_TRIGGERS = 256;
-const STATE_LIMIT = 4 * 1024 * 1024;
+// Two copies of 256 × 2,000 current epoch timestamps take about 14 MB in compact JSON.
+const STATE_LIMIT = 16 * 1024 * 1024;
 const RELEASE_LIMIT = 4 * 1024;
 const MAX_RELEASES_PER_PASS = 64;
 
@@ -151,8 +152,11 @@ export function readTriggerState(paths: TriggerStatePaths): TriggerStateDoc | un
 }
 
 export function writeTriggerState(paths: TriggerStatePaths, doc: TriggerStateDoc): void {
+  const encoded = JSON.stringify(doc) + "\n";
+  if (Buffer.byteLength(encoded, "utf8") > STATE_LIMIT)
+    throw new RunnerStoreError("Trigger state exceeds the 16 MiB size limit. The previous state was preserved.");
   ensureTriggerDir(paths);
-  writePrivateJson(paths.state, doc);
+  writePrivateFile(paths.state, encoded, { durable: true });
 }
 
 /** What `nexus triggers release` asks the runner to do. */
