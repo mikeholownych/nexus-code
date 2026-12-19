@@ -219,6 +219,10 @@ Paths below start in `cli/src/` unless prefixed with `core/src/`. Rust UI paths 
 
 ### Effective Durable Memory
 
+**[DONE - codex] [owner: codex] DR27 D44, D45** Follow DR26 at `da2a30770`. Scope `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Preserve hunk payload by removing only the framing LF. Raw status from DR26 already ignores header-like hunk contents. Test both scopes against Git. Implementation 1af9883ea.
+
+Six of ten added cases failed on the parent. Session review suite passed 55/55 on each Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree bbcb686fd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR26 D42, D43** Follow DR11 at `e8af9799f`. Scope `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Use NUL-delimited raw Git identity and status independently of patch display. Include binary and mode-only changes, detect unrepresentable names and retain workspace-relative lookups. Implementation da2a30770.
 
 Three new cases failed on the parent. Session review suite passed 45/45 on each Node 22.24.0 and 24.11.1. CLI build exit 0. Combined Rust tree bbcb686fd passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
