@@ -40,6 +40,7 @@ import {
 } from "./helpers/audit_fixture.js";
 
 import { BASE_FILES, consumeResult, head, runCli, withRepos } from "./helpers/verify_fixture.js";
+import { SecurityManager } from "../src/security.js";
 import type { VerifyJsonResult } from "../src/verify_contract.js";
 
 function blockedReceipt(): VerifyJsonResult {
@@ -898,16 +899,53 @@ test("DR239 an incomplete first record is indeterminate even beside an in-window
   assert.doesNotMatch(outside, /could not be determined/);
 });
 
-test("DR240 copies a current CLI verify receipt byte for byte", async () => {
+test("DR240 validates verify result fields and copies a current CLI receipt byte for byte", async () => {
   const subject = savedSubject({ flight: false });
   const receipt = path.join(subject.root, "verify-result.json");
+  const request = () => subject.request({ receiptFiles: [receipt] });
+  for (const value of [
+    { verdict: "undecided" }, { ...blockedReceipt(), verdict: "undecided" },
+    { ...blockedReceipt(), schema_version: undefined }, { ...blockedReceipt(), schema_version: 5 },
+    { ...blockedReceipt(), schema_version: 3 }, { ...blockedReceipt(), guard: {} },
+    { ...blockedReceipt(), exitCode: 0 }, { ...blockedReceipt(), reason: "unknown" },
+    { ...blockedReceipt(), runs: [{}] },
+    ...["VERIFIED", "BLOCKED", "REGRESSION_FREE", "UNVERIFIED"].map(verdict => ({ schema_version: 4, verdict })),
+  ]) {
+    fs.writeFileSync(receipt, JSON.stringify(value));
+    refused(request(), "usage", /is not a `nexus verify` result document/);
+  }
   await withRepos([BASE_FILES], async repo => {
     const commit = head(repo);
     const result = consumeResult(await runCli(["-w", repo, "--base", commit, "--head", commit, "--receipt", receipt, "--json"]));
     assert.equal(result.reason, "NOTHING_TO_VERIFY");
     const bytes = fs.readFileSync(receipt);
-    const exported = exportChecked(subject.request({ receiptFiles: [receipt] }));
+    const exported = exportChecked(request());
     assert.deepEqual(fs.readFileSync(path.join(exported.written.dir, "receipts/verify-1.json")), bytes);
     assert.equal(check(exported.written.dir).exit, "intact_unsigned");
   });
+});
+
+test("DR240 new attempt links survive two persistence and audit round trips", () => {
+  const subject = savedSubject({ flight: false });
+  const manager = new DurableStateManager({ baseDir: subject.storeDir, workspacePaths: [WorkspacePath.fromSelectedWorkspace(subject.workspace)] });
+  const key = ["sk", "ant", "api03"].join("-") + "-" + "Cd34".repeat(8);
+  let security = new SecurityManager(subject.workspace);
+  security.recordVerificationAttempt("package.json", "test_config", "write_file", "blocked");
+  security.recordVerificationAttempt("test/" + key + ".test.ts", "test_file", "write_file", "blocked");
+  for (let i = 0; i < 2; i++) {
+    const state = manager.loadTaskState(subject.id);
+    state.verificationConfigAttempts = security.getVerificationAttempts();
+    manager.saveTaskState(state);
+    const attempts = manager.loadTaskState(subject.id).verificationConfigAttempts!;
+    assert.equal(verifyChain(attempts).status, "intact");
+    assert.equal(attempts.length, 2 + i);
+    assert.ok(!JSON.stringify(attempts).includes(key));
+    assert.match(attempts[1].path, /REDACTED/);
+    const exported = exportChecked(subject.request());
+    assert.ok(!Object.values(bundleTexts(exported.written.dir)).some(text => text.includes(key)));
+    assert.equal(check(exported.written.dir).exit, "intact_unsigned");
+    security = new SecurityManager(subject.workspace);
+    security.restoreVerificationAttempts(attempts);
+    security.recordVerificationAttempt("Makefile", "build", "write_file", "blocked");
+  }
 });
