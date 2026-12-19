@@ -76,7 +76,9 @@ runs:
         NEXUS_ACTION_TEMP: ${{ runner.temp }}
       run: |
         set -uo pipefail
-        result="${NEXUS_ACTION_TEMP:-${RUNNER_TEMP:-/tmp}}/nexus-result.json"
+        temp="${NEXUS_ACTION_TEMP:-${RUNNER_TEMP:-/tmp}}"
+        dir="$(mktemp -d "$temp/nexus-run.XXXXXXXX")" || exit 2
+        result="$dir/nexus-result.json"
         args=(run -y -w "${NEXUS_ACTION_WORKSPACE:-.}" --json)
         [ -n "${NEXUS_ACTION_VERIFIER:-}" ] && args+=(--authoritative-verifier "$NEXUS_ACTION_VERIFIER")
         while IFS= read -r file; do
@@ -88,8 +90,8 @@ runs:
           read -r -a extra <<< "$NEXUS_ACTION_EXTRA_ARGS"
           args+=("${extra[@]}")
         fi
-        "${NEXUS:-nexus}" "${args[@]}" -- "$NEXUS_ACTION_PROMPT" > "$result"
-        code=$?
+        code=0
+        "${NEXUS:-nexus}" "${args[@]}" -- "$NEXUS_ACTION_PROMPT" > "$result" || code=$?
         field() { node -e 'let d="";process.stdin.on("data",c=>d+=c).on("end",()=>{try{const v=JSON.parse(d)[process.argv[1]];process.stdout.write(v===undefined?"":String(v))}catch{}})' "$1" < "$result"; }
         {
           echo "success=$(field success)"

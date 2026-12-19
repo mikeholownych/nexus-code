@@ -108,6 +108,8 @@ export interface HarnessConfig {
   readOnly?: boolean;        // Reject all mutating tool executions and commands
   readOnlyModeSelected?: boolean; // Read-only is mode-selected (not the explicit --read-only launch) and may be changed deliberately
   approvalMode?: "auto" | "review" | "read-only"; // Permission posture: auto, review, or read-only (DEC-01, independent of folder trust)
+  /** Operator approval-persistence settings (`[approval]` in nexus.toml; `retain_denied_diffs` defaults to true). */
+  approval?: { retainDeniedDiffs?: boolean };
   yes?: boolean;             // Run non-interactively without confirmation prompts (forces auto mode)
   fullAccess?: boolean;      // Broad full-access mode executing without confirmation prompts (AUTH-007, AUTH-008)
   taskClass?: string;        // Routing hint sent to the gateway as X-Task-Class (e.g. "review", "architecture")

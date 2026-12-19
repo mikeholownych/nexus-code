@@ -16,7 +16,6 @@
  *     verification-file protection; triggers run unattended (see unattended.ts)
  */
 
-import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import {
@@ -62,7 +61,6 @@ export function readTriggerTrustStore(storePath = triggerTrustStorePath()): {
   problem?: string;
 } {
   try {
-    if (!fs.existsSync(storePath)) return { entries: [] };
     const file = readHardenedFile(storePath, { maxBytes: STORE_LIMIT, forbiddenMode: 0o077 });
     if (!file) return { entries: [] };
     const parsed = parseStrictJson(decodeStrictUtf8(file.bytes));
@@ -88,14 +86,26 @@ export function triggerTrustEntry(
   return entries.find((entry) => sameTriggerId(entry, id));
 }
 
+// A failed read grants no authority for execution. Mutations must also
+// preserve the original file so a transient failure cannot erase approvals.
+function entriesForUpdate(storePath: string): TriggerTrustEntry[] {
+  const { entries, problem } = readTriggerTrustStore(storePath);
+  if (problem !== undefined) throw new Error("Cannot update trigger trust store: " + problem);
+  return entries;
+}
+
 /**
  * How `currentSha256` (undefined: there is no spec file now) stands against the approval recorded for `id` in `scope`.
  * Delegates to trigger_spec.ts's `triggerTrustStatus`.
  */
 
+
 function write(storePath: string, entries: TriggerTrustEntry[]): void {
   const store: TriggerTrustStoreDoc = { version: TRIGGER_TRUST_VERSION, entries };
-  writePrivateFile(storePath, `${JSON.stringify(store, null, 2)}\n`, { durable: true });
+  const encoded = JSON.stringify(store, null, 2) + "\n";
+  if (Buffer.byteLength(encoded, "utf8") > STORE_LIMIT)
+    throw new Error(`Trigger trust store update exceeds the ${STORE_LIMIT / 1024} KiB size limit`);
+  writePrivateFile(storePath, encoded, { durable: true });
 }
 
 /**
@@ -112,7 +122,7 @@ export function approveTrigger(
   if (!triggerTrustEntryOf(entry))
     throw new Error("approveTrigger: the entry is not a valid approval (sha256 must be 64 lowercase hexadecimal digits)");
   const storePath = options.storePath ?? triggerTrustStorePath();
-  const kept = readTriggerTrustStore(storePath).entries.filter((other) => !sameTriggerId(other, entry));
+  const kept = entriesForUpdate(storePath).filter((other) => !sameTriggerId(other, entry));
   write(storePath, [...kept, entry]);
 }
 
@@ -121,7 +131,7 @@ export function revokeTrigger(
   id: TriggerTrustId,
   storePath = triggerTrustStorePath(),
 ): boolean {
-  const { entries } = readTriggerTrustStore(storePath);
+  const entries = entriesForUpdate(storePath);
   const kept = entries.filter((other) => !sameTriggerId(other, id));
   if (kept.length === entries.length) return false;
   write(storePath, kept);

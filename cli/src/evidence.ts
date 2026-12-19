@@ -16,7 +16,7 @@ export const MAX_DIFF_DETAIL = 256_000;
 export const MAX_EVIDENCE = 200;
 
 export type EvidenceSource = "tool" | "model";
-export type EvidenceStatus = "running" | "succeeded" | "failed";
+export type EvidenceStatus = "running" | "succeeded" | "failed" | "denied";
 
 export interface EvidenceRecord {
   delegate?: import("./core/delegation_preflight.js").DelegateResult;

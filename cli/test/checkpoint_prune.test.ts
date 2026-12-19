@@ -257,3 +257,41 @@ for (const git of [false, true]) {
     });
   });
 }
+
+for (const count of [1, 2]) {
+  test(`DR120 prune reports failed IDs and retained records in both routers with ${count} selected`, async () => {
+    const fx = fixture(true, count);
+    const [cp] = fx.manager.listCheckpoints();
+    const ref = "refs/nexus/checkpoints/" + cp.id;
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: fx.workspace, encoding: "utf8" }).trim();
+    git("update-ref", ref, "HEAD");
+    const initial = state(fx);
+    const rig = await slashRig(fx);
+    try {
+      const reply = await rig.run("0");
+      assert.equal(reply.success, false);
+      assert.match(reply.output, new RegExp(cp.id));
+      assert.match(reply.output, /retained 1/);
+      assert.match(reply.output, /conflict|changed/);
+      assert.equal(git("rev-parse", ref), git("rev-parse", "HEAD"));
+      assert.deepEqual(state(fx).ids, [cp.id]);
+      if (count === 1) assert.deepEqual(state(fx), initial);
+      const retry = fx.manager.pruneCheckpoints(0);
+      assert.equal(retry.prunedCount, 0);
+      assert.equal(retry.retainedCount, 1);
+      assert.deepEqual(retry.failedIds, [cp.id]);
+      git("update-ref", ref, cp.gitRef!);
+      assert.equal((await rig.run("0")).success, true);
+      assert.equal((await rig.run("0")).success, true);
+      assert.deepEqual(state(fx).refs, []);
+    } finally { rig.shutdown(); }
+
+    const repl = fixture(true, count);
+    const [moved] = repl.manager.listCheckpoints();
+    execFileSync("git", ["update-ref", "refs/nexus/checkpoints/" + moved.id, "HEAD"], { cwd: repl.workspace });
+    const output = await replSession(repl, ["/checkpoint prune 0"]);
+    assert.match(output, /✖ .*retained 1/);
+    assert.doesNotMatch(output, /✔ Pruned/);
+    assert.deepEqual(state(repl).ids, [moved.id]);
+  });
+}
