@@ -110,7 +110,9 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
         return void res.end(r.body ?? "{}");
       }
       if (r.kind === "error_frame") {
-        res.writeHead(200, { "content-type": "text/event-stream" });
+        // Close after the partial/error frame so a recovery resubmission uses a fresh socket instead of a
+        // stale keep-alive connection (which can surface as ECONNRESET under load).
+        res.writeHead(200, { "content-type": "text/event-stream", connection: "close" });
         const prefix = r.partialText ? sse({ choices: [{ index: 0, delta: { content: r.partialText } }] }) : "";
         return void res.end(prefix + sse({
           error: {
