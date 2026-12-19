@@ -221,6 +221,10 @@ Test commit cf38963f8 detected the over-budget allocation. Diff and session test
 
 **[IN_PROGRESS - codex] [owner: codex] DR11 D21** Follow DR09 and DR10 at `e21c2b984`. Scope `cli/src/file_diff.ts`, `cli/src/core/session_diff.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Validate UTF-8 and preserve byte identity through restart. Refuse unavailable baselines before reverting. Use existing binary ledger representation.
 
+**[DONE - codex] [owner: codex] DR09 D14, D15** After DR01 and DR120 at `4d887251e` for the shared command handlers. Scope `cli/src/repl.ts`, `cli/src/slash/workspace_commands.ts`, `cli/src/git.ts`, `cli/test/session_diff_review.test.ts`, `docs/v1.4.2/PLAN.md`. Route session commits through one guarded check of the existing tracker records, index and HEAD before any staging. Refuse empty or incomplete reviews and mixed baselines. Preserve deliberate --all. Review with DR10 before integration. Implementation d216a86eb.
+
+Both handlers passed 22/22 focused checks. Four suites passed 90/90 per Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree b58baf85a passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR25 D41** Scope `cli/src/core/provider_recovery.ts`, `cli/test/provider_recovery.test.ts`, `cli/test/provider_recovery_agent.test.ts`, `docs/v1.4.2/PLAN.md`. Require complete token counts and explicit worker capacity before lowering the retry budget. Ambiguous counts leave the existing generic compaction fallback in control. Keep one retry and clear the cap after the turn. Implementation 09c535764.
 
 Provider recovery and agent suites passed 50/50 on each Node 22.24.0 and 24.11.1 with matching Rust worker. CLI build exit 0. Combined Rust tree d214c558d passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
