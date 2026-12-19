@@ -41,8 +41,8 @@ export type Reply =
   | { kind: "http"; status: number; body?: string; headers?: Record<string, string> }
   | { kind: "reset" }
   | { kind: "empty_stream" }
-  /** A streamed response the provider ends with an error frame, as a gateway does at its response time limit. */
-  | { kind: "error_frame"; message: string };
+  /** A streamed response the provider ends with an error frame, optionally after emitting partial tokens. */
+  | { kind: "error_frame"; message: string; partialText?: string; code?: string; type?: string; extra?: Record<string, unknown> };
 
 export interface Gateway {
   url: string;
@@ -58,7 +58,7 @@ export interface Gateway {
 
 const sse = (o: unknown) => `data: ${JSON.stringify(o)}\n\n`;
 
-export async function startGateway(script: (n: number, body: any) => Reply, opts: { startDown?: boolean } = {}): Promise<Gateway> {
+export async function startGateway(script: (n: number, body: any) => Reply, opts: { startDown?: boolean; models?: () => unknown[] } = {}): Promise<Gateway> {
   const sockets = new Set<import("node:net").Socket>();
   const gw: Gateway = {
     url: "",
@@ -81,7 +81,7 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
       // Capability discovery also reads /models; only availability probes count as probes.
       if (req.headers["x-nexus-purpose"] !== "capabilities") gw.probes++;
       res.setHeader("content-type", "application/json");
-      res.end(JSON.stringify({ data: [{ id: "m" }] }));
+      res.end(JSON.stringify({ data: opts.models ? opts.models() : [{ id: "m" }] }));
       return;
     }
     let raw = "";
@@ -111,7 +111,15 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
       }
       if (r.kind === "error_frame") {
         res.writeHead(200, { "content-type": "text/event-stream" });
-        return void res.end(sse({ error: { message: r.message } }));
+        const prefix = r.partialText ? sse({ choices: [{ index: 0, delta: { content: r.partialText } }] }) : "";
+        return void res.end(prefix + sse({
+          error: {
+            message: r.message,
+            ...(r.code ? { code: r.code } : {}),
+            ...(r.type ? { type: r.type } : {}),
+            ...(r.extra ?? {}),
+          },
+        }));
       }
       if (r.kind === "empty_stream") {
         res.writeHead(200, { "content-type": "text/event-stream" });

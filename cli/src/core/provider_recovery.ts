@@ -16,6 +16,18 @@ export const TEMPORARY_CONDITIONS: ReadonlySet<ProviderCondition> = new Set([
   "DRAINING",
 ]);
 
+/** Maximum automatic compaction-and-retry attempts per turn on context-window overflow. */
+export const MAX_OVERFLOW_COMPACTION_RETRIES = 1;
+
+export interface ContextCeilingRejection {
+  /** Effective ceiling named by the rejecting worker or fallback pool, in tokens. */
+  contextWindow?: number;
+  /** Explicit fallback worker context ceiling reported by a heterogeneous routing gateway, in tokens. */
+  availableFallbackContext?: number;
+  /** Prompt token count reported by the rejecting upstream worker/gateway, when present. */
+  rejectedPromptTokens?: number;
+}
+
 export interface ProviderClassification {
   condition: ProviderCondition;
   execution: ExecutionStatus;
@@ -68,10 +80,17 @@ export function providerHints(headers: HeaderSource, body?: string, now: number 
   if (Number.isFinite(remTok)) h.remainingTokens = remTok;
   if (body) {
     try {
-      const err = JSON.parse(body)?.error;
-      if (err && typeof err === "object") {
-        if (typeof err.code === "string") h.errorCode = err.code;
-        if (typeof err.type === "string") h.errorType = err.type;
+      const parsed: unknown = JSON.parse(body);
+      if (parsed && typeof parsed === "object") {
+        const record = parsed as Record<string, unknown>;
+        const err = record.error;
+        if (err && typeof err === "object") {
+          const errObj = err as Record<string, unknown>;
+          if (typeof errObj.code === "string") h.errorCode = errObj.code;
+          if (typeof errObj.type === "string") h.errorType = errObj.type;
+        }
+        if (!h.errorCode && typeof record.code === "string") h.errorCode = record.code;
+        if (!h.errorType && typeof record.type === "string") h.errorType = record.type;
       }
     } catch {}
   }
@@ -80,23 +99,56 @@ export function providerHints(headers: HeaderSource, body?: string, now: number 
 
 // ---------------------------------------------------------------- classification
 
-const CAPACITY_CODES = new Set(["context_length_exceeded", "string_above_max_length"]);
+const CAPACITY_CODES = new Set([
+  "context_length_exceeded",
+  "context_window_exceeded",
+  "model_context_window_exceeded",
+  "prompt_exceeds_context",
+  "fallback_context_exceeded",
+  "request_too_large",
+  "string_above_max_length",
+]);
 /** Error types servers use for a request larger than the loaded context (llama.cpp server: exceed_context_size_error). */
-const CAPACITY_TYPES = new Set(["exceed_context_size_error"]);
-/** Context-overflow wording of vLLM, llama.cpp, LM Studio and Ollama error messages. */
-const CAPACITY_MESSAGE = /context length|context window|maximum context|context size|exceeds the available context|too many tokens|prompt too long/i;
+const CAPACITY_TYPES = new Set([
+  "exceed_context_size_error",
+  "context_length_exceeded",
+  "context_window_exceeded",
+  "model_context_window_exceeded",
+]);
+/** Context-overflow wording of vLLM, llama.cpp, LM Studio, Ollama and heterogeneous routing gateway error messages. */
+const CAPACITY_MESSAGE =
+  /context length|context window|maximum context|context size|exceeds the available context|prompt[\s_-]*exceeds[\s_-]*(?:max(?:imum)?[\s_-]*(?:length|tokens)|context|fallback)|input length[^\n]{0,200}?exceeds|token limit exceeded|available_fallback_context|context_window_exceeded|model_context_window_exceeded|too many tokens|prompt too long/i;
+/** Non-context parameter validation or daily throttling wordings that contain "tokens" without being prompt context overflow. */
+const CAPACITY_EXCLUSIONS = [
+  /max[_ ]tokens must be less than/i,
+  /too many tokens(?: per day)?, please wait/i,
+];
 /** Cloud billing/quota exhaustion (OpenAI insufficient_quota, Anthropic billing_error). Waiting does not fix these. */
 const QUOTA_CODES = new Set(["insufficient_quota", "billing_error", "payment_required"]);
 const NOT_EXECUTED_CODES = new Set(["pre_generation", "gateway_restarting", "pool_unavailable", "adapter_unavailable", "quota_exceeded"]);
 
+function isCapacityOverflowText(body: string): boolean {
+  return CAPACITY_MESSAGE.test(body) && !CAPACITY_EXCLUSIONS.some((pattern) => pattern.test(body));
+}
+
+function plausibleWindow(value: unknown): number | undefined {
+  const n = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  return Number.isSafeInteger(n) && n >= 256 && n <= 100_000_000 ? n : undefined;
+}
+
 /**
- * The context window a capacity rejection names, in tokens: llama.cpp `n_ctx`, vLLM "maximum context length is N",
- * LM Studio and Ollama "context size/window of N". Undefined when the text names none (or something implausible).
+ * The context window the prose of a capacity rejection names, in tokens: llama.cpp `n_ctx`, vLLM "maximum context
+ * length is N", LM Studio and Ollama "context size/window of N". Undefined when the text names none, names
+ * conflicting limits, or names something implausible.
  */
-export function rejectedContextWindow(text: string): number | undefined {
+function proseContextWindow(text: string): number | undefined {
   // A request's context length is not a capacity. Prefer explicit limits
   // over generic size/window wording and reject conflicting limits.
-  const explicit = /\b(?:n_ctx["']?\s*[:=]|(?:maximum|available|loaded) context (?:length|window|size)\s*(?:is|of|:|\())\s*/gi;
+  const explicit = /\b(?:n_ctx["']?\s*[:=]|(?:maximum|available|loaded|configured) context (?:length|window|size)\s*(?:is|of|:|\())\s*/gi;
   const generic = /\b(?<!requested |request )context (?:size|window)\s*(?:\(|of|is|:)\s*/gi;
   let window: number | undefined;
   for (const label of text.matchAll(text.search(explicit) >= 0 ? explicit : generic)) {
@@ -110,7 +162,116 @@ export function rejectedContextWindow(text: string): number | undefined {
       return undefined;
     window = n;
   }
-  return window;
+  return window ?? plausibleWindow(/too large for model with (\d+) maximum context length/i.exec(text)?.[1]);
+}
+
+function plausibleTokenCount(value: unknown): number | undefined {
+  const n = typeof value === "number"
+    ? value
+    : typeof value === "string" && /^\d+$/.test(value.trim())
+      ? Number(value.trim())
+      : NaN;
+  return Number.isSafeInteger(n) && n >= 1 && n <= 100_000_000 ? n : undefined;
+}
+
+function parseEmbeddedJsonRecord(text: string): Record<string, unknown> | undefined {
+  const braceAt = text.indexOf("{");
+  if (braceAt < 0) return undefined;
+  for (const candidate of braceAt === 0 ? [text] : [text, text.slice(braceAt)]) {
+    try {
+      const parsed: unknown = JSON.parse(candidate);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        return parsed as Record<string, unknown>;
+      }
+    } catch {}
+  }
+  return undefined;
+}
+
+function nestedRecord(parent: Record<string, unknown> | undefined, key: string): Record<string, unknown> | undefined {
+  const child = parent?.[key];
+  return child && typeof child === "object" && !Array.isArray(child) ? (child as Record<string, unknown>) : undefined;
+}
+
+/**
+ * Extract structured gateway/engine context-ceiling metadata (such as `available_fallback_context: 65536`,
+ * `n_ctx`, `prompt_tokens`, or context-limit response headers) alongside standard engine prose patterns.
+ */
+export function parseContextCeilingRejection(text: string, headers?: HeaderSource): ContextCeilingRejection {
+  const headerFallback = plausibleWindow(
+    headers?.get("x-aihost-available-fallback-context") ?? headers?.get("x-available-fallback-context"),
+  );
+  const headerWindow = plausibleWindow(
+    headers?.get("x-aihost-context-limit") ?? headers?.get("x-context-window"),
+  );
+
+  let jsonFallback: number | undefined;
+  let jsonWindow: number | undefined;
+  let jsonPrompt: number | undefined;
+  const root = parseEmbeddedJsonRecord(text);
+  if (root) {
+    const errObj = nestedRecord(root, "error");
+    const scopes = [
+      root,
+      errObj,
+      nestedRecord(root, "details"),
+      nestedRecord(root, "metadata"),
+      nestedRecord(errObj, "details"),
+      nestedRecord(errObj, "metadata"),
+    ].filter((s): s is Record<string, unknown> => s !== undefined);
+    for (const scope of scopes) {
+      jsonFallback ??= plausibleWindow(
+        scope.available_fallback_context
+        ?? scope.availableFallbackContext
+        ?? scope.fallback_context_limit
+        ?? scope.fallback_context_window,
+      );
+      jsonWindow ??= plausibleWindow(
+        scope.n_ctx
+        ?? scope.context_window
+        ?? scope.context_limit
+        ?? scope.max_context_length
+        ?? scope.max_context_tokens
+        ?? scope.configured_context_size,
+      );
+      jsonPrompt ??= plausibleTokenCount(
+        scope.prompt_tokens
+        ?? scope.n_prompt_tokens
+        ?? scope.requested_tokens
+        ?? scope.input_tokens,
+      );
+    }
+  }
+
+  const regexFallback = plausibleWindow(/\bavailable_fallback_context["']?\s*[:=]\s*(\d+)/i.exec(text)?.[1]);
+  const regexWindow = proseContextWindow(text);
+  const regexPromptMatch =
+    /\b(?:n_prompt_tokens|prompt_tokens|requested_tokens)["']?\s*[:=]\s*(\d+)/i.exec(text)
+    ?? /you requested (\d+) tokens/i.exec(text)
+    ?? /prompt has (\d+) tokens/i.exec(text);
+  const regexPrompt = plausibleTokenCount(regexPromptMatch?.[1]);
+
+  const availableFallbackContext = jsonFallback ?? headerFallback ?? regexFallback;
+  const explicitWindow = jsonWindow ?? headerWindow ?? regexWindow;
+  const contextWindow =
+    availableFallbackContext !== undefined && explicitWindow !== undefined
+      ? Math.min(availableFallbackContext, explicitWindow)
+      : (availableFallbackContext ?? explicitWindow);
+  const rejectedPromptTokens = jsonPrompt ?? regexPrompt;
+
+  return {
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(availableFallbackContext !== undefined ? { availableFallbackContext } : {}),
+    ...(rejectedPromptTokens !== undefined ? { rejectedPromptTokens } : {}),
+  };
+}
+
+/**
+ * The context window a capacity rejection names, in tokens: gateway `available_fallback_context`, llama.cpp `n_ctx`,
+ * vLLM "maximum context length is N", LM Studio and Ollama "context size/window of N". Undefined when none is named.
+ */
+export function rejectedContextWindow(text: string, headers?: HeaderSource): number | undefined {
+  return parseContextCeilingRejection(text, headers).contextWindow;
 }
 
 /**
@@ -134,7 +295,7 @@ export function classifyHttpFailure(status: number, hints: ProviderHints = {}, b
   if (status === 408) return { condition: "TEMPORARILY_UNAVAILABLE", execution: "NOT_EXECUTED" };
   // 529: Anthropic's "overloaded" answer, given instead of executing the request.
   if (status === 529) return { condition: "OVERLOADED", execution: "NOT_EXECUTED" };
-  if (status === 413 || ((status === 400 || status === 422 || status === 500) && CAPACITY_MESSAGE.test(body))) {
+  if (status === 413 || ((status === 400 || status === 422 || status === 500) && isCapacityOverflowText(body))) {
     return { condition: "CAPACITY_REJECTED", execution: "NOT_EXECUTED" };
   }
   if (status >= 400 && status < 500) return { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" };
