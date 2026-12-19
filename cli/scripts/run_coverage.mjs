@@ -19,8 +19,10 @@ const lcovDir = path.join(reports, "report");
 const out = resolveCoverageOut(process.argv, process.env, cli);
 fs.mkdirSync(path.dirname(out), { recursive: true });
 
+const isUnitTier = process.argv.includes("--tier=unit");
 const env = {
   ...process.env,
+  ...(isUnitTier ? { NEXUS_TEST_TIER: "unit" } : {}),
   HOME: home,
   XDG_CONFIG_HOME: path.join(home, ".config"),
   XDG_DATA_HOME: path.join(home, ".local", "share"),
