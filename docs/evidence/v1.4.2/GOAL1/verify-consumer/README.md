@@ -1,15 +1,15 @@
 # GOAL1 deterministic check consumer
 
-Base `dcfb480fe86c4d6c5d9c8e9f038efb51960612e2`, implementation `c6c1de6b9919269224aaa83d9c1025a1b49aa069`. This slice consumes the native stream-capture producer merged as #1398 and adds no completion path or evaluator call.
+Base `dcfb480fe86c4d6c5d9c8e9f038efb51960612e2`, implementation `48566084bc49dff3c3fd30406211931bb0df8205`. This slice consumes the native stream-capture producer merged as #1398 and adds no completion path or evaluator call.
 
-`cli/src/goal_verification.ts` turns a `run_command` result requested with `capture_streams: true` into the frozen `GoalCheckEvidence` record and qualifies it. It rejects missing metadata, checks the producer's digest/count/end relation including recomputing a complete capture's byte count and SHA-256, verifies the truncation marker against `marker_offset` and `omitted_bytes`, excludes clamp notices and truncation markers from report parsing, redacts the whole contiguous stream before splitting and capping head and tail at 8 KiB per stream, and refuses non-EOF capture, decode, marker, transport or binding failures. Reports are parsed only within contiguous regions, never across a display gap or stdout/stderr, and Node empty-file wrappers are excluded from executed counts. Bridge timeout-clamp notices, cancellation/timeout flags and bounded timestamp metadata are handled fail-closed. A test check needs complete report counts, no disallowed filtering and a bound definition and deliverable; build and lint checks never satisfy a test obligation. The serial plan runner runs checks in order, stops at the first required failure or incomplete outcome, marks later checks `NOT_RUN` and never calls a command for them. No model evaluator exists on this path.
+`cli/src/goal_verification.ts` turns a `run_command` result requested with `capture_streams: true` into the frozen `GoalCheckEvidence` record and qualifies it. It rejects missing metadata, checks the producer's digest/count/end relation including recomputing a complete capture's byte count and SHA-256, verifies the truncation marker against `marker_offset` and `omitted_bytes`, excludes clamp notices and truncation markers from report parsing, redacts the whole contiguous stream before splitting and capping head and tail at 8 KiB per stream, and refuses non-EOF capture, decode, marker, transport or binding failures. Reports are parsed only within contiguous regions, never across a display gap or stdout/stderr; Node empty-file wrappers (including paths with spaces) are excluded from executed counts across regions, and a Node report in a stream with a display gap fails closed because hidden wrappers cannot be counted. Bridge timeout-clamp notices, cancellation/timeout flags and bounded timestamp metadata are handled fail-closed. A test check needs complete report counts, no disallowed filtering and a bound definition and deliverable; build and lint checks never satisfy a test obligation. The serial plan runner runs checks in order, stops at the first required failure or incomplete outcome, marks later checks `NOT_RUN` and never calls a command for them. No model evaluator exists on this path.
 
 ## Validation
 
 On the implementation commit with throwaway `HOME` and `TMPDIR`:
 
-- Node 24.21.0, `cd cli && node --import tsx --test test/goal_verification.test.ts`: 33 passed, 0 failed.
-- Node 22.22.2, same command: 33 passed, 0 failed.
+- Node 24.21.0, `cd cli && node --import tsx --test test/goal_verification.test.ts`: 34 passed, 0 failed.
+- Node 22.22.2, same command: 34 passed, 0 failed.
 - Node 24.21.0, `cd cli && npm run build`: type-check and build passed.
 - `git diff --check`: passed.
 
