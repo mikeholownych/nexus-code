@@ -26,6 +26,7 @@ export interface WorktreeInfo {
   branch: string;
   headSha: string;
   isLocked?: boolean;
+  isDetached?: boolean;
 }
 
 export interface WorktreeCreateResult {
@@ -292,44 +293,17 @@ export class WorktreeManager {
     if (!this.isGitRepo()) return [];
 
     try {
-      const raw = execFileSync("git", ["worktree", "list", "--porcelain"], {
-        cwd: this.gitRoot,
-        encoding: "utf-8",
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-
-      const entries = raw.split("\n\n").filter(Boolean);
-      const worktrees: WorktreeInfo[] = [];
-      const baseDir = this.getWorktreesBaseDir();
-
-      for (const entry of entries) {
-        const lines = entry.split("\n");
-        let wtPath = "";
-        let headSha = "";
-        let branch = "";
-
-        for (const line of lines) {
-          if (line.startsWith("worktree ")) {
-            wtPath = line.substring(9).trim();
-          } else if (line.startsWith("HEAD ")) {
-            headSha = line.substring(5).trim();
-          } else if (line.startsWith("branch refs/heads/")) {
-            branch = line.substring("branch refs/heads/".length).trim();
-          }
-        }
-
-        if (wtPath && wtPath.startsWith(baseDir)) {
-          const taskId = path.basename(wtPath);
-          worktrees.push({
-            taskId,
-            path: wtPath,
-            branch: branch || `nexus/${taskId}`,
-            headSha,
-          });
-        }
-      }
-
-      return worktrees;
+      const base = this.getWorktreesBaseDir();
+      return openRepo(this.gitRoot).entries
+        .filter(entry => !entry.isMain && path.dirname(entry.path) === base)
+        .map(entry => ({
+          taskId: path.basename(entry.path),
+          path: entry.path,
+          branch: entry.branch ?? (entry.detached ? "(detached)" : "(unknown)"),
+          headSha: entry.head,
+          isLocked: entry.locked,
+          isDetached: entry.detached,
+        }));
     } catch {
       return [];
     }
@@ -393,14 +367,16 @@ export class WorktreeManager {
    * Whether the worktree at `worktreePath` holds work the primary checkout lacks: uncommitted, untracked or ignored
    * output (Nexus's own `.nexus/` state excepted), or commits on `branch` ahead of `baseRoot`'s HEAD (default: the primary checkout, never the launching worktree;
    * task worktrees pass the checkout they merge back into). `branch` is resolved as a branch, never as a same-named tag.
-   * A missing directory holds nothing. Git runs with the worktree feature's pinned flags, and only after the
+   * Missing or mismatched bindings must be retained. Git runs with the worktree feature's pinned flags, and only after the
    * worktree's `.git` pointer has been verified; an unreadable or unverifiable worktree counts as changed, because
    * it is not safe to merge or complete as verified.
    */
   public hasChangesAt(worktreePath: string, branch: string, baseRoot: string = this.gitRoot): boolean {
-    if (!fs.existsSync(worktreePath)) return false;
     try {
       if (!this.isLinkedWorktree(worktreePath)) return true;
+      // A detached HEAD can be clean while holding the only copy of a commit.
+      const ref = pinnedGit(worktreePath, ["symbolic-ref", "HEAD"]).stdout.replace(/\n$/, "");
+      if (ref !== `refs/heads/${branch}`) return true;
       if (nestedRepositoryReason(worktreePath)) return true; // Git would read a planted nested repository's configuration for status
       const status = pinnedGit(worktreePath, ["status", "--porcelain", "--ignored=matching", "--untracked-files=all"]).stdout;
       const dirty = status
@@ -409,7 +385,7 @@ export class WorktreeManager {
         .some((line) => line.length > 0 && !/^(!!|\?\?) \.nexus(\/|$)/.test(line));
       if (dirty) return true;
       const ahead = pinnedGit(baseRoot, ["rev-list", "--count", "--end-of-options", `HEAD..refs/heads/${branch}`]).stdout.trim();
-      return Number(ahead) > 0;
+      return ahead !== "0";
     } catch {
       // An unreadable worktree is not safe to merge as verified.
       return true;

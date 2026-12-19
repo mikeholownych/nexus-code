@@ -14,7 +14,7 @@ import os from "node:os";
 import path from "node:path";
 import { execSync } from "node:child_process";
 import { MAX_TOOL_TIMEOUT_SECS, RustCoreBridge, maxToolTimeoutSecs, rpcDeadlines } from "../src/tools.js";
-import { runTestSuiteWithExecutor } from "../src/tester.js";
+import { DEFAULT_VERIFIER_TIMEOUT_SECS, runTestSuiteWithExecutor, runVerifierShell, verifierTimeoutSecs } from "../src/tester.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { gateway, mute } from "./helpers/capacity_fixture.js";
 
@@ -201,4 +201,31 @@ describe("D3 timeout lifecycle", () => {
       assert.equal(failing.out.evidence?.status, "FAILED");
     } finally { await failing.cleanup(); }
   });
+});
+
+test("verifier timers reject unsafe durations and reserve outer cleanup time", () => {
+  const previous = process.env.NEXUS_VERIFIER_TIMEOUT_SECS;
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "verifier-bounds-"));
+  try {
+    delete process.env.NEXUS_VERIFIER_TIMEOUT_SECS;
+    const maxMs = 2_147_483_647 - 5000;
+    const maxSecs = Math.floor(maxMs / 1000);
+    for (const bad of [0, -1, 0.5, 1.5, Infinity, NaN, maxSecs + 1]) {
+      assert.equal(verifierTimeoutSecs(bad), DEFAULT_VERIFIER_TIMEOUT_SECS);
+    }
+    process.env.NEXUS_VERIFIER_TIMEOUT_SECS = "0.5";
+    assert.equal(verifierTimeoutSecs(), DEFAULT_VERIFIER_TIMEOUT_SECS);
+    process.env.NEXUS_VERIFIER_TIMEOUT_SECS = "7";
+    assert.equal(verifierTimeoutSecs(0.5), 7);
+    assert.equal(verifierTimeoutSecs(maxSecs), maxSecs);
+    for (const invalid of [0, -1, 0.5, Infinity, NaN, maxMs + 1, 2_147_483_648]) {
+      assert.throws(() => runVerifierShell("touch late", root, invalid), RangeError);
+    }
+    assert.equal(runVerifierShell("echo done", root, maxMs).success, true);
+    assert.equal(fs.existsSync(path.join(root, "late")), false);
+  } finally {
+    if (previous === undefined) delete process.env.NEXUS_VERIFIER_TIMEOUT_SECS;
+    else process.env.NEXUS_VERIFIER_TIMEOUT_SECS = previous;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
