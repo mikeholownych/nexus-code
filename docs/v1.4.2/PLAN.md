@@ -16,6 +16,10 @@ DR157 passed 2/2 promotion and tagged version checks on each Node 22 and 24, plu
 
 **Development base** — `origin/release/v1.4.2` at `bef36b3cb31a8d0f1bcae845be040c5a78996971` when checked on 15 December 2026; the release branch has since advanced to `5e91df7f781fa60d6acd728dd7ec807a01f3748c` (PR #1383, `registry.yarnpkg.com` in the default sandbox allowlist), which does not overlap this plan. Target Desktop, `/goal`, Markdown rules and remediation PRs to `release/v1.4.2`.
 
+**[DONE - codex] [owner: codex] DR08 D12** After merged DR02 and DR07 source. Scope `examples/triggers/run.sh`, `cli/test/trigger_examples.test.ts`, `docs/v1.4.2/PLAN.md`. Capture a single armed baseline and require one new firing, changed job and changed event before following logs. Reject inconsistent, refused and ambiguous observations. Implementation 3248b1459.
+
+Twelve of 16 scripted cases failed before the fix. An intermediate run exposed the grep -q pipe race. All 16 scripted cases then passed. Example and trigger firer suites passed 55/55 per Node 22.24.0 and 24.11.1 including built CLI and source file and webhook modes. CLI build, bash -n and explicit any policy passed. Combined Rust tree 0a64d2fd2 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
+
 **[DONE - codex] [owner: codex] DR07 D11** After merged DR03. Scope `cli/src/core/schedule.ts`, `cli/test/schedule.test.ts`, `docs/v1.4.2/PLAN.md`. Search one Gregorian cycle for valid dates and minimum gaps. Preserve UTC, weekday semantics and the five-minute floor. Implementation f08a33273.
 
 Two regressions failed on the parent. CLI build, policy and 34/34 schedule, engine and missed-slot tests passed per Node 22.24.0 and 24.11.1. Combined Rust tree b5f2fcdf8 passed 692 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
