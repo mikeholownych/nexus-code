@@ -238,14 +238,12 @@ function spawnTui(tuiBin: string, sidecarScript: string): void {
   process.exit(result.status ?? (result.signal ? 1 : 0));
 }
 
-function triggerBackgroundGc(): void {
-  void import("./core/retention.js").then(({ maybeRunDailyGc }) => {
-    maybeRunDailyGc().then((res) => {
-      if (res.status === "needs_acknowledgement" && res.notice) {
-        console.error(pc.yellow(`\n[Notice] ${res.notice}\n`));
-      }
-    }).catch(() => {});
-  }).catch(() => {});
+async function runStartupGc(options: any): Promise<void> {
+  try {
+    await (await import("./core/startup_gc.js")).runStartupGc(options);
+  } catch {
+    // Collection is best effort and must never block a start-up.
+  }
 }
 
 let firstRunOnboardingAttempted = false;
@@ -294,7 +292,7 @@ async function startRepl(options: any): Promise<void> {
     exitAfterFlush(2);
     return;
   }
-  triggerBackgroundGc();
+  await runStartupGc(options);
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
   if (config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
@@ -360,7 +358,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    triggerBackgroundGc();
+    await runStartupGc(options);
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -376,7 +374,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    triggerBackgroundGc();
+    await runStartupGc(options);
     spawnTui(tuiBin, sidecarScript);
     return;
   }

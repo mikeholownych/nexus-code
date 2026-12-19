@@ -1447,7 +1447,7 @@ export function acknowledgeDailyGc(home: string = os.homedir()): GcState {
 /**
  * Background daily GC runner with first-run acknowledgement check (REQ-PER-102, DEC-11).
  */
-export async function maybeRunDailyGc(options: { home?: string; force?: boolean; timeBudgetMs?: number; deadline?: number } = {}): Promise<{
+export async function maybeRunDailyGc(options: { home?: string; force?: boolean; timeBudgetMs?: number; deadline?: number; currentSessionId?: string } = {}): Promise<{
   status: "ran" | "already_ran_today" | "disabled" | "needs_acknowledgement";
   summary?: GcExecutionResult;
   notice?: string;
@@ -1466,7 +1466,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   if (!gcState.acknowledged) {
-    const dryRunPlan = planRetention({ home, dryRun: true });
+    const dryRunPlan = planRetention({ home, dryRun: true, currentSessionId: options.currentSessionId });
     const mbReclaimable = (dryRunPlan.reclaimableBytes / (1024 * 1024)).toFixed(1);
     const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
     return { status: "needs_acknowledgement", notice };
@@ -1493,6 +1493,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
     dryRun: false,
     deadline,
     timeBudgetMs: budgetMs,
+    currentSessionId: options.currentSessionId,
   });
 
   gcState.lastRunAt = new Date().toISOString();
