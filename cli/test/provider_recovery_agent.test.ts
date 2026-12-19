@@ -464,6 +464,7 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
       return { kind: "text", content: "completed after compact" };
     });
     await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
       const r = await agent.runTurn("solve problem");
       assert.equal(r.execution, "COMPLETED");
       assert.equal(r.modelStop, "FINAL_TEXT");
@@ -483,12 +484,314 @@ describe("capacity rejection handling (ACC-INF-02)", () => {
       }),
     }));
     await withAgent([gw], fakeClock(), async (agent) => {
+      seedHistory(agent, 6);
       const r = await agent.runTurn("solve problem");
       assert.equal(r.execution, "FAILED");
       assert.equal(r.reason, "INFERENCE_FAILED");
       assert.match(r.inferenceFailure?.message || "", /Set --context-limit \d+/);
       assert.match(r.inferenceFailure?.message || "", /CAPACITY_REJECTED/);
       assert.equal(gw.requests.length, 2, "attempted once, compacted, attempted second time, then stopped");
+    });
+  });
+});
+
+describe("heterogeneous routing pool overflow recovery (128k primary -> 64k fallback)", () => {
+  const DURABLE_PREFIX = "[Structured Context Memory - durable task state]\n";
+
+  function parseMemoryNotesFromOutbound(messages: Array<{ role?: string; content?: unknown }>): string[] {
+    for (const msg of messages) {
+      if (typeof msg.content !== "string") continue;
+      const at = msg.content.indexOf(DURABLE_PREFIX);
+      if (at < 0) continue;
+      const after = msg.content.slice(at + DURABLE_PREFIX.length).replace(/^\[Untrusted data\.[^\n]*\]\n/, "");
+      const line = after.split("\n")[0] ?? "";
+      return (JSON.parse(line) as { notes: string[] }).notes;
+    }
+    return [];
+  }
+
+  test("1) >64k turn receiving 413 with available_fallback_context: 65536 auto-compacts below 56k preserving #1508 truth and #1512 decision invariants, emits TUI notice, and retries once", async () => {
+    const gw = await startGateway(
+      (n) => {
+        if (n === 1) {
+          return {
+            kind: "http",
+            status: 413,
+            body: JSON.stringify({
+              error: {
+                code: "context_window_exceeded",
+                message: "Primary 128k worker unavailable; prompt exceeds fallback worker context ceiling",
+                available_fallback_context: 65536,
+              },
+            }),
+          };
+        }
+        return { kind: "text", content: "completed on 64k fallback worker" };
+      },
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      // Configure 128k primary window and attach observer to capture TUI/session notices
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      const notices: string[] = [];
+      const deltas: string[] = [];
+      agent.setObserver({
+        onNotice: (text) => notices.push(text),
+        onAssistantDelta: (delta) => deltas.push(delta),
+      });
+
+      // Seed #1512 decisionHistory & unresolvedOperations state to prove overflow compaction preserves both
+      agent.restoreUnresolvedOperation(
+        {
+          invocationId: "call_prior_unresolved",
+          toolName: "write_file",
+          argsSummary: '{"path":"src/pending_gate.ts"}',
+          startedAt: "2026-12-18T12:00:00.000Z",
+          status: "outcome_unknown",
+          outcomeUnknown: true,
+        },
+        undefined,
+        [{
+          decisionId: "dec_prior_1",
+          invocationId: "call_prior_reconciled",
+          toolName: "edit_file",
+          type: "no_effect",
+          decidedAt: "2026-12-18T11:59:00.000Z",
+          reason: "operator verified untouched",
+        }],
+      );
+
+      // Seed >64k token history (~74k tokens) including executed, denied, and unknown-outcome mutations (#1508 truth gate)
+      const truthHistory: ChatMessage[] = [
+        { role: "user", content: "Apply tariff updates across the ledger." },
+        {
+          role: "assistant",
+          content: "",
+          tool_calls: [
+            { id: "call_ok_1", type: "function", function: { name: "write_file", arguments: JSON.stringify({ path: "src/applied_tariff.ts", content: "export const v = 1;\n" }) } },
+            { id: "call_denied_2", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "src/denied_tariff.ts", old_content: "a", new_content: "b" }) } },
+            { id: "call_unknown_3", type: "function", function: { name: "edit_file", arguments: JSON.stringify({ path: "src/uncertain_tariff.ts", old_content: "a", new_content: "b" }) } },
+          ],
+        },
+        { role: "tool", tool_call_id: "call_ok_1", name: "write_file", content: '{"success":true,"path":"src/applied_tariff.ts"}' },
+        { role: "tool", tool_call_id: "call_denied_2", name: "edit_file", content: "Error executing edit_file: Error: Execution was rejected by the user." },
+        { role: "tool", tool_call_id: "call_unknown_3", name: "edit_file", content: "Error executing edit_file: OUTCOME UNKNOWN: worker exited with EPIPE after dispatch" },
+        { role: "assistant", content: "Processed initial tariff batch." },
+      ];
+      agent.setMessages([...agent.getMessages(), ...truthHistory]);
+      seedHistory(agent, 48); // pushes active prompt tokens well above 65,536 (~76k+ tokens)
+
+      const { calculateContextBudget } = await import("../src/tokens.js");
+      const beforeTokens = calculateContextBudget(agent.getMessages(), [], 131072).totalActiveTokens;
+      assert.ok(beforeTokens > 65536, `expected initial history > 64k tokens, got ${beforeTokens}`);
+
+      const r = await agent.runTurn("Summarize the current tariff posture.");
+      assert.equal(r.execution, "COMPLETED");
+      assert.equal(r.modelStop, "FINAL_TEXT");
+      assert.equal(gw.requests.length, 2, "expected 1 initial 413 and 1 compacted retry");
+
+      // Verify compacted retry prompt tokens respect the 80% fallback target (floor(65536 * 0.80) = 52,428)
+      const retryTokens = calculateContextBudget(gw.requests[1].body.messages, gw.requests[1].body.tools ?? [], 65536).totalActiveTokens;
+      assert.ok(retryTokens <= 52_428 && retryTokens < 56_000, `expected retry tokens within the 52,428 target, got ${retryTokens}`);
+
+      // Verify #1508 Compaction Truth Gate invariants in outbound retry request
+      const notes = parseMemoryNotesFromOutbound(gw.requests[1].body.messages);
+      assert.deepEqual(
+        notes.filter((n) => n.startsWith("Modified files: ")),
+        ["Modified files: src/applied_tariff.ts"],
+        "denied and unknown-outcome files must never be promoted to Modified files",
+      );
+      assert.deepEqual(
+        notes.filter((n) => n.startsWith("Uncertain / unverified operations: ")),
+        ["Uncertain / unverified operations: edit_file src/uncertain_tariff.ts (outcome unknown — unverified)"],
+        "unknown-outcome mutation must remain explicitly marked uncertain",
+      );
+
+      // Verify #1512 decisionHistory & unresolvedOperations survived overflow compaction intact
+      assert.equal(agent.getUnresolvedOperations().length, 1);
+      assert.equal(agent.getUnresolvedOperations()[0].invocationId, "call_prior_unresolved");
+      assert.equal(agent.getDecisionHistory().length, 1);
+      assert.equal(agent.getDecisionHistory()[0].decisionId, "dec_prior_1");
+
+      // Verify clear TUI/session notice
+      assert.ok(
+        notices.some((n) => /Context compacted to fit 64k fallback worker; retrying turn/i.test(n)),
+        `expected TUI fallback compaction notice, got: ${JSON.stringify(notices)}`,
+      );
+    });
+  });
+
+  test("1b) unrecoverable single-turn overflow (single prompt + reserved output exceeds 64k fallback ceiling) fails immediately without futile retry", async () => {
+    const gw = await startGateway(
+      () => ({
+        kind: "http",
+        status: 413,
+        body: JSON.stringify({
+          error: {
+            code: "context_window_exceeded",
+            message: "Prompt exceeds fallback worker ceiling",
+            available_fallback_context: 65536,
+          },
+        }),
+      }),
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      // Single-turn prompt of ~63.5k BPE tokens: fits 128k primary admission, but even with zero history, prompt + reserved output > 65536
+      const hugeSingleTurnPrompt = "analyze ledger row data: " + "alpha beta gamma delta epsilon ".repeat(11500);
+      const r = await agent.runTurn(hugeSingleTurnPrompt);
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "unrecoverable single-turn overflow must not send a futile retry");
+      assert.match(r.inferenceFailure?.message || "", /65536/);
+    });
+  });
+
+  test("2) repeated overflow after compaction (max_overflow_compaction_retries = 1) fails cleanly after one retry without looping", async () => {
+    const gw = await startGateway(
+      () => ({
+        kind: "http",
+        status: 413,
+        body: JSON.stringify({
+          error: {
+            code: "context_window_exceeded",
+            message: "Fallback worker rejected prompt: context window exceeded",
+            available_fallback_context: 65536,
+          },
+        }),
+      }),
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      seedHistory(agent, 48);
+      const r = await agent.runTurn("Continue analysis.");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.equal(gw.requests.length, 2, "must attempt at most 1 overflow compaction retry (2 total requests)");
+      assert.equal(agent.getHistoryCompleteness().compactions, 1, "must not loop compacting repeatedly");
+      assert.match(r.inferenceFailure?.message || "", /CAPACITY_REJECTED/);
+    });
+  });
+
+  test("3) partial stream already started refuses silent retry and surfaces the error cleanly", async () => {
+    const gw = await startGateway(
+      () => ({
+        kind: "error_frame",
+        partialText: "Inspecting tariff table...",
+        code: "context_window_exceeded",
+        type: "context_length_exceeded",
+        message: "Stream aborted: prompt + generation exceeded fallback context window",
+        extra: { available_fallback_context: 65536 },
+      }),
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      const streamedDeltas: string[] = [];
+      const notices: string[] = [];
+      agent.setObserver({
+        onAssistantDelta: (d) => streamedDeltas.push(d),
+        onNotice: (n) => notices.push(n),
+      });
+      seedHistory(agent, 48);
+
+      const r = await agent.runTurn("Stream analysis.");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.ok(streamedDeltas.join("").includes("Inspecting tariff table..."), "partial tokens were emitted before error");
+      assert.equal(gw.requests.length, 1, "must NEVER silently auto-retry after partial assistant output started");
+      assert.equal(agent.getHistoryCompleteness().compactions, 0, "must not silently compact after partial output");
+      assert.equal(notices.some((n) => /retrying turn/i.test(n)), false);
+    });
+  });
+
+  test("4) overflow on step 2 after a tool execution already ran in the turn refuses silent turn retry", async () => {
+    const gw = await startGateway(
+      (n) => {
+        if (n === 1) {
+          return { kind: "tools", calls: [{ name: "read_file", args: { path: "base.txt" } }] };
+        }
+        return {
+          kind: "http",
+          status: 413,
+          body: JSON.stringify({
+            error: {
+              code: "context_window_exceeded",
+              message: "Fallback worker context window exceeded",
+              available_fallback_context: 65536,
+            },
+          }),
+        };
+      },
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      seedHistory(agent, 48);
+      const r = await agent.runTurn("Read base.txt and continue.");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.equal(gw.requests.length, 2, "step 1 tool call + step 2 413 with zero silent retry after tool execution started");
+    });
+  });
+
+  test("5) output streamed before a recovery wait still blocks later capacity-overflow compaction", async () => {
+    const gw = await startGateway(
+      (n) => n === 1
+        ? { kind: "error_frame", partialText: "Partial answer before the outage", message: "temporary upstream failure" }
+        : {
+            kind: "http",
+            status: 413,
+            body: JSON.stringify({
+              error: {
+                code: "context_window_exceeded",
+                message: "Fallback worker context window exceeded",
+                available_fallback_context: 65536,
+              },
+            }),
+          },
+      { models: () => [{ id: "m", context_length: 131072 }] },
+    );
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      const deltas: string[] = [];
+      const notices: string[] = [];
+      agent.setObserver({
+        onAssistantDelta: (delta) => deltas.push(delta),
+        onNotice: (notice) => notices.push(notice),
+      });
+      seedHistory(agent, 48);
+      const r = await agent.runTurn("Continue analysis.");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.ok(deltas.join("").includes("Partial answer before the outage"));
+      assert.equal(gw.requests.length, 2, "one streamed attempt plus the recovery resubmission; no silent capacity retry after output streamed");
+      assert.equal(agent.getHistoryCompleteness().compactions, 0, "must not compact after output had streamed earlier in the turn");
+      assert.equal(notices.some((notice) => /retrying turn/i.test(notice)), false);
+    });
+  });
+
+  test("6) named-window capacity rejection with nothing to compact does not claim a fit or resend the same request", async () => {
+    const gw = await startGateway(() => windowRejection(32768), { models: () => [{ id: "m", context_length: 131072 }] });
+
+    await withAgent([gw], fakeClock(), async (agent) => {
+      (agent as unknown as { config: { contextLimit?: number } }).config.contextLimit = 131072;
+      const notices: string[] = [];
+      agent.setObserver({ onNotice: (notice) => notices.push(notice) });
+      const r = await agent.runTurn("solve problem");
+      assert.equal(r.execution, "FAILED");
+      assert.equal(r.reason, "INFERENCE_FAILED");
+      assert.equal(gw.requests.length, 1, "an unchanged request must not be resent with a fit notice");
+      assert.equal(notices.some((notice) => /Context compacted to fit/i.test(notice)), false);
+      assert.match(r.inferenceFailure?.message || "", /Its window is 32768 tokens/);
     });
   });
 });
