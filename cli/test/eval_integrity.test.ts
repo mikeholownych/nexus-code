@@ -2143,3 +2143,23 @@ test("T4 contamination: only a record under the same config, task and run supers
   assert.equal(later.t4.contaminatedActive, 1);
   assert.equal(later.totals.replacedByRerun, 1);
 });
+
+test("the compiler inventory helper is trusted when checked out under a group-writable umask, not when others could have changed it", async () => {
+  const { inventoryHelperProblem, scanOracleCompilerExposure } = await import(path.join(ROOT, "eval/isolate.mjs"));
+  const file = (mode: number, uid = 1000, gid = 1000) => ({ uid, gid, mode, isFile: () => true, isSymbolicLink: () => false });
+  // Ubuntu's default umask 002 leaves a checkout mode 664 in the user's own group: no wider than the owner.
+  assert.equal(inventoryHelperProblem(file(0o664), 1000, 1000), null);
+  assert.equal(inventoryHelperProblem(file(0o644), 1000, 1000), null);
+  assert.equal(inventoryHelperProblem(file(0o664, 0), 1000, 1000), null, "root-owned is trusted");
+  assert.match(inventoryHelperProblem(file(0o666), 1000, 1000) ?? "", /other users/);
+  assert.match(inventoryHelperProblem(file(0o664, 1000, 50), 1000, 1000) ?? "", /group other than/);
+  assert.match(inventoryHelperProblem(file(0o644, 2000), 1000, 1000) ?? "", /another user/);
+  assert.match(inventoryHelperProblem({ ...file(0o644), isSymbolicLink: () => true }, 1000, 1000) ?? "", /regular file/);
+  // The real helper in this checkout, whatever umask created it, must not make the scan refuse.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "inventory-umask-"));
+  try {
+    assert.deepEqual(scanOracleCompilerExposure([root], [], []), { paths: [], problem: null });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
