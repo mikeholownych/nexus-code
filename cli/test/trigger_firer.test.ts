@@ -15,7 +15,8 @@ import { readTriggerState, triggerStatePaths, queueRelease, writeTriggerState, t
 import type { TriggerFirer } from "../src/core/trigger_firer.js";
 import { WorkspaceRateLimiter } from "../src/core/trigger_rate_limit.js";
 import { JobRunner } from "../src/core/job_runner.js";
-import { revokeTrigger } from "../src/core/trigger_trust.js";
+import { entryForSpec, revokeTrigger, triggerTrustStorePath } from "../src/core/trigger_trust.js";
+import { parseTriggerSpec } from "../src/core/trigger_spec.js";
 import { transition } from "../src/core/runner_store.js";
 
 /** A watcher factory that records what it was asked to watch and lets the test fire events at it. */
@@ -672,4 +673,72 @@ test("DR214 large historical windows reload and an over-cap write leaves the las
   limiter.quarantines[0][0] = "é" + limiter.quarantines[0][0].slice(1);
   assert.throws(() => writeTriggerState(paths, doc), /16 MiB/);
   assert.deepEqual(fs.readFileSync(paths.state), before);
+});
+
+test("DR215 evicts withdrawn history before a live cursor across repeated scans and restarts", () => {
+  const { world, firer, w } = setup([fileSpec("lint", ["src/**/*.ts"]), fileSpec("next", ["README.md"])]);
+  try {
+    world.tick(firer);
+    change(world, firer, w);
+    finishJobs(world);
+    world.tick(firer);
+    firer.closeNow();
+    const paths = triggerStatePaths(world.paths);
+    const doc = readTriggerState(paths)!;
+    const live = doc.triggers[0]!;
+    assert.equal(live.fired, 1);
+    assert.ok(live.lastFire && live.lastOutcome);
+    for (let i = 0; i < 255; i++) {
+      doc.triggers.push({ ...live, id: "old-" + i, status: "revoked", armed: false });
+    }
+    writeTriggerState(paths, doc);
+    world.approve("next");
+    for (let restart = 0; restart < 2; restart++) {
+      const current = world.firer({ watch: { watch: w.factory } });
+      for (let scan = 0; scan < 2; scan++) {
+        world.tick(current);
+        assert.equal(current.snapshot().length, 256);
+        assert.equal(rt(current, "next").armed, true);
+        assert.equal(rt(current)?.fired, 1);
+        assert.deepEqual(rt(current).lastFire, live.lastFire);
+        assert.deepEqual(rt(current).lastOutcome, live.lastOutcome);
+        assert.equal(rt(current, "old-0"), undefined);
+      }
+      current.closeNow();
+    }
+  } finally { world.cleanup(); }
+});
+
+test("DR215 full live capacity defers new approvals until a slot is released", () => {
+  const world = triggerWorld();
+  try {
+    const specs = Array.from({ length: 257 }, (_, i) => fileSpec("t-" + i, ["src/**/*.ts"]));
+    world.writeSpecs(specs);
+    const entries = specs.map(spec => entryForSpec(world.repo, parseTriggerSpec(JSON.stringify(spec)), new Date(world.clock.ms).toISOString()));
+    const save = () => fs.writeFileSync(triggerTrustStorePath(), JSON.stringify({ version: 1, entries }), { mode: 0o600 });
+    save();
+    const w = fakeWatch();
+    const current = world.firer({ watch: { watch: w.factory, maxTotalDirs: 1024 } });
+    world.tick(current);
+    assert.equal(current.snapshot().length, 256);
+    assert.equal(rt(current, "t-0")?.armed, true);
+    assert.equal(rt(current, "t-256"), undefined);
+    assert.match(world.log.join("\n"), /capacity.*256/);
+    const created = w.created();
+    entries.reverse();
+    save();
+    world.tick(current);
+    assert.equal(w.created(), created);
+    assert.equal(rt(current, "t-256"), undefined);
+    current.closeNow();
+    const restarted = world.firer({ watch: { watch: w.factory, maxTotalDirs: 1024 } });
+    world.tick(restarted);
+    assert.equal(rt(restarted, "t-0")?.armed, true);
+    assert.equal(rt(restarted, "t-256"), undefined);
+    revokeTrigger({ scope: world.repo, key: "t-1" });
+    world.tick(restarted);
+    assert.equal(rt(restarted, "t-256")?.armed, true);
+    assert.equal(rt(restarted, "t-1"), undefined);
+    assert.equal(readTriggerState(triggerStatePaths(world.paths))!.triggers.length, 256);
+  } finally { world.cleanup(); }
 });
