@@ -9,7 +9,7 @@
  * - Structure follows cli/src/goal_check_evidence.ts (closed schema and qualification) and the Rust producer in
  *   core/src/runner.rs (StreamCapture/CommandStreams). No dependency or license was added.
  */
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as os from "node:os";
 import {
   compareSerialPlan,
@@ -185,10 +185,12 @@ interface ReportCounts {
 
 interface ExtractedStream {
   readonly evidence: StreamEvidence;
-  readonly parseText: string;
+  /** Contiguous regions only: never splice across an omitted middle or across stdout/stderr. */
+  readonly parseRegions: readonly string[];
 }
 
 class MarkerMismatch extends Error {}
+class CaptureMismatch extends Error {}
 
 function plainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
@@ -236,10 +238,13 @@ function decodeExecution(result: unknown): RawRunCommandResult | GoalAdapterFail
     if (/Failed to execute|failed to spawn|spawn(?:ing)? (?:failed|error)|ENOENT/i.test(error)) return "SPAWN_ERROR";
     return "TRANSPORT_FAILURE";
   }
+  if (result["outcomeUnknown"] === true) return "TRANSPORT_FAILURE";
   if (typeof result["output"] !== "string") return "INVALID_RESULT";
+  // The bridge clamps an over-policy timeout and prepends this notice outside the runner's JSON.
+  const rawOutput = result["output"].replace(/^\[Notice: timeout_secs clamped from \d+ to \d+ \([A-Z0-9_]+\)\]\n/, "");
   let parsed: unknown;
   try {
-    parsed = JSON.parse(result["output"]);
+    parsed = JSON.parse(rawOutput);
   } catch {
     return "INVALID_RESULT";
   }
@@ -271,8 +276,8 @@ function decodeExecution(result: unknown): RawRunCommandResult | GoalAdapterFail
     exit_code: exitCode as number | null,
     signal: (signalRaw ?? null) as number | null,
     duration_ms: duration,
-    timed_out: timedOutRaw === true,
-    cancelled: cancelledRaw === true,
+    timed_out: timedOutRaw === true || result["timedOut"] === true,
+    cancelled: cancelledRaw === true || result["cancelled"] === true,
     streams: {
       stdout: stdoutCapture,
       stderr: stderrCapture,
@@ -303,10 +308,22 @@ function utf8Tail(text: string, maxBytes: number): string {
 
 const markerText = (omitted: number): string => `\n\n... [TRUNCATED ${omitted} BYTES] ...\n\n`;
 
+function verifyCaptureText(display: string, capture: RawStreamCapture): void {
+  // With complete EOF capture and no display gap or replacement decoding, the producer's count and digest must
+  // describe exactly these bytes. Rejects a count/digest computed from a display excerpt or another stream.
+  if (capture.end !== "eof" || capture.omitted_bytes !== 0 || capture.decode_error || capture.capture_truncated) return;
+  const bytes = Buffer.from(display, "utf8");
+  const digest = createHash("sha256").update(bytes).digest("hex");
+  if (bytes.length !== capture.byte_count || digest !== capture.sha256) {
+    throw new CaptureMismatch("complete stream count or digest does not match the captured bytes");
+  }
+}
+
 function extractStream(display: string, capture: RawStreamCapture, clampNotice?: string | null): ExtractedStream {
+  verifyCaptureText(display, capture);
   let rawHead: string;
   let rawTail: string;
-  let parseText: string;
+  let parseRegions: string[];
   if (capture.omitted_bytes > 0) {
     const bytes = Buffer.from(display, "utf8");
     const offset = capture.marker_offset!;
@@ -317,49 +334,53 @@ function extractStream(display: string, capture: RawStreamCapture, clampNotice?:
     rawHead = bytes.subarray(0, offset).toString("utf8");
     rawTail = bytes.subarray(offset + marker.length).toString("utf8");
     if (clampNotice && rawHead.startsWith(clampNotice)) rawHead = rawHead.slice(clampNotice.length);
-    parseText = `${rawHead}\n${rawTail}`;
+    // Never splice the two regions: a report block split by the gap must not become complete evidence.
+    parseRegions = [rawHead, rawTail];
   } else {
     rawHead = display;
     rawTail = "";
     if (clampNotice && rawHead.startsWith(clampNotice)) rawHead = rawHead.slice(clampNotice.length);
-    parseText = rawHead;
+    parseRegions = [rawHead];
   }
 
-  let headSource: string;
-  let tailSource: string;
+  let redactedHead: string;
+  let redactedTail: string;
   if (capture.omitted_bytes > 0) {
-    headSource = rawHead;
-    tailSource = rawTail;
+    redactedHead = utf8Head(redactSecrets(rawHead), EXCERPT_BYTES);
+    redactedTail = utf8Tail(redactSecrets(rawTail), EXCERPT_BYTES);
   } else {
-    const full = rawHead;
-    const fullBytes = Buffer.byteLength(full, "utf8");
+    // Redact the whole contiguous stream before splitting: otherwise a secret crossing the excerpt boundary
+    // survives as fragments in both head and tail.
+    const redactedFull = redactSecrets(rawHead);
+    const fullBytes = Buffer.byteLength(redactedFull, "utf8");
     if (fullBytes <= EXCERPT_BYTES) {
-      headSource = full;
-      tailSource = "";
+      redactedHead = redactedFull;
+      redactedTail = "";
     } else {
-      headSource = utf8Head(full, EXCERPT_BYTES);
-      const tailBudget = Math.max(0, Math.min(EXCERPT_BYTES, fullBytes - Buffer.byteLength(headSource, "utf8")));
-      tailSource = tailBudget > 0 ? utf8Tail(full, tailBudget) : "";
+      redactedHead = utf8Head(redactedFull, EXCERPT_BYTES);
+      const tailBudget = Math.max(0, Math.min(EXCERPT_BYTES, fullBytes - Buffer.byteLength(redactedHead, "utf8")));
+      redactedTail = tailBudget > 0 ? utf8Tail(redactedFull, tailBudget) : "";
     }
   }
-
-  // Redact before cutting so a secret cannot escape as a truncated prefix or suffix.
-  let redactedHead = utf8Head(redactSecrets(headSource), EXCERPT_BYTES);
-  let redactedTail = utf8Tail(redactSecrets(tailSource), EXCERPT_BYTES);
+  // Redaction can change excerpt byte length. The schema's gap is the raw byte count minus the persisted excerpt
+  // bytes, so a shortened redaction shows as a gap and a clipped expansion still marks the excerpt truncated.
   const budget = capture.byte_count;
+  let clipped = false;
   let headBytes = Buffer.byteLength(redactedHead, "utf8");
   if (headBytes > budget) {
     redactedHead = utf8Head(redactedHead, budget);
     headBytes = Buffer.byteLength(redactedHead, "utf8");
+    clipped = true;
   }
   const maxTail = Math.max(0, budget - headBytes);
   let tailBytes = Buffer.byteLength(redactedTail, "utf8");
   if (tailBytes > maxTail) {
     redactedTail = maxTail > 0 ? utf8Tail(redactedTail, maxTail) : "";
     tailBytes = Buffer.byteLength(redactedTail, "utf8");
+    clipped = true;
   }
   const used = headBytes + tailBytes;
-  const truncated = used < budget;
+  const truncated = used < budget || clipped;
   const evidence: StreamEvidence = {
     byteCount: budget,
     sha256: capture.sha256,
@@ -370,7 +391,7 @@ function extractStream(display: string, capture: RawStreamCapture, clampNotice?:
     decodeError: capture.decode_error,
     gapBytes: budget - used,
   };
-  return { evidence, parseText };
+  return { evidence, parseRegions };
 }
 
 // ------------------------------------------------------------------ report parsing
@@ -409,6 +430,30 @@ function parseNodeBlocks(text: string, prefix: string): ReportCounts | null {
   return found ? { executed, passed, failed, skipped } : null;
 }
 
+/**
+ * Node's reporter counts a file with no matching tests as one passing "test" wrapper. Same detector as
+ * cli/src/tester.ts's hasExecutedTests; wrapper passes are not executed tests and must not mint proof.
+ */
+function nodeFileWrappers(text: string): number {
+  let wrappers = 0;
+  for (const line of text.split(/\r?\n/)) {
+    if (/^(?:✔\s+|ok \d+ - )(\S+\.[cm]?[jt]sx?)(?: \([\d.]+ms\))?$/.test(line)) wrappers++;
+  }
+  return wrappers;
+}
+
+function withoutNodeWrappers(text: string, counts: ReportCounts): ReportCounts | null {
+  const wrappers = nodeFileWrappers(text);
+  if (!wrappers) return counts;
+  if (counts.passed < wrappers) return null;
+  return {
+    executed: counts.executed - wrappers,
+    passed: counts.passed - wrappers,
+    failed: counts.failed,
+    skipped: counts.skipped,
+  };
+}
+
 function combineCounts(parts: Array<{ passed: number; failed: number; skipped: number }>): ReportCounts | null {
   if (!parts.length) return null;
   let passed = 0;
@@ -428,9 +473,9 @@ function combineCounts(parts: Array<{ passed: number; failed: number; skipped: n
 function parseTestReport(text: string): ReportCounts | null {
   if (!text) return null;
   const nodeSpec = parseNodeBlocks(text, "ℹ");
-  if (nodeSpec) return nodeSpec;
+  if (nodeSpec) return withoutNodeWrappers(text, nodeSpec);
   const nodeTap = parseNodeBlocks(text, "#");
-  if (nodeTap) return nodeTap;
+  if (nodeTap) return withoutNodeWrappers(text, nodeTap);
 
   const cargo: Array<{ passed: number; failed: number; skipped: number }> = [];
   for (const match of text.matchAll(
@@ -507,9 +552,9 @@ function parseTestReport(text: string): ReportCounts | null {
   }
   if (unittest.length) return combineCounts(unittest);
 
-  const mochaPassed = [...text.matchAll(/^[ \t]*(\d+)\s+passing\b/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
-  const mochaFailed = [...text.matchAll(/^[ \t]*(\d+)\s+failing\b/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
-  const mochaPending = [...text.matchAll(/^[ \t]*(\d+)\s+pending\b/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
+  const mochaPassed = [...text.matchAll(/^[ \t]*(\d+)\s+passing(?: \([^)\r\n]+\))?[ \t]*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
+  const mochaFailed = [...text.matchAll(/^[ \t]*(\d+)\s+failing(?: \([^)\r\n]+\))?[ \t]*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
+  const mochaPending = [...text.matchAll(/^[ \t]*(\d+)\s+pending(?: \([^)\r\n]+\))?[ \t]*$/gm)].reduce((sum, m) => sum + Number(m[1]), 0);
   if (mochaPassed || mochaFailed || mochaPending) {
     return combineCounts([{ passed: mochaPassed, failed: mochaFailed, skipped: mochaPending }]);
   }
@@ -526,6 +571,27 @@ function parseTestReport(text: string): ReportCounts | null {
   return null;
 }
 
+/** Counts from contiguous regions only; stdout and stderr and the two sides of a display gap stay separate. */
+function parseTestReportRegions(regions: readonly string[]): ReportCounts | null {
+  let executed = 0;
+  let passed = 0;
+  let failed = 0;
+  let skipped = 0;
+  let found = false;
+  for (const region of regions) {
+    const counts = parseTestReport(region);
+    if (!counts) continue;
+    found = true;
+    executed += counts.executed;
+    passed += counts.passed;
+    failed += counts.failed;
+    skipped += counts.skipped;
+  }
+  return found && isCount(executed) && isCount(passed) && isCount(failed) && isCount(skipped)
+    ? { executed, passed, failed, skipped }
+    : null;
+}
+
 // ------------------------------------------------------------------ evidence construction
 
 let signalNames: Map<number, string> | undefined;
@@ -537,6 +603,16 @@ function signalName(number: number): string {
     }
   }
   return signalNames.get(number) ?? `SIG${number}`;
+}
+
+function utcTimestamp(ms: number): string | undefined {
+  if (!Number.isFinite(ms)) return undefined;
+  try {
+    const iso = new Date(ms).toISOString();
+    return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(iso) ? iso : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function normalizedAbsolute(pathText: string): boolean {
@@ -554,7 +630,7 @@ function relativeCheckPath(value: unknown): value is string {
   return value.split("/").every((part) => part.length > 0 && part !== "." && part !== ".." && part !== ".git");
 }
 
-function validateChecks(checks: readonly GoalCheckDefinition[]): void {
+function validateChecks(checks: readonly GoalCheckDefinition[], requireRequired = true): void {
   if (!Array.isArray(checks) || checks.length < 1 || checks.length > MAX_CHECKS) {
     throw new Error(`goal verification plan must contain 1-${MAX_CHECKS} checks`);
   }
@@ -572,7 +648,12 @@ function validateChecks(checks: readonly GoalCheckDefinition[]): void {
     if (check.kind !== "test" && check.kind !== "build" && check.kind !== "lint") {
       throw new Error(`goal verification check ${check.id} has an invalid kind`);
     }
-    if (typeof check.command !== "string" || !check.command.trim() || check.command.length > 4096 || CONTROL_RE.test(check.command)) {
+    if (
+      typeof check.command !== "string"
+      || !check.command.trim()
+      || Buffer.byteLength(check.command, "utf8") > 4096
+      || CONTROL_RE.test(check.command)
+    ) {
       throw new Error(`goal verification check ${check.id} needs a bounded single-line command`);
     }
     if (!relativeCheckPath(check.cwd)) throw new Error(`goal verification check ${check.id} has an unsafe or invalid cwd`);
@@ -593,7 +674,7 @@ function validateChecks(checks: readonly GoalCheckDefinition[]): void {
       throw new Error(`goal verification check ${check.id} has an invalid definitionDigest`);
     }
   }
-  if (required === 0) throw new Error("goal verification plan must contain at least one required check");
+  if (requireRequired && required === 0) throw new Error("goal verification plan must contain at least one required check");
 }
 
 function resolveCwd(check: GoalCheckDefinition, target: GoalCheckTarget): string {
@@ -752,12 +833,13 @@ async function executeValidated(
     stderrExtracted = extractStream(raw.stderr, raw.streams.stderr, raw.streams.clamp_notice);
   } catch (error) {
     if (error instanceof MarkerMismatch) return noEvidenceResult(check, target, "MARKER_MISMATCH");
+    if (error instanceof CaptureMismatch) return noEvidenceResult(check, target, "INVALID_CAPTURE");
     throw error;
   }
 
   const captureIncomplete = raw.streams.stdout.end !== "eof" || raw.streams.stderr.end !== "eof";
   const counts = check.kind === "test" && !captureIncomplete
-    ? parseTestReport(`${stdoutExtracted.parseText}\n${stderrExtracted.parseText}`)
+    ? parseTestReportRegions([...stdoutExtracted.parseRegions, ...stderrExtracted.parseRegions])
     : null;
   const definitionBound = target.definitionBound === true;
   const deliverableBound = (target.deliverableBound ?? true)
@@ -766,7 +848,9 @@ async function executeValidated(
   const verdict = verdictFor(check, raw, counts);
   const mappedSignal = raw.signal === null ? null : signalName(raw.signal);
   const cleanup = raw.timed_out || raw.cancelled || (raw.exit_code === null && mappedSignal === null) ? "incomplete" : "complete";
-  const startMs = endMs - raw.duration_ms;
+  const startUtc = utcTimestamp(endMs - raw.duration_ms);
+  const endUtc = utcTimestamp(endMs);
+  if (startUtc === undefined || endUtc === undefined) return noEvidenceResult(check, target, "INVALID_RESULT");
   const evidenceInput: GoalCheckEvidence = {
     identity: {
       schema: 1,
@@ -797,8 +881,8 @@ async function executeValidated(
     },
     process: {
       intentId: `intent-${randomUUID()}`,
-      startUtc: new Date(startMs).toISOString(),
-      endUtc: new Date(endMs).toISOString(),
+      startUtc,
+      endUtc,
       monotonicMs: raw.duration_ms,
       exitCode: raw.exit_code,
       signal: mappedSignal,
@@ -833,7 +917,7 @@ async function executeValidated(
 }
 
 export async function executeGoalCheck(options: GoalCheckExecutionOptions): Promise<GoalCheckResult> {
-  validateChecks([options.check]);
+  validateChecks([options.check], false);
   return executeValidated(options.check, options.target, options.observe, options.runCommand);
 }
 

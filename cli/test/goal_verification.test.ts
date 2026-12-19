@@ -209,6 +209,30 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(out.res.evidence!.verdict.executed, 0);
   });
 
+  it("does not let empty Node test files count as executed tests through reporter wrappers", async () => {
+    const emptySpec = "✔ empty.test.mjs (1.234ms)\n" + nodeReport(1, 1, 0, 0, 0, 0);
+    const empty = await exec(rawResult(emptySpec));
+    validEvidence(empty.res);
+    assert.equal(empty.res.outcome, "INCOMPLETE");
+    assert.equal(empty.res.qualification.qualified, false);
+    assert.equal(empty.res.evidence!.verdict.executed, 0);
+    assert.equal(empty.res.evidence!.verdict.passed, 0);
+    assert.equal(hasReason(empty.res, "NOOP_COMMAND"), true);
+
+    const mixedSpec = "✔ empty.test.mjs (1.234ms)\n✔ real test (0.500ms)\n" + nodeReport(2, 2, 0, 0, 0, 0);
+    const mixed = await exec(rawResult(mixedSpec));
+    validEvidence(mixed.res);
+    assert.equal(mixed.res.outcome, "PASSED");
+    assert.equal(mixed.res.evidence!.verdict.executed, 1);
+    assert.equal(mixed.res.evidence!.verdict.passed, 1);
+
+    const emptyTap = "1..1\nok 1 - /fixture/empty.test.mjs\n# tests 1\n# suites 0\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1.0\n";
+    const tap = await exec(rawResult(emptyTap));
+    validEvidence(tap.res);
+    assert.equal(tap.res.outcome, "INCOMPLETE");
+    assert.equal(tap.res.evidence!.verdict.executed, 0);
+  });
+
   it("classifies a nonzero exit as a reproducible product failure with exact counts", async () => {
     const raw = rawResult(`not ok\n${nodeReport(3, 1, 2, 0, 0, 0)}`, "", { exit_code: 1 });
     const out = await exec(raw);
@@ -257,7 +281,7 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(hasReason(out.res, "CLEANUP_INCOMPLETE"), true);
   });
 
-  it("parses Node 22 TAP summaries, cargo summaries and pytest summaries with policy skipped counts", async () => {
+  it("parses Node 22 TAP and common runner summaries with policy skipped counts", async () => {
     const tap = "1..2\n# tests 2\n# suites 1\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 12.3\n";
     const tapOut = await exec(rawResult(tap));
     validEvidence(tapOut.res);
@@ -286,6 +310,40 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     validEvidence(goOut.res);
     assert.equal(goOut.res.qualification.qualified, true, JSON.stringify(goOut.res.qualification));
     assert.equal(goOut.res.evidence!.verdict.executed, 2);
+
+    const jest = "PASS test/a.test.ts\nTests:       3 passed, 3 total\n";
+    const jestOut = await exec(rawResult(jest), { check: check({ command: "jest" }) });
+    validEvidence(jestOut.res);
+    assert.equal(jestOut.res.qualification.qualified, true, JSON.stringify(jestOut.res.qualification));
+    assert.equal(jestOut.res.evidence!.verdict.executed, 3);
+
+    const vitest = " ✓ test/a.test.ts\n Tests  2 passed (2)\n";
+    const vitestOut = await exec(rawResult(vitest), { check: check({ command: "vitest run" }) });
+    validEvidence(vitestOut.res);
+    assert.equal(vitestOut.res.qualification.qualified, true, JSON.stringify(vitestOut.res.qualification));
+    assert.equal(vitestOut.res.evidence!.verdict.executed, 2);
+
+    const unittest = "test_a ... ok\ntest_b ... skipped 'reason'\n\nRan 2 tests in 0.001s\n\nOK (skipped=1)\n";
+    const unittestOut = await exec(rawResult(unittest), {
+      check: check({ command: "python3 -m unittest" }),
+      target: target({ maxSkipped: 1 }),
+    });
+    validEvidence(unittestOut.res);
+    assert.equal(unittestOut.res.qualification.qualified, true, JSON.stringify(unittestOut.res.qualification));
+    assert.equal(unittestOut.res.evidence!.verdict.executed, 2);
+    assert.equal(unittestOut.res.evidence!.verdict.skipped, 1);
+
+    const mocha = "  3 passing (12ms)\n";
+    const mochaOut = await exec(rawResult(mocha), { check: check({ command: "mocha" }) });
+    validEvidence(mochaOut.res);
+    assert.equal(mochaOut.res.qualification.qualified, true, JSON.stringify(mochaOut.res.qualification));
+    assert.equal(mochaOut.res.evidence!.verdict.executed, 3);
+
+    const incidental = await exec(rawResult("3 passing checks\n"), { check: check({ command: "mocha" }) });
+    validEvidence(incidental.res);
+    assert.equal(incidental.res.qualification.qualified, false);
+    assert.equal(incidental.res.evidence!.verdict.executed, null);
+    assert.equal(incidental.res.outcome, "INCOMPLETE");
   });
 
   it("records cancellation, unknown exit and unenforced execution as unqualified incomplete outcomes", async () => {
@@ -321,6 +379,64 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(out.res.evidence!.verdict.executed, null);
     assert.equal(hasReason(out.res, "TRUNCATED_REPORT"), true);
     assert.equal(out.res.evidence!.streams.stdout.sha256, sha(stdout));
+  });
+
+  it("rejects complete captures whose count or digest does not describe the captured bytes", async () => {
+    const stdout = nodeReport();
+    const badCount = await exec(rawResult(stdout, "", {
+      stdoutCapture: capture(stdout, { byte_count: 1, sha256: H("a") }),
+    }));
+    assert.equal(badCount.res.evidence, null);
+    assert.equal(badCount.res.adapterFailure, "INVALID_CAPTURE");
+    assert.equal(badCount.res.outcome, "INCOMPLETE");
+
+    const badDigest = await exec(rawResult(stdout, "", {
+      stdoutCapture: capture(stdout, { sha256: H("a") }),
+    }));
+    assert.equal(badDigest.res.evidence, null);
+    assert.equal(badDigest.res.adapterFailure, "INVALID_CAPTURE");
+  });
+
+  it("strips the bridge's outer timeout clamp notice before parsing the runner JSON", async () => {
+    const notice = "[Notice: timeout_secs clamped from 3600 to 1800 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]\n";
+    const out = await exec({}, {
+      check: check({ timeoutMs: 3_600_000 }),
+      result: { success: true, output: notice + JSON.stringify(rawResult(nodeReport(1, 1, 0, 0, 0, 0))) },
+    });
+    validEvidence(out.res);
+    assert.equal(out.res.qualification.qualified, true, JSON.stringify(out.res.qualification));
+    assert.equal(out.res.evidence!.streams.stdout.redactedHead.includes("Notice: timeout_secs"), false);
+    assert.deepEqual(out.calls, [{ command: "npm test", timeout_secs: 3600, capture_streams: true }]);
+  });
+
+  it("folds bridge cancellation and timeout flags into a successful runner result", async () => {
+    const raw = JSON.stringify(rawResult(nodeReport()));
+    const cancelled = await exec({}, { result: { success: true, output: raw, cancelled: true } });
+    validEvidence(cancelled.res);
+    assert.equal(cancelled.res.outcome, "INCOMPLETE");
+    assert.equal(cancelled.res.evidence!.process.cancelled, true);
+    assert.equal(cancelled.res.evidence!.verdict.failureKind, "CANCELLED");
+    assert.equal(hasReason(cancelled.res, "CANCELLED"), true);
+
+    const timedOut = await exec({}, { result: { success: true, output: raw, timedOut: true } });
+    validEvidence(timedOut.res);
+    assert.equal(timedOut.res.outcome, "INCOMPLETE");
+    assert.equal(timedOut.res.evidence!.process.timedOut, true);
+    assert.equal(timedOut.res.evidence!.process.cleanup, "incomplete");
+    assert.equal(timedOut.res.evidence!.verdict.failureKind, "TIMEOUT");
+    assert.equal(hasReason(timedOut.res, "TIMED_OUT"), true);
+
+    const unknown = await exec({}, { result: { success: true, output: raw, outcomeUnknown: true } });
+    assert.equal(unknown.res.evidence, null);
+    assert.equal(unknown.res.adapterFailure, "TRANSPORT_FAILURE");
+  });
+
+  it("returns invalid metadata instead of throwing on an out-of-range duration timestamp", async () => {
+    const out = await exec(rawResult("", "", { duration_ms: 9_000_000_000_000_000 }));
+    assert.equal(out.res.evidence, null);
+    assert.equal(out.res.adapterFailure, "INVALID_RESULT");
+    assert.equal(out.res.outcome, "INCOMPLETE");
+    assert.equal(out.res.qualification.qualified, false);
   });
 
   it("requires streams metadata and fabricates no evidence when it is missing", async () => {
@@ -404,6 +520,47 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(s.redactedTail.includes("TRUNCATED"), false);
     assert.equal(out.res.evidence!.verdict.executed, 2);
     assert.equal(out.res.evidence!.verdict.passed, 2);
+  });
+
+  it("redacts a secret crossing the 8 KiB excerpt split before splitting the stream", async () => {
+    const secret = "sk-" + "A".repeat(30);
+    const stdout = "x".repeat(8182) + secret + "y".repeat(200) + "\n" + nodeReport();
+    const out = await exec(rawResult(stdout));
+    validEvidence(out.res);
+    assert.equal(out.res.qualification.qualified, true, JSON.stringify(out.res.qualification));
+    const stream = out.res.evidence!.streams.stdout;
+    assert.equal(stream.redactedHead.includes("sk-AAAA"), false);
+    assert.equal(stream.redactedTail.includes("sk-AAAA"), false);
+    assert.equal((stream.redactedHead + stream.redactedTail).includes(secret), false);
+    assert.equal((stream.redactedHead + stream.redactedTail).includes("sk-"), false);
+  });
+
+  it("never parses a report across a display gap or across stdout and stderr", async () => {
+    const partialHead = "ℹ tests 2\nℹ suites 1";
+    const head = "x".repeat(16_000 - Buffer.byteLength(partialHead) - 1) + "\n" + partialHead;
+    const tailPrefix = "ℹ pass 2\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n";
+    const tail = tailPrefix + "y".repeat(16_000 - Buffer.byteLength(tailPrefix));
+    const display = head + MARKER(1_000) + tail;
+    const cap = capture(display, {
+      byte_count: 33_000,
+      sha256: H("a"),
+      omitted_bytes: 1_000,
+      marker_offset: Buffer.byteLength(head),
+    });
+    const gapped = await exec(rawResult(display, "", { stdoutCapture: cap }));
+    validEvidence(gapped.res);
+    assert.equal(gapped.res.qualification.qualified, false);
+    assert.equal(gapped.res.evidence!.verdict.executed, null);
+    assert.equal(gapped.res.outcome, "INCOMPLETE");
+
+    const acrossStreams = await exec(rawResult(
+      "ℹ tests 1\nℹ suites 1",
+      "ℹ pass 1\nℹ fail 0\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\nℹ duration_ms 1.0\n",
+    ));
+    validEvidence(acrossStreams.res);
+    assert.equal(acrossStreams.res.qualification.qualified, false);
+    assert.equal(acrossStreams.res.evidence!.verdict.executed, null);
+    assert.equal(acrossStreams.res.outcome, "INCOMPLETE");
   });
 
   it("excludes clamp notices from evidence and report parsing", async () => {
@@ -526,6 +683,24 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     }, /cwd/);
     assert.equal(unsafeObserves, 0);
     assert.equal(unsafeCalls, 0);
+
+    let longCalls = 0;
+    await assert.rejects(async () => {
+      await executeGoalCheck({
+        check: check({ command: "é".repeat(2100) }),
+        target: target(),
+        observe: async () => snapshot(),
+        runCommand: async () => { longCalls++; return ok(rawResult(nodeReport())); },
+      });
+    }, /command/);
+    assert.equal(longCalls, 0);
+  });
+
+  it("executes a standalone advisory check while plan validation still requires a required check", async () => {
+    const out = await exec(rawResult(nodeReport()), { check: check({ requirement: "advisory" }) });
+    validEvidence(out.res);
+    assert.equal(out.res.outcome, "PASSED");
+    assert.equal(out.res.qualification.qualified, true, JSON.stringify(out.res.qualification));
   });
 });
 
