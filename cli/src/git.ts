@@ -1,3 +1,4 @@
+import type { SessionDiffTracker } from "./core/session_diff.js";
 import { execFileSync, execSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
 import { PATHSPEC_MODE_ENV, verifyCheckout } from "./core/checkout_trust.js";
@@ -237,7 +238,37 @@ export function conventionalCommitMessage(files: string[]): string {
   return `${type}(${scope}): ${topic}`;
 }
 
+/** A path belongs to the session only if its first-touch bytes also match
+ * HEAD and the index. A delta alone cannot authorize a whole-file commit. */
+function sessionPaths(workspace: string, tracker: SessionDiffTracker, pin: string[], env: NodeJS.ProcessEnv, hasHead: boolean): string[] {
+  const review = tracker.buildReviewSnapshot("session");
+  if (review.errors.length || path.resolve(review.workspace) !== path.resolve(workspace))
+    throw new Error("Commit refused: incomplete session review. Inspect /diff session before retrying.");
+  if (!review.files.length) throw new Error("Commit refused: no net session changes. Use /commit --all to include other work.");
+
+  const git = (args: string[], input?: string) => execFileSync("git", [...pin, "--literal-pathspecs", ...args], {
+    cwd: workspace, env, encoding: "utf8", input, stdio: ["pipe", "pipe", "pipe"],
+  });
+  for (const file of review.files) {
+    const record = tracker.getRecord(file.path);
+    if (!record || file.conflict || file.ownership !== "session")
+      throw new Error("Commit refused: concurrent external/user edits or unknown ownership. Inspect /diff session or use /commit --all.");
+    const first = record.baseline;
+    const tree = hasHead ? git(["ls-tree", "-z", "HEAD", "--", file.path]) : "";
+    const index = git(["ls-files", "--stage", "-z", "--", file.path]);
+    if (first.state === "absent" && !tree && !index) continue;
+    const entry = /^(100644|100755) blob ([a-f0-9]+)\t([^\0]+)\0$/.exec(tree);
+    if (first.state === "text" && entry && entry[3] === file.path &&
+        index === `${entry[1]} ${entry[2]} 0\t${file.path}\0` &&
+        git(["hash-object", "--stdin"], first.content).trim() === entry[2]) continue;
+    throw new Error("Commit refused: pre-existing changes or a session baseline that differs from HEAD or the index. Review /diff session or use /commit --all.");
+  }
+  return review.files.map(file => file.path);
+}
+
 export interface CommitOptions {
+  /** Derive the scope from this session under the mutation guard, before changing the index. */
+  sessionTracker?: SessionDiffTracker;
   /** When set, stage and commit ONLY these verified workspace-relative paths (never `git add -A` over unowned work). */
   paths?: string[];
   /** Refuse if HEAD moved since this snapshot (`CONFLICT_HEAD_MOVED`). */
@@ -288,6 +319,11 @@ export function commitChanges(
         stdio: "ignore",
       });
       if (head.error) throw head.error;
+      if (options.sessionTracker) {
+        const paths = sessionPaths(workspace, options.sessionTracker, pin, gitEnv, head.status === 0);
+        options = { ...options, paths, rejectUnownedStaged: true };
+      }
+
       if (head.status === 0) {
         execFileSync("git", [...pin, "reset", "--quiet", "HEAD", "--", ...NEXUS_STATE], {
           cwd: workspace,
@@ -323,22 +359,33 @@ export function commitChanges(
       }
 
       if (Array.isArray(options.paths)) {
-        const owned = [...new Set(options.paths.map((p) => p.replace(/\\/g, "/").replace(/^\.\//, "")).filter(Boolean))];
+        const owned = [...new Set(options.paths.map(p => p.split(path.sep).join("/").replace(/^\.\//, "")))];
+        if (owned.some(p => path.isAbsolute(p) || p.split("/").some(part => !part || part === "." || part === "..") ||
+          p === ".nexus" || p.startsWith(".nexus/"))) {
+          return { success: false, code: "INVALID_OWNED_PATH", error: "Expected workspace-relative file paths outside Nexus state." };
+        }
         if (owned.length === 0) {
           return { success: false, code: "NO_OWNED_PATHS", error: "No owned paths provided to commit." };
         }
         if (options.rejectUnownedStaged !== false) {
-          let stagedPaths: string[] = [];
+          // diff emits repository-relative names even below the root. Keep the
+          // entire repository in view so staged siblings cannot be overlooked.
+          const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+          const readGit = (args: string[]) => decoder.decode(execFileSync("git", [...pin, ...args], {
+            cwd: workspace,
+            env: gitEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          }));
+          let stagedPaths: string[];
+          let prefix: string;
           try {
-            const stagedRaw = execFileSync("git", [...pin, "diff", "--cached", "--name-only"], {
-              cwd: workspace,
-              env: gitEnv,
-              encoding: "utf-8",
-              stdio: ["ignore", "pipe", "pipe"],
-            }).trim();
-            stagedPaths = stagedRaw ? stagedRaw.split("\n").map((s) => s.trim()).filter(Boolean) : [];
-          } catch {}
-          const ownedSet = new Set(owned);
+            prefix = readGit(["rev-parse", "--show-prefix"]).replace(/\n$/, "");
+            const raw = readGit(["diff", "--cached", "--no-relative", "--no-renames", "--name-only", "-z"]);
+            stagedPaths = raw.split("\0").filter(Boolean);
+          } catch {
+            return { success: false, code: "STAGED_PATHS_UNAVAILABLE", error: "Commit refused: could not enumerate staged files." };
+          }
+          const ownedSet = new Set(owned.map(p => prefix + p));
           const unownedStaged = stagedPaths.filter((p) => !ownedSet.has(p));
           if (unownedStaged.length > 0) {
             return {
@@ -348,12 +395,13 @@ export function commitChanges(
             };
           }
         }
-        execFileSync("git", [...pin, "add", "-A", "--", ...owned], {
+        execFileSync("git", [...pin, "--literal-pathspecs", "add", "-A", "--", ...owned], {
           cwd: workspace,
           env: gitEnv,
           stdio: ["pipe", "pipe", "pipe"],
         });
-        execFileSync("git", [...pin, "commit", "-m", message, "--", ...owned], {
+        execFileSync("git", [...pin, "--literal-pathspecs", "commit", "-m", message, "--", ...owned], {
+          env: gitEnv,
           cwd: workspace,
           encoding: "utf-8",
           stdio: ["pipe", "pipe", "pipe"],

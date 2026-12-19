@@ -1488,21 +1488,8 @@ export class InteractiveRepl {
             }
 
             const tracker = this.agent.getSessionDiffTracker();
-            let commitRes;
-            if (tracker.hasSessionEdits() && !explicitAll) {
-              const snap = tracker.buildReviewSnapshot("session");
-              const conflicts = snap.files.filter((f) => f.conflict || f.ownership !== "session");
-              if (conflicts.length > 0) {
-                console.log(pc.red(`Commit refused: session file(s) have concurrent external/user edits (${conflicts.map((f) => f.path).join(", ")}). Use /commit --all <message> to commit everything intentionally.\n`));
-                continue;
-              }
-              const ownedPaths = snap.files.map((f) => f.path);
-              commitRes = ownedPaths.length > 0
-                ? commitChanges(this.config.workspace, commitMsg, { paths: ownedPaths, rejectUnownedStaged: true })
-                : commitChanges(this.config.workspace, commitMsg);
-            } else {
-              commitRes = commitChanges(this.config.workspace, commitMsg);
-            }
+            const commitRes = commitChanges(this.config.workspace, commitMsg,
+              tracker.hasSessionEdits() && !explicitAll ? { sessionTracker: tracker } : {});
             if (commitRes.success) {
               console.log(pc.green(`✔ Committed changes: ${pc.bold(commitRes.hash || "")} - ${commitMsg}\n`));
             } else {
