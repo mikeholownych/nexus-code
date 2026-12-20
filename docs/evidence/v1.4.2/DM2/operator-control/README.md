@@ -89,6 +89,13 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Project overflow eviction continues to the 13,926-byte retention target once triggered; test checks the target after
   each eviction and the hard cap on storage.
 
+`55fa87883` addresses the third independent review of `af46d53ea`:
+
+- The Git worktree probe now distinguishes confirmed non-Git (`status 128` with Git's `not a git repository` diagnostic)
+  from indeterminate outcomes (timeout, missing/failing Git, checkout-verification failure, or any other non-zero);
+  indeterminate probes throw `MEMORY_IGNORE_UNSAFE` before project fact publication. Regression test removes `git`
+  from `PATH` in a repository fixture and verifies no fact file is created.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
