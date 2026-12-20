@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseOperatorAnswers } from "./core/needs_input.js";
 import { forkStartError, forkStartNotice, startFork } from "./core/fork_start.js";
+import type { StartupSessionOptions } from "./core/startup_gc.js";
 import { Command } from "commander";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -238,7 +239,7 @@ function spawnTui(tuiBin: string, sidecarScript: string): void {
   process.exit(result.status ?? (result.signal ? 1 : 0));
 }
 
-async function runStartupGc(options: any): Promise<void> {
+async function runStartupGc(options: StartupSessionOptions): Promise<void> {
   try {
     await (await import("./core/startup_gc.js")).runStartupGc(options);
   } catch {
