@@ -375,7 +375,8 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     const result = await orchestrator.start("Implement the verified feature", {
       verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
     });
-    assert.equal(result.status, "COMPLETE", result.reason);
+    const units = result.operation.units.map((unit) => `${unit.id}:${unit.status}:${unit.blocked?.reason ?? unit.result?.summary ?? ""}`).join(" | ");
+    assert.equal(result.status, "COMPLETE", `${result.reason ?? ""} | ${units} | journal=${result.journal?.phase}/${result.journal?.status}/${result.journal?.activeAttempt?.status ?? "-"}`);
     assert.equal(result.journal?.phase, "SETTLED");
     assert.equal(result.journal?.status, "SETTLED");
     assert.equal(projectGoal(result.journal!).goalStatus, "COMPLETE");
