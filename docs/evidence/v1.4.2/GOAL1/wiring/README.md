@@ -11,6 +11,22 @@ This slice connects the frozen contract/reducer (#1530) and deterministic stream
 - After the operation and ledger settle, coverage/authority/review checks must all pass before the reducer prepares and commits the local seal; covered requirements are marked verified from the deterministic evidence. `GoalResult.journal` exposes the durable record, and public status is blocked when a verified goal's journal is unsealed, paused or blocked. Legacy unverified goals keep their existing behavior.
 - `/goal --verify` starts a verified goal, `--check-timeout` is applied to each deterministic command, and `--check-timeout` without `--verify` is refused honestly. Usage text is updated.
 
+## Independent review follow-up
+
+Commits `e7496d9f7` (resume lock and atomic seal), `a50bd9e7b` (validated journal worktree/branch persistence protection and seal-failure diagnostics) and `bf4ebe09a` (short reconcile decision ids) address the Antigravity review on `353f5936f`:
+
+- `GoalOrchestrator.resume()` acquires the operation lock before loading the journal and before `recoverInterrupted()`/`resumeJournal()`, returning a read-only view while another live driver owns the lock.
+- Reviewer independence fails closed when implementer model identity is empty; seal requirements are promoted only in the same task-state write that commits the seal; `prepare_seal`/`commit_seal` failures leave requirements unpromoted and are surfaced on `GoalResult.reason`.
+- `redactTaskStateForPersistence` masks and restores validated `goalJournal` worktree roots and branches (contract, candidate, active attempt and attempt history) so macOS `/var/folders` temp roots survive, while unrelated high-entropy journal content remains redacted and unvalidated high-entropy paths are refused.
+- Failed verification/review retries transition `EVALUATE -> IMPLEMENT` via `request_retry`; `resume()` refreshes the result after finalization; reconcile decision ids stay below the persistence entropy threshold so a random attempt suffix cannot be redacted into an invalid pending decision.
+
+On follow-up commits `e7496d9f7`/`a50bd9e7b`/`bf4ebe09a` with throwaway `HOME` and `TMPDIR`:
+
+- Node 24.21.0 `test/goal_command_wiring.test.ts`: 26 passed, 0 failed (includes the high-entropy workspace root persistence test).
+- Node 24.21.0 `test/persistence_protection.test.ts`: 28 passed, 0 failed.
+- Node 22.22.2 wiring/options/reducer/check-evidence/verification suites: 479 passed, 0 failed.
+- `npm --prefix cli run typecheck`, `npm --prefix cli run build`, `cli/scripts/check_critical_complexity.ts`, `check_no_new_any.mjs` and `check_sdk_first.mjs` exit 0 on the final head; `make lint` (Rust Clippy v1.95.0 and fmt-check, unchanged by the TypeScript follow-ups) exit 0.
+
 ## Validation
 
 On implementation commit `cb40062ff13ee169656e8b281897813ac749e4f7` with throwaway `HOME` and `TMPDIR`:
