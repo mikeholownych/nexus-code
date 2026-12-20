@@ -1633,3 +1633,97 @@ test("DR222 D444: an interrupted creation is refused until the operator removes 
   assert.notEqual(again.branch, prep.branch);
   assert.equal(git(root, ["rev-parse", "--verify", `refs/heads/${prep.branch}`]), p.baseCommit);
 });
+
+for (const setting of ["no", "normal"]) {
+  test(`DR223 D445: a new file is kept and frozen with status.showUntrackedFiles=${setting}`, async () => {
+    const { root, p, ops } = freshOps(`dr223-${setting}`);
+    git(root, ["config", "status.showUntrackedFiles", setting]);
+    const prep = ops.prepareUnit(unit("u1"));
+    fs.writeFileSync(path.join(prep.workspace, "new.txt"), "only copy\n");
+
+    ops.disposeUnit("u1");
+    ops.disposeAllUnits();
+    assert.equal(fs.readFileSync(path.join(prep.workspace, "new.txt"), "utf8"), "only copy\n");
+    assert.deepEqual(ops.preservedWorktrees().map((entry) => entry.reason), ["dirty"]);
+
+    assert.deepEqual(ops.freezeCandidate("u1").changedPaths, ["new.txt"]);
+    assert.equal((await ops.integrate(unit("u1"), completed())).kind, "integrated");
+    assert.equal(git(p.integrationWorktree, ["ls-tree", "--name-only", "HEAD", "new.txt"]), "new.txt");
+  });
+}
+
+test("DR223 D445: a hidden untracked file still refuses integration into a dirty integration worktree", async () => {
+  const { root, p, ops } = freshOps("dr223-dirty");
+  git(root, ["config", "status.showUntrackedFiles", "no"]);
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "new.txt"), "n\n");
+  fs.writeFileSync(path.join(p.integrationWorktree, "stray.txt"), "operator note\n");
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "stray.txt"), "utf8"), "operator note\n");
+});
+
+for (const [shape, incoming, local] of [
+  ["the same path", "cache.log", "cache.log"],
+  ["a file where an ignored directory holds data", "out.log", "out.log/keep.log"],
+  ["a directory where an ignored file sits", "out.log/incoming.txt", "out.log"],
+]) {
+  test(`DR223 D446: an ignored obstruction (${shape}) is never overwritten by a merge`, async () => {
+    const root = repo();
+    fs.writeFileSync(path.join(root, ".gitignore"), "*.log\n");
+    git(root, ["add", ".gitignore"]);
+    git(root, ["commit", "-qm", "ignore logs"]);
+    const p = plan(root, "dr223-ignored");
+    const state = newOperationGitState(p);
+    ensureIntegrationWorktree(p, state);
+    const ops = new OperationGit(p, state);
+    const prep = ops.prepareUnit(unit("u1"));
+    fs.mkdirSync(path.dirname(path.join(prep.workspace, incoming)), { recursive: true });
+    fs.writeFileSync(path.join(prep.workspace, incoming), "incoming\n");
+    git(prep.workspace, ["add", "-f", incoming]);
+    const localPath = path.join(p.integrationWorktree, local);
+    fs.mkdirSync(path.dirname(localPath), { recursive: true });
+    fs.writeFileSync(localPath, "local bytes\n");
+    fs.writeFileSync(path.join(p.integrationWorktree, "unrelated.log"), "artifact\n");
+    const tip = ops.currentTip();
+
+    const refused = await ops.integrate(unit("u1"), completed());
+    assert.equal(refused.kind, "failed");
+    if (refused.kind === "failed") assert.match(refused.reason, /local files in the integration worktree/);
+    assert.equal(ops.currentTip(), tip);
+    assert.equal(fs.readFileSync(localPath, "utf8"), "local bytes\n");
+
+    fs.rmSync(path.join(p.integrationWorktree, local.split("/")[0]), { recursive: true });
+    assert.equal((await ops.integrate(unit("u1"), completed())).kind, "integrated");
+    assert.equal(fs.readFileSync(path.join(p.integrationWorktree, incoming), "utf8"), "incoming\n");
+    assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "unrelated.log"), "utf8"), "artifact\n");
+  });
+}
+
+test("DR223 D446: a collision that appears while the merge is being made is not overwritten", async () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, ".gitignore"), "*.log\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "ignore logs"]);
+  const p = plan(root, "dr223-late");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "cache.log"), "incoming\n");
+  git(prep.workspace, ["add", "-f", "cache.log"]);
+  // The local file appears after every earlier inspection, just as Git is asked to move the integration worktree.
+  const localPath = path.join(p.integrationWorktree, "cache.log");
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    if (args.includes("merge") && !args.includes("--abort")) fs.writeFileSync(localPath, "local bytes\n");
+    return run(args);
+  };
+  const tip = ops.currentTip();
+
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.equal(ops.currentTip(), tip);
+  assert.equal(fs.readFileSync(localPath, "utf8"), "local bytes\n");
+});

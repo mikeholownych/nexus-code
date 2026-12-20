@@ -54,6 +54,9 @@ import type {
 
 const GIT_TIMEOUT_MS = 300_000;
 
+/** Spelled out on every inspection: `status.showUntrackedFiles=no` must not turn a new file into a clean worktree. */
+const STATUS_UNTRACKED = ["status", "--porcelain", "--untracked-files=normal"];
+
 /** Test commands cannot pass an acceptance gate without output proving that tests actually ran. */
 function isTestRunnerCommand(command: string): boolean {
   return /(?:^|[\s;&|])(?:node(?:@\d+(?:\.\d+)?)?\s+(?:\S+\s+)*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:[:\s]|$)|(?:make(?:\s+-C\s+\S+)?\s+test|cargo\s+test|go\s+test|python\d?(?:\.\d+)?\s+-m\s+pytest)\b|(?:\S*\/)?pytest\b|(?:npx\s+)?(?:jest|vitest|mocha)\b)/i.test(command);
@@ -535,7 +538,7 @@ export class OperationGit {
     };
     const branch = safeRun(["rev-parse", "--abbrev-ref", "HEAD"]);
     if (branch !== entry.branch) throw new Error(`unit ${unitId}'s worktree is not on its recorded branch ${entry.branch}`);
-    const dirty = safeRun(["status", "--porcelain"]);
+    const dirty = safeRun(STATUS_UNTRACKED);
     if (!dirty) return { pin, commit: safeRun(["rev-parse", "--verify", "HEAD"]) };
 
     const listed = safeRun(["ls-files", "-z", "--cached", "--others", "--exclude-standard"], true);
@@ -555,7 +558,7 @@ export class OperationGit {
     // Compare-and-swap prevents a concurrent writer from moving the branch between snapshot and ref update.
     safeRun(["update-ref", branchRef, candidate, base]);
     safeRun(["reset", "--mixed", candidate]);
-    if (safeRun(["status", "--porcelain"])) {
+    if (safeRun(STATUS_UNTRACKED)) {
       throw new Error(`cannot freeze ${unitId}: candidate worktree did not become clean after snapshotting`);
     }
     return { pin, commit: candidate };
@@ -906,7 +909,9 @@ export class OperationGit {
     }
 
     this.abortStaleMerge();
-    if (this.inIntegration(["status", "--porcelain"]).stdout.trim()) {
+    const dirty = this.inIntegration(STATUS_UNTRACKED);
+    if (!dirty.ok) return { kind: "failed", reason: "the integration worktree could not be inspected; nothing was merged" };
+    if (dirty.stdout.trim()) {
       return { kind: "failed", reason: "the integration worktree has uncommitted changes; clean it before integrating" };
     }
     if (tooMany) return { kind: "failed", reason: `${tooMany}; nothing was merged` };
@@ -914,19 +919,24 @@ export class OperationGit {
     // Integration is mechanical: no commit hooks or signing, because the merged tree is re-verified instead. The unit's
     // own commit uses the same settings so a signing prompt cannot hang a headless operation.
     const waived = this.waivedMergeCandidate(unit.id, tip, commit);
-    const args = waived
-      ? ["--ff-only", "--no-verify", waived]
-      // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
-      // the candidate between the commit and merge steps.
-      : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, commit];
-    const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
-    if (!merged.ok) {
-      if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
-      const conflicted = this.inIntegration(["diff", "--name-only", "--diff-filter=U"]).stdout
-        .split("\n").map((line) => line.trim()).filter(Boolean).sort();
-      this.inIntegration(["merge", "--abort"]);
-      const conflictWith = earlier.filter((receipt) => conflicted.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
-      return { kind: "conflict", files: conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
+    // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
+    // the candidate between the commit and merge steps.
+    const merge = waived ? { commit: waived } : this.mergeAside(tip, commit, `nexus: integrate ${unit.id} — ${unit.title}`);
+    if ("reason" in merge) return { kind: "failed", reason: merge.reason };
+    if ("conflicted" in merge) {
+      const conflictWith = earlier.filter((receipt) => merge.conflicted.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
+      return { kind: "conflict", files: merge.conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
+    }
+    // Only a fast-forward honours --no-overwrite-ignore: a true merge silently replaces ignored local files.
+    const forwarded = this.inIntegration([...this.mechanicalGitConfig(), "merge", "--ff-only", "--no-overwrite-ignore", "--no-verify", merge.commit]);
+    if (!forwarded.ok) {
+      if (waived && !/would be overwritten|would lose untracked/i.test(forwarded.stderr)) {
+        return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
+      }
+      return {
+        kind: "failed",
+        reason: `the merge would overwrite local files in the integration worktree; move them and retry (nothing was merged)\n${printable(forwarded.stderr.trim()).slice(0, 1000)}`,
+      };
     }
 
     const mergedTip = this.currentTip();
@@ -1081,11 +1091,11 @@ export class OperationGit {
     for (const [unitId, entry] of Object.entries(this.state.units)) {
       if (unitIds && !unitIds.includes(unitId)) continue;
       if (!fs.existsSync(entry.worktree)) continue;
-      const status = gitResult(entry.worktree, ["status", "--porcelain", "--ignored"]);
+      const status = gitResult(entry.worktree, [...STATUS_UNTRACKED, "--ignored"]);
       if (!status.ok) out.push({ unitId, worktree: entry.worktree, reason: "dirty" });
       else if (status.stdout.trim()) {
-        const tracked = gitResult(entry.worktree, ["status", "--porcelain"]);
-        out.push({ unitId, worktree: entry.worktree, reason: tracked.stdout.trim() ? "dirty" : "ignored" });
+        const tracked = gitResult(entry.worktree, STATUS_UNTRACKED);
+        out.push({ unitId, worktree: entry.worktree, reason: !tracked.ok || tracked.stdout.trim() ? "dirty" : "ignored" });
       }
     }
     return out;
@@ -1132,6 +1142,25 @@ export class OperationGit {
     } catch {
       // Without a usable hooks directory, `--no-verify` still skips pre-commit/commit-msg; post-* hooks may run.
       return base;
+    }
+  }
+
+  /** The merge commit of `commit` into `tip`, made in a disposable checkout so the integration worktree is not written. */
+  private mergeAside(tip: string, commit: string, message: string): { commit: string } | { conflicted: string[] } | { reason: string } {
+    const root = path.join(this.plan.baseDir, "merges", randomUUID());
+    const config = this.mechanicalGitConfig();
+    fs.mkdirSync(path.dirname(root), { recursive: true });
+    const added = this.inIntegration([...config, "worktree", "add", "--detach", root, tip]);
+    if (!added.ok) return { reason: `could not create a checkout to merge in: ${added.stderr.trim()}` };
+    try {
+      const run = [...trustedGitArgs(root), "--no-replace-objects"];
+      const merged = gitResult(root, [...run, ...config, "merge", "--no-ff", "--no-verify", "-m", message, commit]);
+      if (merged.ok) return { commit: git(root, [...run, "rev-parse", "HEAD"]) };
+      const conflicted = gitResult(root, [...run, "diff", "--name-only", "--diff-filter=U"]).stdout
+        .split("\n").map((line) => line.trim()).filter(Boolean).sort();
+      return { conflicted };
+    } finally {
+      this.inIntegration(["worktree", "remove", "--force", root]);
     }
   }
 
@@ -1199,7 +1228,7 @@ export class OperationGit {
   private removeWorktree(worktree: string, preserveIfNotClean = false): void {
     if (!fs.existsSync(worktree)) return;
     if (preserveIfNotClean) {
-      const status = gitResult(worktree, ["status", "--porcelain", "--ignored"]);
+      const status = gitResult(worktree, [...STATUS_UNTRACKED, "--ignored"]);
       if (!status.ok || status.stdout.trim()) return;
     }
     gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
