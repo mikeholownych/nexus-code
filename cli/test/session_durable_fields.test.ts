@@ -14,6 +14,7 @@ import { WorkspacePath } from "../src/core/workspace_path.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { InteractiveRepl } from "../src/repl.js";
 import { SidecarServer } from "../src/sidecar.js";
+import { planRetention } from "../src/core/retention.js";
 
 function fixture(prefix: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -126,4 +127,86 @@ test("ApplicationCore saves the complete durable recovery envelope", async () =>
     app.shutdown();
     f.cleanup();
   }
+});
+
+// DR99 (D198, D199): a progress write replaces the record, so it must keep the facts about the session it omits.
+function interactiveWriters(f: ReturnType<typeof fixture>) {
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "next turn" }];
+  const agent = { ...f.agent(f.durableState("unused")), getMessages: () => messages };
+  return {
+    repl(id: string) {
+      const repl = Object.create(InteractiveRepl.prototype) as any;
+      repl.app = { getTaskState: () => ({}) };
+      repl.agent = agent;
+      repl.sessionManager = f.manager;
+      repl.currentSessionId = id;
+      repl.config = { workspace: f.workspace, model: "m" };
+      repl.saveCurrentSession("progress");
+    },
+    sidecar(id: string) {
+      const sidecar = Object.create(SidecarServer.prototype) as any;
+      sidecar.app = {
+        getTaskState: () => ({}), getAgent: () => agent, getConfig: () => ({ workspace: f.workspace, model: "m" }),
+        getSessionManager: () => f.manager, getActiveValidationReceipt: () => null,
+      };
+      sidecar.sessionId = id;
+      sidecar.saveSession("progress");
+    },
+  };
+}
+
+test("interactive progress writes keep a session pinned until it is explicitly unpinned (D198)", () => {
+  const f = fixture("nexus-session-pin-");
+  try {
+    const home = path.join(f.root, "home");
+    const sessions = path.join(home, ".nexus", "sessions");
+    const manager = new SessionManager(sessions, () => WorkspacePath.fromSelectedWorkspace(f.workspace));
+    f.manager = manager;
+    const writers = interactiveWriters(f);
+    const reclaimable = (id: string) => planRetention({ home, maxSizeBytes: 0 }).reclaimableItems
+      .some((item) => path.basename(item.primaryFile) === `${id}.json`);
+    for (const surface of ["repl", "sidecar"] as const) {
+      const id = `${surface}-pinned`;
+      const plain = `${surface}-plain`;
+      manager.saveSession({ id, workspace: f.workspace, pinned: true, messages: [] });
+      manager.saveSession({ id: plain, workspace: f.workspace, messages: [] });
+      writers[surface](id);
+      writers[surface](plain);
+      assert.equal(manager.loadSession(id)!.pinned, true, surface);
+      assert.equal(reclaimable(id), false, surface);
+      assert.equal(Boolean(manager.loadSession(plain)!.pinned), false, surface);
+      assert.equal(reclaimable(plain), true, surface);
+
+      manager.saveSession({ ...manager.loadSession(id)!, pinned: false });
+      writers[surface](id);
+      assert.equal(manager.loadSession(id)!.pinned, false, surface);
+      assert.equal(reclaimable(id), true, surface);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("interactive progress writes keep creation time and fork lineage (D199)", () => {
+  const f = fixture("nexus-session-lineage-");
+  try {
+    const writers = interactiveWriters(f);
+    const createdAt = "2025-03-04T05:06:07.000Z";
+    f.manager.saveSession({
+      id: "source", workspace: f.workspace, createdAt,
+      messages: [{ role: "user", content: "one" }, { role: "assistant", content: "two" }, { role: "user", content: "three" }],
+    });
+    for (const surface of ["repl", "sidecar"] as const) {
+      const whole = f.manager.forkSession("source", { newId: `${surface}-whole` }).id;
+      const cut = f.manager.forkSession("source", { newId: `${surface}-cut`, atMessage: 2 }).id;
+      for (const id of [whole, cut, "source"]) {
+        const before = f.manager.loadSession(id)!;
+        writers[surface](id);
+        const after = f.manager.loadSession(id)!;
+        assert.equal(after.createdAt, before.createdAt, `${surface} ${id}`);
+        assert.deepEqual(after.forkedFrom, before.forkedFrom, `${surface} ${id}`);
+        assert.ok(after.updatedAt >= before.updatedAt, `${surface} ${id}`);
+      }
+      assert.equal(f.manager.loadSession(cut)!.forkedFrom?.atMessage, 2);
+    }
+    assert.equal(f.manager.loadSession("source")!.createdAt, createdAt);
+  } finally { f.cleanup(); }
 });

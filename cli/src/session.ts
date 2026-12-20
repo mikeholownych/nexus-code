@@ -233,6 +233,10 @@ export class SessionManager {
     const taskId = session.taskId || session.id;
     const sessionId = session.sessionId || session.id;
     const workspace = session.workspace || session.workspacePath || process.cwd();
+    // A write replaces the whole record; facts about the session itself outlive writers that do not carry them.
+    const previous = this.readPreviousRecord(taskId);
+    const pinned = session.pinned ?? previous?.pinned;
+    const forkedFrom = session.forkedFrom ?? previous?.forkedFrom;
 
     const fullState: SessionData = {
       schemaVersion: session.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
@@ -244,7 +248,7 @@ export class SessionManager {
       workspace,
       model: session.model || "default",
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
-      createdAt: session.createdAt || new Date().toISOString(),
+      createdAt: previous?.createdAt || session.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
       status: session.status || "in_progress",
       activePlan: session.activePlan || [],
@@ -270,7 +274,7 @@ export class SessionManager {
       ...(Array.isArray(session.inferenceContextManifests)
         ? { inferenceContextManifests: session.inferenceContextManifests.filter(isInferenceContextManifest).slice(-24).map((manifest) => ({ ...manifest, sessionId })) }
         : {}),
-      ...(session.pinned !== undefined ? { pinned: session.pinned } : {}),
+      ...(pinned !== undefined ? { pinned } : {}),
       ...(session.unverifiedChangesPending !== undefined ? { unverifiedChangesPending: session.unverifiedChangesPending } : {}),
       durableNotes: session.durableNotes,
       compactionProvenance: session.compactionProvenance,
@@ -282,7 +286,7 @@ export class SessionManager {
       ...(session.verificationConfigAttempts !== undefined ? { verificationConfigAttempts: session.verificationConfigAttempts } : {}),
       ...(session.commandRuleDecisions !== undefined ? { commandRuleDecisions: session.commandRuleDecisions } : {}),
       ...(session.history !== undefined ? { history: session.history } : {}),
-      ...(session.forkedFrom !== undefined ? { forkedFrom: session.forkedFrom } : {}),
+      ...(forkedFrom !== undefined ? { forkedFrom } : {}),
     };
 
     this.stateManager.saveTaskState(fullState, selectedWorkspace ? [selectedWorkspace] : []);
@@ -297,6 +301,15 @@ export class SessionManager {
       mtime: Date.now(),
       pinned: Boolean(committed.pinned),
     });
+  }
+
+  /** The record about to be replaced. An unreadable one is left to saveTaskState, which refuses or quarantines it. */
+  private readPreviousRecord(taskId: string): Partial<SessionData> | undefined {
+    try {
+      return JSON.parse(fs.readFileSync(this.stateManager.getStateFilePath(taskId), "utf8")) ?? undefined;
+    } catch {
+      return undefined;
+    }
   }
 
   /**
