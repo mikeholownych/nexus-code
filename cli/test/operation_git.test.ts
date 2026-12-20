@@ -1727,3 +1727,40 @@ test("DR223 D446: a collision that appears while the merge is being made is not 
   assert.equal(ops.currentTip(), tip);
   assert.equal(fs.readFileSync(localPath, "utf8"), "local bytes\n");
 });
+
+test("DR224 D447: every unit ID yields valid, distinct branch names and previously valid names are unchanged", () => {
+  const ids = [".docs", "ui..panel", "..", "-.x", "a.", "x.lock", "app.v2", `${".".repeat(3)}${"p".repeat(60)}a`, `${"p".repeat(60)}b`, "docs"];
+  const { root, p, ops } = freshOps("dr224-ids");
+  for (const id of ids) {
+    git(root, ["check-ref-format", "--branch", `nexus/op-${p.key}/${gitSlug(id)}`]);
+    const prep = ops.prepareUnit(unit(id));
+    assert.equal(git(prep.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), prep.branch, id);
+  }
+  assert.equal(new Set(ids.map(gitSlug)).size, ids.length);
+  assert.match(gitSlug("app.v2"), /^app\.v2-[0-9a-f]{8}$/);
+  assert.match(gitSlug("a."), /^a\.-[0-9a-f]{8}$/);
+});
+
+test("DR224 D448: IDs that name object members survive creation, reload, resume and cleanup", async () => {
+  for (const id of ["constructor", "toString", "hasOwnProperty"]) {
+    const { p, state, ops } = freshOps(`dr224-${id}`);
+    assert.equal(ops.unitState(id), undefined, id);
+    assert.equal(ops.isSnapshotUnit(id), false, id);
+    const prep = ops.prepareUnit(unit(id));
+    assert.equal(prep.reused, false);
+    const reloaded = JSON.parse(JSON.stringify(state)) as typeof state;
+    const resumed = new OperationGit(p, reloaded);
+    assert.equal(resumed.prepareUnit(unit(id)).reused, true);
+    fs.writeFileSync(path.join(prep.workspace, "f.txt"), "f\n");
+    assert.equal((await resumed.integrate(unit(id), completed())).kind, "integrated");
+    resumed.disposeUnit(id);
+    assert.equal(fs.existsSync(prep.workspace), false);
+  }
+});
+
+test("DR224 D448: an ID that cannot be stored is refused before anything is created", () => {
+  const { p, state, ops } = freshOps("dr224-proto");
+  assert.throws(() => ops.prepareUnit(unit("__proto__")), /unit ID '__proto__' is not supported/);
+  assert.equal(fs.existsSync(path.join(p.baseDir, "units")), false);
+  assert.deepEqual(Object.keys(state.units), []);
+});

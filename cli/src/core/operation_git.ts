@@ -287,7 +287,7 @@ export class OperationGit {
    * worktree immutable: consumers must use the returned commit or re-check its digest before accepting later work.
    */
   freezeCandidate(unitId: string): FrozenOperationCandidate {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to freeze`);
     const { pin, commit: candidateRevision } = this.commitUnitCandidate(unitId, `${unitId} candidate`);
 
@@ -338,7 +338,7 @@ export class OperationGit {
    * bound to the new commit.
    */
   candidateMatchesFrozenTree(candidate: FrozenOperationCandidate, expected: CandidateIdentity): boolean {
-    const entry = this.state.units[candidate.unitId];
+    const entry = this.unitState(candidate.unitId);
     if (!entry || expected.rootBaseSha !== candidate.baseRevision) return false;
     const pin = trustedGitArgs(entry.worktree);
     const runBuffer = (args: string[]): Buffer => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
@@ -489,7 +489,7 @@ export class OperationGit {
     if (!sameFrozenCandidate(expected, actual)) {
       throw new Error(`unit ${unitId}'s candidate changed after its quality evidence was frozen`);
     }
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry) throw new Error(`unit ${unitId} has no worktree recorded for quality review`);
     const pin = trustedGitArgs(entry.worktree);
     const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", actual.baseRevision, actual.candidateRevision], {
@@ -522,7 +522,7 @@ export class OperationGit {
 
   /** Commit a unit worktree using the same mechanical, no-hook policy for freeze and integration. */
   private commitUnitCandidate(unitId: string, title: string): { pin: string[]; commit: string } {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available`);
     const pin = trustedGitArgs(entry.worktree);
     const safeRun = (args: string[], raw = false): string => {
@@ -680,9 +680,11 @@ export class OperationGit {
    * continues on the same files; an operator restart throws the old worktree and branch away first.
    */
   prepareUnit(unit: WorkUnit, options: { restart?: boolean; snapshotOf?: string; snapshotRun?: string; ownerId?: string } = {}): UnitGitPreparation {
+    // Assigning this key sets the map's prototype instead of an entry, so the record would be lost.
+    if (unit.id === "__proto__") throw new Error("unit ID '__proto__' is not supported; rename the unit");
     const problem = integrationCheckoutProblem(this.plan);
     if (problem) throw new Error(problem);
-    const recorded = this.state.units[unit.id];
+    const recorded = this.unitState(unit.id);
     const branch = recorded?.branch ?? `nexus/op-${this.plan.key}/${gitSlug(unit.id)}`;
     const worktree = recorded?.worktree ?? path.join(this.plan.baseDir, "units", gitSlug(unit.id));
     const ownerId = options.ownerId ?? recorded?.ownerId;
@@ -704,7 +706,7 @@ export class OperationGit {
     }
 
     if (fs.existsSync(worktree) && !restart) {
-      const existing = this.state.units[unit.id];
+      const existing = this.unitState(unit.id);
       if (!existing) {
         // Also the outcome of an interrupted creation: only the operator can say what is in there, so nothing adopts it.
         throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; inspect it, remove it with git worktree remove, then retry`);
@@ -778,7 +780,7 @@ export class OperationGit {
   ): Promise<IntegrateResult> {
     const { signal } = evidence;
     if (signal?.aborted) return { kind: "failed", reason: "integration cancelled before verification" };
-    const entry = this.state.units[unit.id];
+    const entry = this.unitState(unit.id);
     if (!entry) return { kind: "failed", reason: `unit ${unit.id} has no worktree recorded` };
     if (this.state.retainedVerificationCandidates) {
       this.state.retainedVerificationCandidates = this.state.retainedVerificationCandidates.filter((candidate) => candidate.unitId !== unit.id);
@@ -999,7 +1001,7 @@ export class OperationGit {
    * a debugger must not silently fall back to a tree without the failure it is meant to reproduce.
    */
   private snapshotCandidate(unitId: string, purpose = "failure debugging"): string {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to snapshot`);
     // Host-side git runs only where the checkout is trusted: the unit's model owns this worktree and may have replaced
     // its `.git` pointer or planted a repository in it. Refused (throws) before anything is read or copied.
@@ -1072,12 +1074,12 @@ export class OperationGit {
 
   /** Whether the unit's branch is a diagnostic snapshot of another unit's unverified candidate (never integrated). */
   isSnapshotUnit(unitId: string): boolean {
-    return this.state.units[unitId]?.snapshotOf !== undefined;
+    return this.unitState(unitId)?.snapshotOf !== undefined;
   }
 
   /** Remove a completed unit's clean worktree (its branch and receipt stay). */
   disposeUnit(unitId: string): void {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     if (entry) this.removeWorktree(entry.worktree, true);
   }
 
@@ -1110,7 +1112,7 @@ export class OperationGit {
 
   /** A missing or gitdir-corrupted worktree is recoverable only when its retained branch is already merged. */
   canRecoverMissingWorktree(unitId: string): boolean {
-    const entry = this.state.units[unitId];
+    const entry = this.unitState(unitId);
     return Boolean(
       entry && entry.integratedCommit === undefined && !this.isUsableWorktree(entry.worktree) && this.mergedUnitCommit(entry),
     );
@@ -1129,8 +1131,9 @@ export class OperationGit {
     for (const entry of Object.values(this.state.units)) this.removeWorktree(entry.worktree, true);
   }
 
+  /** Own entries only: an ID such as `constructor` must not read an inherited member as a record. */
   unitState(unitId: string): OperationGitUnit | undefined {
-    return this.state.units[unitId];
+    return Object.hasOwn(this.state.units, unitId) ? this.state.units[unitId] : undefined;
   }
 
   /** Fixed author, no signing and no hooks (pre or post): integration must not depend on the operator's Git config. */

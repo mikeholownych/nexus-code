@@ -306,6 +306,7 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
   for (const unit of s.units as Array<Record<string, any>>) {
     if (!unit || typeof unit !== "object" || Array.isArray(unit)) throw new OperationSpecError("each work unit must be an object");
     if (typeof unit.id !== "string" || !unit.id) throw new OperationSpecError("each work unit needs a non-empty 'id'");
+    if (unit.id === "__proto__") throw new OperationSpecError("unit ID '__proto__' is not supported; rename the unit");
     rejectUnknown(`unit '${unit.id}'`, unit, UNIT_KEYS);
     if (unitIds.has(unit.id)) throw new OperationSpecError(`duplicate work unit id '${unit.id}'`);
     unitIds.add(unit.id);
