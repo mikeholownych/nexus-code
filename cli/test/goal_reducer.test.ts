@@ -426,10 +426,101 @@ describe("record creation, validation and reducer invariants", () => {
     const resumed = step(blocked, { type: "resolve_block", decisionId: "dec-1", action: "resume" });
     assert.equal(resumed.status, "ACTIVE");
     assert.equal(resumed.pendingDecision, null);
+    assert.equal(resumed.review.state, "PENDING", "resolving an insufficient review reopens the review decision");
+    const reviewedAgain = step(resumed, { type: "record_review", candidateId: "cand-1", verdict: "PASS", digest: H("e") });
+    assert.equal(reviewedAgain.review.state, "PASSED");
     const retried = step(blocked, { type: "resolve_block", decisionId: "dec-1", action: "retry" });
     assert.equal(retried.phase, "IMPLEMENT");
     assert.equal(retried.candidate, null);
     assert.equal(retried.lastCheck, null);
+  });
+
+  it("binds the candidate to the admitted repository, branch and worktree before check and seal", () => {
+    let record = started(newRecord());
+    record = reserved(record);
+    record = step(record, { type: "dispatch_attempt" });
+    for (const bad of [
+      candidate({ repoId: "other-repo" }),
+      candidate({ branch: "other-branch" }),
+      candidate({ worktreeRoot: "/other/tree" }),
+    ]) {
+      const result = reduce(record, { type: "settle_attempt", outcome: "candidate", candidate: bad });
+      assert.deepEqual([result.accepted, result.reason], [false, "CANDIDATE_BINDING_MISMATCH"]);
+    }
+    const good = step(record, { type: "settle_attempt", outcome: "candidate", candidate: candidate() });
+    const tampered = JSON.parse(JSON.stringify(good));
+    tampered.candidate.repoId = "other-repo";
+    assert.equal(validateGoalRecord(tampered).ok, false);
+  });
+
+  it("rejects outcomes for a reserved attempt with no dispatch intent", () => {
+    let record = started(newRecord());
+    record = reserved(record);
+    rejected(record, { type: "settle_attempt", outcome: "candidate", candidate: candidate() }, "NOT_DISPATCHED");
+    rejected(record, { type: "settle_attempt", outcome: "failed" }, "NOT_DISPATCHED");
+  });
+
+  it("rejects prototype-named request ids without poisoning reservations and keeps record validation consistent", () => {
+    const record = started(newRecord());
+    for (const requestId of ["constructor", "toString", "valueOf"]) {
+      const result = reduce(record, { type: "reconcile_inference", requestId, usage: { kind: "unknown" } });
+      assert.deepEqual([result.accepted, result.reason], [false, "NOT_RESERVED"]);
+      assert.equal(validateGoalRecord(result.record).ok, true);
+    }
+    rejected(record, { type: "record_check_result", planDigest: record.contract.planDigest, candidateId: "cand-1", outcome: "PASSED", evidenceDigests: [H("e")], failureKind: "" }, "INVALID_EVENT");
+    rejected(record, { type: "pause", detail: "" }, "INVALID_EVENT");
+    let blockedCap = started(newRecord({ bounds: { maxTurns: 1 } }));
+    blockedCap = candidateSettled(blockedCap);
+    blockedCap = checkFailed(blockedCap);
+    blockedCap = step(blockedCap, { type: "request_retry" });
+    blockedCap = reduce(blockedCap, { type: "reserve_attempt", attemptId: "att-2" }).record;
+    assert.equal(blockedCap.pause?.reason, "TURN_LIMIT");
+    rejected(blockedCap, { type: "block", decisionId: "d1", reason: "try to bypass" }, "NOT_ACTIVE");
+  });
+
+  it("rejects tampered check/review proof fields and corrupt attempt/amendment records", () => {
+    const ready = toReadyForSeal();
+    const noEvidence = JSON.parse(JSON.stringify(ready));
+    noEvidence.lastCheck.evidenceDigests = [];
+    assert.equal(validateGoalRecord(noEvidence).ok, false);
+    const noReviewDigest = JSON.parse(JSON.stringify(ready));
+    noReviewDigest.review.verdictDigest = null;
+    assert.equal(validateGoalRecord(noReviewDigest).ok, false);
+    const noVerdict = JSON.parse(JSON.stringify(ready));
+    noVerdict.review.state = "PASSED";
+    noVerdict.review.verdictDigest = null;
+    assert.equal(validateGoalRecord(noVerdict).ok, false);
+    const badPlan = JSON.parse(JSON.stringify(ready));
+    badPlan.lastCheck.planDigest = H("0");
+    assert.equal(validateGoalRecord(badPlan).ok, false);
+    const nullFailure = JSON.parse(JSON.stringify(checkFailed(candidateSettled(started(newRecord())))));
+    nullFailure.lastCheck.failureKind = null;
+    assert.equal(validateGoalRecord(nullFailure).ok, false);
+    const badAmendment = JSON.parse(JSON.stringify(step(started(newRecord()), { type: "amend_budget", authorizedBy: "owner", maxTurns: 3 })));
+    badAmendment.budgetAmendments[0].next.maxTurns = -1;
+    assert.equal(validateGoalRecord(badAmendment).ok, false);
+    const badAttempts = JSON.parse(JSON.stringify(checkFailed(candidateSettled(started(newRecord())))));
+    badAttempts.attempts[0].status = "DISPATCHED";
+    assert.equal(validateGoalRecord(badAttempts).ok, false);
+    const badTurns = JSON.parse(JSON.stringify(checkFailed(candidateSettled(started(newRecord())))));
+    badTurns.turnsUsed = 9;
+    assert.equal(validateGoalRecord(badTurns).ok, false);
+  });
+
+  it("matches the /goal parser on tab and control characters and rejects policy-exceeding amendments", () => {
+    const parsed = parseGoalCommandLine('--verify "a\tb" -- go', { maxTotalTokens: 200_000 });
+    assert.equal(parsed.kind, "start");
+    if (parsed.kind !== "start") return;
+    const admitted = admitGoalContract(input({
+      objective: parsed.objective,
+      checks: [{ id: "tests", kind: "test", command: parsed.options.verify![0]!, cwd: ".", requirement: "required", requirementIds: ["R1"], authority: "operator" }],
+    }));
+    assert.equal(admitted.ok, true, JSON.stringify(admitted));
+    const control = admitGoalContract(input({
+      checks: [{ id: "tests", kind: "test", command: "a\u2028b", cwd: ".", requirement: "required", requirementIds: ["R1"], authority: "operator" }],
+    }));
+    assert.equal(control.ok, false);
+    if (!control.ok) assert.ok(errorCodes(control).includes("INVALID_COMMAND"));
   });
 });
 
@@ -543,6 +634,7 @@ describe("budget breakers and reservations", () => {
     assert.equal(record.status, "ACTIVE");
     assert.equal(record.activeMs, 10_000_000);
     record = step(record, { type: "reserve_attempt", attemptId: "att-1" });
+    record = step(record, { type: "dispatch_attempt" });
     record = step(record, { type: "settle_attempt", outcome: "candidate", candidate: candidate() });
     assert.equal(record.turnsUsed, 1);
   });
@@ -616,11 +708,15 @@ describe("pause, wait, block, cancel and budget audit", () => {
     assert.equal(sameCap.status, "PAUSED", "recording the same exhausted cap is audited but does not resume");
     const active = started(newRecord());
     const amended = step(active, { type: "amend_budget", authorizedBy: " release-owner ", note: "  raise cap  ", maxTurns: 4, maxTokens: 500, timeoutMs: 10_000 });
-    assert.deepEqual(amended.limits, { maxTurns: 4, maxTokens: 500, timeoutMs: 10_000, checkTimeoutMs: 10_000 });
+    assert.deepEqual(amended.limits, { maxTurns: 4, maxTokens: 500, timeoutMs: 10_000, checkTimeoutMs: GOAL_DEFAULT_CHECK_TIMEOUT_MS });
     assert.equal(amended.budgetAmendments[0]!.authorizedBy, "release-owner");
     assert.equal(amended.budgetAmendments[0]!.note, "raise cap");
-    const checkLimits = step(active, { type: "amend_budget", authorizedBy: "owner", checkTimeoutMs: 1_000 });
-    assert.equal(checkLimits.limits.checkTimeoutMs, 1_000);
+    rejected(active, { type: "amend_budget", authorizedBy: "owner", checkTimeoutMs: 1_000 }, "INVALID_EVENT");
+    rejected(active, { type: "amend_budget", authorizedBy: "owner", maxTokens: 1_000_000_000 }, "BOUND_EXCEEDS_POLICY");
+    const noPolicy = started(newRecord({ maxAllowedTokens: undefined }));
+    const raised = step(noPolicy, { type: "amend_budget", authorizedBy: "owner", maxTokens: 1_000_000_000 });
+    assert.equal(raised.limits.maxTokens, 1_000_000_000);
+    assert.equal(raised.contract.policyMaxTokens, null);
   });
 
   it("rejects duplicate/invalid events and preserves the input record", () => {
@@ -708,6 +804,7 @@ describe("integration with goal options and the deterministic verification plan"
       checks: contractValue.checks.map((c) => ({
         id: c.id, requirement: c.requirement, kind: c.kind, command: c.command, cwd: c.cwd, timeoutMs: c.timeoutMs,
         requirementIds: c.requirementIds, definitionDigest: c.definitionDigest,
+        authority: c.authority, profileDigest: c.profileDigest,
       })),
       context: {
         goalId: contractValue.goalId, sessionId: contractValue.sessionId, attemptId: "att-1", turn: 1,

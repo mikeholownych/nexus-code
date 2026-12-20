@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+
 /*
  * Reference coding (XERJ, read-only inspiration; nothing copied):
  * - Terms: "verification result test report counts evidence", "exit_code aggregated_output truncated stdout stderr exec
@@ -292,6 +294,34 @@ export function validateGoalCheckEvidence(value: unknown): ValidationResult {
 // ------------------------------------------------------------------ qualification
 
 export type CheckKind = "test" | "build" | "lint";
+export interface GoalCheckDefinitionFields {
+  readonly id: string;
+  readonly kind: CheckKind;
+  readonly command: string;
+  readonly cwd: string;
+  readonly requirement: "required" | "advisory";
+  readonly requirementIds: readonly string[];
+  readonly timeoutMs: number;
+  readonly authority: "operator" | "approved-profile";
+  readonly profileDigest: string | null;
+}
+
+/** Canonical versioned digest of the frozen check definition; shared with the GOAL1 admission reducer. */
+export function goalCheckDefinitionDigest(fields: GoalCheckDefinitionFields): string {
+  return createHash("sha256").update(JSON.stringify([
+    "goal-check-definition-v1",
+    fields.id,
+    fields.kind,
+    fields.command,
+    fields.cwd,
+    fields.requirement,
+    [...fields.requirementIds],
+    fields.timeoutMs,
+    fields.authority,
+    fields.profileDigest,
+  ])).digest("hex");
+}
+
 export interface CheckExpectation {
   readonly kind: CheckKind;
   readonly definitionDigest: string;
@@ -310,6 +340,14 @@ export interface CheckExpectation {
   readonly worktreeRoot: string;
   /** Maximum skipped tests tolerated for kind "test". Default 0. */
   readonly maxSkipped?: number;
+  /** Optional identity bindings: when present, qualification requires exact equality and a replayed definition digest. */
+  readonly checkId?: string;
+  readonly cwd?: string;
+  readonly display?: string;
+  readonly branch?: string;
+  readonly sessionId?: string;
+  readonly turn?: number;
+  readonly definition?: GoalCheckDefinitionFields;
 }
 export interface Qualification {
   readonly qualified: boolean;
@@ -319,13 +357,14 @@ export interface Qualification {
 }
 
 export const QUALIFICATION_REASONS: readonly string[] = Object.freeze([
-  "ATTEMPT_MISMATCH", "CANCELLED", "CANDIDATE_MISMATCH", "CLEANUP_INCOMPLETE", "COUNTS_MISSING", "COUNT_INCONSISTENT",
-  "CWD_OUTSIDE_WORKTREE", "DECODE_ERROR", "DEFINITION_DRIFT", "DEFINITION_UNBOUND", "DELIVERABLE_CHANGED",
-  "DELIVERABLE_UNBOUND", "ENFORCEMENT_NOT_APPLIED", "EXIT_NONZERO", "EXIT_UNKNOWN", "EXPECTATION_INVALID",
-  "FAILURE_KIND_PRESENT", "FILTERED", "FILTERING_UNKNOWN", "GOAL_MISMATCH", "HEAD_MISMATCH", "INVALID_EVIDENCE",
-  "MATERIAL_CHANGED", "MATERIAL_STALE", "NOOP_COMMAND", "NO_EVIDENCE", "NO_PASSING_TESTS", "PLAN_MISMATCH",
-  "POLICY_MISMATCH", "REPO_MISMATCH", "REQUIREMENT_UNCOVERED", "SCOPE_MISMATCH", "SIGNALED", "SKIPPED_OVER_POLICY",
-  "SPAWN_ERROR", "STALE_TREE", "STATUS_NOT_PASSED", "TESTS_FAILED", "TIMED_OUT", "TRUNCATED_REPORT",
+  "ATTEMPT_MISMATCH", "BRANCH_MISMATCH", "CANCELLED", "CANDIDATE_MISMATCH", "CHECK_ID_MISMATCH", "CLEANUP_INCOMPLETE",
+  "COUNTS_MISSING", "COUNT_INCONSISTENT", "CWD_MISMATCH", "CWD_OUTSIDE_WORKTREE", "DECODE_ERROR", "DEFINITION_DRIFT",
+  "DEFINITION_DIGEST_MISMATCH", "DEFINITION_UNBOUND", "DELIVERABLE_CHANGED", "DELIVERABLE_UNBOUND", "DISPLAY_MISMATCH",
+  "ENFORCEMENT_NOT_APPLIED", "EXIT_NONZERO", "EXIT_UNKNOWN", "EXPECTATION_INVALID", "FAILURE_KIND_PRESENT", "FILTERED",
+  "FILTERING_UNKNOWN", "GOAL_MISMATCH", "HEAD_MISMATCH", "INVALID_EVIDENCE", "MATERIAL_CHANGED", "MATERIAL_STALE",
+  "NOOP_COMMAND", "NO_EVIDENCE", "NO_PASSING_TESTS", "PLAN_MISMATCH", "POLICY_MISMATCH", "REPO_MISMATCH",
+  "REQUIREMENT_UNCOVERED", "SCOPE_MISMATCH", "SESSION_MISMATCH", "SIGNALED", "SKIPPED_OVER_POLICY", "SPAWN_ERROR",
+  "STALE_TREE", "STATUS_NOT_PASSED", "TESTS_FAILED", "TIMED_OUT", "TRUNCATED_REPORT", "TURN_MISMATCH",
 ]);
 
 interface Expect {
@@ -344,11 +383,19 @@ interface Expect {
   readonly head: string;
   readonly worktreeRoot: string;
   readonly maxSkipped: number;
+  readonly checkId?: string;
+  readonly cwd?: string;
+  readonly display?: string;
+  readonly branch?: string;
+  readonly sessionId?: string;
+  readonly turn?: number;
+  readonly definition?: GoalCheckDefinitionFields;
 }
 
 const EXPECTATION_KEYS = [
   "kind", "definitionDigest", "currentTreeHash", "currentMaterialHash", "candidateId", "requirementIds", "scopeRevision",
   "goalId", "attemptId", "planDigest", "policyDigest", "repoId", "head", "worktreeRoot", "maxSkipped",
+  "checkId", "cwd", "display", "branch", "sessionId", "turn", "definition",
 ] as const;
 
 /** Reads each known own data property exactly once; an accessor makes the whole object untrusted. */
@@ -390,11 +437,50 @@ function insideWorktree(cwd: string, root: string): boolean {
 const isString = (v: unknown, re: RegExp): v is string => typeof v === "string" && re.test(v);
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0);
 
+function copyDefinition(raw: unknown): GoalCheckDefinitionFields | undefined {
+  if (!plainObject(raw)) return undefined;
+  const f = dataFields(raw, ["id", "kind", "command", "cwd", "requirement", "requirementIds", "timeoutMs", "authority", "profileDigest"]);
+  if (!f) return undefined;
+  const ids = copyIds(f["requirementIds"]);
+  if (!isString(f["id"], ID_RE) || ids === undefined) return undefined;
+  if (f["kind"] !== "test" && f["kind"] !== "build" && f["kind"] !== "lint") return undefined;
+  if (typeof f["command"] !== "string" || !f["command"].trim() || f["command"].length > 4096) return undefined;
+  if (typeof f["cwd"] !== "string" || !f["cwd"] || f["cwd"].length > 512) return undefined;
+  if (f["requirement"] !== "required" && f["requirement"] !== "advisory") return undefined;
+  if (!isCount(f["timeoutMs"]) || f["timeoutMs"] < 1 || f["timeoutMs"] > 3_600_000) return undefined;
+  if (f["authority"] !== "operator" && f["authority"] !== "approved-profile") return undefined;
+  if (f["authority"] === "approved-profile" && !isString(f["profileDigest"], SHA256_RE)) return undefined;
+  if (f["authority"] === "operator" && f["profileDigest"] !== null) return undefined;
+  return {
+    id: f["id"],
+    kind: f["kind"],
+    command: f["command"],
+    cwd: f["cwd"],
+    requirement: f["requirement"],
+    requirementIds: ids,
+    timeoutMs: f["timeoutMs"],
+    authority: f["authority"],
+    profileDigest: f["profileDigest"] as string | null,
+  };
+}
+
 function parseExpectation(raw: unknown): Expect | undefined {
   const f = dataFields(raw, EXPECTATION_KEYS);
   if (!f) return undefined;
   const ids = copyIds(f["requirementIds"]);
   const maxSkipped = "maxSkipped" in f ? f["maxSkipped"] : 0;
+  const optional: { checkId?: string; cwd?: string; display?: string; branch?: string; sessionId?: string; turn?: number; definition?: GoalCheckDefinitionFields } = {};
+  if ("checkId" in f) { if (!isString(f["checkId"], ID_RE)) return undefined; optional.checkId = f["checkId"]; }
+  if ("cwd" in f) { if (typeof f["cwd"] !== "string" || !f["cwd"] || f["cwd"].length > 4096) return undefined; optional.cwd = f["cwd"]; }
+  if ("display" in f) { if (typeof f["display"] !== "string" || f["display"].length > 4096) return undefined; optional.display = f["display"]; }
+  if ("branch" in f) { if (typeof f["branch"] !== "string" || !f["branch"] || f["branch"].length > 256) return undefined; optional.branch = f["branch"]; }
+  if ("sessionId" in f) { if (!isString(f["sessionId"], ID_RE)) return undefined; optional.sessionId = f["sessionId"]; }
+  if ("turn" in f) { if (!isCount(f["turn"])) return undefined; optional.turn = f["turn"]; }
+  if ("definition" in f) {
+    const definition = copyDefinition(f["definition"]);
+    if (!definition) return undefined;
+    optional.definition = definition;
+  }
   const valid =
     (f["kind"] === "test" || f["kind"] === "build" || f["kind"] === "lint") && ids !== undefined
     && isString(f["definitionDigest"], SHA256_RE) && isString(f["currentMaterialHash"], SHA256_RE)
@@ -403,7 +489,7 @@ function parseExpectation(raw: unknown): Expect | undefined {
     && isString(f["candidateId"], ID_RE) && isString(f["goalId"], ID_RE) && isString(f["attemptId"], ID_RE)
     && isString(f["repoId"], ID_RE) && isCount(f["scopeRevision"]) && isCount(maxSkipped)
     && typeof f["worktreeRoot"] === "string" && normalizedAbsolute(f["worktreeRoot"]);
-  return valid ? ({ ...f, requirementIds: ids, maxSkipped } as unknown as Expect) : undefined;
+  return valid ? ({ ...f, ...optional, requirementIds: ids, maxSkipped } as unknown as Expect) : undefined;
 }
 
 function processReasons(e: GoalCheckEvidence): string[] {
@@ -426,7 +512,7 @@ function processReasons(e: GoalCheckEvidence): string[] {
 
 function bindingReasons(e: GoalCheckEvidence, x: Expect): string[] {
   const { identity: i, candidate: k, verdict: v } = e;
-  const checks: ReadonlyArray<readonly [boolean, string]> = [
+  const checks: Array<readonly [boolean, string]> = [
     [i.definitionDigest !== x.definitionDigest, "DEFINITION_DRIFT"],
     [k.treeAfter !== x.currentTreeHash, "STALE_TREE"],
     [k.treeBefore !== k.treeAfter, "DELIVERABLE_CHANGED"],
@@ -440,11 +526,25 @@ function bindingReasons(e: GoalCheckEvidence, x: Expect): string[] {
     [i.policyDigest !== x.policyDigest, "POLICY_MISMATCH"],
     [k.repoId !== x.repoId, "REPO_MISMATCH"],
     [k.head !== x.head, "HEAD_MISMATCH"],
+    [x.branch !== undefined && k.branch !== x.branch, "BRANCH_MISMATCH"],
+    [x.sessionId !== undefined && i.sessionId !== x.sessionId, "SESSION_MISMATCH"],
+    [x.turn !== undefined && i.turn !== x.turn, "TURN_MISMATCH"],
+    [x.checkId !== undefined && i.checkId !== x.checkId, "CHECK_ID_MISMATCH"],
+    [x.cwd !== undefined && i.cwd !== x.cwd, "CWD_MISMATCH"],
+    [x.display !== undefined && i.display !== x.display, "DISPLAY_MISMATCH"],
     [!insideWorktree(i.cwd, x.worktreeRoot), "CWD_OUTSIDE_WORKTREE"],
     [!x.requirementIds.every((r) => i.requirementIds.includes(r)), "REQUIREMENT_UNCOVERED"],
     [!v.definitionBound, "DEFINITION_UNBOUND"],
     [!v.deliverableBound, "DELIVERABLE_UNBOUND"],
   ];
+  if (x.definition) {
+    const expectedDigest = goalCheckDefinitionDigest(x.definition);
+    checks.push([expectedDigest !== x.definitionDigest || expectedDigest !== i.definitionDigest, "DEFINITION_DIGEST_MISMATCH"]);
+    checks.push([i.checkId !== x.definition.id, "CHECK_ID_MISMATCH"]);
+    if (x.kind !== x.definition.kind) checks.push([true, "DEFINITION_DRIFT"]);
+    const expectedIds = x.definition.requirementIds;
+    if (expectedIds.length !== i.requirementIds.length || !expectedIds.every((r) => i.requirementIds.includes(r))) checks.push([true, "REQUIREMENT_UNCOVERED"]);
+  }
   return checks.filter(([hit]) => hit).map(([, code]) => code);
 }
 

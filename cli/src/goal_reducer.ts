@@ -11,7 +11,9 @@
  */
 import { createHash } from "node:crypto";
 import { redactSecretPatterns } from "./ui.js";
-import type { PlanOutcome } from "./goal_check_evidence.js";
+import { goalCheckDefinitionDigest, type PlanOutcome } from "./goal_check_evidence.js";
+
+export { goalCheckDefinitionDigest } from "./goal_check_evidence.js";
 
 export const GOAL_REDUCER_SCHEMA_VERSION = 1;
 export const GOAL_MAX_OBJECTIVE_CHARS = 24_000;
@@ -27,7 +29,9 @@ const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const GIT_ID_RE = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const UTC_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+/** Single-line text matching the /goal --verify parser: tab is allowed, other controls and line separators are not. */
+const CONTROL_RE = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/;
+const PATH_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const LONE_SURROGATE = /[\ud800-\udbff](?![\udc00-\udfff])|(?<![\ud800-\udbff])[\udc00-\udfff]/;
 
 export type GoalPhase = "ADMIT" | "PLAN" | "IMPLEMENT" | "CHECK" | "EVALUATE" | "SEAL" | "SETTLED";
@@ -126,6 +130,7 @@ export interface GoalContract {
   objectiveSha256: string;
   worktree: GoalWorktreeIdentity;
   bounds: GoalBounds;
+  policyMaxTokens: number | null;
   checks: GoalContractCheck[];
   requirements: GoalContractRequirement[];
   review: GoalContractReview;
@@ -142,7 +147,7 @@ export type GoalAdmissionResult =
   | { ok: true; contract: GoalContract }
   | { ok: false; errors: GoalAdmissionError[] };
 
-export interface GoalCheckDigestFields {
+export type GoalCheckDigestFields = {
   id: string;
   kind: GoalCheckKind;
   command: string;
@@ -152,7 +157,7 @@ export interface GoalCheckDigestFields {
   timeoutMs: number;
   authority: GoalCheckAuthority;
   profileDigest: string | null;
-}
+};
 
 export interface GoalCandidateSnapshot {
   repoId: string;
@@ -291,7 +296,7 @@ export type GoalEvent =
   | { type: "commit_seal"; driverGeneration: number; intentId: string; receiptDigest: string }
   | { type: "pause"; driverGeneration: number; detail?: string }
   | { type: "resume"; driverGeneration: number }
-  | { type: "amend_budget"; driverGeneration: number; authorizedBy: string; note?: string; maxTurns?: number | null; maxTokens?: number | null; timeoutMs?: number | null; checkTimeoutMs?: number }
+  | { type: "amend_budget"; driverGeneration: number; authorizedBy: string; note?: string; maxTurns?: number | null; maxTokens?: number | null; timeoutMs?: number | null }
   | { type: "wait"; driverGeneration: number; reason: string; wakeAt: string }
   | { type: "wake"; driverGeneration: number; nowUtc: string }
   | { type: "block"; driverGeneration: number; reason: string; decisionId: string }
@@ -334,13 +339,13 @@ function isUtc(value: unknown): value is string {
 }
 
 function normalizedAbsolute(value: string): boolean {
-  if (value.length > 4096 || !value.startsWith("/") || value.includes("\\") || CONTROL_RE.test(value) || LONE_SURROGATE.test(value)) return false;
+  if (value.length > 4096 || !value.startsWith("/") || value.includes("\\") || PATH_CONTROL_RE.test(value) || LONE_SURROGATE.test(value)) return false;
   return value === "/" || value.slice(1).split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
 function relativeCwd(value: unknown): value is string {
   if (value === ".") return true;
-  if (typeof value !== "string" || value.length > 512 || /[\\:\u0000-\u001f\u007f]/.test(value) || LONE_SURROGATE.test(value)) return false;
+  if (typeof value !== "string" || value.length > 512 || /[\\:]/.test(value) || PATH_CONTROL_RE.test(value) || LONE_SURROGATE.test(value)) return false;
   return value.split("/").every((part) => part.length > 0 && part !== "." && part !== ".." && part !== ".git" && part !== ".nexus");
 }
 
@@ -369,21 +374,6 @@ function closedKeys(obj: Record<string, unknown>, allowed: readonly string[], pa
   }
 }
 
-export function goalCheckDefinitionDigest(fields: GoalCheckDigestFields): string {
-  return sha256(JSON.stringify([
-    "goal-check-definition-v1",
-    fields.id,
-    fields.kind,
-    fields.command,
-    fields.cwd,
-    fields.requirement,
-    [...fields.requirementIds],
-    fields.timeoutMs,
-    fields.authority,
-    fields.profileDigest,
-  ]));
-}
-
 export function goalContractDigest(contract: Omit<GoalContract, "planDigest"> | GoalContract): string {
   return sha256(JSON.stringify([
     "goal-contract-v1",
@@ -401,6 +391,7 @@ export function goalContractDigest(contract: Omit<GoalContract, "planDigest"> | 
     contract.bounds.maxTokens,
     contract.bounds.timeoutMs,
     contract.bounds.checkTimeoutMs,
+    contract.policyMaxTokens,
     contract.checks.map((check) => [
       check.id, check.kind, check.command, check.cwd, check.requirement, check.requirementIds,
       check.timeoutMs, check.authority, check.profileDigest, check.definitionDigest,
@@ -642,6 +633,7 @@ export function admitGoalContract(input: GoalAdmissionInput): GoalAdmissionResul
       tree: wt.tree as string,
     },
     bounds,
+    policyMaxTokens: maxAllowedTokens ?? null,
     checks,
     requirements,
     review: { independentRequired, approvedBy, approvalDigest },
@@ -661,7 +653,7 @@ const RECORD_KEYS = [
   "cancelled", "limits", "turnsUsed", "activeMs", "usage", "attempts", "activeAttempt", "candidate", "lastCheck",
   "review", "seal", "budgetAmendments",
 ] as const;
-const CONTRACT_KEYS = ["schema", "goalId", "sessionId", "objective", "objectiveSha256", "worktree", "bounds", "checks", "requirements", "review", "planDigest"] as const;
+const CONTRACT_KEYS = ["schema", "goalId", "sessionId", "objective", "objectiveSha256", "worktree", "bounds", "policyMaxTokens", "checks", "requirements", "review", "planDigest"] as const;
 const PHASES: readonly GoalPhase[] = ["ADMIT", "PLAN", "IMPLEMENT", "CHECK", "EVALUATE", "SEAL", "SETTLED"];
 const STATUSES: readonly GoalInternalStatus[] = ["ACTIVE", "WAITING", "PAUSED", "BLOCKED", "CANCELLED", "SETTLED"];
 const PAUSE_REASONS: readonly GoalPauseReason[] = ["OPERATOR_PAUSE", "TURN_LIMIT", "TOKEN_LIMIT", "DEADLINE", "USAGE_UNKNOWN"];
@@ -678,44 +670,70 @@ function validateContract(value: unknown): string | null {
   const wt = value["worktree"];
   if (!plainObject(wt) || Object.keys(wt).some((k) => !["worktreeRoot", "repoId", "branch", "head", "tree"].includes(k))) return "contract worktree is invalid";
   if (typeof wt["worktreeRoot"] !== "string" || !normalizedAbsolute(wt["worktreeRoot"])) return "contract worktreeRoot is invalid";
-  if (!isId(wt["repoId"]) || typeof wt["branch"] !== "string" || !isText(wt["branch"]) || !wt["branch"] || !isGitId(wt["head"]) || !isGitId(wt["tree"])) return "contract worktree fields are invalid";
+  if (!isId(wt["repoId"]) || typeof wt["branch"] !== "string" || !isText(wt["branch"]) || !wt["branch"] || (wt["branch"] as string).trim() !== wt["branch"] || (wt["branch"] as string).length > 256 || !isGitId(wt["head"]) || !isGitId(wt["tree"])) return "contract worktree fields are invalid";
   const bounds = value["bounds"];
   if (!plainObject(bounds) || Object.keys(bounds).some((k) => !["maxTurns", "maxTokens", "timeoutMs", "checkTimeoutMs"].includes(k))) return "contract bounds are invalid";
   if (bounds["maxTurns"] !== null && (!isPositive(bounds["maxTurns"]) || bounds["maxTurns"] > GOAL_MAX_TURNS)) return "contract maxTurns is invalid";
   if (bounds["maxTokens"] !== null && !isPositive(bounds["maxTokens"])) return "contract maxTokens is invalid";
   if (bounds["timeoutMs"] !== null && (!isPositive(bounds["timeoutMs"]) || bounds["timeoutMs"] > GOAL_MAX_TIMEOUT_MS)) return "contract timeoutMs is invalid";
   if (!isPositive(bounds["checkTimeoutMs"]) || (bounds["checkTimeoutMs"] as number) > GOAL_MAX_CHECK_TIMEOUT_MS) return "contract checkTimeoutMs is invalid";
+  const policyMax = value["policyMaxTokens"];
+  if (policyMax !== null && !isPositive(policyMax)) return "contract policyMaxTokens is invalid";
+  if (policyMax !== null && bounds["maxTokens"] !== null && (bounds["maxTokens"] as number) > (policyMax as number)) return "contract maxTokens exceeds policy";
   const checks = value["checks"];
   if (!Array.isArray(checks) || checks.length < 1 || checks.length > GOAL_MAX_CHECKS) return "contract checks are invalid";
   const ids = new Set<string>();
+  const checkById = new Map<string, Record<string, unknown>>();
+  let requiredChecks = 0;
   for (const item of checks) {
     if (!plainObject(item) || Object.keys(item).some((k) => !["id", "kind", "command", "cwd", "requirement", "requirementIds", "timeoutMs", "authority", "profileDigest", "definitionDigest"].includes(k))) return "contract check shape is invalid";
     if (!isId(item["id"]) || ids.has(item["id"])) return "contract check id is invalid";
     ids.add(item["id"]);
     if (!["test", "build", "lint"].includes(item["kind"] as string) || !["required", "advisory"].includes(item["requirement"] as string)) return "contract check kind/requirement is invalid";
+    if (item["requirement"] === "required") requiredChecks++;
     if (typeof item["command"] !== "string" || !item["command"] || !isText(item["command"]) || Buffer.byteLength(item["command"], "utf8") > 4096) return "contract check command is invalid";
     if (!relativeCwd(item["cwd"])) return "contract check cwd is invalid";
     if (!Array.isArray(item["requirementIds"]) || !item["requirementIds"].every(isId)) return "contract check requirementIds are invalid";
     if (!isPositive(item["timeoutMs"]) || item["timeoutMs"] > GOAL_MAX_CHECK_TIMEOUT_MS) return "contract check timeout is invalid";
     if (item["authority"] !== "operator" && item["authority"] !== "approved-profile") return "contract check authority is invalid";
-    if (item["profileDigest"] !== null && !isSha(item["profileDigest"])) return "contract check profileDigest is invalid";
+    if (item["authority"] === "approved-profile" && !isSha(item["profileDigest"])) return "contract check profileDigest is invalid";
+    if (item["authority"] === "operator" && item["profileDigest"] !== null) return "contract check profileDigest is invalid";
     if (!isSha(item["definitionDigest"])) return "contract check digest is invalid";
     const digest = goalCheckDefinitionDigest(item as unknown as GoalCheckDigestFields);
     if (digest !== item["definitionDigest"]) return "contract check definition digest mismatch";
+    checkById.set(item["id"] as string, item);
   }
+  if (requiredChecks === 0) return "contract checks need at least one required check";
   const requirements = value["requirements"];
   if (!Array.isArray(requirements) || requirements.length < 1 || requirements.length > GOAL_MAX_REQUIREMENTS) return "contract requirements are invalid";
+  const requirementIds = new Set<string>();
   for (const item of requirements) {
     if (!plainObject(item) || Object.keys(item).some((k) => !["id", "kind", "evidenceClass", "checkIds"].includes(k))) return "contract requirement shape is invalid";
-    if (!isId(item["id"]) || !["feature", "constraint", "invariant"].includes(item["kind"] as string)) return "contract requirement is invalid";
+    if (!isId(item["id"]) || requirementIds.has(item["id"] as string) || !["feature", "constraint", "invariant"].includes(item["kind"] as string)) return "contract requirement is invalid";
+    requirementIds.add(item["id"] as string);
     if (item["evidenceClass"] !== "check" && item["evidenceClass"] !== "review") return "contract requirement evidenceClass is invalid";
     if (!Array.isArray(item["checkIds"]) || !item["checkIds"].every(isId)) return "contract requirement checkIds are invalid";
+    const checkIds = item["checkIds"] as string[];
+    if (item["evidenceClass"] === "check") {
+      if (checkIds.length < 1 || new Set(checkIds).size !== checkIds.length) return "contract requirement has no covering check";
+      for (const checkId of checkIds) {
+        const check = checkById.get(checkId);
+        if (!check || check["requirement"] !== "required" || !(check["requirementIds"] as string[]).includes(item["id"] as string)) return "contract requirement check binding is invalid";
+        if ((item["kind"] === "constraint" || item["kind"] === "invariant") && check["authority"] !== "operator") return "hard requirement needs an operator-bound check";
+      }
+    } else if (checkIds.length > 0) return "review requirement cannot carry checkIds";
+  }
+  for (const item of checks) {
+    for (const rid of item["requirementIds"] as string[]) if (!requirementIds.has(rid)) return "contract check references an unknown requirement";
   }
   const review = value["review"];
   if (!plainObject(review) || Object.keys(review).some((k) => !["independentRequired", "approvedBy", "approvalDigest"].includes(k))) return "contract review is invalid";
   if (typeof review["independentRequired"] !== "boolean") return "contract review policy is invalid";
-  if (review["approvedBy"] !== null && !isText(review["approvedBy"])) return "contract review approval actor is invalid";
-  if (review["approvalDigest"] !== null && !isSha(review["approvalDigest"])) return "contract review approval digest is invalid";
+  if (review["independentRequired"]) {
+    if (review["approvedBy"] !== null || review["approvalDigest"] !== null) return "contract review approval is unexpected";
+  } else if (typeof review["approvedBy"] !== "string" || !review["approvedBy"] || !isText(review["approvedBy"]) || !isSha(review["approvalDigest"])) {
+    return "contract machine-only approval is missing";
+  }
   if (!isSha(value["planDigest"])) return "contract planDigest is invalid";
   if (goalContractDigest(value as unknown as GoalContract) !== value["planDigest"]) return "contract planDigest mismatch";
   return null;
@@ -744,6 +762,15 @@ function validateAttempt(value: unknown): string | null {
 export type GoalRecordValidation =
   | { ok: true; record: GoalRecord }
   | { ok: false; errors: GoalAdmissionError[] };
+
+function validateLimitsValue(lim: unknown, path: string): string | null {
+  if (!plainObject(lim) || Object.keys(lim).some((k) => !["maxTurns", "maxTokens", "timeoutMs", "checkTimeoutMs"].includes(k))) return `${path} shape is invalid`;
+  if (lim["maxTurns"] !== null && (!isPositive(lim["maxTurns"]) || lim["maxTurns"] > GOAL_MAX_TURNS)) return `${path}.maxTurns is invalid`;
+  if (lim["maxTokens"] !== null && !isPositive(lim["maxTokens"])) return `${path}.maxTokens is invalid`;
+  if (lim["timeoutMs"] !== null && (!isPositive(lim["timeoutMs"]) || lim["timeoutMs"] > GOAL_MAX_TIMEOUT_MS)) return `${path}.timeoutMs is invalid`;
+  if (!isPositive(lim["checkTimeoutMs"]) || (lim["checkTimeoutMs"] as number) > GOAL_MAX_CHECK_TIMEOUT_MS) return `${path}.checkTimeoutMs is invalid`;
+  return null;
+}
 
 export function validateGoalRecord(value: unknown): GoalRecordValidation {
   const errors: GoalAdmissionError[] = [];
@@ -807,34 +834,51 @@ export function validateGoalRecord(value: unknown): GoalRecordValidation {
   }
   if (reservedSum !== usage["reservedTokens"]) return bad("usage.reservedTokens", "reserved token total disagrees with reservations");
   if (!Array.isArray(usage["reconciledRequestIds"]) || !usage["reconciledRequestIds"].every(isId) || new Set(usage["reconciledRequestIds"]).size !== usage["reconciledRequestIds"].length) return bad("usage.reconciledRequestIds", "reconciled request ids are invalid");
-  if (limits["maxTokens"] !== null && (usage["reportedTokens"] as number) + (usage["estimatedTokens"] as number) + (usage["reservedTokens"] as number) > Number.MAX_SAFE_INTEGER) return bad("usage", "usage total is invalid");
-  for (const [key, check] of [["attempts", validateAttempt], ["activeAttempt", validateAttempt]] as const) {
-    const raw = value[key];
-    if (key === "activeAttempt") {
-      if (raw !== null) {
-        const problem = check(raw);
-        if (problem) return bad(key, problem);
-        const attempt = raw as GoalAttempt;
-        if (attempt.status !== "RESERVED" && attempt.status !== "DISPATCHED") return bad("activeAttempt.status", "active attempt must be reserved or dispatched");
-      }
-    } else {
-      if (!Array.isArray(raw)) return bad("attempts", "attempts must be an array");
-      const seen = new Set<string>();
-      for (const attempt of raw) {
-        const problem = check(attempt);
-        if (problem) return bad("attempts", problem);
-        if (seen.has((attempt as GoalAttempt).attemptId)) return bad("attempts", "attempt ids must be unique");
-        seen.add((attempt as GoalAttempt).attemptId);
-      }
-    }
+  for (const requestId of usage["reconciledRequestIds"] as string[]) if (Object.hasOwn(usage["reserved"], requestId)) return bad("usage", "a request cannot be both reserved and reconciled");
+  if ((usage["reportedTokens"] as number) + (usage["estimatedTokens"] as number) > Number.MAX_SAFE_INTEGER || (usage["reportedTokens"] as number) + (usage["estimatedTokens"] as number) + (usage["reservedTokens"] as number) > Number.MAX_SAFE_INTEGER) return bad("usage", "usage total is invalid");
+  let activeAttemptValue: GoalAttempt | null = null;
+  if (value["activeAttempt"] !== null) {
+    const problem = validateAttempt(value["activeAttempt"]);
+    if (problem) return bad("activeAttempt", problem);
+    activeAttemptValue = value["activeAttempt"] as GoalAttempt;
+    if (activeAttemptValue.status !== "RESERVED" && activeAttemptValue.status !== "DISPATCHED") return bad("activeAttempt.status", "active attempt must be reserved or dispatched");
+    if (activeAttemptValue.turn !== value["turnsUsed"]) return bad("activeAttempt.turn", "active attempt turn disagrees with turnsUsed");
   }
-  if (value["candidate"] !== null) { const problem = validateSnapshot(value["candidate"]); if (problem) return bad("candidate", problem); }
+  if (!Array.isArray(value["attempts"])) return bad("attempts", "attempts must be an array");
+  const seenAttempts = new Set<string>();
+  const seenTurns = new Set<number>();
+  for (const attempt of value["attempts"]) {
+    const problem = validateAttempt(attempt);
+    if (problem) return bad("attempts", problem);
+    const a = attempt as GoalAttempt;
+    if (a.status === "RESERVED" || a.status === "DISPATCHED") return bad("attempts", "settled attempts cannot remain reserved or dispatched");
+    if (a.settledAtRevision === null) return bad("attempts", "settled attempt needs a settlement revision");
+    if (seenAttempts.has(a.attemptId) || activeAttemptValue?.attemptId === a.attemptId) return bad("attempts", "attempt ids must be unique");
+    if (seenTurns.has(a.turn)) return bad("attempts", "attempt turns must be unique");
+    seenAttempts.add(a.attemptId);
+    seenTurns.add(a.turn);
+  }
+  if (activeAttemptValue && seenTurns.has(activeAttemptValue.turn)) return bad("activeAttempt.turn", "active attempt turn is duplicated");
+  if ((value["turnsUsed"] as number) !== (value["attempts"] as unknown[]).length + (activeAttemptValue ? 1 : 0)) return bad("turnsUsed", "turnsUsed disagrees with attempt history");
+  const candidateValue = value["candidate"];
+  if (candidateValue !== null) {
+    const problem = validateSnapshot(candidateValue);
+    if (problem) return bad("candidate", problem);
+    const snapshot = candidateValue as GoalCandidateSnapshot;
+    if (snapshot.repoId !== contract.worktree.repoId || snapshot.branch !== contract.worktree.branch || snapshot.worktreeRoot !== contract.worktree.worktreeRoot) return bad("candidate", "candidate does not bind to the admitted worktree");
+  }
   const lastCheck = value["lastCheck"];
   if (lastCheck !== null) {
     if (!plainObject(lastCheck) || Object.keys(lastCheck).some((k) => !["planDigest", "candidateId", "outcome", "evidenceDigests", "failureKind", "revision"].includes(k))) return bad("lastCheck", "lastCheck shape is invalid");
     if (!isSha(lastCheck["planDigest"]) || !isId(lastCheck["candidateId"]) || !["PASSED", "FAILED", "INCOMPLETE", "NOT_RUN"].includes(lastCheck["outcome"] as string) || !isCount(lastCheck["revision"])) return bad("lastCheck", "lastCheck fields are invalid");
     if (!Array.isArray(lastCheck["evidenceDigests"]) || lastCheck["evidenceDigests"].length > MAX_EVIDENCE_DIGESTS || !lastCheck["evidenceDigests"].every(isSha)) return bad("lastCheck.evidenceDigests", "evidence digests are invalid");
     if (lastCheck["failureKind"] !== null && (typeof lastCheck["failureKind"] !== "string" || !lastCheck["failureKind"] || lastCheck["failureKind"].length > 64 || !isText(lastCheck["failureKind"]))) return bad("lastCheck.failureKind", "failure kind is invalid");
+    if (lastCheck["planDigest"] !== contract.planDigest) return bad("lastCheck.planDigest", "last check plan digest disagrees with the contract");
+    if (lastCheck["outcome"] === "NOT_RUN") return bad("lastCheck.outcome", "NOT_RUN cannot be the last settled check result");
+    if (lastCheck["outcome"] === "PASSED") {
+      if ((lastCheck["evidenceDigests"] as string[]).length < 1 || lastCheck["failureKind"] !== null) return bad("lastCheck", "passing check needs evidence and no failure kind");
+    } else if (lastCheck["failureKind"] === null) return bad("lastCheck.failureKind", "failed or incomplete check needs a failure kind");
+    if (lastCheck["candidateId"] !== (candidateValue as GoalCandidateSnapshot | null)?.candidateId) return bad("lastCheck.candidateId", "last check candidate disagrees with the candidate");
   }
   const review = value["review"];
   if (!plainObject(review) || Object.keys(review).some((k) => !["state", "candidateId", "verdictDigest", "decisionId", "revision"].includes(k))) return bad("review", "review shape is invalid");
@@ -843,6 +887,11 @@ export function validateGoalRecord(value: unknown): GoalRecordValidation {
   if (review["verdictDigest"] !== null && !isSha(review["verdictDigest"])) return bad("review.verdictDigest", "review digest is invalid");
   if (review["decisionId"] !== null && !isId(review["decisionId"])) return bad("review.decisionId", "review decision id is invalid");
   if (review["revision"] !== null && !isCount(review["revision"])) return bad("review.revision", "review revision is invalid");
+  if (review["state"] === "PASSED" || review["state"] === "FAILED") {
+    if (review["verdictDigest"] === null || review["candidateId"] === null || review["candidateId"] !== (candidateValue as GoalCandidateSnapshot | null)?.candidateId) return bad("review", "decided review needs a matching candidate and verdict digest");
+  }
+  if (review["state"] === "PENDING" && (review["candidateId"] === null || review["candidateId"] !== (candidateValue as GoalCandidateSnapshot | null)?.candidateId)) return bad("review", "pending review needs the candidate");
+  if (review["state"] === "BLOCKED" && (review["decisionId"] === null || review["verdictDigest"] === null)) return bad("review", "blocked review needs a decision and digest");
   const seal = value["seal"];
   if (seal !== null) {
     if (!plainObject(seal) || Object.keys(seal).some((k) => !["intentId", "manifestDigest", "receiptDigest", "preparedAtRevision", "sealedAtRevision"].includes(k))) return bad("seal", "seal shape is invalid");
@@ -861,11 +910,11 @@ export function validateGoalRecord(value: unknown): GoalRecordValidation {
   if (!Array.isArray(value["budgetAmendments"])) return bad("budgetAmendments", "budgetAmendments must be an array");
   for (const entry of value["budgetAmendments"]) {
     if (!plainObject(entry) || Object.keys(entry).some((k) => !["atRevision", "authorizedBy", "note", "previous", "next"].includes(k))) return bad("budgetAmendments", "amendment shape is invalid");
-    if (!isCount(entry["atRevision"]) || typeof entry["authorizedBy"] !== "string" || !entry["authorizedBy"] || !isText(entry["authorizedBy"])) return bad("budgetAmendments", "amendment fields are invalid");
-    if (entry["note"] !== null && (typeof entry["note"] !== "string" || !isText(entry["note"]))) return bad("budgetAmendments.note", "amendment note is invalid");
+    if (!isCount(entry["atRevision"]) || typeof entry["authorizedBy"] !== "string" || !entry["authorizedBy"] || entry["authorizedBy"].length > 160 || !isText(entry["authorizedBy"])) return bad("budgetAmendments", "amendment fields are invalid");
+    if (entry["note"] !== null && (typeof entry["note"] !== "string" || entry["note"].length > 500 || !isText(entry["note"]))) return bad("budgetAmendments.note", "amendment note is invalid");
     for (const side of ["previous", "next"]) {
-      const lim = entry[side];
-      if (!plainObject(lim) || Object.keys(lim).some((k) => !["maxTurns", "maxTokens", "timeoutMs", "checkTimeoutMs"].includes(k))) return bad(`budgetAmendments.${side}`, "amendment limits are invalid");
+      const problem = validateLimitsValue(entry[side], `budgetAmendments.${side}`);
+      if (problem) return bad(`budgetAmendments.${side}`, problem);
     }
   }
   return { ok: true, record: deepFreeze(value as unknown as GoalRecord) };
@@ -927,13 +976,32 @@ function deadlineExpired(record: GoalRecord): boolean {
   return record.limits.timeoutMs !== null && record.activeMs >= record.limits.timeoutMs;
 }
 
+function candidateMatchesContract(record: GoalRecord, candidate: GoalCandidateSnapshot): boolean {
+  return candidate.repoId === record.contract.worktree.repoId
+    && candidate.branch === record.contract.worktree.branch
+    && candidate.worktreeRoot === record.contract.worktree.worktreeRoot;
+}
+
+function deadlineRejection(record: GoalRecord, next: GoalRecord): GoalReduceResult | null {
+  if (!deadlineExpired(record)) return null;
+  pauseWith(next, "DEADLINE");
+  next.revision = record.revision + 1;
+  return { record: deepFreeze(next), accepted: false, reason: "DEADLINE" };
+}
+
 function sealReady(record: GoalRecord): string | null {
   if (record.status !== "ACTIVE" || record.phase !== "EVALUATE" || record.activeAttempt !== null || record.pendingDecision !== null) return "NOT_READY";
-  if (!record.candidate) return "NO_CANDIDATE";
-  if (!record.lastCheck || record.lastCheck.outcome !== "PASSED") return "CHECKS_NOT_PASSED";
+  if (!record.candidate || !candidateMatchesContract(record, record.candidate)) return "NO_CANDIDATE";
+  if (
+    !record.lastCheck
+    || record.lastCheck.outcome !== "PASSED"
+    || record.lastCheck.planDigest !== record.contract.planDigest
+    || record.lastCheck.evidenceDigests.length === 0
+    || record.lastCheck.failureKind !== null
+  ) return "CHECKS_NOT_PASSED";
   if (record.lastCheck.candidateId !== record.candidate.candidateId) return "CANDIDATE_MISMATCH";
   if (record.contract.review.independentRequired) {
-    if (record.review.state !== "PASSED" || record.review.candidateId !== record.candidate.candidateId) return "REVIEW_NOT_PASSED";
+    if (record.review.state !== "PASSED" || record.review.candidateId !== record.candidate.candidateId || record.review.verdictDigest === null) return "REVIEW_NOT_PASSED";
   } else if (record.review.state !== "NOT_REQUIRED" || record.review.candidateId !== record.candidate.candidateId) {
     return "REVIEW_NOT_REQUIRED_NOT_RECORDED";
   }
@@ -979,7 +1047,7 @@ function validateEventShape(event: unknown): event is GoalEvent {
       return isSha(event["planDigest"]) && isId(event["candidateId"])
         && (event["outcome"] === "PASSED" || event["outcome"] === "FAILED" || event["outcome"] === "INCOMPLETE")
         && Array.isArray(event["evidenceDigests"]) && event["evidenceDigests"].length <= MAX_EVIDENCE_DIGESTS && event["evidenceDigests"].every(isSha)
-        && (event["failureKind"] === undefined || event["failureKind"] === null || (typeof event["failureKind"] === "string" && event["failureKind"].length <= 64 && isText(event["failureKind"])))
+        && (event["failureKind"] === undefined || event["failureKind"] === null || (typeof event["failureKind"] === "string" && event["failureKind"].trim().length > 0 && event["failureKind"].length <= 64 && isText(event["failureKind"])))
         && Object.keys(event).every((k) => ["type", "driverGeneration", "planDigest", "candidateId", "outcome", "evidenceDigests", "failureKind"].includes(k));
     case "record_review":
       return isId(event["candidateId"]) && (event["verdict"] === "PASS" || event["verdict"] === "FAIL" || event["verdict"] === "INSUFFICIENT") && isSha(event["digest"])
@@ -990,18 +1058,17 @@ function validateEventShape(event: unknown): event is GoalEvent {
     case "commit_seal":
       return isId(event["intentId"]) && isSha(event["receiptDigest"]) && Object.keys(event).length === 4;
     case "pause":
-      return (event["detail"] === undefined || (typeof event["detail"] === "string" && event["detail"].length <= 500 && isText(event["detail"]))) && Object.keys(event).every((k) => ["type", "driverGeneration", "detail"].includes(k));
+      return (event["detail"] === undefined || (typeof event["detail"] === "string" && event["detail"].trim().length > 0 && event["detail"].length <= 500 && isText(event["detail"]))) && Object.keys(event).every((k) => ["type", "driverGeneration", "detail"].includes(k));
     case "amend_budget": {
-      const allowed = ["type", "driverGeneration", "authorizedBy", "note", "maxTurns", "maxTokens", "timeoutMs", "checkTimeoutMs"];
+      const allowed = ["type", "driverGeneration", "authorizedBy", "note", "maxTurns", "maxTokens", "timeoutMs"];
       if (!Object.keys(event).every((k) => allowed.includes(k))) return false;
       if (typeof event["authorizedBy"] !== "string" || !event["authorizedBy"].trim() || event["authorizedBy"].length > 160 || !isText(event["authorizedBy"])) return false;
       if (event["note"] !== undefined && (typeof event["note"] !== "string" || event["note"].length > 500 || !isText(event["note"]))) return false;
-      const fields = ["maxTurns", "maxTokens", "timeoutMs", "checkTimeoutMs"].filter((k) => event[k] !== undefined);
+      const fields = ["maxTurns", "maxTokens", "timeoutMs"].filter((k) => event[k] !== undefined);
       if (!fields.length) return false;
       if (event["maxTurns"] !== undefined && event["maxTurns"] !== null && (!isPositive(event["maxTurns"]) || event["maxTurns"] > GOAL_MAX_TURNS)) return false;
       if (event["maxTokens"] !== undefined && event["maxTokens"] !== null && !isPositive(event["maxTokens"])) return false;
       if (event["timeoutMs"] !== undefined && event["timeoutMs"] !== null && (!isPositive(event["timeoutMs"]) || event["timeoutMs"] > GOAL_MAX_TIMEOUT_MS)) return false;
-      if (event["checkTimeoutMs"] !== undefined && (!isPositive(event["checkTimeoutMs"]) || event["checkTimeoutMs"] > GOAL_MAX_CHECK_TIMEOUT_MS)) return false;
       return true;
     }
     case "wait":
@@ -1067,15 +1134,20 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
       return accept(record, next);
     }
     case "dispatch_attempt": {
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
       if (record.status !== "ACTIVE" || record.phase !== "IMPLEMENT" || !record.activeAttempt) return reject(record, "INVALID_PHASE");
       if (record.activeAttempt.status !== "RESERVED") return reject(record, "INVALID_ATTEMPT_STATE");
       next.activeAttempt = { ...record.activeAttempt, status: "DISPATCHED", dispatchIntent: true };
       return accept(record, next);
     }
     case "settle_attempt": {
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
       if (record.status !== "ACTIVE" || record.phase !== "IMPLEMENT" || !record.activeAttempt) return reject(record, "INVALID_PHASE");
-      if (record.activeAttempt.status !== "RESERVED" && record.activeAttempt.status !== "DISPATCHED") return reject(record, "INVALID_ATTEMPT_STATE");
+      if (record.activeAttempt.status !== "DISPATCHED" || !record.activeAttempt.dispatchIntent) return reject(record, "NOT_DISPATCHED");
       const candidate = event.outcome === "candidate" ? event.candidate as GoalCandidateSnapshot : null;
+      if (candidate && !candidateMatchesContract(record, candidate)) return reject(record, "CANDIDATE_BINDING_MISMATCH");
       const status = event.outcome === "candidate" ? "CANDIDATE" : event.outcome === "failed" ? "FAILED" : "INTERRUPTED";
       const settled: GoalAttempt = {
         ...record.activeAttempt,
@@ -1111,7 +1183,7 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
     }
     case "reconcile_inference": {
       if (!active) return reject(record, "NOT_ACTIVE");
-      const reservation = record.usage.reserved[event.requestId];
+      const reservation = Object.hasOwn(record.usage.reserved, event.requestId) ? record.usage.reserved[event.requestId] : undefined;
       if (!reservation) return reject(record, record.usage.reconciledRequestIds.includes(event.requestId) ? "ALREADY_RECONCILED" : "NOT_RESERVED");
       if (event.usage.kind === "unknown") {
         next.usage.reserved[event.requestId] = { ...reservation, unknown: true };
@@ -1144,6 +1216,8 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
       return accept(record, next);
     }
     case "record_check_result": {
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
       if (record.status !== "ACTIVE" || record.phase !== "CHECK" || record.activeAttempt) return reject(record, "INVALID_PHASE");
       if (!record.candidate || event.candidateId !== record.candidate.candidateId) return reject(record, "CANDIDATE_MISMATCH");
       if (event.planDigest !== record.contract.planDigest) return reject(record, "PLAN_MISMATCH");
@@ -1165,6 +1239,8 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
       return accept(record, next);
     }
     case "record_review": {
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
       if (record.status !== "ACTIVE" || record.phase !== "EVALUATE") return reject(record, "INVALID_PHASE");
       if (!record.contract.review.independentRequired) return reject(record, "REVIEW_NOT_REQUIRED");
       if (!record.candidate || !record.lastCheck || record.lastCheck.outcome !== "PASSED") return reject(record, "CHECKS_NOT_PASSED");
@@ -1188,6 +1264,8 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
       return accept(record, next);
     }
     case "request_retry": {
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
       if (record.status !== "ACTIVE" || record.phase !== "EVALUATE") return reject(record, "INVALID_PHASE");
       if (record.activeAttempt) return reject(record, "ACTIVE_ATTEMPT");
       const lastAttempt = record.attempts[record.attempts.length - 1];
@@ -1236,6 +1314,7 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
     case "resume": {
       if (record.status !== "PAUSED" || !record.pause) return reject(record, "NOT_PAUSED");
       if (record.pause.reason !== "OPERATOR_PAUSE") return reject(record, "CAP_REQUIRES_AMENDMENT");
+      if (deadlineExpired(record)) return reject(record, "DEADLINE");
       next.status = "ACTIVE";
       next.pause = null;
       return accept(record, next);
@@ -1249,6 +1328,7 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
         nextLimits.maxTurns = event.maxTurns;
       }
       if ("maxTokens" in event && event.maxTokens !== undefined) {
+        if (record.contract.policyMaxTokens !== null && (event.maxTokens === null || event.maxTokens > record.contract.policyMaxTokens)) return reject(record, "BOUND_EXCEEDS_POLICY");
         if (event.maxTokens !== null && event.maxTokens < currentTokens(record) + record.usage.reservedTokens) return reject(record, "BUDGET_BELOW_USAGE");
         nextLimits.maxTokens = event.maxTokens;
       }
@@ -1256,8 +1336,6 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
         if (event.timeoutMs !== null && event.timeoutMs <= record.activeMs) return reject(record, "BUDGET_BELOW_USAGE");
         nextLimits.timeoutMs = event.timeoutMs;
       }
-      if (event.checkTimeoutMs !== undefined) nextLimits.checkTimeoutMs = event.checkTimeoutMs;
-      if (nextLimits.timeoutMs !== null) nextLimits.checkTimeoutMs = Math.min(nextLimits.checkTimeoutMs, nextLimits.timeoutMs);
       next.limits = nextLimits;
       next.budgetAmendments = [...record.budgetAmendments, {
         atRevision: record.revision + 1,
@@ -1279,6 +1357,8 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
       return accept(record, next);
     }
     case "wait": {
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
       if (record.status !== "ACTIVE") return reject(record, "NOT_ACTIVE");
       next.status = "WAITING";
       next.wait = { reason: event.reason.trim(), wakeAt: event.wakeAt, atRevision: record.revision + 1 };
@@ -1292,7 +1372,9 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
       return accept(record, next);
     }
     case "block": {
-      if (record.status !== "ACTIVE" && record.status !== "WAITING" && record.status !== "PAUSED") return reject(record, "NOT_ACTIVE");
+      const deadline = deadlineRejection(record, next);
+      if (deadline) return deadline;
+      if (record.status !== "ACTIVE" && record.status !== "WAITING") return reject(record, "NOT_ACTIVE");
       next.status = "BLOCKED";
       next.pause = null;
       next.wait = null;
@@ -1302,6 +1384,7 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
     case "resolve_block": {
       if (record.status !== "BLOCKED" || !record.pendingDecision) return reject(record, "NOT_BLOCKED");
       if (record.pendingDecision.decisionId !== event.decisionId) return reject(record, "DECISION_MISMATCH");
+      if (deadlineExpired(record)) return reject(record, "DEADLINE");
       next.status = "ACTIVE";
       next.pendingDecision = null;
       if (event.action === "retry") {
@@ -1310,6 +1393,8 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
         next.lastCheck = null;
         next.review = { state: "NOT_STARTED", candidateId: null, verdictDigest: null, decisionId: null, revision: null };
         next.seal = null;
+      } else if (next.review.state === "BLOCKED") {
+        next.review = { state: "PENDING", candidateId: next.review.candidateId, verdictDigest: null, decisionId: null, revision: record.revision + 1 };
       }
       return accept(record, next);
     }
