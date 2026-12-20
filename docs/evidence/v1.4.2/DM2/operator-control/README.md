@@ -1,6 +1,6 @@
 # Durable memory operator control (DM2 / DX1 core)
 
-Base `30ce1e6c6bb85d5ea7f7ad5f6a5987e0c0938ba9` (release/v1.4.2 after #1558). Implementation `f803f65f203ecea4628d5700ba7e7c9d5aaa407d`.
+Base `30ce1e6c6bb85d5ea7f7ad5f6a5987e0c0938ba9` (release/v1.4.2 after #1558). Implementation `f803f65f203ecea4628d5700ba7e7c9d5aaa407d`; release dependency sync merged in `e187f1873216828e717ac105df35d7dbfb11208c`.
 
 This slice implements the operator/project fact stores, deterministic prompt slots, redaction/budgets and
 `/memory` command described in `docs/DURABLE_MEMORY_V1_4_2.md` ("Deterministic writes and retention",
@@ -90,5 +90,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - `make lint`: exit 0 (Rust sources unchanged)
 - Node 24.21.0: `cd cli && node --import tsx --test test/memory_store.test.ts test/memory_admission.test.ts test/memory_command.test.ts test/knowledge_command.test.ts test/knowledge_memory_controls.test.ts test/context_inventory.test.ts test/startup_trust_prompt.test.ts test/rules_resolution.test.ts test/sidecar_initialize.test.ts test/experimental_and_readonly.test.ts test/config.test.ts test/eval_cli.test.ts test/leak_guard.test.ts`: 135 passed, 0 failed
 - Node 22.22.2: same suites without `test/leak_guard.test.ts`: 111 passed, 0 failed
-- Rust `cargo test --locked --manifest-path core/Cargo.toml --lib memory`: 2 passed, 0 failed (memory_v1 codec boundaries)
+- Rust `cargo test --locked --manifest-path core/Cargo.toml --lib memory`: 2 passed, 0 failed (memory_v1 codec boundaries); full `--lib` suite: 80 passed, 0 failed.
+- `test/sidecar.test.ts`: 68 passed, 0 failed; `test/slash_router.test.ts`: 42 passed, 0 failed (built `cli/dist` and Rust core available).
+- `node cli/scripts/test_tiers.mjs` full T0 unit tier: 1408 passed, 0 failed (7 skipped, 0 cancelled).
 - Tests run with throwaway `HOME`/`TMPDIR`, no GitHub/git-config injection (`GIT_CONFIG_*` unset) and built `cli/dist`.
