@@ -1504,3 +1504,74 @@ test("V132-05 Blocker #1: missing unit worktree gitdir fails closed in missingWo
     /missing or corrupted Git gitdir/,
   );
 });
+
+function freshOps(name: string): { root: string; p: ReturnType<typeof plan>; state: ReturnType<typeof newOperationGitState>; ops: OperationGit } {
+  const root = repo();
+  const p = plan(root, name);
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  return { root, p, state, ops: new OperationGit(p, state) };
+}
+
+test("DR221 D441: preparing, restarting and repairing never drop another checkout's registration", () => {
+  const { root, p, state, ops } = freshOps("dr221-prune");
+  const sibling = ops.prepareUnit(unit("u1"));
+  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-outside-")), "wt");
+  git(root, ["worktree", "add", "-q", "-b", "operator-side", outside]);
+  // Both are displaced for a moment (an unmounted volume, a rename): their registrations must still be there afterwards.
+  fs.renameSync(sibling.workspace, `${sibling.workspace}.away`);
+  fs.renameSync(outside, `${outside}.away`);
+
+  const second = ops.prepareUnit(unit("u2"));
+  ops.prepareUnit(unit("u2"), { restart: true });
+  fs.rmSync(second.workspace, { recursive: true, force: true });
+  assert.equal(ops.prepareUnit(unit("u2")).reused, false, "the operation's own missing checkout is repaired");
+  fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+  ensureIntegrationWorktree(p, state);
+  ops.removeQualityCheckWorktree("00000000-0000-0000-0000-000000000000");
+
+  fs.renameSync(`${sibling.workspace}.away`, sibling.workspace);
+  fs.renameSync(`${outside}.away`, outside);
+  assert.equal(git(sibling.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), sibling.branch);
+  assert.equal(git(outside, ["rev-parse", "--abbrev-ref", "HEAD"]), "operator-side");
+});
+
+for (const verified of [false, true]) {
+  for (const mode of ["another branch", "a detached HEAD"] as const) {
+    test(`DR221 D442: an integration checkout on ${mode} is refused before either ref moves (${verified ? "with" : "without"} verifiers)`, async () => {
+      const { root, p, state, ops } = freshOps("dr221-branch");
+      if (verified) state.integrationVerifiers = ["true"];
+      const prep = ops.prepareUnit(unit("u1"));
+      fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+      git(p.integrationWorktree, mode === "another branch" ? ["checkout", "-q", "-b", "elsewhere"] : ["checkout", "-q", "--detach"]);
+      fs.writeFileSync(path.join(p.integrationWorktree, "other.txt"), "other\n");
+      git(p.integrationWorktree, ["add", "other.txt"]);
+      git(p.integrationWorktree, ["commit", "-qm", "other work"]);
+      const head = git(p.integrationWorktree, ["rev-parse", "HEAD"]);
+      const intended = git(root, ["rev-parse", p.integrationBranch]);
+
+      assert.throws(() => ensureIntegrationWorktree(p, state), /integration branch/);
+      assert.throws(() => ops.prepareUnit(unit("u2")), /integration branch/);
+      const result = await ops.integrate(unit("u1"), completed());
+      assert.equal(result.kind, "failed");
+      if (result.kind === "failed") assert.match(result.reason, /integration branch/);
+      assert.equal(git(p.integrationWorktree, ["rev-parse", "HEAD"]), head);
+      assert.equal(git(root, ["rev-parse", p.integrationBranch]), intended);
+      assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "other.txt"), "utf8"), "other\n");
+      assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+
+      // Control: attached to the intended branch again, the same unit integrates.
+      git(p.integrationWorktree, ["checkout", "-q", p.integrationBranch]);
+      assert.equal((await ops.integrate(unit("u1"), completed())).kind, "integrated");
+    });
+  }
+}
+
+test("DR221 D442: an integration path that is a different repository is refused", () => {
+  const { p, state } = freshOps("dr221-foreign");
+  fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+  const foreign = repo();
+  git(foreign, ["checkout", "-q", "-b", p.integrationBranch]);
+  fs.renameSync(foreign, p.integrationWorktree);
+  assert.throws(() => ensureIntegrationWorktree(p, state), /integration worktree/);
+});
