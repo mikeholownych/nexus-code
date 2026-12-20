@@ -103,47 +103,63 @@ function gitWorkspace(): { dir: string; state: string } {
   return { dir, state };
 }
 
-async function finishedWith(extra: Record<string, unknown>) {
+/** Starts a check whose worker is stopped, so no receipt and no terminal record can appear until the test says so. */
+async function heldCheck(taskId: string) {
   const ws = gitWorkspace();
   const mgr = new ValidationCommandManager({ baseDir: path.join(ws.state, "val-cmds") });
-  const started = await mgr.startCheck({ taskId: "t1", workspace: ws.dir, command: "echo captured-output", waitMs: 0, authorize: async () => ({ allowed: true }) });
-  const receipt = started.record.exitReceiptPath!;
-  for (let i = 0; i < 200 && !fs.existsSync(receipt); i++) await new Promise((resolve) => setTimeout(resolve, 50));
-  const written = JSON.parse(fs.readFileSync(receipt, "utf8"));
-  fs.writeFileSync(receipt, JSON.stringify({ ...written, ...extra }));
-  return { mgr, ws, checkId: started.record.checkId };
+  const started = await mgr.startCheck({ taskId, workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });
+  assert.equal(started.record.outcome, "running");
+  const supervisorPid = started.record.processIdentity!.pid;
+  process.kill(supervisorPid, "SIGSTOP");
+  const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
+  const childPgid = (JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number }).childPgid;
+  const receipt = (extra: Record<string, unknown>): void => {
+    fs.writeFileSync(started.record.exitReceiptPath!, JSON.stringify({ version: 1, checkId: started.record.checkId, exitCode: 0, signal: null, timedOut: false, cancelled: false, endedAt: new Date().toISOString(), durationMs: 1, outputSha256: "0".repeat(64), ...extra }));
+  };
+  // Own pids only: the stopped supervisor and the command group it recorded.
+  const release = (): void => {
+    for (const kill of [() => process.kill(-childPgid, "SIGKILL"), () => process.kill(supervisorPid, "SIGKILL")]) { try { kill(); } catch { /* already gone */ } }
+  };
+  return { mgr, ws, checkId: started.record.checkId, receipt, release };
 }
 
 test("a check whose worker reported a lossy log says so on the record and in the excerpt (D476)", async () => {
-  const { mgr, ws, checkId } = await finishedWith({ logCaptureFailed: true, lostBytes: 43 });
-  const polled = mgr.pollCheck("t1", checkId, { workspace: ws.dir });
-  assert.equal(polled.record.outcome, "passed");
-  assert.equal(polled.record.logCaptureFailed, true);
-  assert.equal(polled.record.lostLogBytes, 43);
-  assert.match(polled.record.outputExcerpt ?? "", /log capture failed: 43 byte\(s\) of output are not in this log/);
-  assert.deepEqual(mgr.loadCheck("t1", checkId)?.lostLogBytes, 43, "the persisted record carries it");
+  const held = await heldCheck("t1");
+  try {
+    held.receipt({ logCaptureFailed: true, lostBytes: 43 });
+    const polled = held.mgr.pollCheck("t1", held.checkId, { workspace: held.ws.dir });
+    assert.equal(polled.record.outcome, "passed");
+    assert.equal(polled.record.logCaptureFailed, true);
+    assert.equal(polled.record.lostLogBytes, 43);
+    assert.match(polled.record.outputExcerpt ?? "", /log capture failed: 43 byte\(s\) of output are not in this log/);
+    assert.equal(held.mgr.loadCheck("t1", held.checkId)?.lostLogBytes, 43, "the persisted record carries it");
+  } finally { held.release(); }
 });
 
 test("a clean capture shows nothing extra (D476 control)", async () => {
-  const { mgr, ws, checkId } = await finishedWith({});
-  const polled = mgr.pollCheck("t1", checkId, { workspace: ws.dir });
-  assert.equal(polled.record.outcome, "passed");
-  assert.equal(polled.record.logCaptureFailed, undefined);
-  assert.equal(polled.record.lostLogBytes, undefined);
-  assert.doesNotMatch(polled.record.outputExcerpt ?? "", /log capture failed/);
+  const held = await heldCheck("t1c");
+  try {
+    held.receipt({});
+    const polled = held.mgr.pollCheck("t1c", held.checkId, { workspace: held.ws.dir });
+    assert.equal(polled.record.outcome, "passed");
+    assert.equal(polled.record.logCaptureFailed, undefined);
+    assert.equal(polled.record.lostLogBytes, undefined);
+    assert.doesNotMatch(polled.record.outputExcerpt ?? "", /log capture failed/);
+  } finally { held.release(); }
 });
 
-test("the cancel path also reports a lossy log (D476)", async () => {
-  const ws = gitWorkspace();
-  const mgr = new ValidationCommandManager({ baseDir: path.join(ws.state, "val-cmds") });
-  const started = await mgr.startCheck({ taskId: "t2", workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });
-  const receipt = started.record.exitReceiptPath!;
-  // The stopped worker cannot finish, so the receipt it would have written is put in place for the host to read.
-  process.kill(started.record.processIdentity!.pid, "SIGSTOP");
-  fs.writeFileSync(receipt, JSON.stringify({ version: 1, checkId: started.record.checkId, exitCode: null, signal: "SIGTERM", timedOut: false, cancelled: true, endedAt: new Date().toISOString(), durationMs: 1, outputSha256: "0".repeat(64), logCaptureFailed: true, lostBytes: 9 }));
-  const cancelled = await mgr.cancelCheck("t2", started.record.checkId, { workspace: ws.dir, graceMs: 100 });
-  assert.equal(cancelled.record.outcome, "cancelled");
-  assert.equal(cancelled.record.logCaptureFailed, true);
-  assert.equal(cancelled.record.lostLogBytes, 9);
-  assert.match(cancelled.record.outputExcerpt ?? "", /log capture failed: 9 byte\(s\)/);
+test("the cancel path reports a lossy log from a receipt that appears after the first reconcile (D476)", async () => {
+  const held = await heldCheck("t2");
+  try {
+    // cancelCheck reconciles synchronously on entry (no receipt yet, still running), then signals and waits out the
+    // grace period; the receipt lands during that wait and is read by the cancel path's own later read.
+    const pending = held.mgr.cancelCheck("t2", held.checkId, { workspace: held.ws.dir, graceMs: 300 });
+    held.receipt({ exitCode: null, signal: "SIGTERM", cancelled: true, logCaptureFailed: true, lostBytes: 9 });
+    const cancelled = await pending;
+    assert.equal(cancelled.alreadyTerminal, false, "the first reconcile did not see the receipt");
+    assert.equal(cancelled.record.outcome, "cancelled");
+    assert.equal(cancelled.record.logCaptureFailed, true);
+    assert.equal(cancelled.record.lostLogBytes, 9);
+    assert.match(cancelled.record.outputExcerpt ?? "", /log capture failed: 9 byte\(s\)/);
+  } finally { held.release(); }
 });
