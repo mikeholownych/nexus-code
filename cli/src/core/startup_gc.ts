@@ -1,4 +1,3 @@
-import * as os from "node:os";
 import pc from "picocolors";
 import { SessionManager } from "../session.js";
 import { maybeRunDailyGc } from "./retention.js";
@@ -37,7 +36,7 @@ export async function runStartupGc(
   try {
     const protect = startupSessionToProtect(options, context.sessions ?? new SessionManager());
     if (protect.skip) return;
-    const res = await maybeRunDailyGc({ home: context.home ?? os.homedir(), currentSessionId: protect.id });
+    const res = await maybeRunDailyGc({ home: context.home, currentSessionId: protect.id });
     if (res.status === "needs_acknowledgement" && res.notice) {
       console.error(pc.yellow(`\n[Notice] ${res.notice}\n`));
     }

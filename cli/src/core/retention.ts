@@ -50,7 +50,20 @@ export interface RetentionPolicyOptions {
   deadline?: number;
   currentSessionId?: string;
   home?: string;
+  /** Root holding `tasks/` and `sessions/`. Defaults to `NEXUS_STATE_DIR` when no explicit `home` is given. */
+  stateDir?: string;
   workspace?: string;
+}
+
+/**
+ * The state root the task and session stores live under: an explicit `stateDir`, else `NEXUS_STATE_DIR` (which the
+ * stores honour) unless the caller named a `home`, else `<home>/.nexus`. Checkpoints, flights and the GC state stay
+ * under `<home>/.nexus`: they are located independently of the task and session stores.
+ */
+export function resolveStateRoot(options: { home?: string; stateDir?: string }): string {
+  if (options.stateDir) return options.stateDir;
+  if (!options.home && process.env.NEXUS_STATE_DIR) return process.env.NEXUS_STATE_DIR;
+  return path.join(options.home || os.homedir(), ".nexus");
 }
 
 export interface RetentionPlan {
@@ -90,9 +103,14 @@ export interface GcState {
   };
 }
 
+/**
+ * A workspace that only a test run creates: `/tmp/nexus-test-*` and `/tmp/nexus-app-test-*`, plus the legacy permission
+ * suite directories `/tmp/perm-ws-<6 random characters>` and `/tmp/perm-home-<6 random characters>` (what `mkdtemp`
+ * makes). A bare `/tmp/perm-` prefix also matched ordinary projects such as `/tmp/perm-project`.
+ */
 export function isTestPollutionPath(wsPath?: string): boolean {
   if (!wsPath) return false;
-  return /^\/tmp\/nexus-(app-)?test-/.test(wsPath) || /^\/tmp\/perm-/.test(wsPath);
+  return /^\/tmp\/nexus-(app-)?test-/.test(wsPath) || /^\/tmp\/perm-(ws|home)-[A-Za-z0-9]{6}(\/|$)/.test(wsPath);
 }
 
 function safeStat(p: string): fs.Stats | null {
@@ -781,8 +799,9 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
     : (options.timeBudgetMs !== undefined ? startTime + options.timeBudgetMs : undefined);
 
   const nexusDir = path.join(home, ".nexus");
-  const tasksDir = path.join(nexusDir, "tasks");
-  const sessionsDir = path.join(nexusDir, "sessions");
+  const stateRoot = resolveStateRoot(options);
+  const tasksDir = path.join(stateRoot, "tasks");
+  const sessionsDir = path.join(stateRoot, "sessions");
   const checkpointsDir = path.join(nexusDir, "checkpoints");
   const flightsDir = options.workspace ? path.join(options.workspace, ".nexus", "flights") : path.join(nexusDir, "flights");
 
@@ -1454,7 +1473,7 @@ export function acknowledgeDailyGc(home: string = os.homedir()): GcState {
 /**
  * Background daily GC runner with first-run acknowledgement check (REQ-PER-102, DEC-11).
  */
-export async function maybeRunDailyGc(options: { home?: string; force?: boolean; timeBudgetMs?: number; deadline?: number; currentSessionId?: string } = {}): Promise<{
+export async function maybeRunDailyGc(options: { home?: string; stateDir?: string; force?: boolean; timeBudgetMs?: number; deadline?: number; currentSessionId?: string } = {}): Promise<{
   status: "ran" | "already_ran_today" | "disabled" | "needs_acknowledgement";
   summary?: GcExecutionResult;
   notice?: string;
@@ -1464,6 +1483,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   const home = options.home || os.homedir();
+  const stateDir = resolveStateRoot(options);
   const gcState = getGcState(home);
 
   if (process.env.NEXUS_GC === "auto" && !gcState.acknowledged) {
@@ -1475,7 +1495,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   if (!gcState.acknowledged) {
     // The estimate spends the same budget as a run: an expired or short deadline does less work and says so.
     const estimateDeadline = options.deadline !== undefined ? options.deadline : Date.now() + (options.timeBudgetMs ?? DEFAULT_AUTO_GC_TIME_BUDGET_MS);
-    const dryRunPlan = planRetention({ home, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
+    const dryRunPlan = planRetention({ home, stateDir, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
     const mbReclaimable = (dryRunPlan.reclaimableBytes / (1024 * 1024)).toFixed(1);
     const estimate = dryRunPlan.timedOut
       ? `at least ${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable so far (the estimate is incomplete: its time budget ran out)`
@@ -1502,6 +1522,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   // reaches its deadline.
   const result = runRetentionGc({
     home,
+    stateDir,
     dryRun: false,
     deadline,
     timeBudgetMs: budgetMs,

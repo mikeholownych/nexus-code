@@ -1041,7 +1041,7 @@ program
   .command("gc")
   .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11)")
   .option("--dry-run", "Report what would be deleted without deleting")
-  .option("--only-test-pollution", "Only delete records from temporary test runs (/tmp/nexus-app-test-*)")
+  .option("--only-test-pollution", "Only delete records from temporary test runs (workspaces /tmp/nexus-test-*, /tmp/nexus-app-test-*, and the legacy /tmp/perm-ws-* and /tmp/perm-home-* directories)")
   .option("--max-age-days <days>", "Retention age limit in whole days (default: 90)")
   .option("--max-size-mb <mb>", "Retention size limit in whole MiB (default: 2048)")
   .option("--ack", "Acknowledge and enable automatic daily background GC")
