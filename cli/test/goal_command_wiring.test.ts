@@ -13,7 +13,9 @@ import type { ResourceDescriptor } from "../src/core/resources.js";
 import { projectGoal, type GoalRecord } from "../src/goal_reducer.js";
 import { processStartTicks } from "../src/core/process_identity.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
+import { staleDriver } from "../src/core/driver_identity.js";
 import { verificationMaterialDigest } from "../src/core/operation_verification_material.js";
+import { TeamOrchestrator } from "../src/team.js";
 import type { GoalRunCommandRequest } from "../src/goal_verification.js";
 import type { ExecutionResult, HarnessConfig } from "../src/types.js";
 
@@ -416,6 +418,23 @@ test("GOAL1 live wiring: high-entropy workspace roots survive journal persistenc
     assert.equal(reloaded?.contract.worktree.worktreeRoot, root);
     assert.equal(reloaded?.candidate?.worktreeRoot, root);
     assert.equal(reloaded?.attempts[0]?.candidate?.worktreeRoot, root);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("driver identity: a fresh plan carrying this process's unproven admission stamp is still undriven", () => {
+  const f = wiringFixture();
+  try {
+    const operation = new TeamOrchestrator(f.config, {
+      id: "goal-unproven-admission", independentReview: true, resources: f.resources,
+    }).plan("full", "Check admission driver identity");
+    operation.status = "RUNNING";
+    operation.activePid = process.pid;
+    operation.activeHost = os.hostname();
+    assert.equal(staleDriver(operation), undefined, "no unit has run yet, so admission may start its first driver");
+    operation.units[0].runs = 1;
+    assert.equal(staleDriver(operation)?.cause, "identity_unknown", "once work started, an unproven driver identity is stale");
   } finally {
     f.cleanup();
   }
