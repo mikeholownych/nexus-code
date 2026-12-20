@@ -202,3 +202,25 @@ describe("DR106 D215: the daily pass runs before the viewer takes over the proce
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
   });
 });
+
+describe("DR106 review: the unacknowledged estimate is shown at most once a day", () => {
+  test("a second launch the same day skips the estimate; a day later it is shown again; gc_state.json is never written", async () => {
+    const fx = fixture();
+    try {
+      const first = await withGcEnv(undefined, () => maybeRunDailyGc({ home: fx.home }));
+      assert.equal(first.status, "needs_acknowledgement");
+      assert.match(first.notice ?? "", /reclaimable/);
+      const marker = path.join(fx.home, ".nexus", "gc_notice_at");
+      assert.ok(fs.existsSync(marker), "the notice time is remembered beside the GC state");
+      const second = await withGcEnv(undefined, () => maybeRunDailyGc({ home: fx.home }));
+      assert.equal(second.status, "needs_acknowledgement");
+      assert.equal(second.notice, undefined, "no estimate and no notice the same day");
+      const yesterday = new Date(Date.now() - 25 * 60 * 60 * 1000);
+      fs.utimesSync(marker, yesterday, yesterday);
+      const third = await withGcEnv(undefined, () => maybeRunDailyGc({ home: fx.home }));
+      assert.match(third.notice ?? "", /reclaimable/, "shown again after a day");
+      assert.equal(gcState(fx), undefined, "the acknowledgement state file is untouched");
+      assert.ok(fs.existsSync(fx.envelope("old-resumed")), "nothing is deleted");
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+});

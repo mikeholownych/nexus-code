@@ -16,6 +16,34 @@ import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard
 import { withStateStoreGuard } from "./state_store_guard.js";
 import { redactTaskStateForPersistence } from "./persistence_protection.js";
 import { processRunning, processStartTicks } from "./process_identity.js";
+import { validateGoalRecord, type GoalRecord } from "../goal_reducer.js";
+import { validateGoalProgressState, type GoalProgressState } from "./goal_progress.js";
+
+/** GOAL1/GOAL2 journals are optional additive fields in the same durable task envelope; old records stay readable. */
+type GoalJournalTaskState = DurableTaskState & {
+  goalJournal?: GoalRecord | null;
+  goalProgress?: GoalProgressState | null;
+};
+
+function readGoalJournalField(state: DurableTaskState): GoalRecord | null {
+  const value = (state as GoalJournalTaskState).goalJournal;
+  return value === undefined || value === null ? null : value;
+}
+
+function writeGoalJournalField(state: DurableTaskState, journal: GoalRecord | null): void {
+  if (journal === null) delete (state as GoalJournalTaskState).goalJournal;
+  else (state as GoalJournalTaskState).goalJournal = journal;
+}
+
+function readGoalProgressField(state: DurableTaskState): GoalProgressState | null {
+  const value = (state as GoalJournalTaskState).goalProgress;
+  return value === undefined || value === null ? null : value;
+}
+
+function writeGoalProgressField(state: DurableTaskState, progress: GoalProgressState | null): void {
+  if (progress === null) delete (state as GoalJournalTaskState).goalProgress;
+  else (state as GoalJournalTaskState).goalProgress = progress;
+}
 
 // ---------------------------------------------------------------- persistence
 
@@ -140,11 +168,34 @@ export class OperationStore {
     return this.manager.hasTaskState(id);
   }
 
-  save(op: DurableOperationState, objective?: NonNullable<DurableTaskState["objective"]>): void {
+  save(
+    op: DurableOperationState,
+    objective?: NonNullable<DurableTaskState["objective"]>,
+    goalJournal?: GoalRecord | null,
+    goalProgress?: GoalProgressState | null,
+  ): void {
     this.preflightFutureVersion(op.id);
     validateOperationState(op);
     op = migrateLegacyAccountIdentities(op, createOperationAccountIdentity(this.accountIdentityHome));
     const existing = this.manager.hasTaskState(op.id) ? this.manager.loadTaskState(op.id) : undefined;
+    let journal = existing ? readGoalJournalField(existing) : null;
+    if (goalJournal !== undefined) {
+      if (goalJournal === null) journal = null;
+      else {
+        const validated = validateGoalRecord(goalJournal);
+        if (!validated.ok) throw new Error(`Invalid goal journal for '${op.id}': ${validated.errors[0]?.message ?? "validation failed"}`);
+        journal = validated.record;
+      }
+    }
+    let progress = existing ? readGoalProgressField(existing) : null;
+    if (goalProgress !== undefined) {
+      if (goalProgress === null) progress = null;
+      else {
+        const validated = validateGoalProgressState(goalProgress);
+        if (!validated.ok) throw new Error(`Invalid goal progress for '${op.id}': ${validated.reason}`);
+        progress = validated.state;
+      }
+    }
     // A newer operation document is never overwritten by an older build. Writing over it would destroy the only copy
     // a later build can read, which is exactly what the load gate refuses to do.
     const onDisk = existing?.operation?.schemaVersion;
@@ -181,7 +232,60 @@ export class OperationStore {
       currentOperation: null,
       operation: op,
     };
+    writeGoalJournalField(state, journal);
+    writeGoalProgressField(state, progress);
     this.manager.saveTaskState(state, [this.workspace]);
+  }
+
+  /** The durable GOAL1 journal for an operation, or undefined for a legacy goal. A corrupt journal fails closed. */
+  loadGoalJournal(id: string): GoalRecord | undefined {
+    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    const raw = readGoalJournalField(state);
+    if (raw === null) return undefined;
+    const validated = validateGoalRecord(raw);
+    if (!validated.ok) throw new Error(`Goal ${id} journal is invalid: ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
+    return validated.record;
+  }
+
+  /** Persist one validated reducer transition. Callers hold the operation lock (or are the only initial writer). */
+  saveGoalJournal(id: string, journal: GoalRecord): GoalRecord {
+    const validated = validateGoalRecord(journal);
+    if (!validated.ok) throw new Error(`Refusing to persist invalid goal journal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
+    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    writeGoalJournalField(state, validated.record);
+    this.manager.saveTaskState(state, [this.workspace]);
+    return validated.record;
+  }
+
+  /** The durable GOAL2 progress state for an operation, or undefined for a legacy goal. A corrupt state fails closed. */
+  loadGoalProgress(id: string): GoalProgressState | undefined {
+    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    const raw = readGoalProgressField(state);
+    if (raw === null) return undefined;
+    const validated = validateGoalProgressState(raw);
+    if (!validated.ok) throw new Error(`Goal ${id} progress state is invalid: ${validated.reason}`);
+    return validated.state;
+  }
+
+  /** Persist one validated GOAL2 progress transition. Callers hold the operation lock. */
+  saveGoalProgress(id: string, progress: GoalProgressState): GoalProgressState {
+    const validated = validateGoalProgressState(progress);
+    if (!validated.ok) throw new Error(`Refusing to persist invalid goal progress for '${id}': ${validated.reason}`);
+    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    writeGoalProgressField(state, validated.state);
+    this.manager.saveTaskState(state, [this.workspace]);
+    return validated.state;
+  }
+
+  /** Atomically publish the sealed journal with the updated objective ledger in one task-state write. */
+  saveGoalSeal(id: string, journal: GoalRecord, objective: NonNullable<DurableTaskState["objective"]>): GoalRecord {
+    const validated = validateGoalRecord(journal);
+    if (!validated.ok) throw new Error(`Refusing to persist invalid goal seal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
+    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    state.objective = objective;
+    writeGoalJournalField(state, validated.record);
+    this.manager.saveTaskState(state, [this.workspace]);
+    return validated.record;
   }
 
   /**
