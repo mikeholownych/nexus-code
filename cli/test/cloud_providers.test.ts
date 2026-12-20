@@ -931,3 +931,80 @@ describe("provider refusals are never an ordinary completion (DR21/D37)", () => 
     } finally { await m.close(); }
   });
 });
+
+// ---------------------------------------------------------------- reservation ownership (DR177)
+
+describe("each live submission owns its reservation (DR177)", () => {
+  const answer = { content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 2 } };
+  /** Holds every request open until the test answers it, in any order. */
+  async function held() {
+    const open: http.ServerResponse[] = [];
+    // A third request that wrongly reaches the provider is answered, so its admission shows as a failed assertion.
+    const m = await mock((_s, res, n) => { if (n > 2) json(res, 200, answer); else open.push(res); });
+    const arrived = async (n: number) => {
+      for (let i = 0; open.length < n && i < 500; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(open.length, n);
+    };
+    return { m, open, arrived };
+  }
+  const caps: Array<[string, () => void]> = [
+    ["process-wide request cap", () => { UsageLedger.global().limits = { maxRequests: 2 }; }],
+    ["provider-only request cap", () => { UsageLedger.global().providerLimits = { anthropic: { maxRequests: 2 } }; }],
+    // Each request reserves the 8192-token output allowance plus its input estimate.
+    ["token cap", () => { UsageLedger.global().limits = { maxTokens: 17_000 }; }],
+  ];
+  const endings: Array<[string, number, "ok" | "fail" | "cancel"]> = [
+    ["the first finishes", 0, "ok"],
+    ["the second finishes", 1, "ok"],
+    ["the first fails", 0, "fail"],
+    ["the first is cancelled", 0, "cancel"],
+  ];
+  for (const [cap, apply] of caps) {
+    for (const [name, first, how] of endings) {
+      for (const sameId of [false, true]) {
+        test(`${cap}, ${name}${sameId ? ", one caller-supplied id" : ""}: the other request stays reserved`, async () => {
+          const h = await held();
+          try {
+            apply();
+            const stop = [new AbortController(), new AbortController()];
+            const shared = new LocalLlmClient(cfg("anthropic", `${h.m.url}/v1`));
+            // One client, or two clients given the same request id.
+            const clients = sameId ? [shared, new LocalLlmClient(cfg("anthropic", `${h.m.url}/v1`))] : [shared, shared];
+            const calls: Array<Promise<string>> = [];
+            for (const i of [0, 1]) {
+              calls.push(clients[i].chatCompletion(msgs, [], sameId ? "dup" : `req-${i}`, stop[i].signal).then(() => "ok", (e) => (e as InferenceError).kind));
+              await h.arrived(i + 1);
+            }
+            const third = () => rejects(new LocalLlmClient(cfg("anthropic", `${h.m.url}/v1`)).chatCompletion(msgs, []));
+            assert.equal((await third()).kind, "policy_denied", "both in flight");
+            if (how === "cancel") stop[first].abort();
+            else json(h.open[first], how === "ok" ? 200 : 500, how === "ok" ? answer : { error: { message: "boom" } });
+            await calls[first];
+            // A finished request is charged and the other one still holds its own slot.
+            assert.equal((UsageLedger.global() as any).reserved.size, 1, "the other request is still reserved");
+            // Under a request cap the finished request is charged and the pending one holds the other slot.
+            if (cap !== "token cap") assert.equal((await third()).kind, "policy_denied", "one finished, one in flight");
+            json(h.open[1 - first], 200, answer);
+            assert.equal(await calls[1 - first], "ok");
+            assert.equal(h.m.seen.length, 2);
+            assert.equal(UsageLedger.global().cloudTotals().requests, 2);
+            assert.equal((UsageLedger.global() as any).reserved.size, 0, "no pending reservation");
+          } finally { await h.m.close(); }
+        });
+      }
+    }
+  }
+
+  test("a caller's id can be reused once its request has finished", async () => {
+    const m = await mock((_s, res) => json(res, 200, answer));
+    try {
+      UsageLedger.global().limits = { maxRequests: 2 };
+      const client = new LocalLlmClient(cfg("anthropic", `${m.url}/v1`));
+      await client.chatCompletion(msgs, [], "again");
+      await client.chatCompletion(msgs, [], "again");
+      assert.equal((await rejects(client.chatCompletion(msgs, [], "again"))).kind, "policy_denied");
+      assert.equal(m.seen.length, 2);
+      assert.deepEqual(m.seen.map((s) => s.headers["x-request-id"]), ["again", "again"], "correlation id is unchanged on the wire");
+    } finally { await m.close(); }
+  });
+});

@@ -47,6 +47,7 @@ import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, InferenceAdmissionPersistenceError, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
 import { printable } from "./core/printable.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
@@ -290,6 +291,12 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
 
 /** What the provider reported about the request in progress (for its receipt). */
 interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effectiveModel?: string; endpoint?: string; executions?: number }
+
+/**
+ * State owned by one logical request, from admission to its receipt. Concurrent requests on one client share nothing
+ * here, and the ledger key is ours: two callers may pass the same request id.
+ */
+interface RequestScope { readonly reservation: string }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
 function modelIds(body: any): string[] {
@@ -787,8 +794,7 @@ export class LocalLlmClient {
   /** A bounded warning when this connection keeps returning tool-call-shaped text after a required-call request. */
   private warnedToolCallTextOnly = false;
   private pending?: PendingRequest;
-  /** Ledger reservations taken by the request in progress (released when its receipt is recorded). */
-  private reservations: string[] = [];
+  private readonly scope = new AsyncLocalStorage<RequestScope>();
 
   constructor(
     config: HarnessConfig,
@@ -933,8 +939,7 @@ export class LocalLlmClient {
     if (this.disclosureOf(url) !== "cloud") return;
     // Spending limits cover provider connections, whose requests are recorded; the legacy endpoint path has no receipts.
     if (this.conn.providerId) {
-      this.reservations.push(requestId);
-      const reason = UsageLedger.global().admit(requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model);
+      const reason = UsageLedger.global().admit(this.scope.getStore()?.reservation ?? requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model);
       if (reason) throw new InferenceError("policy_denied", "client", `Cloud spending limit: ${reason}.`, { requestId, failoverEligible: false });
     }
     const origin = originOf(url) ?? url;
@@ -953,7 +958,7 @@ export class LocalLlmClient {
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
     this.pending = undefined;
-    this.reservations = [];
+    const scope: RequestScope = { reservation: randomUUID() };
     const pending = (): PendingRequest | undefined => this.pending;
     const base = () => {
       const p = pending();
@@ -976,12 +981,9 @@ export class LocalLlmClient {
         costConfidence: p?.usage?.costUsd !== undefined ? ("provider-reported" as const) : ("unknown" as const),
       };
     };
-    const releaseAll = () => {
-      for (const id of this.reservations) UsageLedger.global().release(id);
-      this.reservations = [];
-    };
+    const releaseAll = () => UsageLedger.global().release(scope.reservation);
     try {
-      const result = await run();
+      const result = await this.scope.run(scope, run);
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
