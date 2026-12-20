@@ -23,6 +23,10 @@ export interface HistoryCompleteness {
   archivedMessages: number;
   archivedIncluded: number;
   unreadableArchiveLines: number;
+  /** Archive lines of compactions the session record never committed: left out of the export, not lost. */
+  excludedArchiveLines: number;
+  /** Compactions the record committed that have no line in the archive. */
+  missingCompactions: string[];
   summaryMessagesInContext: number;
   note: string;
 }
@@ -31,17 +35,34 @@ function contentText(message: ChatMessage): string {
   return typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
 }
 
-export function historyCompleteness(session: SessionData, archived: { messages: ChatMessage[]; unreadableLines: number }): HistoryCompleteness {
+export interface ArchiveReadSummary {
+  messages: ChatMessage[];
+  unreadableLines: number;
+  uncommittedLines?: number;
+  missingCompactions?: string[];
+}
+
+/** A compaction id as shown in prose: control characters removed and the length capped. */
+function noteId(id: string): string {
+  const clean = id.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+  return clean.length > 40 ? `${clean.slice(0, 40)}…` : clean;
+}
+
+export function historyCompleteness(session: SessionData, archived: ArchiveReadSummary): HistoryCompleteness {
   const summaries = session.messages.filter((m, i) => i > 0 && m.role === "system" && contentText(m).startsWith(SUMMARY_PREFIX)).length;
   const recorded = session.history;
   const compactions = recorded?.compactions ?? (summaries > 0 ? summaries : 0);
   const compacted = compactions > 0 || summaries > 0;
-  const complete: HistoryCompleteness["complete"] = recorded ? !compacted : compacted ? false : "unknown";
+  const excluded = archived.uncommittedLines ?? 0;
+  const missing = archived.missingCompactions ?? [];
+  // Damage the reader cannot attribute to a group means the archive cannot be shown to hold everything, whatever the record counts.
+  const damaged = archived.unreadableLines > 0;
+  const complete: HistoryCompleteness["complete"] = damaged ? false : recorded ? !compacted : compacted ? false : "unknown";
   const archivedMessages = recorded?.archivedMessages ?? 0;
   let note: string;
   if (!compacted) {
     note = recorded ? "The conversation below is the full history of this session." : "This session predates history tracking; no compaction summary is present in its context.";
-  } else if (archived.messages.length > 0 && archived.messages.length >= archivedMessages && archived.unreadableLines === 0) {
+  } else if (archived.messages.length > 0 && archived.messages.length >= archivedMessages && archived.unreadableLines === 0 && missing.length === 0) {
     note = `Context compaction replaced earlier messages with summaries ${compactions} time(s); the ${archived.messages.length} replaced originals are included under archivedHistory, so together they are the full history.`;
   } else {
     note =
@@ -49,12 +70,19 @@ export function historyCompleteness(session: SessionData, archived: { messages: 
       `${archived.messages.length} of ${archivedMessages || "an unknown number of"} replaced originals are available in the archive` +
       `${archived.unreadableLines ? ` (${archived.unreadableLines} unreadable line(s))` : ""}; the rest exist only as the summaries in the context below. This export is NOT the full history.`;
   }
+  if (!compacted && damaged) {
+    note += ` The session archive has ${archived.unreadableLines} unreadable line(s), so this export cannot show that the history is complete.`;
+  }
+  if (missing.length) note += ` ${missing.length} committed compaction(s) have no archived lines: ${missing.slice(0, 5).map(noteId).join(", ")}${missing.length > 5 ? ", ..." : ""}.`;
+  if (excluded) note += ` ${excluded} archived line(s) of compactions no record committed were left out.`;
   return {
     complete,
     compactions,
     archivedMessages,
     archivedIncluded: archived.messages.length,
     unreadableArchiveLines: archived.unreadableLines,
+    excludedArchiveLines: excluded,
+    missingCompactions: missing,
     summaryMessagesInContext: summaries,
     note,
   };
@@ -72,9 +100,13 @@ export function evidenceProvenance(objective: SessionData["objective"] | null | 
 
 export function buildSessionExport(manager: SessionManager, session: SessionData, exportedAt = new Date()): SessionExport {
   const capturedAt = exportedAt.toISOString();
-  let archived: { messages: ChatMessage[]; unreadableLines: number } = { messages: [], unreadableLines: 0 };
+  let archived: ArchiveReadSummary = { messages: [], unreadableLines: 0 };
+  // Select by the committed identities the record names; a record that names none (legacy) reads the whole archive.
+  const recordedIds = (session.history as { committedCompactions?: unknown } | undefined)?.committedCompactions;
+  // The same reading as the agent's: a list names the committed compactions by its string ids; a non-list is a legacy record.
+  const committed = Array.isArray(recordedIds) ? new Set<string>(recordedIds.filter((id): id is string => typeof id === "string")) : undefined;
   try {
-    archived = manager.readArchivedHistory(session.id);
+    archived = manager.readArchivedHistory(session.id, committed);
   } catch {}
   let deniedApprovals: DeniedApprovalRecord[] = [];
   try {

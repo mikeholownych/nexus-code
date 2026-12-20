@@ -26,7 +26,7 @@ import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import {
   identityOf,
   sameProcess,
-  systemProcessIdentity,
+  hostProcessIdentity,
   type ProcessIdentity,
   type ProcessIdentityReader,
 } from "./process_identity.js";
@@ -90,6 +90,9 @@ export interface ValidationCommandExitReceipt {
   durationMs: number;
   outputSha256: string;
   truncatedBytes?: number;
+  /** The retained log could not be written in full: `lostBytes` fit under the cap but are not in the log. The digest still covers the whole stream. */
+  logCaptureFailed?: true;
+  lostBytes?: number;
 }
 
 export interface StartValidationCommandOptions {
@@ -159,7 +162,7 @@ interface SupervisorStartInfo {
  * streams output to `output.log` with bounded size, and writes `exit.json` atomically.
  * Zero external dependencies; works identically on Node 22 and Node 24.
  */
-const SUPERVISOR_SCRIPT = `
+export const SUPERVISOR_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -170,6 +173,8 @@ const startMs = Date.now();
 const hash = crypto.createHash("sha256");
 let writtenBytes = 0;
 let truncatedBytes = 0;
+let lostBytes = 0;
+let logCaptureFailed = false;
 let timedOut = false;
 let cancelled = false;
 let settled = false;
@@ -178,15 +183,28 @@ const logFd = fs.openSync(cfg.logPath, fs.constants.O_WRONLY | fs.constants.O_CR
 
 function appendLog(buf) {
   hash.update(buf);
-  const remain = cfg.maxLogBytes - writtenBytes;
+  // Every byte of the stream is one of: stored, lost (it fit under the cap but could not be written), or above the cap.
+  const remain = cfg.maxLogBytes - writtenBytes - lostBytes;
   if (remain <= 0) {
     truncatedBytes += buf.length;
     return;
   }
   const slice = buf.length <= remain ? buf : buf.subarray(0, remain);
   if (buf.length > remain) truncatedBytes += buf.length - remain;
-  fs.writeSync(logFd, slice);
-  writtenBytes += slice.length;
+  let offset = 0;
+  if (!logCaptureFailed) {
+    try {
+      while (offset < slice.length) {
+        const written = fs.writeSync(logFd, slice, offset, slice.length - offset);
+        if (written <= 0) throw new Error("the log write made no progress");
+        offset += written;
+        writtenBytes += written;
+      }
+    } catch {
+      logCaptureFailed = true;
+    }
+  }
+  lostBytes += slice.length - offset;
 }
 
 function writeAtomicJson(targetPath, obj) {
@@ -264,6 +282,7 @@ function finalize(exitCode, signal) {
     durationMs: Math.max(0, Date.now() - startMs),
     outputSha256: hash.digest("hex"),
     ...(truncatedBytes > 0 ? { truncatedBytes } : {}),
+    ...(logCaptureFailed ? { logCaptureFailed: true, lostBytes } : {}),
   });
   if (cfg.sandboxCleanupPath) {
     try { fs.rmSync(cfg.sandboxCleanupPath, { recursive: true, force: true }); } catch {}
@@ -278,6 +297,16 @@ child.on("error", (err) => {
 });
 child.on("close", (code, sig) => finalize(code, sig));
 `;
+
+/** A worker that could not store its whole log says so on the record and at the head of the excerpt, never silently. */
+function noteLogCapture(record: ValidationCheckRecord, receipt: ValidationCommandExitReceipt): void {
+  if (receipt.logCaptureFailed !== true) return;
+  const lost = Number.isSafeInteger(receipt.lostBytes) && (receipt.lostBytes as number) >= 0 ? (receipt.lostBytes as number) : 0;
+  record.logCaptureFailed = true;
+  record.lostLogBytes = lost;
+  const notice = `[log capture failed: ${lost} byte(s) of output are not in this log]`;
+  record.outputExcerpt = record.outputExcerpt ? `${notice}\n${record.outputExcerpt}` : notice;
+}
 
 function sanitizeId(raw: string, label: string): string {
   const cleaned = raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 96);
@@ -350,7 +379,7 @@ export class ValidationCommandManager {
     this.baseDir = path.resolve(
       options.baseDir ?? path.join(stateRoot(process.env.HOME || os.homedir()), "validation-commands"),
     );
-    this.identityReader = options.identityReader ?? systemProcessIdentity;
+    this.identityReader = options.identityReader ?? hostProcessIdentity;
     this.tracker = options.tracker ?? new CandidateTracker();
     this.now = options.now ?? (() => new Date());
   }
@@ -841,6 +870,7 @@ export class ValidationCommandManager {
     reconciled.exitCode = exitReceipt?.exitCode ?? null;
     reconciled.signal = exitReceipt?.signal ?? "SIGTERM";
     if (rawLog) reconciled.outputExcerpt = rawLog;
+    if (exitReceipt) noteLogCapture(reconciled, exitReceipt);
     if (exitReceipt?.outputSha256) reconciled.outputSha256 = exitReceipt.outputSha256;
     const saved = this.persistRecord(taskId, reconciled, opts.ledger);
     return { record: saved, cancelled: true, alreadyTerminal: false };
@@ -909,6 +939,7 @@ export class ValidationCommandManager {
         record.signal = exitReceipt.signal;
         record.outputSha256 = exitReceipt.outputSha256;
         if (rawLog) record.outputExcerpt = rawLog;
+        noteLogCapture(record, exitReceipt);
         record.endDiffFingerprint = endFp.diffFingerprint;
         record.mutatedDuringRun = mutatedDuringRun;
 

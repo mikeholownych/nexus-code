@@ -6,9 +6,11 @@ import * as path from "node:path";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { LocalTraceRecorder } from "../src/core/trace.js";
 import { getBuildIdentity } from "../src/build_identity.js";
+import { withFileWriteFault } from "./helpers/write_fault.js";
 
 function home(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "nexus-trace-test-"));
+  // Resolved: the recorder reports real paths, and the macOS temporary directory is behind a link.
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-trace-test-")));
 }
 
 test("writes nested spans as OTLP/JSON under the per-session traces directory", () => {
@@ -105,4 +107,31 @@ test("returns false without throwing when redaction or persistence fails", () =>
 
 test("rejects unsafe session identifiers before constructing a trace path", () => {
   assert.throws(() => new LocalTraceRecorder({ sessionId: "../../outside" }), /Invalid trace session id/);
+});
+
+test("span export reports success only for a complete line, survives a failed write and keeps the next span readable (D477)", () => {
+  const recorder = new LocalTraceRecorder({ sessionId: "session_partial_write", homeDir: home() });
+  const parsed = () => fs.readFileSync(recorder.filePath, "utf8").split("\n").filter(Boolean).flatMap((line) => { try { return [JSON.parse(line)]; } catch { return []; } });
+
+  // Partial progress that can be completed: three bytes at a time still yields one whole line.
+  const first = recorder.startSpan({ name: "nexus.test.first" });
+  assert.equal(withFileWriteFault(recorder.filePath, (_call, requested) => Math.min(3, requested), () => first.end()), true);
+  assert.equal(parsed().length, 1);
+  assert.equal(fs.readFileSync(recorder.filePath, "utf8").endsWith("\n"), true);
+
+  // A prefix reaches the file and then the device fails: no success, and tracing stays optional (no throw).
+  const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+  const failed = recorder.startSpan({ name: "nexus.test.failed" });
+  assert.equal(withFileWriteFault(recorder.filePath, (call, requested) => (call === 0 ? Math.min(5, requested) : eio), () => failed.end()), false);
+  assert.equal(parsed().length, 1);
+
+  // No progress at all is a failure as well.
+  const stalled = recorder.startSpan({ name: "nexus.test.stalled" });
+  assert.equal(withFileWriteFault(recorder.filePath, () => 0, () => stalled.end()), false);
+
+  // The next valid span is not glued to the torn fragment.
+  const next = recorder.startSpan({ name: "nexus.test.next" });
+  assert.equal(next.end(), true);
+  const names = parsed().map((record) => record.resourceSpans[0].scopeSpans[0].spans[0].name);
+  assert.deepEqual(names, ["nexus.test.first", "nexus.test.next"]);
 });

@@ -5,8 +5,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { syncBuiltinESMExports } from "node:module";
+import { withFileWriteFault } from "./helpers/write_fault.js";
 import { setCredentialAuthority } from "../src/client.js";
-import { appendLinesDurably, readArchiveLines, writePrivateFile } from "../src/core/durable_file.js";
+import { appendLinesDurably, appendPrivateFile, readArchiveLines, writePrivateFile } from "../src/core/durable_file.js";
 import { saveCredential, credentialsPath } from "../src/credentials.js";
 import { getTrustStorePath, setWorkspaceTrusted } from "../src/workspace_trust.js";
 
@@ -96,41 +97,6 @@ test("workspace trust writes are private, atomic and synced", () => {
   }
 });
 
-type WriteFault = (call: number, requested: number) => number | Error;
-
-/** Intercepts writes to one file only (other descriptors are untouched), so the fault cannot leak into the runner. */
-function withFileWriteFault<T>(target: string, fault: WriteFault, run: () => T): T {
-  const originalOpen = fs.openSync;
-  const originalWrite = fs.writeSync;
-  const originalClose = fs.closeSync;
-  const watched = new Set<number>();
-  let call = 0;
-  (fs as any).openSync = (file: fs.PathLike, ...args: unknown[]) => {
-    const fd = (originalOpen as any)(file, ...args);
-    if (typeof file === "string" && path.resolve(file) === path.resolve(target)) watched.add(fd);
-    return fd;
-  };
-  (fs as any).closeSync = (fd: number) => { watched.delete(fd); return originalClose(fd); };
-  (fs as any).writeSync = (fd: number, data: string | NodeJS.ArrayBufferView, ...args: unknown[]) => {
-    if (!watched.has(fd)) return (originalWrite as any)(fd, data, ...args);
-    const bytes = typeof data === "string" ? Buffer.from(data, "utf8") : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
-    const offset = typeof data === "string" ? 0 : ((args[0] as number | undefined) ?? 0);
-    const length = typeof data === "string" ? bytes.length : ((args[1] as number | undefined) ?? bytes.length - offset);
-    const outcome = fault(call++, length);
-    if (outcome instanceof Error) throw outcome;
-    if (outcome <= 0) return 0;
-    return originalWrite(fd, bytes, offset, Math.min(outcome, length), null);
-  };
-  syncBuiltinESMExports();
-  try { return run(); }
-  finally {
-    (fs as any).openSync = originalOpen;
-    (fs as any).writeSync = originalWrite;
-    (fs as any).closeSync = originalClose;
-    syncBuiltinESMExports();
-  }
-}
-
 function archiveFixture(): { dir: string; file: string; cleanup: () => void } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-archive-append-"));
   return { dir, file: path.join(dir, "task.history.jsonl"), cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
@@ -183,6 +149,35 @@ test("appendLinesDurably preserves old bytes and separates records after an inta
       assert.equal(read.unreadableLines, item.unreadable, `${item.name}: damage is counted, not merged into the new group`);
       assert.deepEqual(read.messages.map((m) => m.content), [...item.before, "new one", "new two"], `${item.name}: count and order`);
       assert.equal(raw.endsWith("\n"), true);
+    } finally { cleanup(); }
+  }
+});
+
+test("appendPrivateFile completes short writes of Unicode strings and sliced buffer views, with sync on and off (D473)", () => {
+  for (const durable of [false, true]) {
+    const { file, cleanup } = archiveFixture();
+    try {
+      const text = "héllo 🌍 wörld\n";
+      const backing = Buffer.from("XXXX" + "view of the bytes 🌍\n" + "YYYY");
+      const view = backing.subarray(4, backing.length - 4);
+      withFileWriteFault(file, (_call, requested) => Math.min(2, requested), () => {
+        appendPrivateFile(file, text, { durable });
+        appendPrivateFile(file, view, { durable });
+      });
+      assert.equal(fs.readFileSync(file, "utf8"), `${text}view of the bytes 🌍\n`);
+    } finally { cleanup(); }
+  }
+});
+
+test("appendPrivateFile fails on zero progress and on an error after a prefix instead of returning normally (D473)", () => {
+  for (const durable of [false, true]) {
+    const { file, cleanup } = archiveFixture();
+    try {
+      assert.throws(() => withFileWriteFault(file, () => 0, () => appendPrivateFile(file, "abcdef\n", { durable })), /complete/i);
+      assert.equal(fs.readFileSync(file, "utf8"), "");
+      const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+      assert.throws(() => withFileWriteFault(file, (call, requested) => (call === 0 ? Math.min(2, requested) : eio), () => appendPrivateFile(file, Buffer.from("abcdef\n"), { durable })), /EIO/);
+      assert.equal(fs.readFileSync(file, "utf8"), "ab", "the prefix that reached the file is not claimed as a complete append");
     } finally { cleanup(); }
   }
 });

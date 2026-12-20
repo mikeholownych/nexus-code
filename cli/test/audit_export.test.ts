@@ -635,6 +635,20 @@ test("a session's compaction archive and its record under another session id are
   assert.equal(exported.written.manifest.subject.kind, "session");
 });
 
+test("a torn compaction archive is a warning and a summary line even when no compaction is recorded (D467), and an absent archive is not", () => {
+  const subject = savedSubject({ id: "session-torn", store: "sessions" });
+  const control = exportChecked(subject.request());
+  assert.ok(!control.document.warnings.some((warning) => /compaction archive/.test(warning)), "no archive, no archive warning");
+  const archive = path.join(subject.storeDir, `${subject.id}.history.jsonl`);
+  fs.writeFileSync(archive, '{"archivedAt":"t","compactionId":"c1","mess', { mode: 0o600 });
+  const exported = exportChecked(subject.request({ bundleId: "ef".repeat(16) }));
+  assert.ok(exported.document.warnings.some((warning) => /compaction archive.*1 unreadable line/.test(warning)), exported.document.warnings.join("\n"));
+  assert.match(renderAuditExportText(exported), /WARNING: .*compaction archive/);
+  const files = bundleTexts(exported.written.dir);
+  assert.equal(JSON.parse(files["session/export.json"]).export.history.unreadableArchiveLines, 1);
+  assert.match(files["session/export.md"], /1 unreadable line/);
+});
+
 test("the workspace hash is the SHA-256 of the recorded path's bytes, and a bundle where the two disagree does not verify", () => {
   assert.equal(auditWorkspaceSha256("/work/repo"), sha256("/work/repo"));
   assert.notEqual(auditWorkspaceSha256("/work/repo/"), auditWorkspaceSha256("/work/repo"), "no normalisation");

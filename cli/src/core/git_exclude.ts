@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { hasMemoryIgnore } from "./memory_ignore.js";
 import { mkdirVerified, writeExclusiveVerified } from "../safe_fs.js";
+import { writeFully } from "./durable_file.js";
 
 function openSelfIgnore(workspace: string, file: string, flags: number): number {
   const noFollow = fs.constants.O_NOFOLLOW;
@@ -39,6 +40,14 @@ function openSelfIgnore(workspace: string, file: string, flags: number): number 
   }
 }
 
+function lastEffectiveRule(content: string): string | undefined {
+  return content
+    .split(/\r?\n/)
+    .map((line) => line.trimEnd())
+    .filter((line) => line.length > 0 && !line.startsWith("#"))
+    .at(-1);
+}
+
 function readSelfIgnore(workspace: string, file: string): string {
   const fd = openSelfIgnore(workspace, file, fs.constants.O_RDONLY);
   try {
@@ -51,7 +60,7 @@ function readSelfIgnore(workspace: string, file: string): string {
 function appendSelfIgnore(workspace: string, file: string, content: string): void {
   const fd = openSelfIgnore(workspace, file, fs.constants.O_WRONLY | fs.constants.O_APPEND);
   try {
-    fs.writeSync(fd, content);
+    writeFully(fd, Buffer.from(content, "utf8"), "Could not append the complete rule to .nexus/.gitignore");
   } finally {
     fs.closeSync(fd);
   }
@@ -103,7 +112,7 @@ function readExclude(file: string, expected: string): string {
 function appendExclude(file: string, expected: string, content: string): void {
   const fd = openExclude(file, expected);
   try {
-    fs.writeSync(fd, content);
+    writeFully(fd, Buffer.from(content, "utf8"), "Could not append the complete rule to Git info/exclude");
   } finally {
     fs.closeSync(fd);
   }
@@ -162,14 +171,13 @@ function ensureStatePolicy(workspace: string): boolean {
   }
   const ignoreContent = readSelfIgnore(workspace, nexusGitIgnore);
   if (hasMemoryIgnore(ignoreContent)) return true;
-  const lastRule = ignoreContent
-    .split(/\r?\n/)
-    .map((line) => line.trimEnd())
-    .filter((line) => line.length > 0 && !line.startsWith("#"))
-    .at(-1);
-  if (lastRule !== "*") {
+  if (lastEffectiveRule(ignoreContent) !== "*") {
     const prefix = ignoreContent.length === 0 || ignoreContent.endsWith("\n") ? "" : "\n";
     appendSelfIgnore(workspace, nexusGitIgnore, `${prefix}*\n`);
+    // The append is complete when the file now ends in the wildcard, not merely when a write returned.
+    if (lastEffectiveRule(readSelfIgnore(workspace, nexusGitIgnore)) !== "*") {
+      throw new Error(".nexus/.gitignore does not end with the protecting rule after it was updated");
+    }
   }
   return false;
 }

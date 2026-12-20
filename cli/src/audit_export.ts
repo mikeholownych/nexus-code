@@ -712,6 +712,15 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
   const asJson = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
   const exportJson = loaded.exportJson;
   if (isObject(exportJson.export)) exportJson.export.exportedAt = createdAt;
+  // The archive's own health, whatever the record counts (docs/AUDIT.md): damage and excluded or missing groups are said here, not only in the export's note.
+  const archiveHistory = isObject(exportJson.export) && isObject(exportJson.export.history) ? exportJson.export.history : undefined;
+  const archiveCount = (key: string): number => (typeof archiveHistory?.[key] === "number" ? (archiveHistory[key] as number) : 0);
+  const archiveMissing = Array.isArray(archiveHistory?.missingCompactions) ? archiveHistory.missingCompactions.length : 0;
+  if (archiveCount("unreadableArchiveLines") || archiveCount("excludedArchiveLines") || archiveMissing) {
+    warnings.push(
+      `The compaction archive does not read as a whole: ${archiveCount("unreadableArchiveLines")} unreadable line(s), ${archiveCount("excludedArchiveLines")} line(s) of compactions the record never committed left out, ${archiveMissing} committed compaction(s) with no archived lines. The session export says what it could not show.`,
+    );
+  }
   generated("session/export.json", "session_export", exportJson, (redacted: Record<string, unknown>) => {
     for (const key of ["workspacePath", "workspace"]) if (redacted[key] === WORKSPACE_STAND_IN) redacted[key] = text(raw[key]) ?? workspacePath;
     if (isObject(redacted.contextInventory) && redacted.contextInventory.workspace === WORKSPACE_STAND_IN) {

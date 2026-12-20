@@ -121,7 +121,7 @@ export function createExclusivePrivateDir(dirPath: string): void {
 }
 
 /** Writes every byte of `bytes` to `fd`, retrying short writes; a write that makes no progress fails instead of looping. */
-function writeFully(fd: number, bytes: Buffer, failure: string): void {
+export function writeFully(fd: number, bytes: Buffer, failure: string): void {
   let offset = 0;
   while (offset < bytes.byteLength) {
     const written = fs.writeSync(fd, bytes, offset, bytes.byteLength - offset, null);
@@ -213,11 +213,10 @@ export function appendPrivateFile(
         fs.chmodSync(target, mode);
       } catch {}
     }
-    if (typeof data === "string") {
-      fs.writeSync(fd, data, undefined, options?.encoding ?? "utf8");
-    } else {
-      fs.writeSync(fd, data);
-    }
+    const bytes = typeof data === "string"
+      ? Buffer.from(data, options?.encoding ?? "utf8")
+      : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
+    writeFully(fd, bytes, "Could not append the complete data to the private file.");
     if (sync) fs.fsyncSync(fd);
   } finally {
     fs.closeSync(fd);
