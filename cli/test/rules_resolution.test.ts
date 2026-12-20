@@ -6,7 +6,9 @@ import { test } from "node:test";
 import { loadRulesConfig } from "../src/rules/config.js";
 import { resolveRules } from "../src/rules/projection.js";
 import { executeRulesCommand } from "../src/rules/command.js";
-import { trustedProjectRules } from "../src/startup_trust.js";
+import { resolveTrustedProjectRules, RulesContextLimitError, trustedProjectRules } from "../src/startup_trust.js";
+import { buildConfig } from "../src/config.js";
+import { AutonomousAgent } from "../src/agent.js";
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash, type SlashHost, type SlashReply } from "../src/slash/catalog.js";
 import { FENCE_BEGIN } from "../src/core/injection_scanner.js";
@@ -329,8 +331,9 @@ test("prompt integration uses the resolver and keeps legacy untrusted behavior",
     assert.match(trusted, /MODULE-PROMPT/);
     assert.match(trusted, /Project Instructions/);
     const tiny = rulesConfig(f, { maxBytes: 32, maxTokens: 4096 });
-    const bounded = trustedProjectRules(f.workspace, () => true, { rules: tiny, readOnly: false });
-    assert.ok(bounded === null || Buffer.byteLength(bounded, "utf8") <= 32, "explicit rules config bounds system prompt projection");
+    const decision = resolveTrustedProjectRules(f.workspace, () => true, { rules: tiny, readOnly: false });
+    assert.equal(decision.contextLimitReached, true, "mandatory overflow signal survives even when the warning cannot fit the budget");
+    assert.throws(() => trustedProjectRules(f.workspace, () => true, { rules: tiny, readOnly: false }), (error: unknown) => error instanceof RulesContextLimitError && /RULES_CONTEXT_LIMIT/.test(error.message));
     assert.equal(trustedProjectRules(f.workspace, undefined, { readOnly: true }), null, "read-only mode does not trust workspace rules");
   } finally {
     f.cleanup();
@@ -353,6 +356,48 @@ test("/rules is registered in the slash catalogue and routes through the shared 
     assert.equal(report.schemaVersion, 1);
     assert.ok(report.entries.some((entry: { source: string }) => entry.source === "AGENTS.md"));
     assert.ok(!reply.output.includes("ROUTE-RULE-BODY"));
+  } finally {
+    if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
+    else process.env.NEXUS_TRUST_WORKSPACE = saved;
+    f.cleanup();
+  }
+});
+
+test("projection generation advances when only an imported rules file changes", () => {
+  const f = workspaceFixture({
+    "AGENTS.md": "ROOT USES @docs/a.md",
+    "docs/a.md": "IMPORTED-VALUE-ONE",
+  });
+  try {
+    const one = resolveRules({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    const two = resolveRules({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(one.generation, two.generation, "unchanged inputs keep a stable generation");
+    assert.equal(one.promptDigest, two.promptDigest);
+    assert.ok(one.prompt?.includes("IMPORTED-VALUE-ONE"));
+    fs.writeFileSync(path.join(f.workspace, "docs", "a.md"), "IMPORTED-VALUE-TWO");
+    const changed = resolveRules({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.ok(changed.prompt?.includes("IMPORTED-VALUE-TWO"));
+    assert.notEqual(changed.promptDigest, one.promptDigest);
+    assert.notEqual(changed.generation, one.generation, "import content changes advance the projection generation");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("agent startup enforces the 20% context-relative rules ceiling and fails closed on mandatory overflow", () => {
+  const f = workspaceFixture({ "AGENTS.md": "MANDATORY-RULE " + "word ".repeat(2000) });
+  const saved = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const base = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+  const rules = rulesConfig(f, { maxBytes: 32768, maxTokens: 4096 });
+  try {
+    const tinyContext = { ...base, contextLimit: 2000, completionReserveTokens: 100, toolResponseReserveTokens: 100, rules };
+    assert.throws(() => new AutonomousAgent(tinyContext, 0, { durable: false }),
+      (error: unknown) => error instanceof RulesContextLimitError && /RULES_CONTEXT_LIMIT/.test(error.message),
+      "context-relative 20% ceiling rejects mandatory rules that exceed available input share");
+    const normalContext = { ...base, contextLimit: 65536, completionReserveTokens: 100, toolResponseReserveTokens: 100, rules };
+    const agent = new AutonomousAgent(normalContext, 0, { durable: false });
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /MANDATORY-RULE/);
   } finally {
     if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
     else process.env.NEXUS_TRUST_WORKSPACE = saved;

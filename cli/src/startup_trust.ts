@@ -112,6 +112,48 @@ const wrapPath = (value: string, width: number): string[] => wrapTokens(value.ma
 export interface TrustedProjectRulesOptions {
   readonly rules?: RulesConfig;
   readonly readOnly?: boolean;
+  /** Remaining model input capacity; rules receive at most 20% of this after reserves. */
+  readonly availableInputTokens?: number;
+}
+
+export interface TrustedProjectRulesResult {
+  readonly prompt: string | null;
+  readonly contextLimitReached: boolean;
+  readonly blocksCertification: boolean;
+  readonly warnings: readonly string[];
+  readonly generation: string;
+}
+
+export class RulesContextLimitError extends Error {
+  readonly code = "RULES_CONTEXT_LIMIT" as const;
+  constructor(readonly warnings: readonly string[]) {
+    super(`RULES_CONTEXT_LIMIT: mandatory Markdown rules do not fit the startup context budget${warnings.length ? ` (${warnings.slice(0, 4).join("; ")})` : ""}`);
+    this.name = "RulesContextLimitError";
+  }
+}
+
+/** Startup-facing resolution carrying the mandatory-overflow signal instead of dropping it behind a nullable prompt. */
+export function resolveTrustedProjectRules(
+  workspace: string,
+  isTrusted?: (workspace: string) => boolean,
+  options: TrustedProjectRulesOptions = {},
+): TrustedProjectRulesResult {
+  const trusted = (isTrusted ?? ((candidate: string) => isWorkspaceTrusted(candidate, Boolean(options.readOnly))))(workspace);
+  const resolution = resolveRules({
+    workspace,
+    homeDir: operatorConfigHome(),
+    trusted,
+    ...(options.rules ? { config: options.rules } : {}),
+    ...(options.availableInputTokens !== undefined ? { availableInputTokens: options.availableInputTokens } : {}),
+  });
+  const suppressUntrustedNotice = !trusted && resolution.includeSourceIds.length === 0 && !resolution.contextLimitReached;
+  return {
+    prompt: suppressUntrustedNotice ? null : resolution.prompt,
+    contextLimitReached: resolution.contextLimitReached,
+    blocksCertification: resolution.blocksCertification,
+    warnings: resolution.warnings,
+    generation: resolution.generation,
+  };
 }
 
 export function trustedProjectRules(
@@ -119,15 +161,9 @@ export function trustedProjectRules(
   isTrusted?: (workspace: string) => boolean,
   options: TrustedProjectRulesOptions = {},
 ): string | null {
-  const trusted = (isTrusted ?? ((candidate: string) => isWorkspaceTrusted(candidate, Boolean(options.readOnly))))(workspace);
-  const resolution = resolveRules({
-    workspace,
-    homeDir: operatorConfigHome(),
-    trusted,
-    ...(options.rules ? { config: options.rules } : {}),
-  });
-  if (!trusted && resolution.includeSourceIds.length === 0) return null;
-  return resolution.prompt;
+  const result = resolveTrustedProjectRules(workspace, isTrusted, options);
+  if (result.contextLimitReached) throw new RulesContextLimitError(result.warnings);
+  return result.prompt;
 }
 
 /**

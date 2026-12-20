@@ -78,6 +78,8 @@ interface InternalEntry {
   readonly header?: RuleHeader;
   readonly invalid?: InvalidHeaderInfo;
   readonly imports: readonly string[];
+  readonly importDigests: readonly string[];
+  readonly effectiveDigest: string;
   readonly refusedImports: readonly { readonly ref: string; readonly code: string }[];
   readonly body: string;
   readonly suspected: boolean;
@@ -224,6 +226,7 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
     }
     let expandedText = body;
     let imports: readonly string[] = [];
+    let importDigests: readonly string[] = [];
     let refusedImports: readonly { readonly ref: string; readonly code: string }[] = [];
     let expandedComplete = true;
     if (!invalid) {
@@ -238,6 +241,7 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       });
       expandedText = expanded.text;
       imports = expanded.imports.map((record) => cleanPath(record.relPath));
+      importDigests = expanded.imports.map((record) => record.digest);
       refusedImports = expanded.refused.map((record) => Object.freeze({ ref: record.ref, code: record.code }));
       expandedComplete = expanded.complete;
       for (const refused of refusedImports) initialWarnings.push(`Rules import ${refused.ref}: ${refused.code}`);
@@ -253,10 +257,11 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
         renderedBody = fenceSuspected(label, trimmed, scan);
       }
     }
+    const effectiveDigest = createHash("sha256").update(renderedBody, "utf8").digest("hex");
     internals.push({
-      base: source, module, header: invalid ? undefined : header, invalid, imports, refusedImports, body: renderedBody, suspected,
-      expandedComplete, active: false, status: invalid ? "INVALID" : "INACTIVE", block: null, projectedBytes: 0,
-      estimatedTokens: 0, matchedPaths: [], reasons: [], mandatory: false,
+      base: source, module, header: invalid ? undefined : header, invalid, imports, importDigests, effectiveDigest, refusedImports,
+      body: renderedBody, suspected, expandedComplete, active: false, status: invalid ? "INVALID" : "INACTIVE", block: null,
+      projectedBytes: 0, estimatedTokens: 0, matchedPaths: [], reasons: [], mandatory: false,
     });
   }
 
@@ -439,7 +444,9 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
     config: config.digest,
     stage,
     targets,
-    include: entries.filter((entry) => entry.projectionStatus === "INCLUDED" || entry.projectionStatus === "PARTIAL").map((entry) => [entry.id, entry.digest, entry.projectionStatus]),
+    include: internals
+      .filter((entry) => entry.status === "INCLUDED" || entry.status === "PARTIAL")
+      .map((entry) => [entry.base.id, entry.base.digest, entry.importDigests, entry.effectiveDigest, entry.status]),
   })).digest("hex").slice(0, 16);
   const knownComplete = discovery.complete && internals.every((entry) => entry.expandedComplete);
   const blocksCertification = selection.blocksCertification || !discovery.complete || internals.some((entry) => entry.invalid !== undefined || !entry.expandedComplete) || contextLimitReached;
