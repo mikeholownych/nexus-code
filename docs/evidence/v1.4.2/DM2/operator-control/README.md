@@ -240,6 +240,18 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   `{ pruned, incomplete }` from `saveSessionDigest`; incomplete overflow retains all records and is surfaced to the
   writer, while complete retention still prunes to ten.
 
+`c66c2303e` addresses the sixteenth independent review of `6b30a0cad`:
+
+- Delete preview now checks prepared deletion entries before active/archive lookup and reports the prepared fact,
+  original revision and archive match count consistently, so a deletion interrupted after archive purge but before
+  active replacement resumes through the same preview/confirm revision and settles under the lock. Command test
+  covers the slash-shared path through that interruption.
+- Provider recovery refresh now binds messages and tool definitions together; it re-admits/re-measures when either the
+  memory projection or effective tool list changes while waiting, and amended length-guard counting detects/recounts
+  tool changes and updates both caller variables before dispatch. Test covers rebinding altered tools together.
+- Prefix revalidation uses `prefixOnly` loading, skipping working-state and session-digest directory traversal when
+  only fact stores are needed for the Prefix; store test verifies prefix-only loads omit runtime projections.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -281,3 +293,4 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   memory/context/rules/compaction suites 120 passed on Node 24 and 120 on Node 22.
 - Follow-up `14ca21337`: same gates exit 0; focused suites 122 passed on Node 24 and 122 on Node 22.
 - Follow-up `1abf0681c`: same gates exit 0; focused suites 123 passed on Node 24 and 123 on Node 22.
+- Follow-up `c66c2303e`: same gates exit 0; focused suites 126 passed on Node 24 and 126 on Node 22.
