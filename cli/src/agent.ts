@@ -3911,11 +3911,11 @@ export class AutonomousAgent {
           this.tokenCountingState = "supported";
           this.tokenCountingDetail = undefined;
           if (caps) caps.tokenCounting = "supported";
-        } catch (err: any) {
+        } catch (err) {
           if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
           const kind = err instanceof TokenCountError ? err.kind : "unavailable";
           this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
-          this.tokenCountingDetail = `${kind}: ${String(err?.message ?? err).slice(0, 160)}`;
+          this.tokenCountingDetail = `${kind}: ${String(err instanceof Error ? err.message : err).slice(0, 160)}`;
           this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
           if (caps) {
             caps.tokenCounting = this.tokenCountingState;
@@ -4746,11 +4746,11 @@ export class AutonomousAgent {
           count = await client.countRequestTokens(current, tools, requestId, signal);
           this.tokenCountingState = "supported";
           if (caps) caps.tokenCounting = "supported";
-        } catch (err: any) {
+        } catch (err) {
           if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
           const kind = err instanceof TokenCountError ? err.kind : "unavailable";
           this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
-          this.tokenCountingDetail = `${kind}: ${String(err?.message ?? err).slice(0, 160)}`;
+          this.tokenCountingDetail = `${kind}: ${String(err instanceof Error ? err.message : err).slice(0, 160)}`;
           this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
           if (caps) caps.tokenCounting = this.tokenCountingState;
           unmeasured = `request counting ${this.tokenCountingDetail}`;
