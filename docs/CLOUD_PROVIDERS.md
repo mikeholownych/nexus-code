@@ -238,6 +238,10 @@ connection failures before any byte was sent. Aborted requests, 5xx answers, tim
 Local calls and requests refused before sending are not counted either. The global cap never substitutes a price from the models snapshot. These are budgets, not a
 guarantee of the provider's invoice.
 
+Each request sent counts toward the request limits, including a resend after a rejected parameter, a refreshed sign-in or
+an empty stream, even when a later attempt is refused. A receipt covering more than one send, or a send followed by a
+refusal, records the number as `executions`.
+
 Token limits count the input the provider charged, once per protocol. Anthropic and Bedrock report input apart from cache reads
 and cache writes, so base input, cache reads and cache writes are all counted (writes count even when no reads were reported);
 protocols whose input already includes cached tokens (`openai-chat`, `openai-responses`, `gemini-generate-content`) are counted once. A negative or non-finite provider count is treated as 0 so it can never lower a total. For example,

@@ -34,6 +34,7 @@ export interface InferenceReceipt {
   protocol: string;
   disclosure: "local" | "cloud";
   origin_class?: "local" | "cloud" | string;
+  /** Requests sent to the provider for this receipt, when not the one (or, for a refusal, none) its outcome implies. */
   executions?: number;
   outcome: "completed" | "failed" | "aborted";
   failureKind?: string;
@@ -133,8 +134,9 @@ function tokenCount(n: number | undefined): number {
 /** Add one cloud receipt to aggregate accounting without retaining its request-level details. */
 function addReceiptToTotals(t: UsageTotals, r: InferenceReceipt, priceForProvider?: string): void {
   // Requests refused before sending (disclosure, limits, missing credential) cost nothing.
-  if (r.disclosure !== "cloud" || r.failureKind === "policy_denied" || r.failureKind === "configuration_error") return;
-  t.requests++;
+  const sent = r.executions ?? (r.failureKind === "policy_denied" || r.failureKind === "configuration_error" ? 0 : 1);
+  if (r.disclosure !== "cloud" || sent === 0) return;
+  t.requests += sent;
   const charged = chargedInputTokens(r);
   t.inputTokens += charged;
   t.outputTokens += tokenCount(r.usage?.outputTokens);
@@ -181,7 +183,7 @@ export class UsageLedger {
   /** Aggregate-only accounting for cloud requests whose detailed receipts were opted out. */
   private readonly suppressedTotals = emptyUsageTotals();
   private readonly suppressedProviderTotals = new Map<string, UsageTotals>();
-  private reserved = new Map<string, number>();
+  private reserved = new Map<string, { tokens: number; requests: number }>();
   private reservedBy = new Map<string, string>();
   /** Workspaces whose `.nexus/.gitignore` has been verified by this process. */
   private readonly selfIgnored = new Set<string>();
@@ -197,19 +199,20 @@ export class UsageLedger {
   /**
    * Admit one cloud request under the limits, reserving `estimatedTokens` until it is recorded. Concurrent callers
    * (scheduled work units, subagents) see each other's reservations. Returns a refusal reason, or undefined.
+   * A resend passes the number already `sent` under the same id: each still counts, beside the one asked for.
    */
-  admit(requestId: string, estimatedTokens: number, costReported: boolean, providerId?: string, model?: string): string | undefined {
+  admit(requestId: string, estimatedTokens: number, costReported: boolean, providerId?: string, model?: string, sent = 0): string | undefined {
     if (this.providerLimitsConfig.error) return this.providerLimitsConfig.error;
     const own = providerId ? this.providerLimitsConfig.limits[providerId] : undefined;
     if (own && providerId) {
-      const refusal = this.admitProvider(providerId, own, estimatedTokens, costReported, model);
+      const refusal = this.admitProvider(providerId, own, requestId, sent, estimatedTokens, costReported, model);
       if (refusal) return refusal;
     }
     const t = this.admissionTotals();
-    const pendingTokens = [...this.reserved.values()].reduce((a, b) => a + b, 0);
+    const { pendingTokens, inFlight } = this.pendingFor(requestId, sent);
     const { maxRequests, maxTokens, maxCostUsd } = this.limits;
-    if (maxRequests !== undefined && t.requests + this.reserved.size + 1 > maxRequests) {
-      return `cloud request limit reached (NEXUS_CLOUD_MAX_REQUESTS=${maxRequests}; ${t.requests} recorded, ${this.reserved.size} in flight)`;
+    if (maxRequests !== undefined && t.requests + inFlight + 1 > maxRequests) {
+      return `cloud request limit reached (NEXUS_CLOUD_MAX_REQUESTS=${maxRequests}; ${t.requests} recorded, ${inFlight} in flight)`;
     }
     if (maxTokens !== undefined && t.inputTokens + t.outputTokens + pendingTokens + estimatedTokens > maxTokens) {
       return `cloud token limit would be exceeded (NEXUS_CLOUD_MAX_TOKENS=${maxTokens}; ${t.inputTokens + t.outputTokens} used, ${pendingTokens} reserved, ~${estimatedTokens} requested)`;
@@ -219,18 +222,29 @@ export class UsageLedger {
       if (t.unpricedRequests > 0) return `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: ${t.unpricedRequests} earlier cloud request(s) have no known cost; restart the process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`;
       if (t.costUsd >= maxCostUsd) return `cloud cost limit reached (NEXUS_CLOUD_MAX_COST_USD=${maxCostUsd}; $${t.costUsd.toFixed(4)} reported)`;
     }
-    this.reserved.set(requestId, estimatedTokens);
+    this.reserved.set(requestId, { tokens: estimatedTokens, requests: sent + 1 });
     if (providerId) this.reservedBy.set(requestId, providerId);
     return undefined;
   }
 
-  private admitProvider(providerId: string, limits: SpendingLimits, estimatedTokens: number, costReported: boolean, model?: string): string | undefined {
+  /** What is reserved besides the next send of `requestId`: its own earlier sends count, their token estimate is superseded. */
+  private pendingFor(requestId: string, sent: number, providerId?: string): { pendingTokens: number; inFlight: number } {
+    let pendingTokens = 0;
+    let inFlight = sent;
+    for (const [id, held] of this.reserved) {
+      if (id === requestId || (providerId !== undefined && this.reservedBy.get(id) !== providerId)) continue;
+      pendingTokens += held.tokens;
+      inFlight += held.requests;
+    }
+    return { pendingTokens, inFlight };
+  }
+
+  private admitProvider(providerId: string, limits: SpendingLimits, requestId: string, sent: number, estimatedTokens: number, costReported: boolean, model?: string): string | undefined {
     const t = this.admissionTotals(providerId);
-    const inFlight = [...this.reservedBy.entries()].filter(([, id]) => id === providerId).map(([req]) => this.reserved.get(req) ?? 0);
-    const pendingTokens = inFlight.reduce((a, b) => a + b, 0);
+    const { pendingTokens, inFlight } = this.pendingFor(requestId, sent, providerId);
     const name = `NEXUS_CLOUD_LIMITS[${providerId}]`;
-    if (limits.maxRequests !== undefined && t.requests + inFlight.length + 1 > limits.maxRequests) {
-      return `${providerId} request limit reached (${name}.maxRequests=${limits.maxRequests}; ${t.requests} recorded, ${inFlight.length} in flight)`;
+    if (limits.maxRequests !== undefined && t.requests + inFlight + 1 > limits.maxRequests) {
+      return `${providerId} request limit reached (${name}.maxRequests=${limits.maxRequests}; ${t.requests} recorded, ${inFlight} in flight)`;
     }
     if (limits.maxTokens !== undefined && t.inputTokens + t.outputTokens + pendingTokens + estimatedTokens > limits.maxTokens) {
       return `${providerId} token limit would be exceeded (${name}.maxTokens=${limits.maxTokens}; ${t.inputTokens + t.outputTokens} used, ${pendingTokens} reserved, ~${estimatedTokens} requested)`;
