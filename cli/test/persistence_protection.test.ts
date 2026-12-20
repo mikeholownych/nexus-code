@@ -706,6 +706,53 @@ test("goal journal preserves only validated worktree identities and still redact
   }
 });
 
+test("goal progress preserves validated candidate ids and worktree identities while redacting unrelated entropy", () => {
+  const root = fs.realpathSync(makeTempDir("nexus-pers002-goal-progress-"));
+  const workspace = path.join(root, syntheticHighEntropyPathPart);
+  fs.mkdirSync(workspace);
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: workspace });
+    execFileSync("git", ["config", "user.name", "fixture"], { cwd: workspace });
+    fs.writeFileSync(path.join(workspace, "a.txt"), "a\n");
+    execFileSync("git", ["add", "."], { cwd: workspace });
+    execFileSync("git", ["commit", "-qm", "base"], { cwd: workspace });
+    const identity = WorkspacePath.fromSelectedWorkspace(workspace);
+    const stateDir = path.join(root, "state");
+    const manager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [identity] });
+    const highEntropyCandidateId = "cand-79f044e125b781c6";
+    assert.ok(InformationFlowBoundary.getGlobalInstance().classifyText(highEntropyCandidateId).length > 0);
+    const candidate = { worktreeRoot: workspace, branch: "main", candidateId: highEntropyCandidateId };
+    manager.saveTaskState({
+      taskId: "goal-progress-protection",
+      sessionId: "goal-progress-protection",
+      id: "goal-progress-protection",
+      title: "goal progress protection",
+      workspacePath: identity.value,
+      workspace: identity.value,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      goalProgress: {
+        baseline: { candidate },
+        attempts: [{ candidate }],
+        note: `opaque ${syntheticHighEntropyPathPart}`,
+      },
+    } as unknown as DurableTaskState);
+    const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, "goal-progress-protection.json"), "utf8"));
+    assert.equal(persisted.goalProgress.baseline.candidate.candidateId, highEntropyCandidateId);
+    assert.equal(persisted.goalProgress.attempts[0].candidate.candidateId, highEntropyCandidateId);
+    assert.equal(persisted.goalProgress.baseline.candidate.worktreeRoot, workspace);
+    assert.equal(persisted.goalProgress.attempts[0].candidate.worktreeRoot, workspace);
+    assert.notEqual(persisted.goalProgress.note, `opaque ${syntheticHighEntropyPathPart}`);
+    assert.match(persisted.goalProgress.note, /REDACTED/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("typed WorkspacePath does not exempt arbitrary high-entropy message content", () => {
   const root = makeTempDir("nexus-pers002-typed-payload-");
   const workspace = path.join(root, "workspace");
