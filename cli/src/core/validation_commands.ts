@@ -298,6 +298,16 @@ child.on("error", (err) => {
 child.on("close", (code, sig) => finalize(code, sig));
 `;
 
+/** A worker that could not store its whole log says so on the record and at the head of the excerpt, never silently. */
+function noteLogCapture(record: ValidationCheckRecord, receipt: ValidationCommandExitReceipt): void {
+  if (receipt.logCaptureFailed !== true) return;
+  const lost = Number.isSafeInteger(receipt.lostBytes) && (receipt.lostBytes as number) >= 0 ? (receipt.lostBytes as number) : 0;
+  record.logCaptureFailed = true;
+  record.lostLogBytes = lost;
+  const notice = `[log capture failed: ${lost} byte(s) of output are not in this log]`;
+  record.outputExcerpt = record.outputExcerpt ? `${notice}\n${record.outputExcerpt}` : notice;
+}
+
 function sanitizeId(raw: string, label: string): string {
   const cleaned = raw.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 96);
   if (!cleaned || !SAFE_ID.test(cleaned) || cleaned === "." || cleaned === "..") {
@@ -860,6 +870,7 @@ export class ValidationCommandManager {
     reconciled.exitCode = exitReceipt?.exitCode ?? null;
     reconciled.signal = exitReceipt?.signal ?? "SIGTERM";
     if (rawLog) reconciled.outputExcerpt = rawLog;
+    if (exitReceipt) noteLogCapture(reconciled, exitReceipt);
     if (exitReceipt?.outputSha256) reconciled.outputSha256 = exitReceipt.outputSha256;
     const saved = this.persistRecord(taskId, reconciled, opts.ledger);
     return { record: saved, cancelled: true, alreadyTerminal: false };
@@ -928,6 +939,7 @@ export class ValidationCommandManager {
         record.signal = exitReceipt.signal;
         record.outputSha256 = exitReceipt.outputSha256;
         if (rawLog) record.outputExcerpt = rawLog;
+        noteLogCapture(record, exitReceipt);
         record.endDiffFingerprint = endFp.diffFingerprint;
         record.mutatedDuringRun = mutatedDuringRun;
 

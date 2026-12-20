@@ -10,7 +10,8 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
-import { SUPERVISOR_SCRIPT } from "../src/core/validation_commands.js";
+import { SUPERVISOR_SCRIPT, ValidationCommandManager } from "../src/core/validation_commands.js";
+import { execFileSync } from "node:child_process";
 
 const roots: string[] = [];
 after(() => { for (const root of roots) fs.rmSync(root, { recursive: true, force: true }); });
@@ -88,4 +89,61 @@ test("a log write that fails reports the capture failure and accounts for every 
   assert.equal(receipt.lostBytes, 64 - 21, "bytes that fit under the cap but could not be stored");
   assert.equal(receipt.truncatedBytes, 36, "bytes above the cap");
   assert.equal(stored.length + receipt.lostBytes + receipt.truncatedBytes, 100);
+});
+
+// Host side: a worker that reported a lossy log must not read as a clean check.
+function gitWorkspace(): { dir: string; state: string } {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-validation-host-"));
+  roots.push(dir);
+  execFileSync("git", ["init", "-q", "-b", "main"], { cwd: dir });
+  execFileSync("git", ["-c", "user.email=t@nexus.local", "-c", "user.name=t", "commit", "-q", "--allow-empty", "-m", "i"], { cwd: dir });
+  const state = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-validation-state-"));
+  roots.push(state);
+  fs.chmodSync(state, 0o700);
+  return { dir, state };
+}
+
+async function finishedWith(extra: Record<string, unknown>) {
+  const ws = gitWorkspace();
+  const mgr = new ValidationCommandManager({ baseDir: path.join(ws.state, "val-cmds") });
+  const started = await mgr.startCheck({ taskId: "t1", workspace: ws.dir, command: "echo captured-output", waitMs: 0, authorize: async () => ({ allowed: true }) });
+  const receipt = started.record.exitReceiptPath!;
+  for (let i = 0; i < 200 && !fs.existsSync(receipt); i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  const written = JSON.parse(fs.readFileSync(receipt, "utf8"));
+  fs.writeFileSync(receipt, JSON.stringify({ ...written, ...extra }));
+  return { mgr, ws, checkId: started.record.checkId };
+}
+
+test("a check whose worker reported a lossy log says so on the record and in the excerpt (D476)", async () => {
+  const { mgr, ws, checkId } = await finishedWith({ logCaptureFailed: true, lostBytes: 43 });
+  const polled = mgr.pollCheck("t1", checkId, { workspace: ws.dir });
+  assert.equal(polled.record.outcome, "passed");
+  assert.equal(polled.record.logCaptureFailed, true);
+  assert.equal(polled.record.lostLogBytes, 43);
+  assert.match(polled.record.outputExcerpt ?? "", /log capture failed: 43 byte\(s\) of output are not in this log/);
+  assert.deepEqual(mgr.loadCheck("t1", checkId)?.lostLogBytes, 43, "the persisted record carries it");
+});
+
+test("a clean capture shows nothing extra (D476 control)", async () => {
+  const { mgr, ws, checkId } = await finishedWith({});
+  const polled = mgr.pollCheck("t1", checkId, { workspace: ws.dir });
+  assert.equal(polled.record.outcome, "passed");
+  assert.equal(polled.record.logCaptureFailed, undefined);
+  assert.equal(polled.record.lostLogBytes, undefined);
+  assert.doesNotMatch(polled.record.outputExcerpt ?? "", /log capture failed/);
+});
+
+test("the cancel path also reports a lossy log (D476)", async () => {
+  const ws = gitWorkspace();
+  const mgr = new ValidationCommandManager({ baseDir: path.join(ws.state, "val-cmds") });
+  const started = await mgr.startCheck({ taskId: "t2", workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });
+  const receipt = started.record.exitReceiptPath!;
+  // The stopped worker cannot finish, so the receipt it would have written is put in place for the host to read.
+  process.kill(started.record.processIdentity!.pid, "SIGSTOP");
+  fs.writeFileSync(receipt, JSON.stringify({ version: 1, checkId: started.record.checkId, exitCode: null, signal: "SIGTERM", timedOut: false, cancelled: true, endedAt: new Date().toISOString(), durationMs: 1, outputSha256: "0".repeat(64), logCaptureFailed: true, lostBytes: 9 }));
+  const cancelled = await mgr.cancelCheck("t2", started.record.checkId, { workspace: ws.dir, graceMs: 100 });
+  assert.equal(cancelled.record.outcome, "cancelled");
+  assert.equal(cancelled.record.logCaptureFailed, true);
+  assert.equal(cancelled.record.lostLogBytes, 9);
+  assert.match(cancelled.record.outputExcerpt ?? "", /log capture failed: 9 byte\(s\)/);
 });

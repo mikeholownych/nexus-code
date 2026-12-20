@@ -144,6 +144,10 @@ export interface ValidationCheckRecord {
   invalidatedAt?: string;
   outputExcerpt?: string;
   outputSha256?: string;
+  /** The worker could not store the whole retained log; `outputSha256` still covers the full stream. */
+  logCaptureFailed?: boolean;
+  /** Bytes that fit under the log cap but are not in the log because a write failed. */
+  lostLogBytes?: number;
   logRef?: string;
   failureClassification?: ValidationFailureClassification;
   failingTests?: string[];
