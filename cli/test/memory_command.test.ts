@@ -949,3 +949,39 @@ test("length-guarded recovery retry rechecks and counts the amended payload befo
     f.cleanup();
   }
 });
+
+test("archive-only facts preview and confirm deletion through the command path", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const original = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "ARCHIVE-ONLY-ORIGINAL-FACT", pinned: true, now: NOW,
+    });
+    const successor = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "ARCHIVE-ONLY-SUCCESSOR-FACT", supersedes: original.fact.id, now: NOW,
+    });
+    const paths = memoryPaths(f.workspace, f.home);
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(original.fact.id));
+    const previewRun = executeMemoryCommand(`delete ${original.fact.id} --json`, options);
+    assert.equal(previewRun.success, true, previewRun.output);
+    assert.equal(previewRun.mutated, false);
+    const preview = JSON.parse(previewRun.output);
+    assert.equal(preview.tier, "project");
+    assert.equal(preview.pinned, true);
+    assert.equal(preview.archive_matches, 1);
+    assert.equal(preview.statement, "ARCHIVE-ONLY-ORIGINAL-FACT");
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 1);
+    const confirmed = executeMemoryCommand(`delete ${original.fact.id} --json --confirm ${preview.revision}`, options);
+    assert.equal(confirmed.success, true, confirmed.output);
+    assert.equal(confirmed.mutated, true);
+    const report = JSON.parse(confirmed.output);
+    assert.equal(report.archive_purged, 1);
+    assert.equal(report.deleted, true);
+    assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(original.fact.id), "archive-only deletion purges the archived record");
+    assert.deepEqual(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.map((fact) => fact.id), [successor.fact.id], "active successor is untouched");
+  } finally {
+    f.cleanup();
+  }
+});

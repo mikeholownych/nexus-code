@@ -202,7 +202,23 @@ function ensureContainedDirectory(root: string, dir: string): void {
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-function readBoundedRegular(file: string, maxBytes: number, root: string): ReadResult {
+function privateMetadataSafe(stat: fs.Stats): boolean {
+  const uidOk = typeof process.getuid !== "function" || stat.uid === process.getuid();
+  return uidOk && (stat.mode & 0o077) === 0;
+}
+
+function privateMemoryParentSafe(root: string, file: string): boolean {
+  const dir = path.dirname(file);
+  try {
+    const stat = fs.lstatSync(dir);
+    if (stat.isSymbolicLink() || !stat.isDirectory() || !privateMetadataSafe(stat)) return false;
+    return contained(root, dir);
+  } catch {
+    return false;
+  }
+}
+
+function readBoundedRegular(file: string, maxBytes: number, root: string, privatePolicy = false): ReadResult {
   let link: fs.Stats;
   try {
     link = fs.lstatSync(file);
@@ -212,6 +228,9 @@ function readBoundedRegular(file: string, maxBytes: number, root: string): ReadR
   }
   if (link.isSymbolicLink() || !link.isFile() || link.nlink !== 1 || link.size > maxBytes) {
     return { status: "invalid", code: link.isSymbolicLink() ? "MEMORY_SYMLINK" : "MEMORY_FILE_INVALID" };
+  }
+  if (privatePolicy && (!privateMetadataSafe(link) || !privateMemoryParentSafe(root, file))) {
+    return { status: "invalid", code: "MEMORY_PERMISSIONS_INVALID" };
   }
   if (!contained(root, file)) return { status: "invalid", code: "MEMORY_PATH_ESCAPE" };
   let fd: number;
@@ -264,7 +283,8 @@ function scrubFact(fact: MemoryFact): { fact: MemoryFact; unsafe: boolean } {
 }
 
 function decodeFacts(kind: MemoryFactKind, file: string, root: string, limit: number, diagnostics: MemoryDiagnostic[], tier: MemoryTier) {
-  const read = readBoundedRegular(file, limit, root);
+  // Operator facts are private (owner-only); project facts are intentionally shareable as Git-tracked files.
+  const read = readBoundedRegular(file, limit, root, kind === "user");
   const location = tier === "global" ? "~/.nexus/memory/user_facts.jsonl" : ".nexus/memory/facts.jsonl";
   if (read.status === "absent") return { facts: [] as MemoryFact[], blocked: false };
   if (read.status === "invalid") {
@@ -288,7 +308,7 @@ function decodeFacts(kind: MemoryFactKind, file: string, root: string, limit: nu
 }
 
 function decodeSingle<K extends "working" | "digest">(kind: K, file: string, root: string, limit: number, tier: "global" | "project" | "session", location: string, diagnostics: MemoryDiagnostic[]) {
-  const read = readBoundedRegular(file, limit, root);
+  const read = readBoundedRegular(file, limit, root, true);
   if (read.status === "absent") return null;
   if (read.status === "invalid") {
     diagnostics.push({ tier, location, code: read.code ?? "MEMORY_FILE_INVALID", message: "record quarantined; source left unchanged" });
@@ -453,23 +473,28 @@ function deletedIds(file: string, root: string): Set<string> {
 const SESSION_SCAN_LIMIT = 1024;
 
 /** The same deterministic bounded digest scan is used for reads and pruning; overflow is reported, never silent. */
-function sessionDigestScan(dir: string): { names: string[]; total: number; truncated: boolean } {
+function sessionDigestScan(dir: string): { names: string[]; truncated: boolean } {
   const names: string[] = [];
-  let total = 0;
+  const entryReadLimit = SESSION_SCAN_LIMIT * 2;
+  let entriesRead = 0;
+  let truncated = false;
   const handle = fs.opendirSync(dir);
   try {
     for (;;) {
       const entry = handle.readSync();
       if (!entry) break;
-      if (!entry.name.endsWith(".json")) continue;
-      total++;
-      if (names.length < SESSION_SCAN_LIMIT) names.push(entry.name);
+      entriesRead++;
+      if (entry.name.endsWith(".json")) {
+        if (names.length < SESSION_SCAN_LIMIT) names.push(entry.name);
+        else { truncated = true; break; }
+      }
+      if (entriesRead >= entryReadLimit) { truncated = true; break; }
     }
   } finally {
     handle.closeSync();
   }
   names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  return { names, total, truncated: total > SESSION_SCAN_LIMIT };
+  return { names, truncated };
 }
 
 export interface MemoryLoadInput {
@@ -502,7 +527,7 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
       try {
         const scan = sessionDigestScan(paths.sessionsDir);
         if (scan.truncated) {
-          diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_SCAN_TRUNCATED", message: `session digest scan stopped at ${SESSION_SCAN_LIMIT} of ${scan.total} entries; newest records beyond the bound may be absent` });
+          diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_SCAN_TRUNCATED", message: `session digest scan stopped at ${SESSION_SCAN_LIMIT} entries; newest records beyond the bound may be absent` });
         }
         const decoded: SessionDigest[] = [];
         for (const name of scan.names) {
@@ -1212,6 +1237,31 @@ function readArchiveSnapshot(root: string, archive: string, id: string): Archive
   return { matches, digest: createHash("sha256").update(bytes).digest("hex") };
 }
 
+function findArchivedFact(root: string, archive: string, id: string, tier: MemoryTier): { fact: MemoryFact; snapshot: ArchiveSnapshot } | null {
+  const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (read.status === "absent") return null;
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion requires archive access");
+  const bytes = read.bytes!;
+  let matches = 0;
+  let fact: MemoryFact | undefined;
+  for (const line of bytes.toString("utf8").split("\n")) {
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      if (parsed.id !== id) continue;
+      matches++;
+      const candidate = parsed as MemoryFact;
+      encodeMemory(tier === "global" ? "user" : "project", [candidate]);
+      fact = candidate;
+    } catch {
+      // Keep counting matches; a malformed matching record cannot serve as the preview fact.
+    }
+  }
+  if (!matches) return null;
+  if (!fact) throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "archived record for the target id is malformed");
+  return { fact, snapshot: { matches, digest: createHash("sha256").update(bytes).digest("hex") } };
+}
+
 /** Purge every archive record matching `id`; fail closed on an unreadable archive and return the purged count. */
 function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: string): number {
   const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
@@ -1335,6 +1385,22 @@ export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePrevi
       // Invalid private metadata cannot authorize a preview.
     }
   }
+  for (const tier of ["global", "project"] as const) {
+    if (tier === "project" && input.trusted !== true) continue;
+    const root = tier === "global" ? paths.home : paths.workspace;
+    const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+    const archived = findArchivedFact(root, archive, input.id, tier);
+    if (archived) {
+      return Object.freeze({
+        id: archived.fact.id,
+        tier,
+        fact: archived.fact,
+        pinned: archived.fact.pinned,
+        archiveMatches: archived.snapshot.matches,
+        revision: deleteRevision(tier, archived.fact, archived.snapshot),
+      });
+    }
+  }
   if (input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
   throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
 }
@@ -1390,9 +1456,11 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
       if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before deleting");
       const index = loaded.facts.findIndex((fact) => fact.id === input.id);
-      if (index < 0) return "not_found" as const;
-      const snapshot = readArchiveSnapshot(root, archive, input.id);
-      const revision = deleteRevision(tier, loaded.facts[index]!, snapshot);
+      const archived = index < 0 ? findArchivedFact(root, archive, input.id, tier) : null;
+      if (index < 0 && !archived) return "not_found" as const;
+      const targetFact = index >= 0 ? loaded.facts[index]! : archived!.fact;
+      const snapshot = index >= 0 ? readArchiveSnapshot(root, archive, input.id) : archived!.snapshot;
+      const revision = deleteRevision(tier, targetFact, snapshot);
       if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
         throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run the command again for a fresh digest");
       }
@@ -1402,18 +1470,20 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         if (ignoreWarning) warnings.push(ignoreWarning);
       }
       const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
-      const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", fact: loaded.facts[index]! };
+      const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", fact: targetFact };
       const preparedEntries = boundDeleteEntries([...entries, prepared]);
       writeDeleteState(stateFile, root, preparedEntries);
       // Archive purge is published and verified before the active record is removed. If anything below fails,
-      // pausing admission suppresses the ID; a retry can still find the active record and finish the purge.
+      // pausing admission suppresses the ID; a retry can still find the active/archive record and finish the purge.
       const archivePurged = purgeArchiveId(paths, root, archive, input.id);
-      const kept = loaded.facts.filter((fact) => fact.id !== input.id);
-      writeCanonical(paths, root, target, kind, kept);
+      if (index >= 0) {
+        const kept = loaded.facts.filter((fact) => fact.id !== input.id);
+        writeCanonical(paths, root, target, kind, kept);
+      }
       const tombstone: DeleteStateEntry = { id: prepared.id, tier: prepared.tier, revision: prepared.revision, archiveMatches: prepared.archiveMatches, stage: "complete" };
       writeDeleteState(stateFile, root, boundDeleteEntries([...entries, tombstone]));
       return {
-        fact: loaded.facts[index]!,
+        fact: targetFact,
         tier,
         archiveMatches: snapshot.matches,
         archivePurged,

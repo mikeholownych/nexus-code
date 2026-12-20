@@ -289,7 +289,7 @@ test("session digest retention prioritizes timestamps rather than filenames and 
   const f = fixture();
   try {
     const paths = memoryPaths(f.workspace, f.home);
-    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
     const makeDigest = (sessionId: string, timestamp: string): SessionDigest => ({
       session_id: sessionId, timestamp, branch: "main", summary: `summary-${sessionId}`,
       touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
@@ -452,7 +452,7 @@ test("session digest reads and pruning use the same bounded scan and report over
   const f = fixture();
   try {
     const paths = memoryPaths(f.workspace, f.home);
-    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
     const make = (i: number, timestamp: string): SessionDigest => ({
       session_id: `session-${String(i).padStart(3, "0")}`, timestamp, branch: "main", summary: `summary-${i}`,
       touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
@@ -476,7 +476,7 @@ test("session digest reads and pruning use the same bounded scan and report over
     const overflow = fixture();
     try {
       const overflowPaths = memoryPaths(overflow.workspace, overflow.home);
-      fs.mkdirSync(overflowPaths.sessionsDir, { recursive: true });
+      fs.mkdirSync(overflowPaths.sessionsDir, { recursive: true, mode: 0o700 });
       for (let i = 0; i < 1026; i++) {
         const timestamp = new Date(Date.parse("2026-11-01T00:00:00.000Z") + i * 1000).toISOString();
         fs.writeFileSync(path.join(overflowPaths.sessionsDir, `${String(i).padStart(4, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
@@ -739,6 +739,55 @@ test("delete interrupted between active removal and completion recovers from pre
   } finally {
     fs.renameSync = originalRename;
     syncBuiltinESMExports();
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("private memory reads enforce owner-only permissions while project facts remain shareable", () => {
+  const f = fixture();
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const global = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", category: "invariant", statement: "Private operator fact", now: NOW });
+    const project = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Shareable project fact", now: NOW });
+    saveWorkingState({ workspace: f.workspace, homeDir: f.home, trusted: true, state: { session_id: "s1", active_goal: "goal", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: null, tokens: 1 } });
+    saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: { session_id: "s1", timestamp: NOW.toISOString(), branch: "main", summary: "digest", touched_paths: [], promoted_fact_ids: [], tokens: 1 } });
+    const baseline = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(baseline.userFacts.length, 1);
+    assert.equal(baseline.projectFacts.length, 1);
+    assert.ok(baseline.working && baseline.digests.length === 1);
+
+    fs.chmodSync(paths.userFacts, 0o644);
+    const unsafeFile = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(unsafeFile.userFacts.length, 0, "operator fact file with group/other permissions is not admitted");
+    assert.ok(unsafeFile.diagnostics.some((item) => item.code === "MEMORY_PERMISSIONS_INVALID"));
+    fs.chmodSync(paths.userFacts, 0o600);
+
+    fs.chmodSync(path.dirname(paths.userFacts), 0o755);
+    const unsafeDir = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(unsafeDir.userFacts.length, 0, "operator memory directory must be private");
+    assert.ok(unsafeDir.diagnostics.some((item) => item.code === "MEMORY_PERMISSIONS_INVALID"));
+    fs.chmodSync(path.dirname(paths.userFacts), 0o700);
+
+    fs.chmodSync(paths.projectFacts, 0o644);
+    const sharedProject = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(sharedProject.projectFacts.length, 1, "Git-shareable project facts preserve normal file permissions");
+    assert.equal(sharedProject.projectFacts[0]?.id, project.fact.id);
+
+    fs.chmodSync(paths.working, 0o644);
+    const unsafeWorking = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(unsafeWorking.working, null, "project runtime working state requires private permissions");
+    assert.ok(unsafeWorking.diagnostics.some((item) => item.code === "MEMORY_PERMISSIONS_INVALID"));
+
+    const digestFile = path.join(paths.sessionsDir, "s1.json");
+    fs.chmodSync(digestFile, 0o644);
+    const unsafeDigest = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(unsafeDigest.digests.length, 0, "session digest files require private permissions");
+    assert.ok(unsafeDigest.diagnostics.some((item) => item.code === "MEMORY_PERMISSIONS_INVALID"));
+    assert.equal(global.fact.id.length, 32);
+  } finally {
     if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
   }
