@@ -524,6 +524,12 @@ export class WorktreeManager {
     const worktreePath = path.join(this.getWorktreesBaseDir(), taskId);
     const branch = `nexus/${taskId}`;
 
+    const mergedTip = options?.alreadyMergedTip && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(options.alreadyMergedTip) ? options.alreadyMergedTip : undefined;
+    if (!fs.existsSync(worktreePath) && mergedTip) {
+      // The checkout was removed after the merge landed and only the branch is left: finish that and nothing else.
+      const finished = this.finishMergedCleanup(taskId, mergedTip, false);
+      if (finished) return finished;
+    }
     if (!fs.existsSync(worktreePath)) {
       return {
         success: false,
@@ -622,17 +628,11 @@ export class WorktreeManager {
             error: `OPERATION_IN_PROGRESS: The destination checkout has a Git operation in progress (${inProgress}). Finish or abort it yourself, then merge again; nothing was changed.`,
           };
         }
-        // A merge that already landed and only failed to clean up is finished, never repeated.
-        if (options?.alreadyMergedTip && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(options.alreadyMergedTip) &&
-            pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", options.alreadyMergedTip, "HEAD"], { allowFailure: true }).status === 0) {
-          const cleanup = this.discardWorktree(taskId);
-          return {
-            success: true,
-            taskId,
-            branch,
-            commitsMerged: 0,
-            ...(cleanup.success ? {} : { mergedTip: options.alreadyMergedTip, cleanup: { complete: false as const, error: cleanup.error || "cleanup failed" } }),
-          };
+        // A merge that already landed and only failed to clean up is finished, never repeated: but only while the
+        // checkout still holds exactly what was merged. Anything added since is new work, never discarded unseen.
+        if (mergedTip) {
+          const finished = this.finishMergedCleanup(taskId, mergedTip, true);
+          if (finished) return finished;
         }
         // 1. Re-check destination HEAD movement before mutating destination refs (V132-12)
         const currentDestinationHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
@@ -806,6 +806,42 @@ export class WorktreeManager {
   }
 
   /**
+   * Finishes the cleanup of a merge that already landed. Returns undefined when `tip` is not in the destination or the
+   * checkout holds anything the merge did not (then the caller treats it as a new merge, and the checkout is kept).
+   */
+  private finishMergedCleanup(taskId: string, tip: string, checkoutExists: boolean): WorktreeMergeResult | undefined {
+    const worktreePath = path.join(this.getWorktreesBaseDir(), taskId);
+    const branch = `nexus/${taskId}`;
+    if (pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", tip, "HEAD"], { allowFailure: true }).status !== 0) return undefined;
+    let cleanup: { success: boolean; error?: string };
+    if (checkoutExists) {
+      let held: string;
+      try {
+        held = prepareTaskMerge(worktreePath, branch, pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim()).tree;
+      } catch {
+        return undefined;
+      }
+      if (held !== pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", `${tip}^{tree}`]).stdout.trim()) return undefined;
+      cleanup = this.discardWorktree(taskId);
+    } else {
+      const exists = pinnedGit(this.gitRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true }).status === 0;
+      try {
+        if (exists) pinnedGit(this.gitRoot, ["branch", "-D", "--", branch]);
+        cleanup = { success: true };
+      } catch (err) {
+        cleanup = { success: false, error: `Deleting branch ${printable(branch)} failed: ${String(err)}` };
+      }
+    }
+    return {
+      success: true,
+      taskId,
+      branch,
+      commitsMerged: 0,
+      ...(cleanup.success ? {} : { mergedTip: tip, cleanup: { complete: false as const, error: cleanup.error || "cleanup failed" } }),
+    };
+  }
+
+  /**
    * Completely destroys an ephemeral worktree without affecting the main working tree.
    */
   public discardWorktree(taskId: string): { success: boolean; error?: string; checkoutRemoved?: true } {
@@ -852,7 +888,7 @@ export class WorktreeManager {
  * that succeeds, neither the task branch nor its index needs to change.
  * Omitting the message requests a read-only destination-drift preview.
  */
-function prepareTaskMerge(dir: string, branch: string, destination: string, message?: string): { tip: string; patchSummary: string } {
+function prepareTaskMerge(dir: string, branch: string, destination: string, message?: string): { tip: string; patchSummary: string; tree: string } {
   const ref = pinnedGit(dir, ["symbolic-ref", "--quiet", "HEAD"]).stdout.trim();
   if (ref !== `refs/heads/${branch}`) throw new Error("The task worktree is no longer on its original branch.");
   const head = pinnedGit(dir, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
@@ -880,7 +916,7 @@ function prepareTaskMerge(dir: string, branch: string, destination: string, mess
     if (dirty) run(["add", "-A"]);
     const tree = run(["write-tree"]);
     const patchSummary = run(["diff", "--stat", "--end-of-options", base, tree]);
-    if (message === undefined || !dirty) return { tip: head, patchSummary };
+    if (message === undefined || !dirty) return { tip: head, patchSummary, tree };
     if (!message.trim()) throw new Error("Cannot prepare a task commit with an empty message.");
     if (tree === run(["rev-parse", "HEAD^{tree}"])) {
       throw new Error("No working changes to commit. Resolve the staged task changes before merging.");
@@ -890,7 +926,7 @@ function prepareTaskMerge(dir: string, branch: string, destination: string, mess
     if (signing.status !== 0 && signing.status !== 1) throw new Error("Cannot read task commit signing policy.");
     const sign = signing.stdout.trim() === "true" ? ["-S"] : [];
     const tip = run(["commit-tree", tree, "-p", head, ...sign, "-m", message]);
-    return { tip, patchSummary };
+    return { tip, patchSummary, tree };
   } finally {
     fs.rmSync(scratch, { recursive: true, force: true });
   }

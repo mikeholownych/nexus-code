@@ -1454,7 +1454,7 @@ export class AutonomousAgent {
       return { success: false, commitsMerged: 0, error: "This is a named worktree: merge it with `nexus worktree merge` (it needs a recorded verification) from inside it." };
     }
     const destination = readWorktreeDestination(this.activeWorktree);
-    if (!destination && !options?.allowDestinationAdvance) {
+    if (!destination && !options?.allowDestinationAdvance && !this.activeWorktree.mergedTip) {
       return {
         success: false,
         taskId: this.activeWorktree.taskId,
@@ -1488,8 +1488,8 @@ export class AutonomousAgent {
       if (this.durable) {
         try {
           this.checkpointDurableState("worktree merged; cleanup pending");
-        } catch (error: any) {
-          note += ` The pending cleanup could not be saved: ${String(error?.message ?? error)}`;
+        } catch (error) {
+          note += ` The pending cleanup could not be saved: ${error instanceof Error ? error.message : String(error)}`;
         }
       }
       console.warn(pc.yellow(`⚠️ ${note}`));

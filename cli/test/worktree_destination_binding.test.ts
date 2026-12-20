@@ -267,6 +267,46 @@ describe("agent entry point", () => {
     } finally { await run.cleanup(); }
   });
 
+  test("H1 agent: work added after a completed merge is refused and kept, never discarded by the cleanup retry", { timeout: 120_000 }, async () => {
+    const run = await runTask({ moveDestination: false });
+    try {
+      const retained = run.agent.getActiveWorktree();
+      assert.ok(retained);
+      git(run.repo, "worktree", "lock", "--reason", "operator hold", retained!.worktreePath);
+      const merged = run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent));
+      assert.equal(merged.cleanup?.complete, false);
+      fs.writeFileSync(path.join(retained!.worktreePath, "two.txt"), "two\n");
+      fs.writeFileSync(path.join(retained!.worktreePath, "math.js"), "exports.add = (a, b) => b + a;\n");
+      git(run.repo, "worktree", "unlock", retained!.worktreePath);
+      const retried = run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent));
+      // The checkout no longer matches what was validated: refused, and nothing is discarded.
+      assert.equal(retried.success, false);
+      assert.ok(fs.existsSync(retained!.worktreePath), "the checkout is kept");
+      assert.equal(fs.readFileSync(path.join(retained!.worktreePath, "two.txt"), "utf8"), "two\n");
+      assert.equal(fs.readFileSync(path.join(retained!.worktreePath, "math.js"), "utf8"), "exports.add = (a, b) => b + a;\n");
+      assert.ok(run.agent.getActiveWorktree(), "the binding is kept");
+    } finally { await run.cleanup(); }
+  });
+
+  test("a legacy binding whose merge landed through the explicit decision can finish its cleanup retry", { timeout: 120_000 }, async () => {
+    const run = await runTask({ moveDestination: false });
+    try {
+      const retained = run.agent.getActiveWorktree()!;
+      // Make it a legacy binding: no recorded destination.
+      (run.agent as any).activeWorktree = { taskId: retained.taskId, worktreePath: retained.worktreePath, branch: retained.branch, kind: "task" };
+      git(run.repo, "worktree", "lock", "--reason", "operator hold", retained.worktreePath);
+      assert.equal(run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent)).code, "DESTINATION_UNRECORDED");
+      const merged = run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent), { allowDestinationAdvance: true });
+      assert.equal(merged.cleanup?.complete, false);
+      git(run.repo, "worktree", "unlock", retained.worktreePath);
+      const head = git(run.repo, "rev-parse", "HEAD");
+      const retried = run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent));
+      assert.equal(retried.success, true, retried.error);
+      assert.equal(git(run.repo, "rev-parse", "HEAD"), head, "no second merge");
+      assert.equal(fs.existsSync(retained.worktreePath), false);
+    } finally { await run.cleanup(); }
+  });
+
   test("D168 an unrelated destination commit is refused until the operator decides, across resume", { timeout: 120_000 }, async () => {
     const run = await runTask({ moveDestination: true });
     try {
@@ -684,6 +724,68 @@ describe("DR88 cleanup after a completed merge", () => {
       assert.equal(git(repo, "rev-parse", "HEAD"), headAfterMerge, "no second merge");
       assert.equal(fs.existsSync(created.worktreePath), false);
       assert.equal(branchExists(repo, "nexus/task-a"), false);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  for (const change of ["an untracked file", "a modified tracked file", "an untracked directory"] as const) {
+    test(`H1 work added after a completed merge is merged, never discarded by the cleanup retry: ${change}`, () => {
+      const root = tmp();
+      try {
+        const repo = makeRepo(root);
+        const manager = new WorktreeManager(repo);
+        const created = manager.createWorktree("task-a");
+        fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+        git(repo, "worktree", "lock", "--reason", "operator hold", created.worktreePath);
+        const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+        assert.equal(merged.cleanup?.complete, false);
+        if (change === "an untracked file") fs.writeFileSync(path.join(created.worktreePath, "two.txt"), "two\n");
+        else if (change === "a modified tracked file") fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task changed\n");
+        else { fs.mkdirSync(path.join(created.worktreePath, "dir")); fs.writeFileSync(path.join(created.worktreePath, "dir", "two.txt"), "two\n"); }
+        git(repo, "worktree", "unlock", created.worktreePath);
+        const retried = manager.mergeWorktree("task-a", "merge again", undefined, undefined, {
+          expectedDestinationRef: created.destinationRef, expectedDestinationCheckout: created.destinationCheckout,
+          allowDestinationAdvance: true, alreadyMergedTip: merged.mergedTip,
+        });
+        if (change === "a modified tracked file") {
+          // The edit conflicts with the copy already merged: refused cleanly, and the edit is still in the checkout.
+          assert.equal(retried.success, false);
+          assert.equal(fs.readFileSync(path.join(created.worktreePath, "task.txt"), "utf8"), "task changed\n");
+          assert.ok(branchExists(repo, "nexus/task-a"));
+          return;
+        }
+        assert.equal(retried.success, true, retried.error);
+        assert.equal(retried.commitsMerged, 1, "the new work is a merge of its own");
+        const expected = { "an untracked file": ["two.txt", "two\n"], "a modified tracked file": ["task.txt", "task changed\n"], "an untracked directory": ["dir/two.txt", "two\n"] }[change];
+        assert.equal(fs.readFileSync(path.join(repo, expected[0]), "utf8"), expected[1], "the work reached the destination before the checkout was removed");
+        assert.equal(fs.existsSync(created.worktreePath), false);
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  test("M1 a branch that cannot be deleted after the checkout is gone is retried on its own", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+      const lock = path.join(repo, ".git", "refs", "heads", "nexus", "task-a.lock");
+      fs.writeFileSync(lock, ""); // Git cannot delete the branch while its lock file exists
+      const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+      assert.equal(merged.success, true, merged.error);
+      assert.equal(merged.cleanup?.complete, false);
+      assert.equal(fs.existsSync(created.worktreePath), false, "the checkout itself is gone");
+      assert.ok(branchExists(repo, "nexus/task-a"));
+      const head = git(repo, "rev-parse", "HEAD");
+      const stillBlocked = manager.mergeWorktree("task-a", "merge", undefined, undefined, { alreadyMergedTip: merged.mergedTip });
+      assert.equal(stillBlocked.success, true);
+      assert.equal(stillBlocked.cleanup?.complete, false);
+      fs.rmSync(lock);
+      const retried = manager.mergeWorktree("task-a", "merge", undefined, undefined, { alreadyMergedTip: merged.mergedTip });
+      assert.equal(retried.success, true, retried.error);
+      assert.equal(retried.cleanup, undefined);
+      assert.equal(branchExists(repo, "nexus/task-a"), false);
+      assert.equal(git(repo, "rev-parse", "HEAD"), head, "no second merge");
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
