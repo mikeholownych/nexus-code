@@ -160,6 +160,21 @@ describe("admitGoalContract: strict authority, paths, coverage and bounds", () =
     assert.equal(explicit.checks[0]!.timeoutMs, 3_000);
   });
 
+  it("admits a hard requirement covered by an operator check and a profile check and creates a valid record", () => {
+    const admitted = admitGoalContract(input({
+      checks: [
+        { ...input().checks[0]!, id: "operator", requirementIds: ["R1"], authority: "operator" },
+        { id: "profile", kind: "build", command: "npm run build", cwd: ".", requirement: "required", requirementIds: ["R1"], authority: "approved-profile", profileDigest: H("8") },
+      ],
+      requirements: [{ id: "R1", kind: "constraint" }],
+    }));
+    assert.equal(admitted.ok, true, JSON.stringify(admitted));
+    if (!admitted.ok) return;
+    assert.deepEqual(admitted.contract.requirements[0]!.checkIds, ["operator", "profile"]);
+    const record = createGoalRecord(admitted.contract, { driverGeneration: 1 });
+    assert.equal(validateGoalRecord(record).ok, true);
+  });
+
   it("maps requirement coverage: operator-bound hard checks, review coverage and machine-only approval", () => {
     const withReview = contract({
       checks: [{ ...input().checks[0]!, requirementIds: ["R1"] }],
@@ -354,6 +369,53 @@ describe("record creation, validation and reducer invariants", () => {
     record = step(record, { type: "prepare_seal", intentId: "seal-2", manifestDigest: H("f") });
     record = step(record, { type: "commit_seal", intentId: "seal-2", receiptDigest: H("9") });
     assert.equal(projectGoal(record).goalStatus, "COMPLETE");
+  });
+
+  it("reconciles already-reserved inference while paused, waiting or blocked", () => {
+    let paused = started(newRecord({ bounds: { maxTokens: 100 } }));
+    paused = step(paused, { type: "reserve_inference", requestId: "req-1", tokens: 60 });
+    const limit = reduce(paused, { type: "reserve_inference", requestId: "req-2", tokens: 50 });
+    assert.deepEqual([limit.accepted, limit.reason], [false, "TOKEN_LIMIT"]);
+    paused = limit.record;
+    assert.equal(paused.status, "PAUSED");
+    const reconciled = step(paused, { type: "reconcile_inference", requestId: "req-1", usage: { kind: "reported", tokens: 25 } });
+    assert.equal(reconciled.status, "PAUSED");
+    assert.equal(reconciled.pause?.reason, "TOKEN_LIMIT");
+    assert.deepEqual([reconciled.usage.reportedTokens, reconciled.usage.reservedTokens], [25, 0]);
+    assert.equal(validateGoalRecord(reconciled).ok, true);
+
+    let operatorPaused = started(newRecord());
+    operatorPaused = step(operatorPaused, { type: "reserve_inference", requestId: "req-1", tokens: 10 });
+    operatorPaused = step(operatorPaused, { type: "pause", detail: "operator break" });
+    operatorPaused = step(operatorPaused, { type: "reconcile_inference", requestId: "req-1", usage: { kind: "reported", tokens: 7 } });
+    assert.equal(operatorPaused.status, "PAUSED");
+    assert.equal(operatorPaused.usage.reportedTokens, 7);
+
+    let waiting = started(newRecord());
+    waiting = step(waiting, { type: "reserve_inference", requestId: "req-1", tokens: 10 });
+    waiting = step(waiting, { type: "wait", reason: "capacity", wakeAt: "2026-12-20T12:00:00.000Z" });
+    waiting = step(waiting, { type: "reconcile_inference", requestId: "req-1", usage: { kind: "unknown" } });
+    assert.equal(waiting.status, "WAITING");
+    assert.equal(waiting.usage.reserved["req-1"]?.unknown, true);
+  });
+
+  it("enforces policy limits and check requirement IDs in record and contract validation", () => {
+    const record = started(newRecord({ bounds: { maxTokens: 100 } }));
+    const unbounded = JSON.parse(JSON.stringify(record));
+    unbounded.limits.maxTokens = null;
+    assert.equal(validateGoalRecord(unbounded).ok, false);
+    const overPolicy = JSON.parse(JSON.stringify(record));
+    overPolicy.limits.maxTokens = 300_000;
+    assert.equal(validateGoalRecord(overPolicy).ok, false);
+    const amended = step(record, { type: "amend_budget", authorizedBy: "owner", maxTokens: 150 });
+    const badAmendment = JSON.parse(JSON.stringify(amended));
+    badAmendment.budgetAmendments[0].next.maxTokens = 1_000_000;
+    assert.equal(validateGoalRecord(badAmendment).ok, false);
+    const badContract = JSON.parse(JSON.stringify(record.contract));
+    badContract.checks[0].requirementIds = ["R1", "R1"];
+    badContract.planDigest = goalContractDigest(badContract);
+    const contractCheck = validateGoalRecord({ ...JSON.parse(JSON.stringify(record)), contract: badContract });
+    assert.equal(contractCheck.ok, false);
   });
 
   it("rejects duplicate attempt ids and active-attempt reuse", () => {

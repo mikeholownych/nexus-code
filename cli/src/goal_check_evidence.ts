@@ -315,7 +315,7 @@ export function goalCheckDefinitionDigest(fields: GoalCheckDefinitionFields): st
     fields.command,
     fields.cwd,
     fields.requirement,
-    [...fields.requirementIds],
+    [...fields.requirementIds].sort(),
     fields.timeoutMs,
     fields.authority,
     fields.profileDigest,
@@ -437,6 +437,15 @@ function insideWorktree(cwd: string, root: string): boolean {
 const isString = (v: unknown, re: RegExp): v is string => typeof v === "string" && re.test(v);
 const isCount = (v: unknown): v is number => typeof v === "number" && Number.isSafeInteger(v) && v >= 0 && !Object.is(v, -0);
 
+const DEFINITION_COMMAND_CONTROL = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/;
+const DEFINITION_CWD_CONTROL = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
+
+function safeDefinitionCwd(value: unknown): value is string {
+  if (value === ".") return true;
+  if (typeof value !== "string" || value.length > 512 || /[\\:]/.test(value) || DEFINITION_CWD_CONTROL.test(value)) return false;
+  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== ".." && part !== ".git" && part !== ".nexus");
+}
+
 function copyDefinition(raw: unknown): GoalCheckDefinitionFields | undefined {
   if (!plainObject(raw)) return undefined;
   const f = dataFields(raw, ["id", "kind", "command", "cwd", "requirement", "requirementIds", "timeoutMs", "authority", "profileDigest"]);
@@ -444,8 +453,8 @@ function copyDefinition(raw: unknown): GoalCheckDefinitionFields | undefined {
   const ids = copyIds(f["requirementIds"]);
   if (!isString(f["id"], ID_RE) || ids === undefined) return undefined;
   if (f["kind"] !== "test" && f["kind"] !== "build" && f["kind"] !== "lint") return undefined;
-  if (typeof f["command"] !== "string" || !f["command"].trim() || f["command"].length > 4096) return undefined;
-  if (typeof f["cwd"] !== "string" || !f["cwd"] || f["cwd"].length > 512) return undefined;
+  if (typeof f["command"] !== "string" || !f["command"].trim() || Buffer.byteLength(f["command"], "utf8") > 4096 || DEFINITION_COMMAND_CONTROL.test(f["command"])) return undefined;
+  if (!safeDefinitionCwd(f["cwd"])) return undefined;
   if (f["requirement"] !== "required" && f["requirement"] !== "advisory") return undefined;
   if (!isCount(f["timeoutMs"]) || f["timeoutMs"] < 1 || f["timeoutMs"] > 3_600_000) return undefined;
   if (f["authority"] !== "operator" && f["authority"] !== "approved-profile") return undefined;
