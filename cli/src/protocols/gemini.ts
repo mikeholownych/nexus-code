@@ -8,7 +8,7 @@
  * name comes from the assistant turn that made the call. Thought-summary parts (`thought: true`) are shown to nobody
  * and never replayed; every other part, including its `thoughtSignature`, is kept as provider_state owned by
  * "<provider>:<model>" and replayed verbatim only to that owner (Gemini 3 rejects a tool turn that lost its signature).
- * A stream is complete only once a chunk carries a `finishReason`.
+ * A reply, streamed or not, is complete only once the candidate carries a `finishReason`.
  */
 import { randomBytes } from "node:crypto";
 import type { ChatMessage, ToolCall } from "../types.js";
@@ -116,7 +116,11 @@ export function buildGeminiRequest(input: NativeRequestInput): NativeRequest {
 
 const REFUSALS = new Set(["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "LANGUAGE"]);
 
+/** A missing or unspecified reason is no evidence that the candidate finished. */
+const finished = (reason: unknown): reason is string => typeof reason === "string" && reason !== "" && reason !== "FINISH_REASON_UNSPECIFIED";
+
 function finishOf(reason: string | undefined, hasTools: boolean): NativeFinish {
+  if (!finished(reason)) return "incomplete";
   if (reason === "MAX_TOKENS") return "length";
   if (reason && REFUSALS.has(reason)) return "refusal";
   return hasTools ? "tool_calls" : "stop";
@@ -210,7 +214,7 @@ export function geminiStreamParser(owner: string, onToken?: (t: string) => void)
           onToken?.(p.text);
         }
       }
-      if (cand.finishReason) reason = cand.finishReason;
+      if (finished(cand.finishReason)) reason = cand.finishReason;
     },
     result() {
       if (!reason) {

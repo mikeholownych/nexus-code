@@ -20,6 +20,8 @@ import { buildAnthropicRequest } from "../src/protocols/anthropic.js";
 import { buildResponsesRequest } from "../src/protocols/openai_responses.js";
 import { stateDigest } from "../src/protocols/common.js";
 import { UsageLedger } from "../src/usage.js";
+import { parseProvidersDocument } from "../src/provider_file.js";
+import { setOperatorProviders } from "../src/providers.js";
 
 // These suites mutate process-wide provider credentials and credential authority. Keep them serial on Node 24 as well
 // as Node 22 so one journey cannot observe another test's temporary provider configuration.
@@ -858,6 +860,74 @@ describe("parameters a provider rejects", () => {
     try {
       await rejects(new LocalLlmClient(cfg(undefined, m.url, { apiKey: "local" })).chatCompletion(msgs, []));
       assert.equal(m.seen.length, 1);
+    } finally { await m.close(); }
+  });
+});
+
+// ---------------------------------------------------------------- provider refusals (DR21)
+
+describe("provider refusals are never an ordinary completion (DR21/D37)", () => {
+  const call = { type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" };
+  const responses = (content: any[], extra: any[] = []) => ({ id: "r1", status: "completed", output: [{ type: "message", content }, ...extra] });
+  const bedrock = (stopReason: string, content: any[]) => ({ output: { message: { content } }, stopReason, usage: { inputTokens: 3, outputTokens: 1 } });
+  const adapters = [
+    {
+      provider: "anthropic", base: "/v1",
+      text: { id: "m1", content: [{ type: "text", text: "I will not do that." }, { type: "tool_use", id: "t1", name: "read_file", input: {} }], stop_reason: "refusal", usage: {} },
+      empty: { id: "m2", content: [], stop_reason: "refusal", usage: {} },
+      ok: { id: "m3", content: [{ type: "text", text: "I will not do that." }], stop_reason: "end_turn", usage: {} },
+    },
+    {
+      provider: "openai", base: "/v1",
+      text: responses([{ type: "refusal", refusal: "I will not do that." }], [call]),
+      empty: responses([{ type: "refusal", refusal: "" }]),
+      ok: responses([{ type: "output_text", text: "I will not do that." }]),
+    },
+    {
+      provider: "bedrock-fixture", base: "",
+      text: bedrock("guardrail_intervened", [{ text: "I will not do that." }, { toolUse: { toolUseId: "t1", name: "read_file", input: {} } }]),
+      empty: bedrock("content_filtered", []),
+      ok: bedrock("end_turn", [{ text: "I will not do that." }]),
+    },
+  ];
+  for (const x of adapters) {
+    test(`${x.provider}: text-bearing and empty refusals fail the request without retry; an ordinary answer completes`, async () => {
+      const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "AWS_SESSION_TOKEN"] as const;
+      const saved = aws.map((k) => process.env[k]);
+      process.env.AWS_ACCESS_KEY_ID = "AK";
+      process.env.AWS_SECRET_ACCESS_KEY = "SK";
+      process.env.AWS_REGION = "us-east-1";
+      delete process.env.AWS_SESSION_TOKEN;
+      const m = await mock((_s, res, n) => json(res, 200, [x.text, x.empty, x.ok][n - 1]));
+      setOperatorProviders(parseProvidersDocument({ providers: { "bedrock-fixture": { label: "Bedrock fixture", protocol: "bedrock-converse", baseUrl: m.url, auth: "sigv4" } } }));
+      try {
+        const client = new LocalLlmClient(cfg(x.provider, `${m.url}${x.base}`));
+        const e = await rejects(client.chatCompletion(msgs, TOOLS, "refused-text"));
+        assert.equal(e.kind, "protocol_error");
+        assert.equal(e.failoverEligible, false);
+        assert.match(e.message, /refus/i);
+        assert.match(e.message, /I will not do that\./);
+        assert.equal(e.partialText, "I will not do that.");
+        const none = await rejects(client.chatCompletion(msgs, TOOLS, "refused-empty"));
+        assert.equal(none.kind, "protocol_error");
+        assert.match(none.message, /refus/i);
+        assert.equal((await client.chatCompletion(msgs, TOOLS, "answered")).content, "I will not do that.");
+        assert.equal(m.seen.length, 3, "a refusal is never retried");
+        assert.deepEqual(UsageLedger.global().all().map((r) => [r.requestId, r.outcome]), [["refused-text", "failed"], ["refused-empty", "failed"], ["answered", "completed"]]);
+      } finally {
+        setOperatorProviders([]);
+        await m.close();
+        aws.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+      }
+    });
+  }
+
+  test("a refusal's provider-controlled text cannot move the operator's terminal", async () => {
+    const m = await mock((_s, res) => json(res, 200, { id: "m1", content: [{ type: "text", text: `\u001b[2J${"x".repeat(5000)}` }], stop_reason: "refusal", usage: {} }));
+    try {
+      const e = await rejects(new LocalLlmClient(cfg("anthropic", `${m.url}/v1`)).chatCompletion(msgs, []));
+      assert.equal(e.message.includes("\u001b"), false);
+      assert.ok(e.message.length < 800);
     } finally { await m.close(); }
   });
 });

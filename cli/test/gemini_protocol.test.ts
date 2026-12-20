@@ -175,6 +175,41 @@ describe("gemini: through the client", () => {
     await new Promise<void>((r) => { server.closeAllConnections?.(); server.close(() => r()); });
   });
 
+  const config = () => ({ provider: "gemini-native", endpoint: `${origin}/v1beta`, model: "gemini-2.5-pro", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" }) as HarnessConfig;
+  const ask = (client: LocalLlmClient, stream: boolean) =>
+    stream ? client.chatCompletionStream([{ role: "user", content: "x" }], TOOLS, undefined) : client.chatCompletion([{ role: "user", content: "x" }], TOOLS);
+  const candidate = (finishReason?: string, text = "partial") => ({ candidates: [{ content: { parts: text ? [{ text }] : [] }, ...(finishReason ? { finishReason } : {}) }] });
+
+  for (const stream of [false, true]) {
+    test(`${stream ? "streamed" : "non-streamed"}: only a finished candidate is a completed answer (DR21/D36, D37)`, async () => {
+      const cases: Array<[string, unknown, string | undefined]> = [
+        ["no finishReason", candidate(), "stream_incomplete"],
+        ["unspecified finishReason", candidate("FINISH_REASON_UNSPECIFIED"), "stream_incomplete"],
+        ["MAX_TOKENS", candidate("MAX_TOKENS"), "output_truncated"],
+        ["malformed function call", candidate("MALFORMED_FUNCTION_CALL"), "malformed_event"],
+        ["SAFETY with text", candidate("SAFETY"), "protocol_error"],
+        ["SAFETY without text", candidate("SAFETY", ""), "protocol_error"],
+        ["blocked prompt", { promptFeedback: { blockReason: "SAFETY" } }, "protocol_error"],
+        ["STOP", candidate("STOP"), undefined],
+      ];
+      for (const [name, body, kind] of cases) {
+        UsageLedger.resetGlobal();
+        server.removeAllListeners("request");
+        server.on("request", (req, res) => {
+          req.resume();
+          req.on("end", () => {
+            res.writeHead(200, { "Content-Type": stream ? "text/event-stream" : "application/json" });
+            res.end(stream ? sse(body) : JSON.stringify(body));
+          });
+        });
+        const client = new LocalLlmClient(config());
+        if (kind) await assert.rejects(ask(client, stream), (e: any) => e.kind === kind, name);
+        else assert.equal((await ask(client, stream)).content, "partial", name);
+        assert.deepEqual(UsageLedger.global().all().map((r) => r.outcome), [kind ? "failed" : "completed"], name);
+      }
+    });
+  }
+
   test("a streamed turn: model-in-path URL, x-goog-api-key only, two parallel calls returned", async () => {
     const config = { provider: "gemini-native", endpoint: `${origin}/v1beta`, model: "gemini-2.5-pro", apiKey: KEY, maxSteps: 2, temperature: 0.2, workspace: os.tmpdir(), shell: "bash" } as HarnessConfig;
     const client = new LocalLlmClient(config);

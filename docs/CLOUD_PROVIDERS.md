@@ -212,7 +212,8 @@ Provider failures are typed: `AUTH_FAILURE` (401/403), `QUOTA_EXHAUSTED` (402, `
 (context too long), `REQUEST_REJECTED`, transport timeouts/interruptions. Temporary conditions are waited out by the
 existing bounded recovery loop for the same target; auth, quota and request errors stop the turn. A response is used
 only when the provider's terminal event arrives: an incomplete stream, `max_tokens` truncation or an error frame
-discards the partial output and no tool call from it runs. Explicit selections are strict — there is no automatic
+discards the partial output and no tool call from it runs. A refusal or provider filter also fails the request (its text is shown with the
+error), and a reply with no finish reason counts as incomplete, streamed or not. Explicit selections are strict — there is no automatic
 switch to another provider or model, including after a refusal.
 
 ## Usage, cost and limits

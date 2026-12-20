@@ -104,7 +104,7 @@ function assemble(output: any[], status: string | undefined, incompleteReason: s
       opaque.push({ type: "reasoning", id: item.id, encrypted_content: item.encrypted_content, summary: item.summary ?? [] });
     }
   }
-  let finish: NativeFinish = toolCalls.length ? "tool_calls" : refused ? "refusal" : "stop";
+  let finish: NativeFinish = refused ? "refusal" : toolCalls.length ? "tool_calls" : "stop";
   // A content filter stopping the response is a refusal, not an interrupted stream to retry (PRV-16).
   if (status === "incomplete") finish = incompleteReason === "max_output_tokens" ? "length" : incompleteReason === "content_filter" ? "refusal" : "incomplete";
   const message: ChatMessage = {
@@ -132,6 +132,7 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
       if (final) throw new ProviderStreamError("Received stream event after the response terminal event", undefined, text, true);
       switch (ev?.type) {
         case "response.output_text.delta":
+        case "response.refusal.delta": // user-facing text too; the request still ends as a refusal
           text += ev.delta ?? "";
           if (ev.delta) onToken?.(ev.delta);
           return;
