@@ -1,6 +1,6 @@
 # Markdown rules resolution, prompt projection and /rules inspection
 
-Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`; review follow-up `c10e5ebc56808e72d5e9f70a4ed5542d285e2885`.
+Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`; review follow-up `c10e5ebc56808e72d5e9f70a4ed5542d285e2885`; startup follow-up `a2fd6668d01695da8ace0d8bdaba2a5922326f5d`.
 
 This slice completes the bounded Markdown-rules path over the already-landed RULES1a/b/c discovery, import and scope modules:
 
@@ -19,12 +19,18 @@ This slice completes the bounded Markdown-rules path over the already-landed RUL
 - Projection allocation accounts for the 2-byte `\n\n` separator between blocks in both byte and token budgets; the final overflow fallback checks actual `blocksBytes`/`blocksTokens` and a multi-block exact-boundary regression test covers the one-byte-under case.
 - Minor findings: new test files are registered in `UNIT_FILES` for T0 diff coverage and the `/rules explain` target is redacted in display output.
 
+`a2fd6668d` addresses the second independent review on `2c5e8b548`:
+
+- Startup resolution returns a typed decision (`resolveTrustedProjectRules`) carrying `contextLimitReached`/warnings; `agent.ts` throws `RulesContextLimitError` (`RULES_CONTEXT_LIMIT`) before inference when mandatory rules cannot fit, even when the warning itself is larger than the tiny rules budget.
+- `agent.ts` computes available input capacity from the active context limit minus completion and tool-response reserves and passes it to the resolver, so the 20% context-relative rules ceiling applies at startup.
+- Projection generation includes effective import digests and the expanded body digest, so editing only an `@import` file advances the generation/content identity. Regression tests cover tiny-budget startup overflow, small-context 20% enforcement, and import-only generation changes.
+
 ## Validation
 
-Run at `c10e5ebc5` with throwaway `HOME` and `TMPDIR`:
+Run at `a2fd6668d` with throwaway `HOME` and `TMPDIR`:
 
-- Node 24.21.0, `cd cli && node --import tsx --test test/rules_config.test.ts test/rules_resolution.test.ts test/rules_discovery.test.ts test/rules_imports.test.ts test/rules_scope.test.ts test/project_rules_imports.test.ts test/startup_trust_prompt.test.ts`: 350 passed, 0 failed.
-- Node 22.22.2, same command: 350 passed, 0 failed.
+- Node 24.21.0, `cd cli && node --import tsx --test test/rules_config.test.ts test/rules_resolution.test.ts test/rules_discovery.test.ts test/rules_imports.test.ts test/rules_scope.test.ts test/project_rules_imports.test.ts test/startup_trust_prompt.test.ts`: 352 passed, 0 failed.
+- Node 22.22.2, same command: 352 passed, 0 failed.
 - `test/config.test.ts`, `test/operator_config_startup.test.ts` and `test/context_discovery.test.ts`: 33 passed after a transient startup-spawn timeout was rerun alone (8/8 passed in isolation).
 - `npx --prefix cli tsc --noEmit -p cli/tsconfig.json`, `npm --prefix cli run build`: exit 0.
 - `node cli/scripts/check_no_new_any.mjs --base origin/release/v1.4.2`, `node cli/scripts/check_sdk_first.mjs --base origin/release/v1.4.2` and `cli/scripts/check_critical_complexity.ts`: exit 0.
