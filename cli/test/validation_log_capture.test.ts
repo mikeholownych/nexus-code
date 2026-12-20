@@ -11,6 +11,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { spawnSync } from "node:child_process";
 import { SUPERVISOR_SCRIPT, ValidationCommandManager } from "../src/core/validation_commands.js";
+import { darwinProcessIdentity, identityOf, sameProcess } from "../src/core/process_identity.js";
 import { execFileSync } from "node:child_process";
 
 const roots: string[] = [];
@@ -103,6 +104,12 @@ function gitWorkspace(): { dir: string; state: string } {
   return { dir, state };
 }
 
+/** A pid this test may signal: never anything but a positive integer above 1. */
+function ownPid(value: unknown, name: string): number {
+  if (!Number.isSafeInteger(value) || (value as number) <= 1) throw new Error(`ready.json has no usable ${name}: ${String(value)}`);
+  return value as number;
+}
+
 /** Starts a check whose worker is stopped, so no receipt and no terminal record can appear until the test says so. */
 async function heldCheck(taskId: string) {
   const ws = gitWorkspace();
@@ -114,13 +121,16 @@ async function heldCheck(taskId: string) {
   };
   try {
     const started = await mgr.startCheck({ taskId, workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });
-    pids.supervisor = started.record.processIdentity?.pid;
     assert.equal(started.record.outcome, "running");
-    // The supervisor writes ready.json (with the command group) before it can be stopped safely.
+    // The supervisor writes ready.json, with both pids on every platform, before it can be stopped safely.
     const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
     for (let i = 0; i < 400 && !fs.existsSync(readyPath); i++) await new Promise((resolve) => setTimeout(resolve, 25));
-    pids.group = (JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number }).childPgid;
-    process.kill(pids.supervisor!, "SIGSTOP");
+    const ready = JSON.parse(fs.readFileSync(readyPath, "utf8")) as { supervisorPid?: unknown; childPgid?: unknown };
+    pids.supervisor = ownPid(ready.supervisorPid, "supervisorPid");
+    pids.group = ownPid(ready.childPgid, "childPgid");
+    assert.equal(started.record.processIdentity?.pid, pids.supervisor, "the check records who its worker is on this platform");
+    process.kill(pids.supervisor, "SIGSTOP");
+    assert.equal(mgr.pollCheck(taskId, started.record.checkId, { workspace: ws.dir }).record.outcome, "running", "a live worker without a receipt is not `unknown`");
     const receipt = (extra: Record<string, unknown>): void => {
       fs.writeFileSync(started.record.exitReceiptPath!, JSON.stringify({ version: 1, checkId: started.record.checkId, exitCode: 0, signal: null, timedOut: false, cancelled: false, endedAt: new Date().toISOString(), durationMs: 1, outputSha256: "0".repeat(64), ...extra }));
     };
@@ -170,4 +180,23 @@ test("the cancel path reports a lossy log from a receipt that appears after the 
     assert.equal(cancelled.record.lostLogBytes, 9);
     assert.match(cancelled.record.outputExcerpt ?? "", /log capture failed: 9 byte\(s\)/);
   } finally { held.release(); }
+});
+
+// macOS has no /proc: without an identity a running check reconciles as `unknown` and cancel signals nothing.
+// The reader is exercised here through its command runner, so it is checked on every platform.
+test("the darwin identity reader identifies a live process by boot session and start time", () => {
+  const table = new Map<number, string>([[4242, "S    Sat Dec 19 10:00:00 2026"], [4243, "Z    Sat Dec 19 10:00:01 2026"]]);
+  let boot = "BOOT-A\n";
+  const reader = darwinProcessIdentity((command, args) => command.endsWith("sysctl") ? boot : table.get(Number(args.at(-1))));
+  const identity = identityOf(4242, reader)!;
+  assert.deepEqual(identity, { pid: 4242, startTicks: "Sat Dec 19 10:00:00 2026", bootId: "BOOT-A" });
+  assert.equal(sameProcess(identity, reader), true);
+  assert.equal(identityOf(4243, reader), undefined, "a zombie runs nothing");
+  assert.equal(identityOf(9999, reader), undefined, "a process ps cannot find");
+  assert.equal(identityOf(-1, reader), undefined);
+  table.set(4242, "S    Sat Dec 19 11:30:00 2026");
+  assert.equal(sameProcess(identity, reader), false, "a reused pid started at another time");
+  table.set(4242, "S    Sat Dec 19 10:00:00 2026");
+  boot = "BOOT-B\n";
+  assert.equal(sameProcess(identity, darwinProcessIdentity((command, args) => command.endsWith("sysctl") ? boot : table.get(Number(args.at(-1))))), false, "another boot");
 });

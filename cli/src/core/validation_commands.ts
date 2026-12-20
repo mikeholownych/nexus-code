@@ -26,7 +26,7 @@ import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
 import {
   identityOf,
   sameProcess,
-  systemProcessIdentity,
+  hostProcessIdentity,
   type ProcessIdentity,
   type ProcessIdentityReader,
 } from "./process_identity.js";
@@ -379,7 +379,7 @@ export class ValidationCommandManager {
     this.baseDir = path.resolve(
       options.baseDir ?? path.join(stateRoot(process.env.HOME || os.homedir()), "validation-commands"),
     );
-    this.identityReader = options.identityReader ?? systemProcessIdentity;
+    this.identityReader = options.identityReader ?? hostProcessIdentity;
     this.tracker = options.tracker ?? new CandidateTracker();
     this.now = options.now ?? (() => new Date());
   }

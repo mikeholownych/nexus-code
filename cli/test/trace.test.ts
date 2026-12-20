@@ -9,7 +9,8 @@ import { getBuildIdentity } from "../src/build_identity.js";
 import { withFileWriteFault } from "./helpers/write_fault.js";
 
 function home(): string {
-  return fs.mkdtempSync(path.join(os.tmpdir(), "nexus-trace-test-"));
+  // Resolved: the recorder reports real paths, and the macOS temporary directory is behind a link.
+  return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-trace-test-")));
 }
 
 test("writes nested spans as OTLP/JSON under the per-session traces directory", () => {
