@@ -181,6 +181,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Journal publication failure now cleans both prepared temp files and leaves active/archive unchanged; test injects a
   transaction journal publish failure and verifies no `.tmp` copies remain.
 
+`313820746` addresses the eleventh independent review of `505544e82`:
+
+- Estimate-only admission now revalidates live memory unconditionally, applies the same reserves and fallback
+  ceiling to the exact bound payload, and sheds/re-admits or rejects before binding; test forces an over-budget
+  bound estimate with no worker counting and confirms a fitting, shed projection is bound.
+- Delete journals keep every unresolved `prepared` entry until recovery and rotate only completed tombstones; when
+  unresolved entries fill the journal, new deletes refuse with `MEMORY_DELETE_JOURNAL_FULL` instead of dropping
+  suppression. Tests cover retention across deletion and refusal at capacity.
+- Add preview output labels the provisional ID as `provisional_id` and omits it as the committed ID in text/JSON;
+  tests verify committed adds return the real ID.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
