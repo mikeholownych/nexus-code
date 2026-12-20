@@ -1,0 +1,841 @@
+/**
+ * Durable-memory operator control (docs/DURABLE_MEMORY_V1_4_2.md): bounded operator/project fact stores,
+ * session working state and digests. Records use the strict memory_v1 codec; invalid input is quarantined
+ * logically and never rewritten. Writes are owner-locked, canonical, redacted and atomic.
+ */
+import { createHash, randomBytes, randomUUID } from "node:crypto";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import { flockSync } from "fs-ext-extra-prebuilt";
+import { ensurePrivateDir, fsyncDirectoryDurably, writeFully } from "./durable_file.js";
+import {
+  decodeMemory,
+  encodeMemory,
+  type MemoryFact,
+  type MemoryKind,
+  type SessionDigest,
+  type WorkingState,
+} from "./memory_schema.js";
+import { redactForPersistence } from "./persistence_protection.js";
+import { initializeMemoryIgnore } from "./memory_initialize.js";
+
+export type MemoryTier = "global" | "project";
+export type MemoryCategory = MemoryFact["category"];
+export type MemorySource = MemoryFact["source"];
+export type MemoryFactKind = "user" | "project";
+
+export const MEMORY_LIMITS = Object.freeze({
+  userBytes: 4096,
+  projectBytes: 16384,
+  workingBytes: 4096,
+  digestBytes: 1536,
+  projectPinBytes: 8192,
+  globalPinBytes: 2048,
+  projectEvictTargetBytes: 13926,
+  archiveBytes: 1024 * 1024,
+  staleEnvDays: 30,
+  statementScalars: 400,
+  scopePaths: 64,
+  scopePathBytes: 512,
+  sessionDigests: 10,
+});
+
+export class MemoryStoreError extends Error {
+  constructor(readonly code: string, message: string) {
+    super(`${code}: ${message}`);
+    this.name = "MemoryStoreError";
+  }
+}
+
+export interface MemoryDiagnostic {
+  readonly tier: MemoryTier | "session";
+  readonly location: string;
+  readonly code: string;
+  readonly message: string;
+}
+
+export interface MemoryPaths {
+  readonly home: string;
+  readonly workspace: string;
+  readonly userFacts: string;
+  readonly projectFacts: string;
+  readonly working: string;
+  readonly sessionsDir: string;
+  readonly projectArchive: string;
+  readonly operatorArchive: string;
+  readonly locksDir: string;
+}
+
+export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
+  const ws = path.resolve(workspace);
+  const home = path.resolve(homeDir);
+  const memory = path.join(home, ".nexus", "memory");
+  const project = path.join(ws, ".nexus", "memory");
+  return {
+    home,
+    workspace: ws,
+    userFacts: path.join(memory, "user_facts.jsonl"),
+    projectFacts: path.join(project, "facts.jsonl"),
+    working: path.join(project, "working_state.json"),
+    sessionsDir: path.join(project, "sessions"),
+    projectArchive: path.join(project, "archive", "evicted.jsonl"),
+    operatorArchive: path.join(memory, "archive", "evicted.jsonl"),
+    locksDir: path.join(memory, "locks"),
+  };
+}
+
+export interface MemoryLoadResult {
+  readonly userFacts: readonly MemoryFact[];
+  readonly projectFacts: readonly MemoryFact[];
+  readonly working: WorkingState | null;
+  readonly digests: readonly SessionDigest[];
+  readonly diagnostics: readonly MemoryDiagnostic[];
+  readonly warnings: readonly string[];
+  readonly trusted: boolean;
+  readonly blocked: { readonly user: boolean; readonly project: boolean };
+}
+
+interface ReadResult {
+  readonly status: "absent" | "invalid" | "ok";
+  readonly bytes?: Buffer;
+  readonly code?: string;
+}
+
+function inside(root: string, target: string): boolean {
+  return target === root || target.startsWith(root.endsWith(path.sep) ? root : `${root}${path.sep}`);
+}
+
+function realRoot(root: string): string {
+  const resolved = path.resolve(root);
+  try {
+    return fs.realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
+function contained(root: string, target: string): boolean {
+  const base = realRoot(root);
+  const resolved = path.resolve(target);
+  if (!inside(path.resolve(root), resolved)) return false;
+  try {
+    return inside(base, fs.realpathSync(resolved));
+  } catch {
+    try {
+      return inside(base, fs.realpathSync(path.dirname(resolved)));
+    } catch {
+      return inside(path.resolve(root), resolved);
+    }
+  }
+}
+
+const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
+function readBoundedRegular(file: string, maxBytes: number, root: string): ReadResult {
+  let link: fs.Stats;
+  try {
+    link = fs.lstatSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "absent" };
+    return { status: "invalid", code: "MEMORY_UNREADABLE" };
+  }
+  if (link.isSymbolicLink() || !link.isFile() || link.nlink !== 1 || link.size > maxBytes) {
+    return { status: "invalid", code: link.isSymbolicLink() ? "MEMORY_SYMLINK" : "MEMORY_FILE_INVALID" };
+  }
+  if (!contained(root, file)) return { status: "invalid", code: "MEMORY_PATH_ESCAPE" };
+  let fd: number;
+  try {
+    fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  } catch {
+    return { status: "invalid", code: "MEMORY_UNREADABLE" };
+  }
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!opened.isFile() || opened.nlink !== 1 || opened.dev !== link.dev || opened.ino !== link.ino || opened.size > maxBytes) {
+      return { status: "invalid", code: "MEMORY_IDENTITY_CHANGED" };
+    }
+    const buf = Buffer.allocUnsafe(maxBytes + 1);
+    let total = 0;
+    while (total < buf.length) {
+      const n = fs.readSync(fd, buf, total, buf.length - total, null);
+      if (n === 0) break;
+      total += n;
+    }
+    if (total > maxBytes || total !== opened.size) return { status: "invalid", code: "MEMORY_IDENTITY_CHANGED" };
+    return { status: "ok", bytes: buf.subarray(0, total) };
+  } catch {
+    return { status: "invalid", code: "MEMORY_UNREADABLE" };
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+export function estimateFactTokens(statement: string): number {
+  return Buffer.byteLength(statement, "utf8");
+}
+
+function secretFree(value: string): boolean {
+  try {
+    return redactForPersistence(value) === value;
+  } catch {
+    return false;
+  }
+}
+
+function scrubFact(fact: MemoryFact): { fact: MemoryFact; unsafe: boolean } {
+  const fields = [
+    fact.statement,
+    fact.scope_paths.join("\n"),
+    JSON.stringify(fact),
+  ];
+  const unsafe = fields.some((field) => !secretFree(field));
+  return { fact, unsafe };
+}
+
+function decodeFacts(kind: MemoryFactKind, file: string, root: string, limit: number, diagnostics: MemoryDiagnostic[], tier: MemoryTier) {
+  const read = readBoundedRegular(file, limit, root);
+  const location = tier === "global" ? "~/.nexus/memory/user_facts.jsonl" : ".nexus/memory/facts.jsonl";
+  if (read.status === "absent") return { facts: [] as MemoryFact[], blocked: false };
+  if (read.status === "invalid") {
+    diagnostics.push({ tier, location, code: read.code ?? "MEMORY_FILE_INVALID", message: "record is quarantined; source left unchanged" });
+    return { facts: [] as MemoryFact[], blocked: true };
+  }
+  try {
+    const facts = decodeMemory(kind, read.bytes!);
+    let blocked = false;
+    for (const fact of facts) {
+      if (scrubFact(fact).unsafe) {
+        diagnostics.push({ tier, location, code: "MEMORY_SECRET", message: "sensitive record excluded from admission" });
+        blocked = true;
+      }
+    }
+    return { facts: blocked ? facts.filter((fact) => !scrubFact(fact).unsafe) : facts, blocked };
+  } catch {
+    diagnostics.push({ tier, location, code: "MEMORY_INVALID", message: "invalid memory_v1 record; source left unchanged" });
+    return { facts: [] as MemoryFact[], blocked: true };
+  }
+}
+
+function decodeSingle<K extends "working" | "digest">(kind: K, file: string, root: string, limit: number, tier: "global" | "project" | "session", location: string, diagnostics: MemoryDiagnostic[]) {
+  const read = readBoundedRegular(file, limit, root);
+  if (read.status === "absent") return null;
+  if (read.status === "invalid") {
+    diagnostics.push({ tier, location, code: read.code ?? "MEMORY_FILE_INVALID", message: "record quarantined; source left unchanged" });
+    return null;
+  }
+  try {
+    const record = decodeMemory(kind, read.bytes!);
+    if (!secretFree(JSON.stringify(record))) {
+      diagnostics.push({ tier, location, code: "MEMORY_SECRET", message: "sensitive record excluded from admission" });
+      return null;
+    }
+    return record;
+  } catch {
+    diagnostics.push({ tier, location, code: "MEMORY_INVALID", message: "invalid memory_v1 record; source left unchanged" });
+    return null;
+  }
+}
+
+export interface MemoryLoadInput {
+  readonly workspace: string;
+  readonly homeDir: string;
+  readonly trusted?: boolean;
+  readonly sessionId?: string;
+}
+
+export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  const trusted = input.trusted === true;
+  const diagnostics: MemoryDiagnostic[] = [];
+  const warnings: string[] = [];
+  const user = decodeFacts("user", paths.userFacts, paths.home, MEMORY_LIMITS.userBytes, diagnostics, "global");
+  let project: { facts: MemoryFact[]; blocked: boolean } = { facts: [], blocked: false };
+  let working: WorkingState | null = null;
+  const digests: SessionDigest[] = [];
+  if (trusted) {
+    project = decodeFacts("project", paths.projectFacts, paths.workspace, MEMORY_LIMITS.projectBytes, diagnostics, "project");
+    working = decodeSingle("working", paths.working, paths.workspace, MEMORY_LIMITS.workingBytes, "session", ".nexus/memory/working_state.json", diagnostics);
+    try {
+      const names = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+      for (const name of names.slice(0, MEMORY_LIMITS.sessionDigests)) {
+        const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
+        if (digest) digests.push(digest);
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+        diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_UNREADABLE", message: "session digests unavailable" });
+      }
+    }
+    if (diagnostics.some((item) => item.tier === "project" || item.tier === "session") && project.facts.length === 0) {
+      warnings.push("project memory has quarantined records; see diagnostics");
+    }
+  }
+  return Object.freeze({
+    userFacts: Object.freeze([...user.facts]),
+    projectFacts: Object.freeze([...project.facts]),
+    working: working ? Object.freeze({ ...working }) : null,
+    digests: Object.freeze(digests.map((item) => Object.freeze({ ...item }))),
+    diagnostics: Object.freeze(diagnostics.map((item) => Object.freeze({ ...item }))),
+    warnings: Object.freeze(warnings),
+    trusted,
+    blocked: { user: user.blocked, project: project.blocked },
+  });
+}
+
+function validGlob(glob: string): void {
+  if (!glob || Buffer.byteLength(glob, "utf8") > MEMORY_LIMITS.scopePathBytes) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope path is empty or too long");
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\\]/.test(glob) || /^[A-Za-z]:/.test(glob) || glob.startsWith("/") || glob.startsWith("!")) {
+    throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope paths must be workspace-relative POSIX globs");
+  }
+  if (/[[\]{}()]/.test(glob)) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "unsupported glob syntax");
+  const parts = glob.split("/");
+  if (parts.some((part) => part === "" || part === "." || part === "..")) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope path components must be literal");
+  if (parts.some((part) => part.includes("**") && part !== "**")) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "** must be a whole path component");
+}
+
+export function normalizeScopePaths(input: readonly string[] | undefined): string[] {
+  if (!input) return [];
+  if (!Array.isArray(input) || input.length > MEMORY_LIMITS.scopePaths) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "too many scope paths");
+  for (const item of input) {
+    if (typeof item !== "string") throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope paths must be strings");
+    validGlob(item);
+  }
+  const unique = [...new Set(input)].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  if (unique.length > MEMORY_LIMITS.scopePaths) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "too many scope paths");
+  return unique;
+}
+
+const CATEGORIES: readonly MemoryCategory[] = ["architecture", "build_env", "user_correction", "invariant", "pitfall"];
+const SOURCES: readonly MemorySource[] = ["user_explicit", "verified_fix", "subagent_distilled"];
+
+export function normalizeMemoryStatement(input: unknown, category?: MemoryCategory): string {
+  if (typeof input !== "string") throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement must be a string");
+  const scalarsBefore = [...input].length;
+  if (scalarsBefore > MEMORY_LIMITS.statementScalars) throw new MemoryStoreError("MEMORY_STATEMENT_OVERSIZE", "statement exceeds 400 characters");
+  const normalized = input.normalize("NFKC").replace(/\s+/gu, " ").trim();
+  const scalars = [...normalized].length;
+  if (scalars < 1 || scalars > MEMORY_LIMITS.statementScalars) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement must contain 1-400 characters");
+  if (/[\p{Cc}\p{Cs}]/u.test(normalized)) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement contains control characters");
+  if (/Traceback \(most recent call last\):/i.test(normalized) || /(?:^|\n)\s+at .+\(.+:\d+:\d+\)/m.test(normalized) || /(?:^|\n)\s*#\d+\s+\S/.test(normalized)) {
+    throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "raw stack traces cannot be stored as memory");
+  }
+  try {
+    const parsed: unknown = JSON.parse(normalized);
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed) && ["tool", "output", "stdout", "stderr", "result"].some((key) => key in (parsed as Record<string, unknown>))) {
+      throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "raw tool dumps cannot be stored as memory");
+    }
+  } catch (error) {
+    if (error instanceof MemoryStoreError) throw error;
+  }
+  if (!secretFree(normalized)) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored as memory");
+  if (category === "architecture" || category === "build_env") {
+    const concrete = /(?:^|\s)(?:[\w.-]+\/)+[\w.-]+|[\w-]+::[\w-]+|\b[A-Za-z_]\w*\.[A-Za-z_]\w*\b|\b(?:npm|pnpm|yarn|bun|cargo|pytest|go|make|meson|ninja|python3?|node|git|docker|bwrap)\s+\S+/i;
+    if (!concrete.test(normalized)) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", `${category} memory requires a concrete repository path, qualified symbol, or command with arguments`);
+  }
+  return normalized;
+}
+
+function tokensForStatement(statement: string): string[] {
+  return statement.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [];
+}
+
+function shingleSet(statement: string): Set<string> {
+  const tokens = tokensForStatement(statement);
+  if (tokens.length < 3) return new Set(tokens);
+  const out = new Set<string>();
+  for (let i = 0; i + 2 < tokens.length; i++) out.add(`${tokens[i]} ${tokens[i + 1]} ${tokens[i + 2]}`);
+  return out;
+}
+
+function similarity(a: string, b: string): number {
+  const left = shingleSet(a);
+  const right = shingleSet(b);
+  if (left.size === 0 && right.size === 0) return a === b ? 1 : 0;
+  if (left.size === 0 || right.size === 0) return 0;
+  let intersection = 0;
+  for (const item of left) if (right.has(item)) intersection++;
+  return intersection / (left.size + right.size - intersection);
+}
+
+function criticalTokens(statement: string): Set<string> {
+  const text = statement.normalize("NFKC").toLowerCase();
+  const out = new Set<string>();
+  for (const match of text.matchAll(/["'`][^"'`]+["'`]|\d+(?:\.\d+)?|[\w.-]*\/[\w./-]*|[\w-]+\(\)?|[\w-]+::[\w-]+/gu)) out.add(match[0]);
+  for (const word of ["not", "never", "no", "without", "avoid", "must", "only"]) {
+    if (tokensForStatement(text).includes(word)) out.add(`neg:${word}`);
+  }
+  return out;
+}
+
+function sameCritical(a: string, b: string): boolean {
+  const left = criticalTokens(a);
+  const right = criticalTokens(b);
+  if (left.size !== right.size) return false;
+  for (const item of left) if (!right.has(item)) return false;
+  return true;
+}
+
+function sameScope(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((item, index) => item === b[index]);
+}
+
+function factLineBytes(fact: MemoryFact): number {
+  return Buffer.byteLength(JSON.stringify(fact), "utf8") + 1;
+}
+
+function encodedFactsBytes(facts: readonly MemoryFact[]): number {
+  return facts.reduce((total, fact) => total + factLineBytes(fact), 0);
+}
+
+function nowIso(now: Date): string {
+  return now.toISOString();
+}
+
+function makeId(existing: ReadonlySet<string>): string {
+  for (let i = 0; i < 16; i++) {
+    const id = randomBytes(16).toString("hex");
+    if (!existing.has(id)) return id;
+  }
+  throw new MemoryStoreError("MEMORY_ID_EXHAUSTED", "could not allocate a unique fact ID");
+}
+
+function scoreOf(fact: MemoryFact, nowMs: number): number {
+  const last = Date.parse(fact.last_used_at);
+  const days = Number.isFinite(last) ? Math.max(0, nowMs - last) / 86_400_000 : 0;
+  const raw = fact.confidence * 2 + Math.log(1 + fact.use_count) - 0.05 * days;
+  return Math.round(raw * 1e6) / 1e6;
+}
+
+function lockPath(paths: MemoryPaths, tier: MemoryTier): string {
+  const key = tier === "global" ? "global" : createHash("sha256").update(realRoot(paths.workspace)).digest("hex");
+  ensurePrivateDir(paths.locksDir);
+  return path.join(paths.locksDir, `${key}.lock`);
+}
+
+function withMemoryLock<T>(paths: MemoryPaths, tier: MemoryTier, fn: () => T): T {
+  const lock = lockPath(paths, tier);
+  const fd = fs.openSync(lock, "a+", 0o600);
+  try {
+    flockSync(fd, "exnb");
+    return fn();
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+function writeCanonical<T extends MemoryKind>(paths: MemoryPaths, root: string, target: string, kind: T, value: Parameters<typeof encodeMemory<T>>[1]): Buffer {
+  const bytes = encodeMemory(kind, value);
+  if (!contained(root, target)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory target escapes its authorized root");
+  const dir = path.dirname(target);
+  ensurePrivateDir(dir);
+  const temp = path.join(dir, `.${path.basename(target)}.${randomUUID()}.tmp`);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temp, "wx", 0o600);
+    writeFully(fd, bytes, "Could not write complete memory record");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, target);
+    try { fs.chmodSync(target, 0o600); } catch {}
+    fsyncDirectoryDurably(dir);
+    return bytes;
+  } catch (error) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {}
+    if (error instanceof MemoryStoreError) throw error;
+    throw new MemoryStoreError("MEMORY_WRITE_FAILED", "memory record could not be written");
+  }
+}
+
+function appendArchive(paths: MemoryPaths, root: string, archive: string, facts: readonly MemoryFact[]): void {
+  if (!facts.length) return;
+  const dir = path.dirname(archive);
+  ensurePrivateDir(dir);
+  if (!contained(root, archive)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "archive escapes its authorized root");
+  const lines = facts.map((fact) => JSON.stringify(redactForPersistence(fact))).join("\n") + "\n";
+  const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (existing.status === "invalid") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable");
+  const old = existing.status === "ok" ? existing.bytes!.toString("utf8") : "";
+  let combined = old + lines;
+  while (Buffer.byteLength(combined, "utf8") > MEMORY_LIMITS.archiveBytes) {
+    const cut = combined.indexOf("\n");
+    if (cut < 0) break;
+    combined = combined.slice(cut + 1);
+  }
+  const temp = path.join(dir, `.evicted.${randomUUID()}.tmp`);
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    writeFully(fd, Buffer.from(combined, "utf8"), "Could not write memory archive");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, archive);
+  fsyncDirectoryDurably(dir);
+}
+
+function projectIgnoreWarning(workspace: string, trusted: boolean): string | undefined {
+  if (!trusted) return undefined;
+  try {
+    fs.lstatSync(path.join(workspace, ".git"));
+  } catch {
+    return "MEMORY_IGNORE_UNSAFE: non-Git workspace; facts stay in the private memory directory";
+  }
+  const result = initializeMemoryIgnore(workspace, "writable");
+  if (result.status === "ready") return undefined;
+  return "MEMORY_IGNORE_UNSAFE: project memory ignore policy is unavailable; facts stay in the private memory directory";
+}
+
+export interface AddMemoryFactInput {
+  readonly workspace: string;
+  readonly homeDir: string;
+  readonly tier: MemoryTier;
+  readonly trusted?: boolean;
+  readonly category: MemoryCategory;
+  readonly statement: string;
+  readonly scopePaths?: readonly string[];
+  readonly supersedes?: string;
+  readonly pinned?: boolean;
+  readonly source?: MemorySource;
+  readonly confidence?: number;
+  readonly now?: Date;
+  readonly dryRun?: boolean;
+}
+
+export interface AddMemoryFactResult {
+  readonly status: "added" | "duplicate";
+  readonly fact: MemoryFact;
+  readonly superseded: MemoryFact | null;
+  readonly evicted: readonly MemoryFact[];
+  readonly warnings: readonly string[];
+}
+
+function validateCategory(category: unknown): MemoryCategory {
+  if (typeof category !== "string" || !CATEGORIES.includes(category as MemoryCategory)) {
+    throw new MemoryStoreError("MEMORY_CATEGORY_INVALID", `category must be one of ${CATEGORIES.join(", ")}`);
+  }
+  return category as MemoryCategory;
+}
+
+function validateSource(source: unknown, tier: MemoryTier): MemorySource {
+  if (source === undefined) return "user_explicit";
+  if (typeof source !== "string" || !SOURCES.includes(source as MemorySource)) throw new MemoryStoreError("MEMORY_SOURCE_INVALID", "unknown memory source");
+  if (tier === "global" && source !== "user_explicit") throw new MemoryStoreError("MEMORY_SOURCE_INVALID", "operator facts require user_explicit source");
+  return source as MemorySource;
+}
+
+function defaultConfidence(source: MemorySource): number {
+  return source === "user_explicit" ? 1 : source === "verified_fix" ? 0.9 : 0.75;
+}
+
+function validateConfidence(value: unknown, fallback: number): number {
+  const confidence = value === undefined ? fallback : value;
+  if (typeof confidence !== "number" || !Number.isFinite(confidence) || confidence < 0 || confidence > 1) {
+    throw new MemoryStoreError("MEMORY_CONFIDENCE_INVALID", "confidence must be finite in [0, 1]");
+  }
+  return confidence;
+}
+
+function checkPinCap(facts: readonly MemoryFact[], tier: MemoryTier): void {
+  const pinned = facts.filter((fact) => fact.pinned);
+  const cap = tier === "global" ? MEMORY_LIMITS.globalPinBytes : MEMORY_LIMITS.projectPinBytes;
+  if (encodedFactsBytes(pinned) > cap) throw new MemoryStoreError("MEMORY_PIN_FULL", `pinned ${tier} facts exceed ${cap} bytes`);
+}
+
+function findDuplicate(facts: readonly MemoryFact[], category: MemoryCategory, scopes: readonly string[], statement: string): MemoryFact | undefined {
+  const normalized = statement.normalize("NFKC").toLowerCase();
+  const candidates = facts.filter((fact) => fact.category === category && sameScope(fact.scope_paths, scopes));
+  for (const fact of candidates) {
+    if (fact.statement.normalize("NFKC").toLowerCase() === normalized) return fact;
+  }
+  let best: { fact: MemoryFact; score: number } | undefined;
+  for (const fact of candidates) {
+    const score = similarity(statement, fact.statement);
+    if (score >= 0.80) {
+      if (!sameCritical(statement, fact.statement)) throw new MemoryStoreError("MEMORY_CONFLICT", "a similar fact changes a literal, command, symbol or negation; review is required");
+      if (!best || score > best.score || (score === best.score && fact.id < best.fact.id)) best = { fact, score };
+    }
+  }
+  return best?.fact;
+}
+
+function evictProjectFacts(proposed: MemoryFact[], newId: string, nowMs: number): { kept: MemoryFact[]; evicted: MemoryFact[] } {
+  let kept = [...proposed];
+  const evicted: MemoryFact[] = [];
+  while (encodedFactsBytes(kept) > MEMORY_LIMITS.projectBytes) {
+    const unpinned = kept.filter((fact) => !fact.pinned)
+      .sort((a, b) => scoreOf(a, nowMs) - scoreOf(b, nowMs) || a.last_used_at.localeCompare(b.last_used_at) || a.id.localeCompare(b.id));
+    if (!unpinned.length) throw new MemoryStoreError("MEMORY_FULL", "project memory is full and every fact is pinned");
+    const victim = unpinned[0]!;
+    if (victim.id === newId) throw new MemoryStoreError("MEMORY_FULL", "the new fact would be evicted; run /memory prune first");
+    kept = kept.filter((fact) => fact.id !== victim.id);
+    evicted.push(victim);
+    if (encodedFactsBytes(kept) <= MEMORY_LIMITS.projectEvictTargetBytes) break;
+  }
+  return { kept, evicted };
+}
+
+export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
+  const tier = input.tier === "global" ? "global" : "project";
+  if (tier === "project" && input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "project memory requires a trusted workspace");
+  if (tier === "project" && !path.isAbsolute(input.workspace)) throw new MemoryStoreError("MEMORY_PATH_INVALID", "workspace must be absolute");
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  const category = validateCategory(input.category);
+  const source = validateSource(input.source, tier);
+  const confidence = validateConfidence(input.confidence, defaultConfidence(source));
+  const statement = normalizeMemoryStatement(input.statement, category);
+  const scopes = normalizeScopePaths(input.scopePaths);
+  const now = input.now ?? new Date();
+  const nowText = nowIso(now);
+  const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+  const root = tier === "global" ? paths.home : paths.workspace;
+  const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+  const warnings: string[] = [];
+
+  return withMemoryLock(paths, tier, () => {
+    const diagnostics: MemoryDiagnostic[] = [];
+    const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+    if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
+    let facts = [...loaded.facts];
+    let superseded: MemoryFact | null = null;
+    if (input.supersedes !== undefined) {
+      const targetFact = facts.find((fact) => fact.id === input.supersedes);
+      if (!targetFact) throw new MemoryStoreError("MEMORY_SUPERSEDES_MISSING", "superseded fact was not found in this tier");
+      superseded = targetFact;
+      facts = facts.filter((fact) => fact.id !== targetFact.id);
+    }
+    const duplicate = findDuplicate(facts, category, scopes, statement);
+    if (duplicate && !superseded) return { status: "duplicate", fact: duplicate, superseded: null, evicted: [], warnings };
+    if (superseded) {
+      const conflict = facts.find((fact) => fact.category === category && sameScope(fact.scope_paths, scopes) && similarity(statement, fact.statement) >= 0.80);
+      if (conflict) throw new MemoryStoreError("MEMORY_CONFLICT", "replacement collides with a different active fact; review is required");
+    }
+    const otherPath = tier === "global" ? paths.projectFacts : paths.userFacts;
+    const otherDiagnostics: MemoryDiagnostic[] = [];
+    const mayReadOther = tier === "project" || input.trusted === true;
+    const other = mayReadOther && fs.existsSync(otherPath)
+      ? decodeFacts(tier === "global" ? "project" : "user", otherPath, tier === "global" ? paths.workspace : paths.home, tier === "global" ? MEMORY_LIMITS.projectBytes : MEMORY_LIMITS.userBytes, otherDiagnostics, tier === "global" ? "project" : "global")
+      : { facts: [] as MemoryFact[] };
+    const existingIds = new Set([
+      ...facts.map((fact) => fact.id),
+      ...other.facts.map((fact) => fact.id),
+      ...(superseded ? [superseded.id] : []),
+    ]);
+    const id = makeId(existingIds);
+    const pinned = input.pinned ?? superseded?.pinned ?? false;
+    const fact: MemoryFact = {
+      id, category, scope_paths: scopes, statement, source, confidence, pinned,
+      tokens: estimateFactTokens(statement), created_at: nowText, last_used_at: nowText, use_count: 0,
+      supersedes: superseded?.id ?? null,
+    };
+    const proposed = [...facts, fact];
+    checkPinCap(proposed, tier);
+    let kept = proposed;
+    let evicted: MemoryFact[] = [];
+    if (tier === "global") {
+      try { encodeMemory("user", proposed); } catch { throw new MemoryStoreError("MEMORY_FULL", "operator memory is full; run /memory prune"); }
+    } else {
+      const overflow = evictProjectFacts(proposed, id, now.getTime());
+      kept = overflow.kept;
+      evicted = overflow.evicted;
+    }
+    checkPinCap(kept, tier);
+    if (input.dryRun === true) {
+      return { status: "added", fact, superseded, evicted, warnings };
+    }
+    if (tier === "project") {
+      const ignoreWarning = projectIgnoreWarning(paths.workspace, true);
+      if (ignoreWarning) warnings.push(ignoreWarning);
+    }
+    writeCanonical(paths, root, target, kind, kept);
+    const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+    const displaced = [...evicted, ...(superseded ? [superseded] : [])];
+    if (displaced.length) {
+      try { appendArchive(paths, root, archive, displaced); }
+      catch { warnings.push("MEMORY_ARCHIVE_FAILED"); }
+    }
+    if (evicted.length) warnings.push(`evicted ${evicted.length} unpinned fact(s) to stay within the project store cap`);
+    return { status: "added", fact, superseded, evicted, warnings };
+  });
+}
+
+export interface FactMutationInput {
+  readonly workspace: string;
+  readonly homeDir: string;
+  readonly trusted?: boolean;
+  readonly id: string;
+}
+
+function mutateFactTier(input: FactMutationInput, tier: MemoryTier, mutate: (facts: MemoryFact[], index: number, fact: MemoryFact) => MemoryFact[] | "not_found", archives: boolean): { fact: MemoryFact | null; removed: MemoryFact | null; warnings: string[] } {
+  if (tier === "project" && input.trusted !== true) return { fact: null, removed: null, warnings: ["untrusted"] };
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+  const root = tier === "global" ? paths.home : paths.workspace;
+  const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+  return withMemoryLock(paths, tier, () => {
+    const diagnostics: MemoryDiagnostic[] = [];
+    const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+    if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
+    const facts = [...loaded.facts];
+    const index = facts.findIndex((fact) => fact.id === input.id);
+    if (index < 0) return { fact: null, removed: null, warnings: ["not_found"] };
+    const updated = mutate(facts, index, facts[index]!);
+    if (updated === "not_found") return { fact: null, removed: null, warnings: ["not_found"] };
+    checkPinCap(updated, tier);
+    writeCanonical(paths, root, target, kind, updated);
+    if (archives) {
+      const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+      purgeArchiveId(paths, root, archive, input.id);
+    }
+    const changed = updated.find((fact) => fact.id === input.id) ?? null;
+    return { fact: changed, removed: loaded.facts[index]!, warnings: [] };
+  });
+}
+
+function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: string): void {
+  const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (read.status !== "ok") return;
+  const lines = read.bytes!.toString("utf8").split("\n").filter(Boolean);
+  const kept = lines.filter((line) => {
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      return parsed.id !== id;
+    } catch {
+      return true;
+    }
+  });
+  if (kept.length === lines.length) return;
+  const temp = path.join(path.dirname(archive), `.evicted.${randomUUID()}.tmp`);
+  const fd = fs.openSync(temp, "wx", 0o600);
+  try {
+    writeFully(fd, Buffer.from(kept.length ? kept.join("\n") + "\n" : "", "utf8"), "Could not rewrite memory archive");
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(temp, archive);
+  fsyncDirectoryDurably(path.dirname(archive));
+}
+
+export function setMemoryPin(input: FactMutationInput & { readonly pinned: boolean }): MemoryFact {
+  const attempt = (tier: MemoryTier): { result: MemoryFact | "not_found" | "untrusted" } => {
+    if (tier === "project" && input.trusted !== true) return { result: "untrusted" };
+    const paths = memoryPaths(input.workspace, input.homeDir);
+    const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+    const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+    const root = tier === "global" ? paths.home : paths.workspace;
+    const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+    return {
+      result: withMemoryLock(paths, tier, () => {
+        const diagnostics: MemoryDiagnostic[] = [];
+        const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+        if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
+        const index = loaded.facts.findIndex((fact) => fact.id === input.id);
+        if (index < 0) return "not_found" as const;
+        const next = loaded.facts.map((fact, i) => i === index ? { ...fact, pinned: input.pinned } : fact);
+        checkPinCap(next, tier);
+        writeCanonical(paths, root, target, kind, next);
+        return next[index]!;
+      }),
+    };
+  };
+  const global = attempt("global").result;
+  if (global === "untrusted") throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+  if (global !== "not_found") return global;
+  const project = attempt("project").result;
+  if (project === "untrusted") throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
+  if (project === "not_found") throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+  return project;
+}
+
+export function deleteMemoryFact(input: FactMutationInput): MemoryFact {
+  for (const tier of ["global", "project"] as const) {
+    if (tier === "project" && input.trusted !== true) continue;
+    const result = mutateFactTier(input, tier, (facts, index) => facts.filter((_, i) => i !== index), true);
+    if (result.removed) return result.removed;
+  }
+  if (input.trusted !== true) {
+    throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
+  }
+  throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+}
+
+export interface PruneMemoryInput {
+  readonly workspace: string;
+  readonly homeDir: string;
+  readonly trusted?: boolean;
+  readonly tier?: MemoryTier;
+  readonly dryRun?: boolean;
+  readonly now?: Date;
+}
+
+export interface PruneMemoryResult {
+  readonly tier: MemoryTier;
+  readonly dryRun: boolean;
+  readonly candidates: readonly MemoryFact[];
+  readonly removed: readonly MemoryFact[];
+  readonly warnings: readonly string[];
+}
+
+export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
+  const tier = input.tier === "global" ? "global" : "project";
+  if (tier === "project" && input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "project memory requires a trusted workspace");
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+  const root = tier === "global" ? paths.home : paths.workspace;
+  const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+  const nowMs = (input.now ?? new Date()).getTime();
+  const select = (facts: readonly MemoryFact[]): MemoryFact[] => {
+    const stale = facts.filter((fact) => !fact.pinned && fact.category === "build_env" && (() => {
+      const used = Date.parse(fact.last_used_at);
+      return !Number.isFinite(used) || nowMs - used > MEMORY_LIMITS.staleEnvDays * 86_400_000;
+    })());
+    const seen = new Map<string, MemoryFact>();
+    const duplicates: MemoryFact[] = [];
+    for (const fact of [...facts].sort((a, b) => scoreOf(b, nowMs) - scoreOf(a, nowMs) || a.id.localeCompare(b.id))) {
+      if (fact.pinned) continue;
+      const key = `${fact.category}\0${fact.scope_paths.join("\0")}\0${fact.statement.normalize("NFKC").toLowerCase()}`;
+      if (seen.has(key)) duplicates.push(fact);
+      else seen.set(key, fact);
+    }
+    const ids = new Set([...stale, ...duplicates].map((fact) => fact.id));
+    return facts.filter((fact) => ids.has(fact.id));
+  };
+  const read = (): { facts: MemoryFact[]; candidates: MemoryFact[] } => {
+    const diagnostics: MemoryDiagnostic[] = [];
+    const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+    if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before pruning");
+    const facts = [...loaded.facts];
+    return { facts, candidates: select(facts) };
+  };
+  const initial = read();
+  if (input.dryRun) return { tier, dryRun: true, candidates: initial.candidates, removed: [], warnings: [] };
+  return withMemoryLock(paths, tier, () => {
+    const current = read();
+    const ids = new Set(current.candidates.map((fact) => fact.id));
+    const kept = current.facts.filter((fact) => !ids.has(fact.id));
+    if (kept.length !== current.facts.length) writeCanonical(paths, root, target, kind, kept);
+    return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, warnings: [] };
+  });
+}
+
+export function saveWorkingState(input: { workspace: string; homeDir: string; trusted?: boolean; state: WorkingState }): void {
+  if (input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "working state requires a trusted workspace");
+  if (!secretFree(JSON.stringify(input.state))) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored in working state");
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  writeCanonical(paths, paths.workspace, paths.working, "working", input.state);
+}
+
+export function saveSessionDigest(input: { workspace: string; homeDir: string; trusted?: boolean; digest: SessionDigest }): void {
+  if (input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "session digests require a trusted workspace");
+  if (!secretFree(JSON.stringify(input.digest))) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored in session digest");
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  const safe = /^[A-Za-z0-9_-]{1,128}$/.test(input.digest.session_id) &&
+    !/^(CON|NUL|AUX|PRN|COM[1-9]|LPT[1-9])$/i.test(input.digest.session_id);
+  const name = safe ? `${input.digest.session_id}.json` : `sha256-${createHash("sha256").update(input.digest.session_id).digest("hex")}.json`;
+  writeCanonical(paths, paths.workspace, path.join(paths.sessionsDir, name), "digest", input.digest);
+}

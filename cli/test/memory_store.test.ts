@@ -1,0 +1,243 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import { decodeMemory, encodeMemory, type MemoryFact, type SessionDigest, type WorkingState } from "../src/core/memory_schema.js";
+import {
+  MEMORY_LIMITS,
+  MemoryStoreError,
+  addMemoryFact,
+  deleteMemoryFact,
+  loadMemoryState,
+  memoryPaths,
+  pruneMemoryFacts,
+  saveSessionDigest,
+  saveWorkingState,
+  setMemoryPin,
+} from "../src/core/memory_store.js";
+
+function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-store-"));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  return { root, home, workspace, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+}
+
+const NOW = new Date("2026-12-20T12:00:00.000Z");
+
+test("operator and project fact stores are canonical, bounded, persistent and trust-gated", () => {
+  const f = fixture();
+  try {
+    const global = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", category: "invariant", statement: " Always   run make build ", now: NOW });
+    assert.equal(global.status, "added");
+    assert.equal(global.fact.statement, "Always run make build");
+    const paths = memoryPaths(f.workspace, f.home);
+    const userBytes = fs.readFileSync(paths.userFacts);
+    assert.deepEqual(decodeMemory("user", userBytes), [global.fact]);
+    assert.ok(userBytes.length <= MEMORY_LIMITS.userBytes);
+    const duplicate = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", category: "invariant", statement: "always run make build", now: NOW });
+    assert.equal(duplicate.status, "duplicate");
+    assert.equal(duplicate.fact.id, global.fact.id);
+
+    const project = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "architecture", statement: "core/src/lib.rs owns the shared engine", now: NOW });
+    assert.equal(project.status, "added");
+    assert.match(project.warnings.join(" "), /MEMORY_IGNORE_UNSAFE/);
+    const projectBytes = fs.readFileSync(paths.projectFacts);
+    assert.deepEqual(decodeMemory("project", projectBytes), [project.fact]);
+    assert.ok(projectBytes.length <= MEMORY_LIMITS.projectBytes);
+
+    const trusted = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.deepEqual(trusted.userFacts.map((fact) => fact.id), [global.fact.id]);
+    assert.deepEqual(trusted.projectFacts.map((fact) => fact.id), [project.fact.id]);
+    const untrusted = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: false });
+    assert.equal(untrusted.userFacts.length, 1);
+    assert.equal(untrusted.projectFacts.length, 0);
+    assert.throws(() => addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: false, category: "invariant", statement: "Must never load", now: NOW }), /MEMORY_UNTRUSTED/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("supersede preserves pins, archives displaced records, and delete purges matching archive entries", () => {
+  const f = fixture();
+  try {
+    const first = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Run npm test before commit", pinned: true, now: NOW });
+    const next = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Run npm run test:unit before commit", supersedes: first.fact.id, now: NOW });
+    assert.equal(next.status, "added");
+    assert.equal(next.fact.pinned, true);
+    assert.equal(next.fact.supersedes, first.fact.id);
+    const paths = memoryPaths(f.workspace, f.home);
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.deepEqual(loaded.projectFacts.map((fact) => fact.id), [next.fact.id]);
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id));
+    const removed = deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: next.fact.id });
+    assert.equal(removed.id, next.fact.id);
+    assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)), []);
+    assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(next.fact.id));
+    assert.throws(() => addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Replace missing", supersedes: "missing-id", now: NOW }), /MEMORY_SUPERSEDES_MISSING/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("pin caps reject displacement while unpinned project overflow evicts by score and never pinned facts", () => {
+  const f = fixture();
+  try {
+    let pinFailure: unknown;
+    for (let i = 0; i < 20; i++) {
+      try {
+        addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", category: "invariant", statement: `Pinned operator invariant number ${i} ${"x".repeat(180)}`, pinned: true, now: NOW });
+      } catch (error) {
+        pinFailure = error;
+        break;
+      }
+    }
+    assert.ok(pinFailure instanceof MemoryStoreError && pinFailure.code === "MEMORY_PIN_FULL");
+
+    const pinned = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Pinned project invariant stays", pinned: true, confidence: 0.5, now: NOW });
+    let evictedTotal = 0;
+    for (let i = 0; i < 30; i++) {
+      const added = addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, confidence: 0.5,
+        category: "invariant", statement: `Unpinned low-rank convention ${i} ${"y".repeat(80)}`, now: NOW,
+      });
+      evictedTotal += added.evicted.length;
+    }
+    for (let i = 0; i < 12; i++) {
+      const added = addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+        category: "invariant", statement: `Unpinned high-rank convention ${i} ${"z".repeat(260)}`, now: NOW,
+      });
+      evictedTotal += added.evicted.length;
+    }
+    assert.ok(evictedTotal > 0, "project store evicted lower-ranked unpinned facts");
+    const paths = memoryPaths(f.workspace, f.home);
+    const bytes = fs.readFileSync(paths.projectFacts);
+    assert.ok(bytes.length <= MEMORY_LIMITS.projectBytes);
+    const facts = decodeMemory("project", bytes);
+    assert.ok(facts.some((fact) => fact.id === pinned.fact.id && fact.pinned), "pinned fact survives eviction");
+    assert.ok(facts.every((fact) => !fact.pinned || fact.id === pinned.fact.id));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("invalid, secret, malformed and oversized input fails closed without changing stored files", () => {
+  const f = fixture();
+  try {
+    const bad = [
+      { category: "invariant", statement: "Use Bearer abcdefghijklmnopqrstuvwxyz012345", error: /MEMORY_SECRET/ },
+      { category: "invariant", statement: "Control \u0000 here", error: /MEMORY_STATEMENT_INVALID/ },
+      { category: "invariant", statement: "z".repeat(401), error: /MEMORY_STATEMENT_OVERSIZE/ },
+      { category: "invariant", statement: "Traceback (most recent call last):\n  File \"x.py\", line 1", error: /raw stack traces/ },
+      { category: "build_env", statement: "The build environment is nice", error: /concrete repository path/ },
+      { category: "invariant", statement: "Valid scope", scopePaths: ["../escape"], error: /MEMORY_SCOPE_INVALID/ },
+      { category: "invariant", statement: "Valid scope", scopePaths: ["/absolute"], error: /MEMORY_SCOPE_INVALID/ },
+    ] as const;
+    for (const item of bad) {
+      assert.throws(() => addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: item.category, statement: item.statement, ...(("scopePaths" in item) ? { scopePaths: item.scopePaths } : {}), now: NOW }), item.error);
+    }
+    const paths = memoryPaths(f.workspace, f.home);
+    assert.equal(fs.existsSync(paths.projectFacts), false, "refused writes leave the store absent");
+    const scoped = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", category: "invariant", statement: "Scoped fact", scopePaths: ["src/**", "Cargo.toml", "src/**"], now: NOW });
+    assert.deepEqual(scoped.fact.scope_paths, ["Cargo.toml", "src/**"]);
+
+    // A valid file containing a secret record is quarantined logically and never admitted or rewritten.
+    const secretFact: MemoryFact = {
+      id: "a".repeat(32), category: "invariant", scope_paths: [], statement: "Bearer abcdefghijklmnopqrstuvwxyz012345",
+      source: "user_explicit", confidence: 1, pinned: false, tokens: 5, created_at: "2026-12-20T12:00:00.000Z",
+      last_used_at: "2026-12-20T12:00:00.000Z", use_count: 0, supersedes: null,
+    };
+    const secretBytes = encodeMemory("project", [secretFact]);
+    fs.mkdirSync(path.dirname(paths.projectFacts), { recursive: true });
+    fs.writeFileSync(paths.projectFacts, secretBytes, { mode: 0o600 });
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(loaded.projectFacts.length, 0);
+    assert.ok(loaded.diagnostics.some((item) => item.code === "MEMORY_SECRET"));
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), secretBytes);
+    assert.throws(() => addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Another fact", now: NOW }), /MEMORY_STORE_INVALID/);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), secretBytes);
+
+    // Oversized or malformed files are bounded diagnostics and block writes.
+    fs.writeFileSync(paths.projectFacts, Buffer.alloc(MEMORY_LIMITS.projectBytes + 1, 0x20), { mode: 0o600 });
+    const oversize = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.ok(oversize.blocked.project);
+    assert.ok(oversize.diagnostics.some((item) => item.code === "MEMORY_FILE_INVALID"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("prune previews and removes stale unpinned environment facts without touching fresh or pinned entries", () => {
+  const f = fixture();
+  try {
+    const old = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "build_env", statement: "npm test builds cli/package.json", now: new Date("2026-01-01T00:00:00.000Z") });
+    const pinnedOld = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "build_env", statement: "cargo test builds core/Cargo.toml", pinned: true, now: new Date("2026-01-01T00:00:00.000Z") });
+    const fresh = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "build_env", statement: "pnpm build uses cli/package.json", now: NOW });
+    const paths = memoryPaths(f.workspace, f.home);
+    const before = fs.readFileSync(paths.projectFacts);
+    const preview = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
+    assert.deepEqual(preview.candidates.map((fact) => fact.id), [old.fact.id]);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), before);
+    const applied = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    assert.deepEqual(applied.removed.map((fact) => fact.id), [old.fact.id]);
+    const remaining = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts;
+    assert.deepEqual(remaining.map((fact) => fact.id).sort(), [pinnedOld.fact.id, fresh.fact.id].sort());
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("working state and session digests use the strict bounded codec and redaction gate", () => {
+  const f = fixture();
+  try {
+    const working: WorkingState = {
+      session_id: "session-a", active_goal: "Build memory controls", modified_files: ["cli/src/memory_command.ts"],
+      verified_invariants: ["check-1"], failed_attempts: ["first attempt failed"], next_step: "Run tests", tokens: 42,
+    };
+    saveWorkingState({ workspace: f.workspace, homeDir: f.home, trusted: true, state: working });
+    const digest: SessionDigest = {
+      session_id: "session-a", timestamp: "2026-12-20T12:00:00.000Z", branch: "feat/memory",
+      summary: "Added memory operator controls", touched_paths: ["cli/src/memory_command.ts"], promoted_fact_ids: ["fact-1"], tokens: 55,
+    };
+    saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest });
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true, sessionId: "session-a" });
+    assert.deepEqual(loaded.working, working);
+    assert.deepEqual(loaded.digests, [digest]);
+    assert.throws(() => saveWorkingState({ workspace: f.workspace, homeDir: f.home, trusted: true, state: { ...working, next_step: "Bearer abcdefghijklmnopqrstuvwxyz012345" } }), /MEMORY_SECRET/);
+    assert.throws(() => saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: { ...digest, summary: "s".repeat(MEMORY_LIMITS.projectBytes + 1) } }), /memory|oversize|invalid/i);
+    const paths = memoryPaths(f.workspace, f.home);
+    const unsafe = Buffer.from(JSON.stringify({ ...working, next_step: "Bearer abcdefghijklmnopqrstuvwxyz012345" }) + "\n");
+    fs.writeFileSync(paths.working, unsafe, { mode: 0o600 });
+    const secretQuarantine = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true, sessionId: "session-a" });
+    assert.equal(secretQuarantine.working, null);
+    assert.ok(secretQuarantine.diagnostics.some((item) => item.code === "MEMORY_SECRET"));
+    assert.deepEqual(fs.readFileSync(paths.working), unsafe);
+    const malformed = Buffer.from("not json\n");
+    fs.writeFileSync(paths.working, malformed, { mode: 0o600 });
+    const quarantined = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true, sessionId: "session-a" });
+    assert.equal(quarantined.working, null);
+    assert.ok(quarantined.diagnostics.some((item) => item.code === "MEMORY_INVALID"));
+    assert.deepEqual(fs.readFileSync(paths.working), malformed);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("pin and unpin update stored facts and unknown IDs report MEMORY_NOT_FOUND", () => {
+  const f = fixture();
+  try {
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Pin me", now: NOW });
+    const pinned = setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, pinned: true });
+    assert.equal(pinned.pinned, true);
+    const unpinned = setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, pinned: false });
+    assert.equal(unpinned.pinned, false);
+    assert.throws(() => setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "missing-id", pinned: true }), /MEMORY_NOT_FOUND/);
+    assert.throws(() => deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "missing-id" }), /MEMORY_NOT_FOUND/);
+  } finally {
+    f.cleanup();
+  }
+});

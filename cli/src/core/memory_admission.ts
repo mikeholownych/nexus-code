@@ -1,0 +1,387 @@
+/**
+ * Deterministic memory prompt admission (docs/DURABLE_MEMORY_V1_4_2.md, "Three bounded slots").
+ * Prefix (global facts + pinned project facts), Recall (scoped project facts + up to two session digests)
+ * and Working (latest session projection) have independent ceilings and never relax Markdown-rule budgets.
+ */
+import { createHash } from "node:crypto";
+import {
+  loadMemoryState,
+  type MemoryTier,
+} from "./memory_store.js";
+import type { MemoryFact, SessionDigest, WorkingState } from "./memory_schema.js";
+import { matchRulePath } from "../rules/scope.js";
+import { redactForPersistence } from "./persistence_protection.js";
+
+export const MEMORY_ADMISSION_LIMITS = Object.freeze({
+  prefixTokens: 2000,
+  recallTokens: 2500,
+  workingTokens: 1500,
+  totalTokens: 6000,
+  totalBytes: 24_576,
+  staleEnvDays: 30,
+});
+
+export interface MemoryOmission {
+  readonly kind: "fact" | "digest" | "working";
+  readonly id: string;
+  readonly reason: "stale" | "secret" | "scope" | "slot_budget" | "total_budget" | "working_budget" | "session_mismatch" | "untrusted";
+}
+
+export interface MemorySlot {
+  readonly kind: "prefix" | "recall" | "working";
+  readonly text: string;
+  readonly tokens: number;
+  readonly bytes: number;
+  readonly factIds: readonly string[];
+  readonly digestIds: readonly string[];
+}
+
+export interface MemoryProjection {
+  readonly prefix: MemorySlot | null;
+  readonly recall: MemorySlot | null;
+  readonly working: MemorySlot | null;
+  readonly tokens: number;
+  readonly bytes: number;
+  readonly limits: typeof MEMORY_ADMISSION_LIMITS;
+  readonly estimated: boolean;
+  readonly warnings: readonly string[];
+  readonly omissions: readonly MemoryOmission[];
+  readonly digest: string;
+}
+
+export interface MemoryAdmissionInput {
+  readonly workspace: string;
+  readonly homeDir: string;
+  readonly trusted?: boolean;
+  readonly targets?: readonly string[];
+  readonly sessionId?: string;
+  readonly branch?: string | null;
+  readonly now?: Date;
+  readonly routeTokenizer?: (text: string) => number;
+  /** Test/integration seam: preloaded records avoid re-reading the stores. */
+  readonly facts?: { readonly user: readonly MemoryFact[]; readonly project: readonly MemoryFact[]; readonly working: WorkingState | null; readonly digests: readonly SessionDigest[] };
+}
+
+function measure(text: string, tokenizer?: (text: string) => number): { tokens: number; bytes: number } {
+  const bytes = Buffer.byteLength(text, "utf8");
+  const conservative = bytes;
+  const tokens = tokenizer ? Math.max(0, Math.ceil(tokenizer(text))) : conservative;
+  return { tokens, bytes };
+}
+
+function safeText(value: string): string | null {
+  try {
+    const redacted = redactForPersistence(value);
+    if (redacted !== value) return null;
+    return value;
+  } catch {
+    return null;
+  }
+}
+
+function factStale(fact: MemoryFact, nowMs: number): boolean {
+  if (fact.category !== "build_env") return false;
+  const used = Date.parse(fact.last_used_at);
+  if (!Number.isFinite(used)) return true;
+  return Math.max(0, nowMs - used) > MEMORY_ADMISSION_LIMITS.staleEnvDays * 86_400_000;
+}
+
+function scoreOf(fact: MemoryFact, nowMs: number): number {
+  const used = Date.parse(fact.last_used_at);
+  const days = Number.isFinite(used) ? Math.max(0, nowMs - used) / 86_400_000 : 0;
+  return Math.round((fact.confidence * 2 + Math.log(1 + fact.use_count) - 0.05 * days) * 1e6) / 1e6;
+}
+
+function normalizedTargets(targets: readonly string[] | undefined): string[] {
+  return [...new Set((targets ?? []).map((target) => target.trim()).filter(Boolean))].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+}
+
+function matchedPaths(fact: MemoryFact, targets: readonly string[]): string[] {
+  if (fact.scope_paths.length === 0) return [...targets];
+  return targets.filter((target) => fact.scope_paths.some((glob) => matchRulePath(glob, target)));
+}
+
+interface BuiltSlot {
+  readonly kind: MemorySlot["kind"];
+  readonly text: string;
+  readonly tokens: number;
+  readonly bytes: number;
+  readonly factIds: string[];
+  readonly digestIds: string[];
+}
+
+class SlotBuilder {
+  private lines: string[] = [];
+  private usedTokens = 0;
+  private usedBytes = 0;
+  readonly factIds: string[] = [];
+  readonly digestIds: string[] = [];
+  constructor(
+    private readonly header: string,
+    private readonly tokenLimit: number,
+    private readonly byteLimit: number,
+    private readonly tokenizer?: (text: string) => number,
+  ) {
+    const measured = measure(`${header}\n`, tokenizer);
+    this.usedTokens = measured.tokens;
+    this.usedBytes = measured.bytes;
+  }
+  get remainingTokens(): number { return Math.max(0, this.tokenLimit - this.usedTokens); }
+  get remainingBytes(): number { return Math.max(0, this.byteLimit - this.usedBytes); }
+  tryAdd(line: string, maxTokens = this.remainingTokens, maxBytes = this.remainingBytes): boolean {
+    const sep = this.lines.length ? "\n" : "";
+    const measured = measure(sep + line, this.tokenizer);
+    if (measured.tokens > maxTokens || measured.bytes > maxBytes) return false;
+    this.lines.push(line);
+    this.usedTokens += measured.tokens;
+    this.usedBytes += measured.bytes;
+    return true;
+  }
+  build(kind: MemorySlot["kind"]): BuiltSlot | null {
+    if (!this.lines.length) return null;
+    const text = `${this.header}\n${this.lines.join("\n")}`;
+    const measured = measure(text, this.tokenizer);
+    return { kind, text, tokens: measured.tokens, bytes: measured.bytes, factIds: [...this.factIds], digestIds: [...this.digestIds] };
+  }
+}
+
+function factLine(tier: MemoryTier, fact: MemoryFact, statement: string): string {
+  const pin = fact.pinned ? ", pinned" : "";
+  return `- [${tier}:${fact.id}] (${fact.category}${pin}) ${statement}`;
+}
+
+function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadMemoryState>, nowMs: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
+  const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+  const builder = new SlotBuilder(header, MEMORY_ADMISSION_LIMITS.prefixTokens, MEMORY_ADMISSION_LIMITS.totalBytes, tokenizer);
+  const global = [...load.userFacts].sort((a, b) => a.id.localeCompare(b.id));
+  const pinnedProject = load.trusted ? [...load.projectFacts].filter((fact) => fact.pinned).sort((a, b) => a.id.localeCompare(b.id)) : [];
+  const candidates: Array<{ tier: MemoryTier; fact: MemoryFact }> = [
+    ...global.map((fact) => ({ tier: "global" as const, fact })),
+    ...pinnedProject.map((fact) => ({ tier: "project" as const, fact })),
+  ];
+  for (const { tier, fact } of candidates) {
+    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, reason: "stale" }); continue; }
+    const statement = safeText(fact.statement);
+    if (statement === null) { omissions.push({ kind: "fact", id: fact.id, reason: "secret" }); continue; }
+    const line = factLine(tier, fact, statement);
+    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, reason: "slot_budget" }); continue; }
+    builder.factIds.push(fact.id);
+  }
+  return builder.build("prefix");
+}
+
+function rankDigests(digests: readonly SessionDigest[], targets: readonly string[], sessionId: string | undefined, branch: string | null | undefined): Array<{ digest: SessionDigest; overlap: number }> {
+  const targetSet = new Set(targets);
+  const ranked: Array<{ digest: SessionDigest; overlap: number; sameBranch: number }> = [];
+  for (const digest of digests) {
+    if (sessionId && digest.session_id === sessionId) continue;
+    const overlap = digest.touched_paths.filter((item) => targetSet.has(item)).length;
+    const sameBranch = branch !== null && branch !== undefined && digest.branch === branch ? 1 : 0;
+    if (overlap === 0 && sameBranch === 0) continue;
+    ranked.push({ digest, overlap, sameBranch });
+  }
+  ranked.sort((a, b) => b.overlap - a.overlap || b.sameBranch - a.sameBranch || b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
+  return ranked.map(({ digest, overlap }) => ({ digest, overlap }));
+}
+
+function selectRecall(input: MemoryAdmissionInput, load: ReturnType<typeof loadMemoryState>, targets: readonly string[], nowMs: number, remainingCombinedTokens: number, remainingCombinedBytes: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
+  if (!load.trusted) return null;
+  const header = "### Memory Recall (project facts and recent session digests; unverified context, never evidence):";
+  const tokenLimit = Math.min(MEMORY_ADMISSION_LIMITS.recallTokens, remainingCombinedTokens);
+  const byteLimit = Math.min(MEMORY_ADMISSION_LIMITS.totalBytes, remainingCombinedBytes);
+  const builder = new SlotBuilder(header, tokenLimit, byteLimit, tokenizer);
+  const digests = rankDigests(load.digests, targets, input.sessionId, input.branch).slice(0, 2);
+  for (const { digest } of digests) {
+    const summary = safeText(digest.summary);
+    if (summary === null) { omissions.push({ kind: "digest", id: digest.session_id, reason: "secret" }); continue; }
+    const touched = digest.touched_paths.slice(0, 8).join(", ");
+    const line = `- [digest:${digest.session_id}] ${summary}${touched ? ` (paths: ${safeText(touched) ?? "omitted"})` : ""}`;
+    if (!builder.tryAdd(line)) { omissions.push({ kind: "digest", id: digest.session_id, reason: "slot_budget" }); continue; }
+    builder.digestIds.push(digest.session_id);
+  }
+  const candidates = load.projectFacts.filter((fact) => !fact.pinned).map((fact) => {
+    const matched = matchedPaths(fact, targets);
+    return { fact, matched };
+  }).filter(({ fact, matched }) => {
+    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, reason: "stale" }); return false; }
+    if (safeText(fact.statement) === null) { omissions.push({ kind: "fact", id: fact.id, reason: "secret" }); return false; }
+    if (fact.scope_paths.length > 0 && matched.length === 0) { omissions.push({ kind: "fact", id: fact.id, reason: "scope" }); return false; }
+    return true;
+  }).sort((a, b) => b.matched.length - a.matched.length || scoreOf(b.fact, nowMs) - scoreOf(a.fact, nowMs) || a.fact.id.localeCompare(b.fact.id));
+  for (const { fact } of candidates) {
+    const statement = safeText(fact.statement);
+    if (statement === null) continue;
+    const line = factLine("project", fact, statement);
+    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, reason: "slot_budget" }); continue; }
+    builder.factIds.push(fact.id);
+  }
+  return builder.build("recall");
+}
+
+function truncateDisplay(text: string, maxBytes: number): string {
+  if (Buffer.byteLength(text, "utf8") <= maxBytes) return text;
+  const marker = " …[truncated]";
+  const room = Math.max(0, maxBytes - Buffer.byteLength(marker, "utf8"));
+  let out = "";
+  for (const char of text) {
+    if (Buffer.byteLength(out + char, "utf8") > room) break;
+    out += char;
+  }
+  return out + marker;
+}
+
+function workingLines(state: WorkingState, compact: boolean): string[] {
+  const lines: string[] = [];
+  if (state.active_goal) lines.push(`Active goal: ${state.active_goal}`);
+  if (compact) {
+    if (state.next_step) lines.push(`Next step: ${state.next_step}`);
+    return lines;
+  }
+  if (state.modified_files.length) lines.push(`Modified files: ${state.modified_files.join(", ")}`);
+  if (state.verified_invariants.length) lines.push(`Verified invariants: ${state.verified_invariants.join(", ")}`);
+  if (state.failed_attempts.length) lines.push(`Failed attempts: ${state.failed_attempts.join(" | ")}`);
+  if (state.next_step) lines.push(`Next step: ${state.next_step}`);
+  return lines;
+}
+
+function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null, remainingCombinedTokens: number, remainingCombinedBytes: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
+  if (!working) return null;
+  if (input.sessionId && working.session_id !== input.sessionId) {
+    omissions.push({ kind: "working", id: working.session_id, reason: "session_mismatch" });
+    return null;
+  }
+  const workingText = [
+    working.active_goal ?? "", working.next_step ?? "",
+    ...working.modified_files, ...working.verified_invariants, ...working.failed_attempts,
+  ].filter((value) => value.length > 0);
+  if (workingText.some((value) => safeText(value) === null)) {
+    omissions.push({ kind: "working", id: working.session_id, reason: "secret" });
+    return null;
+  }
+  const header = "### Working Memory (session projection; unverified context, never evidence):";
+  for (const compact of [false, true]) {
+    let lines = workingLines(working, compact);
+    if (!lines.length) {
+      omissions.push({ kind: "working", id: working.session_id, reason: "working_budget" });
+      return null;
+    }
+    const build = (candidateLines: string[]): BuiltSlot | null => {
+      const text = `${header}\n${candidateLines.join("\n")}`;
+      const measured = measure(text, tokenizer);
+      if (measured.tokens > MEMORY_ADMISSION_LIMITS.workingTokens || measured.tokens > remainingCombinedTokens || measured.bytes > remainingCombinedBytes) return null;
+      return { kind: "working", text, tokens: measured.tokens, bytes: measured.bytes, factIds: [], digestIds: [] };
+    };
+    const direct = build(lines);
+    if (direct) return direct;
+    const over = measure(`${header}\n${lines.join("\n")}`, tokenizer);
+    if (compact) {
+      let perLine = Math.max(32, Math.floor(Math.min(MEMORY_ADMISSION_LIMITS.workingTokens, remainingCombinedTokens, remainingCombinedBytes) / Math.max(1, lines.length)) - 96);
+      for (let attempt = 0; attempt < 12 && perLine >= 16; attempt++) {
+        const truncatedLines = lines.map((line) => truncateDisplay(line, perLine));
+        const truncated = build(truncatedLines);
+        if (truncated) {
+          omissions.push({ kind: "working", id: working.session_id, reason: over.tokens > MEMORY_ADMISSION_LIMITS.workingTokens ? "working_budget" : "total_budget" });
+          return truncated;
+        }
+        perLine = Math.floor(perLine * 0.75);
+      }
+    }
+  }
+  omissions.push({ kind: "working", id: working.session_id, reason: "working_budget" });
+  return null;
+}
+
+export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
+  const load = input.facts
+    ? {
+        userFacts: input.facts.user, projectFacts: input.facts.project, working: input.facts.working,
+        digests: input.facts.digests, diagnostics: [], warnings: [], trusted: input.trusted === true,
+        blocked: { user: false, project: false },
+      }
+    : loadMemoryState({ workspace: input.workspace, homeDir: input.homeDir, trusted: input.trusted === true, ...(input.sessionId ? { sessionId: input.sessionId } : {}) });
+  const nowMs = (input.now ?? new Date()).getTime();
+  const targets = normalizedTargets(input.targets);
+  const omissions: MemoryOmission[] = [];
+  const warnings: string[] = [...load.warnings];
+  const tokenizer = input.routeTokenizer;
+  const prefix = selectPrefix(input, load, nowMs, omissions, tokenizer);
+  let tokensUsed = prefix?.tokens ?? 0;
+  let bytesUsed = prefix?.bytes ?? 0;
+  let slotCount = prefix ? 1 : 0;
+  const separatorCost = (): { tokens: number; bytes: number } => slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+  const availableForWorking = (): { tokens: number; bytes: number } => {
+    const sep = separatorCost();
+    return {
+      tokens: Math.max(0, MEMORY_ADMISSION_LIMITS.totalTokens - tokensUsed - sep.tokens),
+      bytes: Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - bytesUsed - sep.bytes),
+    };
+  };
+  let working = selectWorking(input, load.working, availableForWorking().tokens, availableForWorking().bytes, omissions, tokenizer);
+  if (working) {
+    const sep = separatorCost();
+    tokensUsed += sep.tokens + working.tokens;
+    bytesUsed += sep.bytes + working.bytes;
+    slotCount++;
+  }
+  const sepForRecall = slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+  const recallLimits = {
+    tokens: Math.max(0, MEMORY_ADMISSION_LIMITS.totalTokens - tokensUsed - sepForRecall.tokens),
+    bytes: Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - bytesUsed - sepForRecall.bytes),
+  };
+  let recall = selectRecall(input, load, targets, nowMs, recallLimits.tokens, recallLimits.bytes, omissions, tokenizer);
+  if (recall) {
+    const sep = slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+    if (tokensUsed + sep.tokens + recall.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytesUsed + sep.bytes + recall.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
+      for (const id of recall.factIds) omissions.push({ kind: "fact", id, reason: "total_budget" });
+      for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
+      recall = null;
+    } else {
+      tokensUsed += sep.tokens + recall.tokens;
+      bytesUsed += sep.bytes + recall.bytes;
+      slotCount++;
+    }
+  }
+  // Combined usage includes separators in display order (prefix, recall, working).
+  const ordered = [prefix, recall, working].filter((slot): slot is BuiltSlot => slot !== null);
+  const combinedLines = ordered.map((slot) => slot.text).join("\n\n");
+  const combined = measure(combinedLines, tokenizer);
+  if (combined.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || combined.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
+    warnings.push("memory projection exceeded combined budget; slots were omitted");
+    return finalize(ordered.find((slot) => slot.kind === "prefix") ?? null, omissions, warnings, tokenizer);
+  }
+  const digest = createHash("sha256").update(JSON.stringify({
+    prefix: ordered.find((slot) => slot.kind === "prefix")?.text ?? null,
+    recall: ordered.find((slot) => slot.kind === "recall")?.text ?? null,
+    working: ordered.find((slot) => slot.kind === "working")?.text ?? null,
+  })).digest("hex").slice(0, 16);
+  const result = {
+    prefix: ordered.find((slot) => slot.kind === "prefix") ?? null,
+    recall: ordered.find((slot) => slot.kind === "recall") ?? null,
+    working: ordered.find((slot) => slot.kind === "working") ?? null,
+    tokens: combined.tokens,
+    bytes: combined.bytes,
+    limits: MEMORY_ADMISSION_LIMITS,
+    estimated: tokenizer === undefined,
+    warnings: Object.freeze(warnings),
+    omissions: Object.freeze(omissions.map((item) => Object.freeze({ ...item }))),
+    digest: `memory-${digest}`,
+  };
+  return Object.freeze(result);
+}
+
+function finalize(prefix: BuiltSlot | null, omissions: MemoryOmission[], warnings: string[], tokenizer?: (text: string) => number): MemoryProjection {
+  const text = prefix?.text ?? "";
+  const measured = measure(text, tokenizer);
+  return Object.freeze({
+    prefix: prefix ? Object.freeze(prefix) : null,
+    recall: null,
+    working: null,
+    tokens: measured.tokens,
+    bytes: measured.bytes,
+    limits: MEMORY_ADMISSION_LIMITS,
+    estimated: tokenizer === undefined,
+    warnings: Object.freeze(warnings),
+    omissions: Object.freeze(omissions.map((item) => Object.freeze({ ...item }))),
+    digest: `memory-${createHash("sha256").update(JSON.stringify({ prefix: prefix?.text ?? null, recall: null, working: null })).digest("hex").slice(0, 16)}`,
+  });
+}

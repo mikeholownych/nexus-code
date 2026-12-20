@@ -1,0 +1,179 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+import type { MemoryFact, SessionDigest, WorkingState } from "../src/core/memory_schema.js";
+import { MEMORY_ADMISSION_LIMITS, projectMemory } from "../src/core/memory_admission.js";
+import { addMemoryFact, saveSessionDigest, saveWorkingState } from "../src/core/memory_store.js";
+
+function fact(id: string, overrides: Partial<MemoryFact> = {}): MemoryFact {
+  return {
+    id, category: "invariant", scope_paths: [], statement: `Fact ${id}`, source: "user_explicit",
+    confidence: 1, pinned: false, tokens: 10, created_at: "2026-12-01T00:00:00.000Z",
+    last_used_at: "2026-12-20T00:00:00.000Z", use_count: 0, supersedes: null, ...overrides,
+  };
+}
+
+const NOW = new Date("2026-12-20T12:00:00.000Z");
+
+test("prefix selects global then pinned project facts in stable ID order and excludes unpinned project facts", () => {
+  const globalZ = fact("global-z");
+  const globalA = fact("global-a");
+  const pinnedB = fact("pinned-b", { pinned: true });
+  const pinnedA = fact("pinned-a", { pinned: true });
+  const unpinned = fact("project-unpinned");
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [globalZ, globalA], project: [pinnedB, unpinned, pinnedA], working: null, digests: [] },
+  });
+  const text = projection.prefix?.text ?? "";
+  assert.ok(text.length > 0);
+  const order = [globalA.id, globalZ.id, pinnedA.id, pinnedB.id].map((id) => text.indexOf(`[global:${id}]`) >= 0 ? text.indexOf(`[global:${id}]`) : text.indexOf(`[project:${id}]`));
+  assert.ok(order.every((index) => index >= 0));
+  assert.deepEqual([...order].sort((a, b) => a - b), order);
+  assert.ok(!text.includes(unpinned.id));
+  assert.ok((projection.recall?.text ?? "").includes(unpinned.id), "unscoped unpinned project facts are recall-eligible");
+  assert.equal(projection.estimated, true);
+  assert.ok(projection.tokens <= MEMORY_ADMISSION_LIMITS.prefixTokens);
+  assert.equal(projection.prefix?.bytes, Buffer.byteLength(text, "utf8"));
+});
+
+test("recall selects scoped unpinned project facts by match count/score/id and includes up to two relevant digests", () => {
+  const broad = fact("broad", { scope_paths: ["src/**"] });
+  const specific = fact("specific", { scope_paths: ["Cargo.toml", "src/api/**"] });
+  const unscoped = fact("unscoped");
+  const lowConfidence = fact("low", { scope_paths: ["src/api/**"], confidence: 0.2 });
+  const otherScope = fact("other", { scope_paths: ["docs/**"] });
+  const stale = fact("stale", { category: "build_env", scope_paths: ["src/api/**"], last_used_at: "2026-01-01T00:00:00.000Z" });
+  const digests: SessionDigest[] = [
+    { session_id: "current", timestamp: "2026-12-20T11:00:00.000Z", branch: "main", summary: "Current session", touched_paths: ["src/api/a.ts"], promoted_fact_ids: [], tokens: 10 },
+    { session_id: "s-related", timestamp: "2026-12-19T11:00:00.000Z", branch: "feature", summary: "Related session", touched_paths: ["src/api/a.ts", "src/api/b.ts"], promoted_fact_ids: [], tokens: 10 },
+    { session_id: "s-branch", timestamp: "2026-12-18T11:00:00.000Z", branch: "main", summary: "Same branch session", touched_paths: ["docs/x.md"], promoted_fact_ids: [], tokens: 10 },
+    { session_id: "s-zero", timestamp: "2026-12-17T11:00:00.000Z", branch: "other", summary: "Unrelated", touched_paths: ["other/x.ts"], promoted_fact_ids: [], tokens: 10 },
+  ];
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "current", branch: "main",
+    targets: ["Cargo.toml", "docs/x.md", "src/api/a.ts"], now: NOW,
+    facts: { user: [fact("global-fact")], project: [broad, specific, unscoped, lowConfidence, otherScope, stale], working: null, digests },
+  });
+  const recall = projection.recall?.text ?? "";
+  const indexOf = (id: string) => recall.indexOf(id);
+  assert.ok(indexOf(specific.id) >= 0);
+  assert.ok(indexOf(broad.id) >= 0);
+  assert.ok(indexOf(unscoped.id) >= 0);
+  assert.ok(indexOf(lowConfidence.id) >= 0);
+  assert.ok(indexOf(otherScope.id) >= 0);
+  assert.ok(!recall.includes(stale.id), "stale build_env excluded");
+  assert.ok(!recall.includes("current"), "current session digest excluded");
+  assert.ok(recall.includes("s-related") && recall.includes("s-branch"));
+  assert.ok(!recall.includes("s-zero"));
+  assert.ok(indexOf(specific.id) < indexOf(broad.id), "more matched targets rank first");
+  assert.ok(indexOf(broad.id) < indexOf(lowConfidence.id), "higher score ranks first");
+  assert.ok(projection.omissions.some((item) => item.id === stale.id && item.reason === "stale"));
+});
+
+test("working slot is session-matched, compacted within its ceiling and ordered in/between slots consistently", () => {
+  const working: WorkingState = {
+    session_id: "s1", active_goal: "Implement memory admission", modified_files: ["a.ts", "b.ts"],
+    verified_invariants: ["check-1"], failed_attempts: ["attempt one failed"], next_step: "Run focused tests", tokens: 99,
+  };
+  const matched = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [fact("global")], project: [fact("project")], working, digests: [] },
+  });
+  assert.match(matched.working?.text ?? "", /Active goal: Implement memory admission/);
+  assert.ok(matched.tokens <= MEMORY_ADMISSION_LIMITS.totalTokens);
+  assert.ok(matched.bytes <= MEMORY_ADMISSION_LIMITS.totalBytes);
+  const mismatch = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s2", now: NOW,
+    facts: { user: [], project: [], working, digests: [] },
+  });
+  assert.equal(mismatch.working, null);
+  assert.ok(mismatch.omissions.some((item) => item.kind === "working" && item.reason === "session_mismatch"));
+
+  const longWorking: WorkingState = {
+    ...working, active_goal: "g".repeat(2000), modified_files: Array.from({ length: 15 }, (_, i) => `very/long/path/file-${i}.ts`),
+    failed_attempts: ["f".repeat(1000)], next_step: "n".repeat(1000),
+  };
+  const compact = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [], project: [], working: longWorking, digests: [] },
+  });
+  assert.ok(compact.working, "working slot stays available in compact form");
+  assert.ok(compact.working!.tokens <= MEMORY_ADMISSION_LIMITS.workingTokens);
+  assert.ok(compact.working!.text.includes("[truncated]") || compact.working!.text.length < Buffer.byteLength(JSON.stringify(longWorking)));
+});
+
+test("combined budgets cap every slot and report omissions without splitting items", () => {
+  const user = Array.from({ length: 20 }, (_, i) => fact(`user-${String(i).padStart(2, "0")}`, { statement: `Operator fact ${i} ${"a".repeat(180)}` }));
+  const pinned = Array.from({ length: 5 }, (_, i) => fact(`pin-${i}`, { pinned: true, statement: `Pinned fact ${i} ${"b".repeat(180)}` }));
+  const project = Array.from({ length: 60 }, (_, i) => fact(`proj-${String(i).padStart(2, "0")}`, { scope_paths: ["src/**"], statement: `Project fact ${i} ${"c".repeat(180)}` }));
+  const working: WorkingState = { session_id: "s1", active_goal: "Goal", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: "Next", tokens: 1 };
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", targets: ["src/a.ts"], now: NOW,
+    facts: { user, project: [...pinned, ...project], working, digests: [] },
+  });
+  assert.ok(projection.tokens <= MEMORY_ADMISSION_LIMITS.totalTokens);
+  assert.ok(projection.bytes <= MEMORY_ADMISSION_LIMITS.totalBytes);
+  if (projection.prefix) assert.ok(projection.prefix.tokens <= MEMORY_ADMISSION_LIMITS.prefixTokens);
+  if (projection.recall) assert.ok(projection.recall.tokens <= MEMORY_ADMISSION_LIMITS.recallTokens);
+  if (projection.working) assert.ok(projection.working.tokens <= MEMORY_ADMISSION_LIMITS.workingTokens);
+  assert.ok(projection.omissions.some((item) => item.reason === "slot_budget" || item.reason === "total_budget"));
+  const first = projectMemory({ workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", targets: ["src/a.ts"], now: NOW, facts: { user, project: [...pinned, ...project], working, digests: [] } });
+  assert.equal(projection.digest, first.digest);
+  assert.deepEqual(projection.prefix?.text, first.prefix?.text);
+  const tokenized = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [fact("g")], project: [], working: null, digests: [] }, routeTokenizer: (text) => text.length / 4,
+  });
+  assert.equal(tokenized.estimated, false);
+  assert.ok(tokenized.tokens < tokenized.bytes);
+});
+
+test("secret facts are omitted from every slot and untrusted workspaces load no project memory", () => {
+  const secret = fact("secret-fact", { statement: "Bearer abcdefghijklmnopqrstuvwxyz012345" });
+  const project = fact("project-fact", { pinned: true });
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [secret, fact("operator-fact")], project: [secret, project], working: null, digests: [] },
+  });
+  assert.ok(!(projection.prefix?.text ?? "").includes("abcdefghijklmnopqrstuvwxyz"));
+  assert.ok(projection.omissions.some((item) => item.id === secret.id && item.reason === "secret"));
+  const untrusted = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: false, sessionId: "s1", now: NOW,
+    facts: { user: [fact("g")], project: [project], working: null, digests: [] },
+  });
+  assert.ok(!(untrusted.prefix?.text ?? "").includes(project.id));
+  assert.equal(untrusted.recall, null);
+  const secretWorking = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: {
+      user: [], project: [], digests: [],
+      working: { session_id: "s1", active_goal: "Safe goal", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: "Bearer abcdefghijklmnopqrstuvwxyz012345", tokens: 1 },
+    },
+  });
+  assert.equal(secretWorking.working, null);
+  assert.ok(secretWorking.omissions.some((item) => item.kind === "working" && item.reason === "secret"));
+});
+
+test("projectMemory reads persisted stores and respects session working state and digest selection", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-admit-"));
+  const home = path.join(root, "home");
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  try {
+    const global = addMemoryFact({ workspace, homeDir: home, tier: "global", category: "invariant", statement: "Global operator fact", now: NOW });
+    const project = addMemoryFact({ workspace, homeDir: home, tier: "project", trusted: true, category: "invariant", statement: "Project pinned fact", pinned: true, now: NOW });
+    saveWorkingState({ workspace, homeDir: home, trusted: true, state: { session_id: "s1", active_goal: "Persisted goal", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: null, tokens: 7 } });
+    saveSessionDigest({ workspace, homeDir: home, trusted: true, digest: { session_id: "s0", timestamp: "2026-12-19T00:00:00.000Z", branch: "main", summary: "Prior session summary", touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 9 } });
+    const projection = projectMemory({ workspace, homeDir: home, trusted: true, sessionId: "s1", targets: ["src/a.ts"], now: NOW });
+    assert.ok((projection.prefix?.text ?? "").includes(global.fact.id));
+    assert.ok((projection.prefix?.text ?? "").includes(project.fact.id));
+    assert.ok((projection.recall?.text ?? "").includes("Prior session summary"));
+    assert.match(projection.working?.text ?? "", /Persisted goal/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

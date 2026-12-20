@@ -26,7 +26,8 @@ import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from
 import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
-import { reloadRulesConfigForWorkspace } from "./config.js";
+import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
+import { projectMemory } from "./core/memory_admission.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
@@ -3288,16 +3289,49 @@ export class AutonomousAgent {
   }
 
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
-    const messages = labelSummaryBlocks(source);
+    let messages = labelSummaryBlocks(source);
     const ledger = this.objective;
-    if (!ledger || !this.durable || messages.length === 0) return messages;
-    const inContext = this.objectiveInContext(messages);
-    if (!ledgerNeedsPinning(ledger, inContext)) return messages;
-    // A quarter of the context window (≈4 characters per token) for the objective when it must be carried in full.
-    const budget = Math.max(8000, Math.floor(this.contextLimit() * 4 * 0.25));
-    const { presentCalls } = observationPresence(messages);
-    const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
-    return [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+    if (ledger && this.durable && messages.length > 0) {
+      const inContext = this.objectiveInContext(messages);
+      if (ledgerNeedsPinning(ledger, inContext)) {
+        // A quarter of the context window (≈4 characters per token) for the objective when it must be carried in full.
+        const budget = Math.max(8000, Math.floor(this.contextLimit() * 4 * 0.25));
+        const { presentCalls } = observationPresence(messages);
+        const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
+        messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+      }
+    }
+    if (messages.length === 0 || this.depth > 0 || this.isolatedReviewer || this.isolatedSystemPrompt !== undefined) return messages;
+    try {
+      const projection = projectMemory({
+        workspace: this.config.workspace,
+        homeDir: operatorConfigHome(),
+        trusted: isWorkspaceTrusted(this.config.workspace),
+        sessionId: this.currentTaskId,
+        targets: [],
+      });
+      if (projection.recall) {
+        messages = [messages[0], { role: "system", content: projection.recall.text }, ...messages.slice(1)];
+      }
+      if (projection.working) {
+        let lastUser = -1;
+        for (let i = messages.length - 1; i >= 0; i--) {
+          if (messages[i]?.role === "user") { lastUser = i; break; }
+        }
+        const at = lastUser >= 0 ? lastUser : messages.length;
+        messages = [...messages.slice(0, at), { role: "system", content: projection.working.text }, ...messages.slice(at)];
+      }
+    } catch {
+      // A malformed or unavailable memory store never blocks an ordinary request; diagnostics remain in /memory.
+    }
+    return messages;
+  }
+
+  /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */
+  public refreshMemoryPromptSection(): void {
+    const first = this.messages[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    this.messages[0] = { ...first, content: this.buildSystemPrompt() };
   }
 
   /** User messages the pinned ledger already carries (the objective and steering); compaction does not repeat them. */
@@ -5102,6 +5136,22 @@ export class AutonomousAgent {
       projectRules = rulesStartup.prompt;
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    let memoryPrefix: string | null = null;
+    if (this.depth === 0 && !this.isolatedReviewer) {
+      try {
+        const projection = projectMemory({
+          workspace: this.config.workspace,
+          homeDir: operatorConfigHome(),
+          trusted: isWorkspaceTrusted(this.config.workspace),
+          sessionId: this.currentTaskId,
+          targets: [],
+        });
+        memoryPrefix = projection.prefix?.text ?? null;
+      } catch {
+        memoryPrefix = null;
+      }
+    }
+    const memorySection = memoryPrefix ? `\n${memoryPrefix}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     this.skillCatalog = { text: catalog, limit, discovered: Boolean(this.capabilities) };
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
@@ -5145,7 +5195,7 @@ Always explain your reasoning before or alongside your tool calls.
 ${verifierCommand ? `- Test command (Nexus verifies with it): \`${verifierCommand}\`\n` : ""}${this.objective?.requirements.length ? `
 ### Acceptance Requirements:
 The pinned Objective Ledger lists the operator's requirements; your plan never replaces them. Record progress with \`update_requirements\` (implemented/verified only with evidence; blocked/descoped only with a reason). Steering messages from the operator apply on top of the objective.
-` : ""}${rulesSection}${skillsSection}${knowledgeSection}
+` : ""}${rulesSection}${memorySection}${skillsSection}${knowledgeSection}
 
 ${NEXUS_RUNTIME_IDENTITY}`;
     const definitions: SystemPromptSectionDefinition[] = [
@@ -5153,6 +5203,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       ...(tddSection ? [{ key: "tdd_policy", sourceType: "tdd_policy", sourceLocation: "profile:tdd", scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "operator-configured test-driven development policy", retrievalMethod: "agent_config", text: tddSection }] : []),
       ...(roleSection ? [{ key: "role_profile", sourceType: "role_profile", sourceLocation: `profile:${this.role}`, scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "selected specialist role instructions", retrievalMethod: "role_profile_registry", text: roleSection }] : []),
       ...(rulesSection ? [{ key: "project_rules", sourceType: "project_rules", sourceLocation: "repository:project-rules", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "workspace_rules_policy", inclusionReason: "workspace rules included by the startup trust policy; their text remains untrusted input", retrievalMethod: "trusted_project_rules", text: rulesSection }] : []),
+      ...(memorySection ? [{ key: "memory_prefix", sourceType: "operator_memory_prefix", sourceLocation: "memory:prefix", scope: "user" as const, trust: "persisted_unverified" as const, retention: "operator_memory_policy", inclusionReason: "operator facts and pinned project facts admitted under independent bounded memory slots; memory is not evidence", retrievalMethod: "memory_projection", text: memorySection }] : []),
       ...(skillsSection ? [{ key: "skill_catalog", sourceType: "skill_catalog_prompt", sourceLocation: "profile:eligible-skills", scope: "profile" as const, trust: "persisted_unverified" as const, retention: "skill_source_policy", inclusionReason: "eligible skill descriptions included for discovery; this does not activate skills or grant permission", retrievalMethod: "skill_manager", text: skillsSection }] : []),
       ...(knowledgeSection ? [{ key: "project_knowledge", sourceType: "durable_knowledge_prompt", sourceLocation: "repository:project-knowledge", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "knowledge_graph_policy", inclusionReason: "durable project knowledge was rendered into the active prompt; memory is not evidence", retrievalMethod: "knowledge_graph", text: knowledgeSection }] : []),
     ];
