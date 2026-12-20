@@ -1029,7 +1029,9 @@ test("GOAL2 live: the second identical nonprogress attempt pauses with no furthe
   const f = wiringFixture();
   const prompts: string[] = [];
   const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
-    fs.writeFileSync(path.join(f.workspace, "base.txt"), attempt <= 2 ? "same\n" : "fixed\n");
+    // Keep the content a different byte length from the base file: a same-size rewrite inside one filesystem
+    // timestamp tick can match Git's stat cache, making the strict snapshot report a hidden modification.
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), attempt <= 2 ? "same-content\n" : "fixed-content\n");
   }, prompts);
   let pass = false;
   let verifyCalls = 0;
