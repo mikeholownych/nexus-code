@@ -703,20 +703,33 @@ export class OperationGit {
     if (fs.existsSync(worktree) && !restart) {
       const existing = this.state.units[unit.id];
       if (!existing) {
-        throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; remove it or restart the unit`);
+        // Also the outcome of an interrupted creation: only the operator can say what is in there, so nothing adopts it.
+        throw new Error(`worktree ${worktree} exists but is not recorded for unit ${unit.id}; inspect it, remove it with git worktree remove, then retry`);
       }
       if (!this.isUsableWorktree(worktree)) {
         throw new Error(
           `unit ${unit.id}'s worktree at ${worktree} has a missing or corrupted Git gitdir; restart the unit from the integration tip or restore its Git metadata`,
         );
       }
+      // Refused before the executor gets the path: integration would only notice after edits landed on the other branch.
+      const head = gitResult(worktree, [...trustedGitArgs(worktree), "symbolic-ref", "--quiet", "HEAD"]);
+      if (head.stdout.trim() !== `refs/heads/${existing.branch}`) {
+        throw new Error(`unit ${unit.id}'s worktree at ${worktree} is not on its recorded branch ${existing.branch}; check that branch out there again`);
+      }
       if (ownerId) this.state.units[unit.id] = { ...existing, ownerId };
       return { workspace: worktree, branch: existing.branch, reused: true };
     }
     if (fs.existsSync(worktree) && restart) gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
 
-    let branchExists = gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${branch}`]).ok;
-    if (restart && branchExists) {
+    const exists = (name: string) => gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${name}`]).ok;
+    let branchExists = exists(branch);
+    if (!recorded && branchExists) {
+      // A name alone is not ownership: an unrecorded branch may hold anything, so it is left as it is.
+      let next = 2;
+      while (exists(`${branch}-${next}`)) next++;
+      restartBranch = `${branch}-${next}`;
+      branchExists = false;
+    } else if (restart && branchExists) {
       // Still checked out elsewhere: a restart must start from the tip, so use a fresh branch rather than resume it.
       restartBranch = `${branch}-${gitSlug(`${unit.id}-${Date.now()}`)}`;
       branchExists = false;
