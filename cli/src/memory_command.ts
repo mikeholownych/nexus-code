@@ -7,8 +7,9 @@ import {
   MEMORY_LIMITS,
   MemoryStoreError,
   addMemoryFact,
-  deleteMemoryFact,
+  deleteMemoryFactDetailed,
   loadMemoryState,
+  previewMemoryDelete,
   pruneMemoryFacts,
   setMemoryPin,
   type MemoryCategory,
@@ -32,7 +33,7 @@ export interface MemoryCommandResult {
   readonly mutated?: boolean;
 }
 
-const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--dry-run] [--json] | pin <id> | unpin <id> | delete <id> | prune [global|project] [--dry-run] [--json]]";
+const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--dry-run] [--json] | pin <id> [--dry-run] | unpin <id> [--dry-run] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--dry-run] [--json]]";
 
 function safeText(value: string): string {
   return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -200,6 +201,39 @@ function parseAdd(args: string[]): { category: MemoryCategory; statement: string
   return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), ...(pinned !== undefined ? { pinned } : {}), json, dryRun };
 }
 
+function parseDelete(args: string[]): { id: string; confirm?: string; dryRun: boolean; json: boolean } | string {
+  let id = "";
+  let confirm: string | undefined;
+  let dryRun = false;
+  let json = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (arg === "--dry-run") { dryRun = true; continue; }
+    if (arg === "--json") { json = true; continue; }
+    if (arg === "--confirm") {
+      const value = args[++i];
+      if (!value) return "--confirm requires the fresh preview digest";
+      confirm = value;
+      continue;
+    }
+    if (arg.startsWith("--") || id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
+    id = arg;
+  }
+  if (!id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
+  return { id, ...(confirm ? { confirm } : {}), dryRun, json };
+}
+
+function findPinTarget(options: MemoryCommandOptions, id: string): { tier: MemoryTier; fact: MemoryFact } | null {
+  const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true });
+  const global = loaded.userFacts.find((fact) => fact.id === id);
+  if (global) return { tier: "global", fact: global };
+  if (options.trusted === true) {
+    const project = loaded.projectFacts.find((fact) => fact.id === id);
+    if (project) return { tier: "project", fact: project };
+  }
+  return null;
+}
+
 function mutationAllowed(options: MemoryCommandOptions, dryRun: boolean): string | null {
   if (options.readOnly && !dryRun) return "Read-only mode blocks persistent memory edits.";
   return null;
@@ -249,20 +283,77 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
       return { success: true, mutated: result.status === "added" && !(parsed.dryRun || options.dryRun === true), output: [action, ...extras.map((line) => `  ${safeText(line)}`)].join("\n") };
     }
     if (command === "pin" || command === "unpin") {
-      const id = tokens[1] ?? "";
-      if (!id || tokens.length > 2) return { success: false, output: `Usage: /memory ${command} <id>` };
+      let id = "";
+      let dryRun = options.dryRun === true;
+      for (const arg of tokens.slice(1)) {
+        if (arg === "--dry-run") { dryRun = true; continue; }
+        if (arg.startsWith("--") || id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
+        id = arg;
+      }
+      if (!id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
+      if (dryRun) {
+        const target = findPinTarget(options, id);
+        if (!target) throw new MemoryStoreError("MEMORY_NOT_FOUND", options.trusted === true ? "fact was not found" : "fact was not found (project memory requires a trusted workspace)");
+        return {
+          success: true, mutated: false,
+          output: `Would ${command} memory ${target.fact.id} (${target.tier}, ${target.fact.category}${target.fact.pinned ? ", pinned" : ""})${options.dryRun === true ? " [launch dry-run]" : ""}`,
+        };
+      }
       const blocked = mutationAllowed(options, false);
       if (blocked) return { success: false, output: blocked };
       const fact = setMemoryPin({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id, pinned: command === "pin" });
       return { success: true, mutated: true, output: `${command === "pin" ? "Pinned" : "Unpinned"} memory ${fact.id}` };
     }
     if (command === "delete") {
-      const id = tokens[1] ?? "";
-      if (!id || tokens.length > 2) return { success: false, output: "Usage: /memory delete <id>" };
-      const blocked = mutationAllowed(options, false);
+      const parsed = parseDelete(tokens.slice(1));
+      if (typeof parsed === "string") return { success: false, output: parsed };
+      const preview = previewMemoryDelete({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id: parsed.id });
+      const dryRun = parsed.dryRun || options.dryRun === true;
+      const statement = safeText(preview.fact.statement);
+      const previewReport = {
+        schemaVersion: 1, dry_run: dryRun, deleted: false, id: preview.id, tier: preview.tier,
+        category: preview.fact.category, pinned: preview.pinned, statement,
+        archive_matches: preview.archiveMatches, revision: preview.revision,
+      };
+      if (!parsed.confirm || dryRun) {
+        const lines = [
+          `Delete preview: ${preview.id} (${preview.tier}, ${preview.fact.category}${preview.pinned ? ", pinned" : ""})`,
+          `Statement: ${statement ?? "(redacted)"}`,
+          `Archive matches: ${preview.archiveMatches}`,
+          `Digest: ${preview.revision}`,
+          dryRun
+            ? `Dry run: no memory was changed.${parsed.confirm ? "" : ` Run /memory delete ${preview.id} --confirm ${preview.revision} to apply.`}`
+            : `Confirmation required: run /memory delete ${preview.id} --confirm ${preview.revision}`,
+        ];
+        return { success: true, mutated: false, output: parsed.json ? JSON.stringify(previewReport, null, 2) : lines.join("\n") };
+      }
+      const blocked = mutationAllowed(options, dryRun);
       if (blocked) return { success: false, output: blocked };
-      const removed = deleteMemoryFact({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id });
-      return { success: true, mutated: true, output: `Deleted memory ${removed.id} (${removed.category})` };
+      if (parsed.confirm !== preview.revision) {
+        throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run /memory delete again for a fresh digest");
+      }
+      const result = deleteMemoryFactDetailed({
+        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id: parsed.id,
+        expectedRevision: parsed.confirm, ...(options.now ? { now: options.now } : {}),
+      });
+      const warnings = [...result.warnings];
+      if (result.archivePurged < result.archiveMatches) warnings.push("MEMORY_DELETE_INCOMPLETE: some matching archive records were not removed");
+      if (parsed.json) {
+        return {
+          success: true, mutated: true,
+          output: JSON.stringify({
+            schemaVersion: 1, deleted: true, id: result.fact.id, tier: result.tier,
+            category: result.fact.category, pinned: result.fact.pinned,
+            archive_matches: result.archiveMatches, archive_purged: result.archivePurged,
+            warnings: warnings.map(safeText),
+          }, null, 2),
+        };
+      }
+      const extras = warnings.length ? ["", ...warnings.map((warning) => `! ${safeText(warning)}`)] : [];
+      return {
+        success: true, mutated: true,
+        output: [`Deleted memory ${result.fact.id} (${result.fact.category}, ${result.tier}${result.fact.pinned ? ", pinned" : ""})`, `Archive records purged: ${result.archivePurged}`, ...extras].join("\n"),
+      };
     }
     if (command === "prune") {
       let tier: MemoryTier = "project";

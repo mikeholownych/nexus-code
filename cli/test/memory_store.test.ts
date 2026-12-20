@@ -12,6 +12,7 @@ import {
   deleteMemoryFact,
   loadMemoryState,
   memoryPaths,
+  previewMemoryDelete,
   pruneMemoryFacts,
   saveSessionDigest,
   saveWorkingState,
@@ -388,5 +389,58 @@ test("a failed Git worktree probe fails closed instead of publishing as a non-Gi
     if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
     if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
+  }
+});
+
+test("delete fails closed on an unreadable archive, keeps the active record recoverable and purges after repair", () => {
+  const f = fixture();
+  try {
+    const added = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Recoverable delete fact", pinned: true, now: NOW,
+    });
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(path.dirname(paths.projectArchive), { recursive: true });
+    fs.writeFileSync(paths.projectArchive, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
+    const outside = path.join(f.root, "outside-delete-archive.jsonl");
+    fs.writeFileSync(outside, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
+    fs.renameSync(paths.projectArchive, path.join(f.root, "saved-archive.jsonl"));
+    fs.symlinkSync(outside, paths.projectArchive);
+    assert.throws(() => previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id }), /MEMORY_ARCHIVE_INVALID/);
+    const before = fs.readFileSync(paths.projectFacts);
+    assert.throws(() => deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id }), /MEMORY_ARCHIVE_INVALID/);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), before, "unreadable archive leaves the active store unchanged");
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 1, "failed preflight leaves the active record visible and recoverable");
+    fs.unlinkSync(paths.projectArchive);
+    fs.renameSync(path.join(f.root, "saved-archive.jsonl"), paths.projectArchive);
+    const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id });
+    assert.equal(preview.archiveMatches, 1);
+    const removed = deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, expectedRevision: preview.revision });
+    assert.equal(removed.id, added.fact.id);
+    assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)), []);
+    assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(added.fact.id));
+    const state = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8"));
+    assert.equal(state.entries.at(-1)?.stage, "complete");
+    assert.equal(fs.statSync(paths.projectDeleteState).mode & 0o777, 0o600);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("dry-run add preview does not acquire a lock or initialize a fresh operator home", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-dry-"));
+  const home = path.join(root, "fresh-home");
+  const workspace = path.join(root, "fresh-workspace");
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(workspace, { recursive: true });
+  try {
+    const preview = addMemoryFact({ workspace, homeDir: home, tier: "global", category: "invariant", statement: "Fresh preview fact", dryRun: true, now: NOW });
+    assert.equal(preview.status, "added");
+    assert.equal(fs.existsSync(path.join(home, ".nexus")), false, "preview leaves the fresh operator home untouched");
+    const projectPreview = addMemoryFact({ workspace, homeDir: home, tier: "project", trusted: true, category: "invariant", statement: "Fresh project preview", dryRun: true, now: NOW });
+    assert.equal(projectPreview.status, "added");
+    assert.equal(fs.existsSync(path.join(workspace, ".nexus")), false, "project preview leaves the fresh workspace untouched");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

@@ -159,8 +159,13 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
     ...global.map((fact) => ({ tier: "global" as const, fact })),
     ...pinnedProject.map((fact) => ({ tier: "project" as const, fact })),
   ];
+  const targets = normalizedTargets(input.targets);
   for (const { tier, fact } of candidates) {
     if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, reason: "stale" }); continue; }
+    if (fact.scope_paths.length > 0 && matchedPaths(fact, targets).length === 0) {
+      omissions.push({ kind: "fact", id: fact.id, reason: "scope" });
+      continue;
+    }
     const statement = safeText(fact.statement);
     if (statement === null) { omissions.push({ kind: "fact", id: fact.id, reason: "secret" }); continue; }
     const line = factLine(tier, fact, statement);

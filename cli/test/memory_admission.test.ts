@@ -177,3 +177,28 @@ test("projectMemory reads persisted stores and respects session working state an
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("prefix excludes scoped global and pinned project facts unless target eligibility is established", () => {
+  const scopedGlobal = fact("global-scoped", { scope_paths: ["src/**"] });
+  const global = fact("global-unscoped");
+  const scopedPinned = fact("project-scoped-pinned", { pinned: true, scope_paths: ["docs/**"] });
+  const pinned = fact("project-unscoped-pinned", { pinned: true });
+  const noTargets = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [scopedGlobal, global], project: [scopedPinned, pinned], working: null, digests: [] },
+  });
+  const prefix = noTargets.prefix?.text ?? "";
+  assert.ok(prefix.includes(global.id));
+  assert.ok(prefix.includes(pinned.id));
+  assert.ok(!prefix.includes(scopedGlobal.id), "scoped global facts stay out of the frozen prefix without targets");
+  assert.ok(!prefix.includes(scopedPinned.id), "scoped pinned project facts stay out of the frozen prefix without targets");
+  assert.ok(noTargets.omissions.some((item) => item.id === scopedGlobal.id && item.reason === "scope"));
+  assert.ok(noTargets.omissions.some((item) => item.id === scopedPinned.id && item.reason === "scope"));
+  const eligible = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    targets: ["src/a.ts", "docs/guide.md"],
+    facts: { user: [scopedGlobal, global], project: [scopedPinned, pinned], working: null, digests: [] },
+  });
+  assert.ok((eligible.prefix?.text ?? "").includes(scopedGlobal.id), "matching target establishes global scope eligibility");
+  assert.ok((eligible.prefix?.text ?? "").includes(scopedPinned.id), "matching target establishes pinned project scope eligibility");
+});

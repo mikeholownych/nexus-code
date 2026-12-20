@@ -64,6 +64,8 @@ export interface MemoryPaths {
   readonly sessionsDir: string;
   readonly projectArchive: string;
   readonly operatorArchive: string;
+  readonly projectDeleteState: string;
+  readonly operatorDeleteState: string;
   readonly locksDir: string;
 }
 
@@ -81,6 +83,8 @@ export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
     sessionsDir: path.join(project, "sessions"),
     projectArchive: path.join(project, "archive", "evicted.jsonl"),
     operatorArchive: path.join(memory, "archive", "evicted.jsonl"),
+    projectDeleteState: path.join(project, "delete_state.json"),
+    operatorDeleteState: path.join(memory, "delete_state.json"),
     locksDir: path.join(memory, "locks"),
   };
 }
@@ -299,6 +303,84 @@ function decodeSingle<K extends "working" | "digest">(kind: K, file: string, roo
   }
 }
 
+const DELETE_STATE_LIMIT = 64 * 1024;
+const DELETE_STATE_MAX_ENTRIES = 256;
+
+interface DeleteStateEntry {
+  readonly id: string;
+  readonly tier: MemoryTier;
+  readonly revision: string;
+  readonly archiveMatches: number;
+  readonly stage: "prepared" | "complete";
+}
+
+function deleteStatePath(paths: MemoryPaths, tier: MemoryTier): string {
+  return tier === "global" ? paths.operatorDeleteState : paths.projectDeleteState;
+}
+
+function readDeleteState(file: string, root: string): DeleteStateEntry[] {
+  const read = readBoundedRegular(file, DELETE_STATE_LIMIT, root);
+  if (read.status === "absent") return [];
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete state is not readable");
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(read.bytes!.toString("utf8"));
+  } catch {
+    throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete state is not valid JSON");
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete state is invalid");
+  const record = parsed as { schemaVersion?: unknown; entries?: unknown };
+  if (record.schemaVersion !== 1 || !Array.isArray(record.entries) || record.entries.length > DELETE_STATE_MAX_ENTRIES) {
+    throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete state has an invalid shape");
+  }
+  const entries: DeleteStateEntry[] = [];
+  for (const item of record.entries) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry is invalid");
+    const entry = item as Record<string, unknown>;
+    if (typeof entry.id !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(entry.id)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry id is invalid");
+    if (entry.tier !== "global" && entry.tier !== "project") throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry tier is invalid");
+    if (typeof entry.revision !== "string" || !/^[a-f0-9]{16,64}$/.test(entry.revision)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry revision is invalid");
+    if (typeof entry.archiveMatches !== "number" || !Number.isInteger(entry.archiveMatches) || entry.archiveMatches < 0) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry archive count is invalid");
+    if (entry.stage !== "prepared" && entry.stage !== "complete") throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry stage is invalid");
+    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage });
+  }
+  return entries;
+}
+
+function writeDeleteState(file: string, root: string, entries: readonly DeleteStateEntry[]): void {
+  const dir = path.dirname(file);
+  ensureContainedDirectory(root, dir);
+  if (!contained(root, file)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory delete state escapes its authorized root");
+  const bytes = Buffer.from(JSON.stringify({ schemaVersion: 1, entries }) + "\n", "utf8");
+  if (bytes.length > DELETE_STATE_LIMIT) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete state exceeds its bound");
+  const temp = path.join(dir, `.delete_state.${randomUUID()}.tmp`);
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temp, "wx", 0o600);
+    writeFully(fd, bytes, "Could not write memory delete state");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, file);
+    try { fs.chmodSync(file, 0o600); } catch {}
+    fsyncDirectoryDurably(dir);
+  } catch (error) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {}
+    if (error instanceof MemoryStoreError) throw error;
+    throw new MemoryStoreError("MEMORY_DELETE_STATE_FAILED", "memory delete state could not be published");
+  }
+}
+
+/** Read-only tombstone view for admission; malformed private metadata never blocks inspection. */
+function deletedIds(file: string, root: string): Set<string> {
+  try {
+    return new Set(readDeleteState(file, root).map((entry) => entry.id));
+  } catch {
+    return new Set();
+  }
+}
+
 export interface MemoryLoadInput {
   readonly workspace: string;
   readonly homeDir: string;
@@ -312,11 +394,15 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
   const diagnostics: MemoryDiagnostic[] = [];
   const warnings: string[] = [];
   const user = decodeFacts("user", paths.userFacts, paths.home, MEMORY_LIMITS.userBytes, diagnostics, "global");
+  const userDeleted = deletedIds(paths.operatorDeleteState, paths.home);
+  if (userDeleted.size > 0) user.facts = user.facts.filter((fact) => !userDeleted.has(fact.id));
   let project: { facts: MemoryFact[]; blocked: boolean } = { facts: [], blocked: false };
   let working: WorkingState | null = null;
   const digests: SessionDigest[] = [];
   if (trusted) {
     project = decodeFacts("project", paths.projectFacts, paths.workspace, MEMORY_LIMITS.projectBytes, diagnostics, "project");
+    const projectDeleted = deletedIds(paths.projectDeleteState, paths.workspace);
+    if (projectDeleted.size > 0) project.facts = project.facts.filter((fact) => !projectDeleted.has(fact.id));
     working = decodeSingle("working", paths.working, paths.workspace, MEMORY_LIMITS.workingBytes, "session", ".nexus/memory/working_state.json", diagnostics);
     const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
     if (sessionsState === "invalid" || sessionsState === "escape") {
@@ -694,7 +780,7 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
   const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
   const warnings: string[] = [];
 
-  return withMemoryLock(paths, tier, () => {
+  const compute = (): AddMemoryFactResult => {
     const diagnostics: MemoryDiagnostic[] = [];
     const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
@@ -757,7 +843,9 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
     writeCanonical(paths, root, target, kind, kept);
     if (evicted.length) warnings.push(`evicted ${evicted.length} unpinned fact(s) to stay within the project store cap`);
     return { status: "added", fact, superseded, evicted, warnings };
-  });
+  };
+  // Dry-run previews are read-only: they must not create the lock directory or any store state in a fresh HOME.
+  return input.dryRun === true ? compute() : withMemoryLock(paths, tier, compute);
 }
 
 export interface FactMutationInput {
@@ -767,56 +855,195 @@ export interface FactMutationInput {
   readonly id: string;
 }
 
-function mutateFactTier(input: FactMutationInput, tier: MemoryTier, mutate: (facts: MemoryFact[], index: number, fact: MemoryFact) => MemoryFact[] | "not_found", archives: boolean): { fact: MemoryFact | null; removed: MemoryFact | null; warnings: string[] } {
-  if (tier === "project" && input.trusted !== true) return { fact: null, removed: null, warnings: ["untrusted"] };
+interface ArchiveSnapshot {
+  readonly matches: number;
+  readonly digest: string;
+}
+
+function readArchiveSnapshot(root: string, archive: string, id: string): ArchiveSnapshot {
+  const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (read.status === "absent") return { matches: 0, digest: "absent" };
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion requires archive access");
+  const bytes = read.bytes!;
+  let matches = 0;
+  for (const line of bytes.toString("utf8").split("\n")) {
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      if (parsed.id === id) matches++;
+    } catch {
+      // Keep unrelated malformed lines untouched; the digest binds the exact archive state.
+    }
+  }
+  return { matches, digest: createHash("sha256").update(bytes).digest("hex") };
+}
+
+/** Purge every archive record matching `id`; fail closed on an unreadable archive and return the purged count. */
+function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: string): number {
+  const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (read.status === "absent") return 0;
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion was not committed");
+  const lines = read.bytes!.toString("utf8").split("\n").filter(Boolean);
+  const kept: string[] = [];
+  let purged = 0;
+  for (const line of lines) {
+    let matches = false;
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      matches = parsed.id === id;
+    } catch {
+      matches = false;
+    }
+    if (matches) purged++;
+    else kept.push(line);
+  }
+  if (purged === 0) return 0;
+  const dir = path.dirname(archive);
+  ensureContainedDirectory(root, dir);
+  if (!contained(root, archive)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "archive escapes its authorized root");
+  const temp = path.join(dir, `.evicted.${randomUUID()}.tmp`);
+  let renamed = false;
+  try {
+    const fd = fs.openSync(temp, "wx", 0o600);
+    try {
+      writeFully(fd, Buffer.from(kept.length ? kept.join("\n") + "\n" : "", "utf8"), "Could not rewrite memory archive");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, archive);
+    renamed = true;
+    fsyncDirectoryDurably(dir);
+  } catch {
+    if (!renamed) { try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
+    throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be rewritten; deletion was not committed");
+  }
+  const verify = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (verify.status !== "ok") throw new MemoryStoreError("MEMORY_DELETE_INCOMPLETE", "memory archive purge could not be verified; deletion was not committed");
+  for (const line of verify.bytes!.toString("utf8").split("\n")) {
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      if (parsed.id === id) throw new MemoryStoreError("MEMORY_DELETE_INCOMPLETE", "memory archive still contains the deleted record; deletion was not committed");
+    } catch (error) {
+      if (error instanceof MemoryStoreError) throw error;
+    }
+  }
+  return purged;
+}
+
+export interface MemoryDeletePreview {
+  readonly id: string;
+  readonly tier: MemoryTier;
+  readonly fact: MemoryFact;
+  readonly pinned: boolean;
+  readonly archiveMatches: number;
+  readonly revision: string;
+}
+
+function deleteRevision(tier: MemoryTier, fact: MemoryFact, snapshot: ArchiveSnapshot): string {
+  return createHash("sha256").update(JSON.stringify({ schemaVersion: 1, tier, fact, archiveMatches: snapshot.matches, archiveDigest: snapshot.digest })).digest("hex");
+}
+
+function locateDeleteTarget(input: FactMutationInput): { tier: MemoryTier; fact: MemoryFact; snapshot: ArchiveSnapshot; revision: string } | null {
   const paths = memoryPaths(input.workspace, input.homeDir);
-  const kind: MemoryFactKind = tier === "global" ? "user" : "project";
-  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
-  const root = tier === "global" ? paths.home : paths.workspace;
-  const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
-  return withMemoryLock(paths, tier, () => {
+  for (const tier of ["global", "project"] as const) {
+    if (tier === "project" && input.trusted !== true) continue;
+    const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+    const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+    const root = tier === "global" ? paths.home : paths.workspace;
+    const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
     const diagnostics: MemoryDiagnostic[] = [];
     const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
-    if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
-    const facts = [...loaded.facts];
-    const index = facts.findIndex((fact) => fact.id === input.id);
-    if (index < 0) return { fact: null, removed: null, warnings: ["not_found"] };
-    const updated = mutate(facts, index, facts[index]!);
-    if (updated === "not_found") return { fact: null, removed: null, warnings: ["not_found"] };
-    checkPinCap(updated, tier);
-    writeCanonical(paths, root, target, kind, updated);
-    if (archives) {
-      const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
-      purgeArchiveId(paths, root, archive, input.id);
-    }
-    const changed = updated.find((fact) => fact.id === input.id) ?? null;
-    return { fact: changed, removed: loaded.facts[index]!, warnings: [] };
+    if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before deleting");
+    const fact = loaded.facts.find((item) => item.id === input.id);
+    if (!fact) continue;
+    const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+    const snapshot = readArchiveSnapshot(root, archive, input.id);
+    return { tier, fact, snapshot, revision: deleteRevision(tier, fact, snapshot) };
+  }
+  return null;
+}
+
+/** Read-only preview of an explicit deletion: exact tier, fact, pin, archive matches and fresh target digest. */
+export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePreview {
+  const located = locateDeleteTarget(input);
+  if (!located) {
+    if (input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
+    throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+  }
+  return Object.freeze({
+    id: located.fact.id,
+    tier: located.tier,
+    fact: located.fact,
+    pinned: located.fact.pinned,
+    archiveMatches: located.snapshot.matches,
+    revision: located.revision,
   });
 }
 
-function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: string): void {
-  const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
-  if (read.status !== "ok") return;
-  const lines = read.bytes!.toString("utf8").split("\n").filter(Boolean);
-  const kept = lines.filter((line) => {
-    try {
-      const parsed = JSON.parse(line) as { id?: unknown };
-      return parsed.id !== id;
-    } catch {
-      return true;
-    }
-  });
-  if (kept.length === lines.length) return;
-  const temp = path.join(path.dirname(archive), `.evicted.${randomUUID()}.tmp`);
-  const fd = fs.openSync(temp, "wx", 0o600);
-  try {
-    writeFully(fd, Buffer.from(kept.length ? kept.join("\n") + "\n" : "", "utf8"), "Could not rewrite memory archive");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  fs.renameSync(temp, archive);
-  fsyncDirectoryDurably(path.dirname(archive));
+export interface DeleteMemoryFactInput extends FactMutationInput {
+  /** Digest from previewMemoryDelete; rechecked under the owner lock before any mutation. */
+  readonly expectedRevision?: string;
+  readonly now?: Date;
+}
+
+export interface DeleteMemoryFactResult {
+  readonly fact: MemoryFact;
+  readonly tier: MemoryTier;
+  readonly archiveMatches: number;
+  readonly archivePurged: number;
+  readonly warnings: readonly string[];
+}
+
+/** Confirmed recoverable deletion: journal intent, purge archive first, remove active, persist private tombstone. */
+export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMemoryFactResult {
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  const attempt = (tier: MemoryTier): DeleteMemoryFactResult | "not_found" | "untrusted" => {
+    if (tier === "project" && input.trusted !== true) return "untrusted";
+    const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+    const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+    const root = tier === "global" ? paths.home : paths.workspace;
+    const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+    const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+    const stateFile = deleteStatePath(paths, tier);
+    return withMemoryLock(paths, tier, () => {
+      const diagnostics: MemoryDiagnostic[] = [];
+      const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+      if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before deleting");
+      const index = loaded.facts.findIndex((fact) => fact.id === input.id);
+      if (index < 0) return "not_found" as const;
+      const snapshot = readArchiveSnapshot(root, archive, input.id);
+      const revision = deleteRevision(tier, loaded.facts[index]!, snapshot);
+      if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+        throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run the command again for a fresh digest");
+      }
+      const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
+      const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared" };
+      const preparedEntries = [...entries, prepared].slice(-DELETE_STATE_MAX_ENTRIES);
+      writeDeleteState(stateFile, root, preparedEntries);
+      // Archive purge is published and verified before the active record is removed. If anything below fails,
+      // pausing admission suppresses the ID; a retry can still find the active record and finish the purge.
+      const archivePurged = purgeArchiveId(paths, root, archive, input.id);
+      const kept = loaded.facts.filter((fact) => fact.id !== input.id);
+      writeCanonical(paths, root, target, kind, kept);
+      const tombstone: DeleteStateEntry = { ...prepared, stage: "complete" };
+      writeDeleteState(stateFile, root, [...entries, tombstone].slice(-DELETE_STATE_MAX_ENTRIES));
+      return {
+        fact: loaded.facts[index]!,
+        tier,
+        archiveMatches: snapshot.matches,
+        archivePurged,
+        warnings: archivePurged < snapshot.matches ? ["MEMORY_DELETE_INCOMPLETE: some matching archive records could not be removed"] : [],
+      };
+    });
+  };
+  const global = attempt("global");
+  if (global !== "not_found" && global !== "untrusted") return global;
+  const project = attempt("project");
+  if (project !== "not_found" && project !== "untrusted") return project;
+  if (input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
+  throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
 }
 
 export function setMemoryPin(input: FactMutationInput & { readonly pinned: boolean }): MemoryFact {
@@ -850,16 +1077,8 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
   return project;
 }
 
-export function deleteMemoryFact(input: FactMutationInput): MemoryFact {
-  for (const tier of ["global", "project"] as const) {
-    if (tier === "project" && input.trusted !== true) continue;
-    const result = mutateFactTier(input, tier, (facts, index) => facts.filter((_, i) => i !== index), true);
-    if (result.removed) return result.removed;
-  }
-  if (input.trusted !== true) {
-    throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
-  }
-  throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+export function deleteMemoryFact(input: DeleteMemoryFactInput): MemoryFact {
+  return deleteMemoryFactDetailed(input).fact;
 }
 
 export interface PruneMemoryInput {

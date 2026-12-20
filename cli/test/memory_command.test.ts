@@ -8,6 +8,7 @@ import { executeMemoryCommand } from "../src/memory_command.js";
 import { findSlash, type SlashHost, type SlashReply } from "../src/slash/catalog.js";
 import { routeSlash } from "../src/slash/router.js";
 import { addMemoryFact, loadMemoryState, memoryPaths, saveWorkingState } from "../src/core/memory_store.js";
+import { decodeMemory } from "../src/core/memory_schema.js";
 import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
 import type { ChatMessage } from "../src/types.js";
@@ -78,7 +79,17 @@ test("/memory exposes list/show/add/pin/unpin/delete/prune with JSON, dry-run an
     assert.equal(executeMemoryCommand(`add invariant "${"x".repeat(401)}" --global`, options).success, false);
     assert.equal(executeMemoryCommand('add invariant "unterminated', options).success, false);
 
-    assert.equal(executeMemoryCommand(`delete ${id}`, options).success, true);
+    const deletePreview = JSON.parse(executeMemoryCommand(`delete ${id} --json`, options).output);
+    assert.equal(deletePreview.deleted, false);
+    assert.equal(deletePreview.pinned, true);
+    assert.match(deletePreview.revision, /^[a-f0-9]{64}$/);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 1, "preview does not delete");
+    assert.equal(executeMemoryCommand(`delete ${id} --confirm ${"0".repeat(64)}`, options).success, false);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 1, "stale confirmation does not delete");
+    const confirmed = executeMemoryCommand(`delete ${id} --confirm ${deletePreview.revision}`, options);
+    assert.equal(confirmed.success, true, confirmed.output);
+    assert.equal(confirmed.mutated, true);
+    assert.match(confirmed.output, /Archive records purged: 0/);
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 0);
 
     addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "build_env", statement: "npm test builds cli/package.json", now: new Date("2026-01-01T00:00:00.000Z") });
@@ -294,6 +305,91 @@ test("slash supersession omits omitted --pinned so the inherited pin is preserve
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts;
     assert.equal(loaded.length, 1);
     assert.equal(loaded[0]?.pinned, true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("delete previews pinned facts and archive matches, requires matching confirmation, and honors dry-run", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const added = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "ARCHIVE-MATCHED-PINNED-FACT", pinned: true, now: NOW,
+    });
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(path.dirname(paths.projectArchive), { recursive: true });
+    fs.writeFileSync(paths.projectArchive, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
+    const beforeFacts = fs.readFileSync(paths.projectFacts);
+    const beforeArchive = fs.readFileSync(paths.projectArchive);
+
+    const previewRun = executeMemoryCommand(`delete ${added.fact.id} --json`, options);
+    assert.equal(previewRun.success, true, previewRun.output);
+    assert.equal(previewRun.mutated, false);
+    const preview = JSON.parse(previewRun.output);
+    assert.equal(preview.tier, "project");
+    assert.equal(preview.pinned, true);
+    assert.equal(preview.archive_matches, 1);
+    assert.equal(preview.deleted, false);
+
+    const launchDryRun = executeMemoryCommand(`delete ${added.fact.id} --confirm ${preview.revision} --json`, { ...options, dryRun: true });
+    assert.equal(launchDryRun.success, true, launchDryRun.output);
+    assert.equal(launchDryRun.mutated, false);
+    assert.equal(JSON.parse(launchDryRun.output).deleted, false);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), beforeFacts, "launch dry-run keeps active facts unchanged");
+    assert.deepEqual(fs.readFileSync(paths.projectArchive), beforeArchive, "launch dry-run keeps archives unchanged");
+
+    const readOnlyConfirmed = executeMemoryCommand(`delete ${added.fact.id} --confirm ${preview.revision}`, { ...options, readOnly: true });
+    assert.equal(readOnlyConfirmed.success, false);
+    assert.match(readOnlyConfirmed.output, /Read-only/);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), beforeFacts);
+
+    const confirmed = executeMemoryCommand(`delete ${added.fact.id} --confirm ${preview.revision} --json`, options);
+    assert.equal(confirmed.success, true, confirmed.output);
+    assert.equal(confirmed.mutated, true);
+    const report = JSON.parse(confirmed.output);
+    assert.equal(report.deleted, true);
+    assert.equal(report.archive_purged, 1);
+    assert.equal(report.pinned, true);
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 0);
+    assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(added.fact.id));
+
+    const pinnedAgain = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "DRY RUN PIN FACT", pinned: true, now: NOW,
+    });
+    const beforePinDry = fs.readFileSync(paths.projectFacts);
+    const pinDry = executeMemoryCommand(`unpin ${pinnedAgain.fact.id}`, { ...options, dryRun: true });
+    assert.equal(pinDry.success, true, pinDry.output);
+    assert.equal(pinDry.mutated, false);
+    assert.match(pinDry.output, /Would unpin memory/);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), beforePinDry, "launch dry-run keeps pin unchanged");
+    const pinDryPreview = executeMemoryCommand(`pin ${pinnedAgain.fact.id} --dry-run`, options);
+    assert.equal(pinDryPreview.mutated, false);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), beforePinDry);
+    const addDry = executeMemoryCommand('add invariant "LAUNCH DRY RUN ADD" --global', { ...options, dryRun: true });
+    assert.equal(addDry.success, true, addDry.output);
+    assert.equal(addDry.mutated, false);
+    assert.match(addDry.output, /Would add/);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 0);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("dry-run add on a fresh operator home creates no lock directory or store files", () => {
+  const f = fixture();
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  try {
+    const globalDry = executeMemoryCommand('add invariant "FRESH HOME GLOBAL DRY RUN" --global --dry-run', options);
+    assert.equal(globalDry.success, true, globalDry.output);
+    assert.equal(globalDry.mutated, false);
+    assert.equal(fs.existsSync(path.join(f.home, ".nexus")), false, "global dry-run does not create the operator memory directory");
+    const projectDry = executeMemoryCommand('add invariant "FRESH WORKSPACE PROJECT DRY RUN" --dry-run', options);
+    assert.equal(projectDry.success, true, projectDry.output);
+    assert.equal(projectDry.mutated, false);
+    assert.equal(fs.existsSync(path.join(f.workspace, ".nexus")), false, "project dry-run does not create workspace memory state");
   } finally {
     f.cleanup();
   }
