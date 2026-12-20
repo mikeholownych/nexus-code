@@ -13,6 +13,7 @@ import type { ResourceDescriptor } from "../src/core/resources.js";
 import { projectGoal, type GoalRecord } from "../src/goal_reducer.js";
 import { processStartTicks } from "../src/core/process_identity.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
+import { verificationMaterialDigest } from "../src/core/operation_verification_material.js";
 import type { GoalRunCommandRequest } from "../src/goal_verification.js";
 import type { ExecutionResult, HarnessConfig } from "../src/types.js";
 
@@ -414,6 +415,22 @@ test("GOAL1 live wiring: high-entropy workspace roots survive journal persistenc
     assert.equal(reloaded?.contract.worktree.worktreeRoot, root);
     assert.equal(reloaded?.candidate?.worktreeRoot, root);
     assert.equal(reloaded?.attempts[0]?.candidate?.worktreeRoot, root);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("verification material digest: path fallback matches Linux descriptor traversal", () => {
+  const f = wiringFixture();
+  try {
+    fs.mkdirSync(path.join(f.workspace, "node_modules", "pkg"), { recursive: true });
+    fs.writeFileSync(path.join(f.workspace, "node_modules", "pkg", "index.js"), "module.exports = 1;\n");
+    fs.symlinkSync("index.js", path.join(f.workspace, "node_modules", "pkg", "link.js"));
+    fs.writeFileSync(path.join(f.workspace, "package.json"), "{\"name\":\"fixture\"}\n");
+    const checks = [{ id: "check-1", purpose: "check-1", command: "npm test", requirement: "required" as const, cwd: ".", timeoutMs: 120_000 }];
+    const descriptor = verificationMaterialDigest(f.workspace, checks);
+    assert.equal(verificationMaterialDigest(f.workspace, checks, { forcePathTraversal: true }), descriptor);
+    assert.match(descriptor, /^[0-9a-f]{64}$/);
   } finally {
     f.cleanup();
   }
