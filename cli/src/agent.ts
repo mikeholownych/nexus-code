@@ -4709,6 +4709,27 @@ export class AutonomousAgent {
   }
 
   /**
+   * Before each recovery attempt (including retries after provider waits), verify the admitted projection still reflects
+   * live memory. A differing projection invalidates the bound payload and runs admission/measurement again.
+   */
+  private async refreshAdmittedRequestForRecovery(
+    client: LocalLlmClient,
+    step: number,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<ChatMessage[]> {
+    const bound = this.admittedRequest;
+    if (bound) {
+      this.requestMessages(this.messages);
+      if (this.lastRequestMemoryDigest === bound.memoryDigest) return bound.messages;
+    }
+    this.admittedRequest = undefined;
+    await this.admitWithFindings(client, step, requestId, signal);
+    await this.measureAdmission(client, step, requestId, signal);
+    return this.admittedSubmissionMessages();
+  }
+
+  /**
    * A recovery retry with the length-guard notice appended is a different request. Recheck its count/estimate and
    * admission ceiling; when over budget, shed optional memory and re-admit before resending the amended payload.
    */
@@ -4754,6 +4775,14 @@ export class AutonomousAgent {
           this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
           if (caps) caps.tokenCounting = this.tokenCountingState;
           unmeasured = `request counting ${this.tokenCountingDetail}`;
+        }
+      }
+      if (count) {
+        this.requestMessages(this.messages);
+        if (this.admittedRequest && this.lastRequestMemoryDigest !== this.admittedRequest.memoryDigest) {
+          const freshBase = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
+          current = [...freshBase, notice];
+          continue;
         }
       }
       const source: CountSource = count?.source ?? "client_estimate";
@@ -6352,8 +6381,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-            this.submitGuardingLength(
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
+            admittedMessages = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            return this.submitGuardingLength(
               lengthGuard,
               admittedMessages,
               (request: ChatMessage[]) => activeClient.chatCompletion(request, admittedTools, s.requestId, signal),
@@ -6362,7 +6392,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
                 admittedMessages = this.admittedSubmissionMessages(this.messages);
                 return rechecked;
               },
-            )),
+            );
+          }),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })

@@ -466,7 +466,9 @@ test("session digest reads and pruning use the same bounded scan and report over
     assert.equal(loaded.digests.length, 10);
     assert.equal(loaded.digests[0]?.session_id, "session-256", "newest valid digest survives beyond the old 256-entry bound");
     assert.equal(loaded.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), false, "scan within the bound is not reported incomplete");
-    saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: make(999, "2026-12-20T00:00:00.000Z") });
+    const completeRetention = saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: make(999, "2026-12-20T00:00:00.000Z") });
+    assert.equal(completeRetention.incomplete, false);
+    assert.ok(completeRetention.pruned >= 1);
     const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
     assert.equal(files.length, 10, "pruning uses the same complete scan and retains exactly ten");
     assert.ok(files.includes("session-999.json"));
@@ -483,9 +485,11 @@ test("session digest reads and pruning use the same bounded scan and report over
       }
       const truncated = loadMemoryState({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true });
       assert.ok(truncated.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), "incomplete digest scan is visible in diagnostics");
-      saveSessionDigest({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true, digest: make(9999, "2026-12-20T00:00:00.000Z") });
+      const overflowRetention = saveSessionDigest({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true, digest: make(9999, "2026-12-20T00:00:00.000Z") });
+      assert.equal(overflowRetention.incomplete, true, "incomplete retention scan is surfaced to the writer");
+      assert.equal(overflowRetention.pruned, 0);
       const overflowFiles = fs.readdirSync(overflowPaths.sessionsDir).filter((name) => name.endsWith(".json"));
-      assert.equal(overflowFiles.length, 13, "read and prune inspect the same first 1024 filenames; the ten retained records, the unscanned tail and the new digest remain visibly bounded");
+      assert.equal(overflowFiles.length, 1027, "incomplete scans skip destructive pruning instead of deleting a digest outside the scanned subset");
     } finally {
       overflow.cleanup();
     }

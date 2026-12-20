@@ -884,33 +884,34 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       const admittedTools = this.admittedSubmissionTools();
       try {
         assistantMessage = await recovery.run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-              this.submitGuardingLength(
-                lengthGuard,
-                admittedMessages,
-                (request: ChatMessage[]) => activeClient.chatCompletionStream(
-                  request,
-                  admittedTools,
-                  (token: string) => {
-                    if (!streamedTokens) {
-                      this.ui.stopSpinner(true);
-                      process.stdout.write(pc.bold(pc.magenta("\n💭 Assistant: ")));
-                      streamedTokens = true;
-                      anyStreamedTokens = true;
-                    }
-                    process.stdout.write(safeTerminal(token));
-                    this.observer?.onAssistantDelta?.(token);
-                  },
-                  s.requestId,
-                  signal,
-                ),
-                async (amended: ChatMessage[]) => {
-                  const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
-                  admittedMessages = this.admittedSubmissionMessages();
-                  return rechecked;
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
+            admittedMessages = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            return this.submitGuardingLength(
+              lengthGuard,
+              admittedMessages,
+              (request: ChatMessage[]) => activeClient.chatCompletionStream(
+                request,
+                admittedTools,
+                (token: string) => {
+                  if (!streamedTokens) {
+                    this.ui.stopSpinner(true);
+                    process.stdout.write(pc.bold(pc.magenta("\n💭 Assistant: ")));
+                    streamedTokens = true;
+                    anyStreamedTokens = true;
+                  }
+                  process.stdout.write(safeTerminal(token));
+                  this.observer?.onAssistantDelta?.(token);
                 },
+                s.requestId,
+                signal,
               ),
-            ),
+              async (amended: ChatMessage[]) => {
+                const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                admittedMessages = this.admittedSubmissionMessages();
+                return rechecked;
+              },
+            );
+          }),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })

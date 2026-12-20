@@ -1632,9 +1632,16 @@ function sessionDigestFileName(sessionId: string): string {
   return safe ? `${sessionId}.json` : `sha256-${createHash("sha256").update(sessionId).digest("hex")}.json`;
 }
 
-function pruneSessionDigests(paths: MemoryPaths): void {
-  if (inspectContainedDirectory(paths.workspace, paths.sessionsDir) !== "ok") return;
-  const names = sessionDigestScan(paths.sessionsDir).names;
+export interface SessionDigestRetention {
+  readonly pruned: number;
+  readonly incomplete: boolean;
+}
+
+function pruneSessionDigests(paths: MemoryPaths): SessionDigestRetention {
+  if (inspectContainedDirectory(paths.workspace, paths.sessionsDir) !== "ok") return { pruned: 0, incomplete: true };
+  const scan = sessionDigestScan(paths.sessionsDir);
+  if (scan.truncated) return { pruned: 0, incomplete: true };
+  const names = scan.names;
   const decoded: Array<{ name: string; digest: SessionDigest }> = [];
   for (const name of names) {
     const diagnostics: MemoryDiagnostic[] = [];
@@ -1642,22 +1649,29 @@ function pruneSessionDigests(paths: MemoryPaths): void {
     if (digest && path.basename(name) === name) decoded.push({ name, digest });
   }
   decoded.sort((a, b) => b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
+  let pruned = 0;
   for (const stale of decoded.slice(MEMORY_LIMITS.sessionDigests)) {
     const file = path.join(paths.sessionsDir, stale.name);
     try {
-      if (contained(paths.workspace, file)) fs.unlinkSync(file);
+      if (contained(paths.workspace, file)) {
+        fs.unlinkSync(file);
+        pruned++;
+      }
     } catch {}
   }
+  return { pruned, incomplete: false };
 }
 
-export function saveSessionDigest(input: { workspace: string; homeDir: string; trusted?: boolean; digest: SessionDigest }): void {
+export function saveSessionDigest(input: { workspace: string; homeDir: string; trusted?: boolean; digest: SessionDigest }): SessionDigestRetention {
   if (input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "session digests require a trusted workspace");
   if (!secretFree(JSON.stringify(input.digest))) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored in session digest");
   const paths = memoryPaths(input.workspace, input.homeDir);
   const name = sessionDigestFileName(input.digest.session_id);
+  let retention: SessionDigestRetention = { pruned: 0, incomplete: true };
   withMemoryLock(paths, "project", () => {
     requireProjectIgnorePolicy(paths.workspace, true);
     writeCanonical(paths, paths.workspace, path.join(paths.sessionsDir, name), "digest", input.digest);
-    pruneSessionDigests(paths);
+    retention = pruneSessionDigests(paths);
   });
+  return retention;
 }

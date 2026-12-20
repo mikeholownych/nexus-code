@@ -985,3 +985,40 @@ test("archive-only facts preview and confirm deletion through the command path",
     f.cleanup();
   }
 });
+
+test("provider recovery refresh re-admits when live memory loses a fact", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "RECOVERY-DELETED-FACT", pinned: true, now: NOW });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "auto", fullAccess: true });
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    (agent as any).capabilities = {
+      model: "m", observedAt: new Date().toISOString(), discovery: "supported",
+      advertised: { via: "catalog", contextLength: 100000, tokenize: false },
+      tokenCounting: "unsupported", contextLimit: 100000, contextSource: "operator",
+      outputAllowance: 1000, outputSource: "operator",
+    };
+    const noCountClient = { endpoint: config.endpoint, getModel: () => "m", setOutputAllowance: () => {} };
+    await (agent as any).measureAdmission(noCountClient, 1, "initial", undefined);
+    const initialDigest = (agent as any).admittedRequest.memoryDigest;
+    assert.match(JSON.stringify((agent as any).admittedRequest.messages), /RECOVERY-DELETED-FACT/);
+    const preview = JSON.parse(executeMemoryCommand(`delete ${added.fact.id} --json`, options).output);
+    assert.equal(executeMemoryCommand(`delete ${added.fact.id} --confirm ${preview.revision}`, options).success, true);
+    const refreshed = await (agent as any).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry", undefined);
+    assert.doesNotMatch(JSON.stringify(refreshed), /RECOVERY-DELETED-FACT/, "recovery retry cannot resend a fact deleted while waiting");
+    assert.notEqual((agent as any).admittedRequest.memoryDigest, initialDigest, "live memory change invalidates the bound projection");
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
