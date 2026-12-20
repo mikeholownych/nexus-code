@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { decodeMemory, encodeMemory, type MemoryFact, type SessionDigest, type WorkingState } from "../src/core/memory_schema.js";
 import {
@@ -558,6 +559,22 @@ test("failed active or archive publish rolls back the two-file update and retrie
       assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id), [first.fact.id], "archive failure rolls active back");
       assert.equal(fs.existsSync(paths.projectArchive), false, "failed archive publish leaves archive unchanged");
       assert.equal(fs.existsSync(paths.projectTransaction), false, "rolled-back transaction journal is cleared");
+
+      // Journal publication failure cleans both prepared temp files and leaves both stores unchanged.
+      (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === paths.projectTransaction) throw new Error("injected journal publish failure");
+        return originalRename(from, to);
+      };
+      syncBuiltinESMExports();
+      assert.throws(() => addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+        category: "invariant", statement: "Successor blocked at journal publish", supersedes: first.fact.id, now: NOW,
+      }), /MEMORY_TRANSACTION_FAILED/);
+      assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id), [first.fact.id]);
+      assert.equal(fs.existsSync(paths.projectArchive), false);
+      for (const dir of [path.dirname(paths.projectFacts), path.dirname(paths.projectArchive)]) {
+        if (fs.existsSync(dir)) assert.deepEqual(fs.readdirSync(dir).filter((name) => name.endsWith(".tmp")), [], `no prepared temp files remain in ${dir}`);
+      }
     } finally {
       fs.renameSync = originalRename;
       syncBuiltinESMExports();
@@ -570,6 +587,75 @@ test("failed active or archive publish rolls back the two-file update and retrie
     assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id));
     assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1);
     assert.equal(fs.existsSync(paths.projectTransaction), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+function writePendingAddJournal(paths: ReturnType<typeof memoryPaths>, oldActive: Buffer, newActive: Buffer, oldArchive: Buffer | null, newArchive: Buffer): void {
+  const digest = (bytes: Buffer | null): string => bytes === null ? "absent" : createHash("sha256").update(bytes).digest("hex");
+  fs.mkdirSync(path.dirname(paths.projectTransaction), { recursive: true });
+  fs.writeFileSync(paths.projectFacts, newActive, { mode: 0o600 });
+  fs.writeFileSync(paths.projectTransaction, JSON.stringify({
+    schemaVersion: 1, id: "pending-txn", tier: "project",
+    oldActiveDigest: digest(oldActive), newActiveDigest: digest(newActive),
+    oldArchiveDigest: digest(oldArchive), newArchiveDigest: digest(newArchive),
+    newActiveBase64: newActive.toString("base64"), newArchiveBase64: newArchive.toString("base64"),
+  }) + "\n", { mode: 0o600 });
+}
+
+test("pin, delete and prune settle pending add transactions under the tier lock before mutating", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const first = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Pending transaction original fact", pinned: true, now: NOW });
+    const oldActive = fs.readFileSync(paths.projectFacts);
+    const oldRecord = decodeMemory("project", oldActive)[0]!;
+    const successor = { ...oldRecord, id: "b".repeat(32), statement: "Pending transaction successor fact", supersedes: oldRecord.id };
+    const newActive = encodeMemory("project", [successor]);
+    const newArchive = Buffer.from(JSON.stringify(oldRecord) + "\n", "utf8");
+    writePendingAddJournal(paths, oldActive, newActive, null, newArchive);
+    const pinned = setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: successor.id, pinned: false });
+    assert.equal(pinned.id, successor.id);
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(oldRecord.id), "pin settles the pending archive publication first");
+    assert.equal(fs.existsSync(paths.projectTransaction), false);
+
+    const f2 = fixture();
+    try {
+      const paths2 = memoryPaths(f2.workspace, f2.home);
+      const first2 = addMemoryFact({ workspace: f2.workspace, homeDir: f2.home, tier: "project", trusted: true, category: "invariant", statement: "Pending delete original fact", pinned: true, now: NOW });
+      const oldActive2 = fs.readFileSync(paths2.projectFacts);
+      const oldRecord2 = decodeMemory("project", oldActive2)[0]!;
+      const successor2 = { ...oldRecord2, id: "c".repeat(32), statement: "Pending delete successor fact", supersedes: oldRecord2.id };
+      writePendingAddJournal(paths2, oldActive2, encodeMemory("project", [successor2]), null, Buffer.from(JSON.stringify(oldRecord2) + "\n", "utf8"));
+      const removed = deleteMemoryFact({ workspace: f2.workspace, homeDir: f2.home, trusted: true, id: successor2.id });
+      assert.equal(removed.id, successor2.id);
+      assert.match(fs.readFileSync(paths2.projectArchive, "utf8"), new RegExp(oldRecord2.id), "delete settles the pending archive before removing the active record");
+      assert.equal(fs.existsSync(paths2.projectTransaction), false);
+      assert.deepEqual(decodeMemory("project", fs.readFileSync(paths2.projectFacts)), []);
+    } finally {
+      f2.cleanup();
+    }
+
+    const f3 = fixture();
+    try {
+      const paths3 = memoryPaths(f3.workspace, f3.home);
+      const first3 = addMemoryFact({ workspace: f3.workspace, homeDir: f3.home, tier: "project", trusted: true, category: "invariant", statement: "Pending prune original fact", pinned: true, now: NOW });
+      const oldActive3 = fs.readFileSync(paths3.projectFacts);
+      const oldRecord3 = decodeMemory("project", oldActive3)[0]!;
+      const stale = {
+        ...oldRecord3, id: "d".repeat(32), category: "build_env" as const, statement: "npm test builds cli/package.json",
+        pinned: false, created_at: "2026-01-01T00:00:00.000Z", last_used_at: "2026-01-01T00:00:00.000Z",
+      };
+      writePendingAddJournal(paths3, oldActive3, encodeMemory("project", [stale]), null, Buffer.from(JSON.stringify(oldRecord3) + "\n", "utf8"));
+      const preview = pruneMemoryFacts({ workspace: f3.workspace, homeDir: f3.home, trusted: true, tier: "project", dryRun: true, now: NOW });
+      const applied = pruneMemoryFacts({ workspace: f3.workspace, homeDir: f3.home, trusted: true, tier: "project", expectedRevision: preview.revision, now: NOW });
+      assert.deepEqual(applied.removed.map((fact) => fact.id), [stale.id]);
+      assert.match(fs.readFileSync(paths3.projectArchive, "utf8"), new RegExp(oldRecord3.id), "prune settles the pending archive first");
+      assert.equal(fs.existsSync(paths3.projectTransaction), false);
+    } finally {
+      f3.cleanup();
+    }
   } finally {
     f.cleanup();
   }

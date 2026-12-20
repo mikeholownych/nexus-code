@@ -828,7 +828,12 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
   };
   prepare(activeTemp, newActive);
   try { prepare(archiveTemp, newArchive); } catch (error) { cleanupTemps(); throw error; }
-  writeTransaction(journalPath, root, journal);
+  try {
+    writeTransaction(journalPath, root, journal);
+  } catch (error) {
+    cleanupTemps();
+    throw error;
+  }
   let activePublished = false;
   let archivePublished = false;
   try {
@@ -1246,6 +1251,10 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
     const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
     const stateFile = deleteStatePath(paths, tier);
     return withMemoryLock(paths, tier, () => {
+      if (fs.existsSync(transactionPath(paths, tier))) {
+        if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+        reconcileAddTransaction(paths, tier, root);
+      }
       const diagnostics: MemoryDiagnostic[] = [];
       const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
       if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before deleting");
@@ -1299,6 +1308,10 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
     const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
     return {
       result: withMemoryLock(paths, tier, () => {
+        if (fs.existsSync(transactionPath(paths, tier))) {
+          if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+          reconcileAddTransaction(paths, tier, root);
+        }
         const diagnostics: MemoryDiagnostic[] = [];
         const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
         if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
@@ -1384,6 +1397,10 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
   const initial = read();
   if (input.dryRun) return { tier, dryRun: true, candidates: initial.candidates, removed: [], warnings: [], revision: initial.revision };
   return withMemoryLock(paths, tier, () => {
+    if (fs.existsSync(transactionPath(paths, tier))) {
+      if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+      reconcileAddTransaction(paths, tier, root);
+    }
     const current = read();
     if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
       throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "prune candidates changed since preview; run the prune preview again");
