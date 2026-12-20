@@ -527,7 +527,7 @@ export class WorktreeManager {
     const mergedTip = options?.alreadyMergedTip && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(options.alreadyMergedTip) ? options.alreadyMergedTip : undefined;
     if (!fs.existsSync(worktreePath) && mergedTip) {
       // The checkout was removed after the merge landed and only the branch is left: finish that and nothing else.
-      const finished = this.finishMergedCleanup(taskId, mergedTip, false);
+      const finished = this.finishMergedCleanup(taskId, mergedTip);
       if (finished) return finished;
     }
     if (!fs.existsSync(worktreePath)) {
@@ -631,7 +631,7 @@ export class WorktreeManager {
         // A merge that already landed and only failed to clean up is finished, never repeated: but only while the
         // checkout still holds exactly what was merged. Anything added since is new work, never discarded unseen.
         if (mergedTip) {
-          const finished = this.finishMergedCleanup(taskId, mergedTip, true);
+          const finished = this.finishMergedCleanup(taskId, mergedTip);
           if (finished) return finished;
         }
         // 1. Re-check destination HEAD movement before mutating destination refs (V132-12)
@@ -806,31 +806,73 @@ export class WorktreeManager {
   }
 
   /**
-   * Finishes the cleanup of a merge that already landed. Returns undefined when `tip` is not in the destination or the
-   * checkout holds anything the merge did not (then the caller treats it as a new merge, and the checkout is kept).
+   * What is left of a merge that already landed: `gone` (only the branch may remain), `same` (the checkout holds exactly
+   * the merged tree, in its files and in its own index), `changed` (the files differ from it: new work), `staged` (the
+   * files match but the checkout's index holds something else), or `unmerged` (the tip is not in the destination).
    */
-  private finishMergedCleanup(taskId: string, tip: string, checkoutExists: boolean): WorktreeMergeResult | undefined {
+  private mergedState(taskId: string, tip: string): "gone" | "same" | "changed" | "staged" | "unmerged" {
     const worktreePath = path.join(this.getWorktreesBaseDir(), taskId);
     const branch = `nexus/${taskId}`;
-    if (pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", tip, "HEAD"], { allowFailure: true }).status !== 0) return undefined;
+    if (!/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip)) return "unmerged";
+    if (pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", tip, "HEAD"], { allowFailure: true }).status !== 0) return "unmerged";
+    if (!fs.existsSync(worktreePath)) return "gone";
+    if (this.untrustedWorktreeReason(worktreePath)) return "changed";
+    let held: string;
+    try {
+      held = prepareTaskMerge(worktreePath, branch, pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim()).tree;
+    } catch {
+      return "changed";
+    }
+    const tipTree = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", `${tip}^{tree}`]).stdout.trim();
+    if (held !== tipTree) return "changed";
+    // The snapshot above stages everything in a private copy; the checkout's own index must hold nothing the merge did
+    // not take: every path where it differs from the merged tree must still match the task branch's own head.
+    const differing = (against: string): Set<string> | undefined => {
+      const out = pinnedGit(worktreePath, ["diff", "--cached", "--name-only", "-z", "--no-renames", "--end-of-options", against], { allowFailure: true });
+      return out.status === 0 ? new Set(out.stdout.split("\0").filter(Boolean)) : undefined;
+    };
+    const fromTip = differing(tipTree);
+    const fromHead = differing("HEAD");
+    if (!fromTip || !fromHead) return "staged";
+    for (const file of fromTip) if (fromHead.has(file)) return "staged";
+    return "same";
+  }
+
+  /** True when a cleanup retry for `tip` would discard nothing the merge did not take. */
+  public holdsOnlyMergedTip(taskId: string, tip: string): boolean {
+    const state = this.mergedState(taskId, tip);
+    return state === "same" || state === "gone";
+  }
+
+  /**
+   * Finishes the cleanup of a merge that already landed. Returns undefined when the checkout holds new work (the caller
+   * treats that as a new merge); a refusal keeps the checkout and branch exactly as they are.
+   */
+  private finishMergedCleanup(taskId: string, tip: string): WorktreeMergeResult | undefined {
+    const branch = `nexus/${taskId}`;
+    const state = this.mergedState(taskId, tip);
+    if (state === "unmerged" || state === "changed") return undefined;
+    const refuse = (code: string, error: string): WorktreeMergeResult => ({ success: false, code, taskId, branch, commitsMerged: 0, error: `${code}: ${error}` });
+    if (state === "staged") {
+      return refuse("CHECKOUT_INDEX_CHANGED", `The index of worktree '${taskId}' holds changes the merge did not take. Commit or unstage them, then merge again; nothing was removed.`);
+    }
     let cleanup: { success: boolean; error?: string };
-    if (checkoutExists) {
-      let held: string;
-      try {
-        held = prepareTaskMerge(worktreePath, branch, pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim()).tree;
-      } catch {
-        return undefined;
-      }
-      if (held !== pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", `${tip}^{tree}`]).stdout.trim()) return undefined;
+    if (state === "same") {
       cleanup = this.discardWorktree(taskId);
     } else {
-      const exists = pinnedGit(this.gitRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true }).status === 0;
-      try {
-        if (exists) pinnedGit(this.gitRoot, ["branch", "-D", "--", branch]);
-        cleanup = { success: true };
-      } catch (err) {
-        cleanup = { success: false, error: `Deleting branch ${printable(branch)} failed: ${String(err)}` };
+      const head = pinnedGit(this.gitRoot, ["rev-parse", "--verify", "--quiet", `refs/heads/${branch}`], { allowFailure: true });
+      if (head.status === 0) {
+        // The branch may have moved since the merge: delete it only while everything on it is in the destination.
+        if (pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", head.stdout.trim(), "HEAD"], { allowFailure: true }).status !== 0) {
+          return refuse("BRANCH_NOT_MERGED", `Branch '${branch}' holds commits that are not in the destination, so it was kept. Merge or delete it yourself.`);
+        }
+        try {
+          pinnedGit(this.gitRoot, ["branch", "-D", "--", branch]);
+        } catch (err) {
+          return { success: true, taskId, branch, commitsMerged: 0, mergedTip: tip, cleanup: { complete: false as const, error: `Deleting branch ${printable(branch)} failed: ${String(err)}` } };
+        }
       }
+      cleanup = { success: true };
     }
     return {
       success: true,

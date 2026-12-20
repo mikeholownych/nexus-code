@@ -1454,7 +1454,10 @@ export class AutonomousAgent {
       return { success: false, commitsMerged: 0, error: "This is a named worktree: merge it with `nexus worktree merge` (it needs a recorded verification) from inside it." };
     }
     const destination = readWorktreeDestination(this.activeWorktree);
-    if (!destination && !options?.allowDestinationAdvance && !this.activeWorktree.mergedTip) {
+    if (!destination && !options?.allowDestinationAdvance &&
+        // A cleanup retry of a merge that already landed has no destination to check: but only while the checkout still
+        // holds exactly what was merged. New work needs the operator's decision again.
+        !(this.activeWorktree.mergedTip && this.worktreeManager.holdsOnlyMergedTip(this.activeWorktree.taskId, this.activeWorktree.mergedTip))) {
       return {
         success: false,
         taskId: this.activeWorktree.taskId,

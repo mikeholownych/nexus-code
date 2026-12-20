@@ -288,6 +288,23 @@ describe("agent entry point", () => {
     } finally { await run.cleanup(); }
   });
 
+  test("L2 a legacy binding with new work after the advanced merge is refused again, not merged unchecked", { timeout: 120_000 }, async () => {
+    const run = await runTask({ moveDestination: false });
+    try {
+      const retained = run.agent.getActiveWorktree()!;
+      (run.agent as any).activeWorktree = { taskId: retained.taskId, worktreePath: retained.worktreePath, branch: retained.branch, kind: "task" };
+      git(run.repo, "worktree", "lock", "--reason", "operator hold", retained.worktreePath);
+      const merged = run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent), { allowDestinationAdvance: true });
+      assert.equal(merged.cleanup?.complete, false);
+      fs.writeFileSync(path.join(retained.worktreePath, "two.txt"), "two\n");
+      git(run.repo, "worktree", "unlock", retained.worktreePath);
+      const retried = run.agent.mergeActiveWorktree(undefined, receiptFor(run.agent));
+      assert.equal(retried.success, false);
+      assert.equal(retried.code, "DESTINATION_UNRECORDED");
+      assert.ok(fs.existsSync(path.join(retained.worktreePath, "two.txt")), "the new work is kept");
+    } finally { await run.cleanup(); }
+  });
+
   test("a legacy binding whose merge landed through the explicit decision can finish its cleanup retry", { timeout: 120_000 }, async () => {
     const run = await runTask({ moveDestination: false });
     try {
@@ -758,6 +775,55 @@ describe("DR88 cleanup after a completed merge", () => {
         const expected = { "an untracked file": ["two.txt", "two\n"], "a modified tracked file": ["task.txt", "task changed\n"], "an untracked directory": ["dir/two.txt", "two\n"] }[change];
         assert.equal(fs.readFileSync(path.join(repo, expected[0]), "utf8"), expected[1], "the work reached the destination before the checkout was removed");
         assert.equal(fs.existsSync(created.worktreePath), false);
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  test("L1 a branch that moved after the checkout was removed is kept, never deleted by the retry", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+      const lock = path.join(repo, ".git", "refs", "heads", "nexus", "task-a.lock");
+      fs.writeFileSync(lock, "");
+      const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+      assert.equal(merged.cleanup?.complete, false);
+      fs.rmSync(lock);
+      const unmerged = git(repo, "commit-tree", "HEAD^{tree}", "-p", "HEAD", "-m", "unmerged work");
+      git(repo, "update-ref", "refs/heads/nexus/task-a", unmerged);
+      const retried = manager.mergeWorktree("task-a", "merge", undefined, undefined, { alreadyMergedTip: merged.mergedTip });
+      assert.equal(retried.success, false);
+      assert.equal(git(repo, "rev-parse", "refs/heads/nexus/task-a"), unmerged, "the unmerged commit is still on its branch");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  for (const scenario of ["staged bytes with the working file restored", "a staged gitlink without a directory"] as const) {
+    test(`L3 index-only state is never discarded by the cleanup retry: ${scenario}`, () => {
+      const root = tmp();
+      try {
+        const repo = makeRepo(root);
+        const manager = new WorktreeManager(repo);
+        const created = manager.createWorktree("task-a");
+        fs.writeFileSync(path.join(created.worktreePath, "one.txt"), "XXXX\n");
+        git(repo, "worktree", "lock", "--reason", "operator hold", created.worktreePath);
+        const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+        assert.equal(merged.cleanup?.complete, false);
+        if (scenario.startsWith("staged bytes")) {
+          fs.writeFileSync(path.join(created.worktreePath, "one.txt"), "YYYY\n");
+          git(created.worktreePath, "add", "one.txt");
+          fs.writeFileSync(path.join(created.worktreePath, "one.txt"), "XXXX\n");
+        } else {
+          git(created.worktreePath, "update-index", "--add", "--cacheinfo", `160000,${git(repo, "rev-parse", "HEAD")},sub`);
+        }
+        git(repo, "worktree", "unlock", created.worktreePath);
+        const retried = manager.mergeWorktree("task-a", "merge again", undefined, undefined, { alreadyMergedTip: merged.mergedTip });
+        assert.equal(retried.success, false);
+        assert.ok(fs.existsSync(created.worktreePath), "the checkout is kept");
+        const staged = git(created.worktreePath, "ls-files", "--stage");
+        assert.match(staged, scenario.startsWith("staged bytes") ? /one\.txt/ : /160000 .*\tsub/);
+        if (scenario.startsWith("staged bytes")) assert.equal(git(created.worktreePath, "show", ":one.txt"), "YYYY");
       } finally { fs.rmSync(root, { recursive: true, force: true }); }
     });
   }
