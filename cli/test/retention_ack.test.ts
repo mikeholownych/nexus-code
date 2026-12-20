@@ -146,16 +146,20 @@ describe("DR107 D218: the first-run estimate honours the caller's deadline", () 
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
   });
 
-  test("the default budget bounds the estimate on a large store", async () => {
+  test("the default 2 s budget bounds the estimate: a clock that advances 1 s per reading stops the scan of a large store", async () => {
     const fx = home();
     try {
       const sessions = path.dirname(fx.session);
       for (let i = 0; i < 4000; i++) fs.writeFileSync(path.join(sessions, `bulk-${i}.json`), JSON.stringify({ schemaVersion: 1, id: `bulk-${i}`, pad: "x".repeat(512) }));
-      const started = Date.now();
-      const result = await withGc(undefined, () => maybeRunDailyGc({ home: fx.home, timeBudgetMs: 1 }));
+      const realNow = Date.now;
+      let clock = realNow.call(Date);
+      let readings = 0;
+      Date.now = () => { readings++; return (clock += 1000); };
+      let result;
+      try { result = await withGc(undefined, () => maybeRunDailyGc({ home: fx.home })); } finally { Date.now = realNow; }
       assert.equal(result.status, "needs_acknowledgement");
       assert.match(result.notice ?? "", /incomplete/i);
-      assert.ok(Date.now() - started < 10_000);
+      assert.ok(readings < 200, `the scan stopped after ${readings} clock readings instead of walking 4000 records`);
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
   });
 });

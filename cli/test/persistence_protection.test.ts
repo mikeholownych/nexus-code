@@ -8,7 +8,7 @@ import { CheckpointManager } from "../src/checkpoint.js";
 import { KnowledgeGraph } from "../src/knowledge.js";
 import { InteractiveRepl } from "../src/repl.js";
 import { SessionManager } from "../src/session.js";
-import { DurableStateManager, TaskStateWriteError } from "../src/core/state.js";
+import { DurableStateManager, TaskStateWriteError, type DurableTaskState } from "../src/core/state.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { writeProtectedTextFile } from "../src/core/persistence_protection.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
@@ -638,6 +638,69 @@ test("typed WorkspacePath may resolve only an UNCERTAIN path entropy finding", (
     } as any);
     const durable = fs.readFileSync(path.join(stateDir, "typed-uncertain-task.json"), "utf8");
     assert.ok(durable.includes(syntheticHighEntropyPathPart));
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("goal journal preserves only validated worktree identities and still redacts other entropy", () => {
+  const root = fs.realpathSync(makeTempDir("nexus-pers002-goal-"));
+  const workspace = path.join(root, syntheticHighEntropyPathPart);
+  const other = path.join(root, `other-${syntheticHighEntropyPathPart}`);
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(other);
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: workspace });
+    execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: workspace });
+    execFileSync("git", ["config", "user.name", "fixture"], { cwd: workspace });
+    fs.writeFileSync(path.join(workspace, "a.txt"), "a\n");
+    execFileSync("git", ["add", "."], { cwd: workspace });
+    execFileSync("git", ["commit", "-qm", "base"], { cwd: workspace });
+    const identity = WorkspacePath.fromSelectedWorkspace(workspace);
+    const stateDir = path.join(root, "state");
+    const manager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [identity] });
+    const snapshot = { worktreeRoot: workspace, branch: "main" };
+    manager.saveTaskState({
+      taskId: "goal-journal-protection",
+      sessionId: "goal-journal-protection",
+      id: "goal-journal-protection",
+      title: "goal journal protection",
+      workspacePath: identity.value,
+      workspace: identity.value,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      goalJournal: {
+        contract: { worktree: { worktreeRoot: workspace, branch: "main" } },
+        candidate: snapshot,
+        activeAttempt: { candidate: snapshot },
+        attempts: [{ candidate: snapshot }],
+        note: `opaque ${syntheticHighEntropyPathPart}`,
+      },
+    } as unknown as DurableTaskState);
+    const persisted = JSON.parse(fs.readFileSync(path.join(stateDir, "goal-journal-protection.json"), "utf8"));
+    assert.equal(persisted.goalJournal.contract.worktree.worktreeRoot, workspace);
+    assert.equal(persisted.goalJournal.candidate.worktreeRoot, workspace);
+    assert.equal(persisted.goalJournal.activeAttempt.candidate.worktreeRoot, workspace);
+    assert.equal(persisted.goalJournal.attempts[0].candidate.worktreeRoot, workspace);
+    assert.notEqual(persisted.goalJournal.note, `opaque ${syntheticHighEntropyPathPart}`);
+    assert.match(persisted.goalJournal.note, /REDACTED/);
+    assert.throws(() => manager.saveTaskState({
+      taskId: "goal-journal-unvalidated",
+      sessionId: "goal-journal-unvalidated",
+      id: "goal-journal-unvalidated",
+      title: "goal journal unvalidated path",
+      workspacePath: identity.value,
+      workspace: identity.value,
+      status: "in_progress",
+      activePlan: [],
+      milestones: [],
+      validationReceipts: [],
+      messages: [],
+      goalJournal: { contract: { worktree: { worktreeRoot: other, branch: "main" } } },
+    } as unknown as DurableTaskState), TaskStateWriteError);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

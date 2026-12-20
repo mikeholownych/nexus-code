@@ -104,13 +104,26 @@ export interface GcState {
 }
 
 /**
- * A workspace that only a test run creates: `/tmp/nexus-test-*` and `/tmp/nexus-app-test-*`, plus the legacy permission
- * suite directories `/tmp/perm-ws-<6 random characters>` and `/tmp/perm-home-<6 random characters>` (what `mkdtemp`
- * makes). A bare `/tmp/perm-` prefix also matched ordinary projects such as `/tmp/perm-project`.
+ * The shapes test helpers give their throwaway directories: `fs.mkdtemp(<temp root>/<prefix>-)` appends exactly six
+ * random `[A-Za-z0-9]` characters. `nexus-app-test-` (app tests) and `nexus-test-<kind>-` (home, shards, pkg) are the
+ * current prefixes; `perm-ws-` and `perm-home-` are the legacy permission-suite ones. None can be told apart from a
+ * real project without the random tail, so a bare prefix selects nothing.
+ */
+const TEST_DIRECTORY_SHAPE = /^(?:nexus-app-test|nexus-test-[a-z]{2,12}|perm-(?:ws|home))-[A-Za-z0-9]{6}$/;
+
+/**
+ * A workspace that only a test run creates: exactly one generated directory (see above) directly under the temp root
+ * (`/tmp` or this process's `os.tmpdir()`). The match is on the literal, already-normal absolute path: a trailing slash,
+ * a nested path, `.`/`..` segments, a different case or a relative path is not a test record. Selection is opt-in
+ * (`gc --only-test-pollution`) and still skips pinned and current records.
  */
 export function isTestPollutionPath(wsPath?: string): boolean {
-  if (!wsPath) return false;
-  return /^\/tmp\/nexus-(app-)?test-/.test(wsPath) || /^\/tmp\/perm-(ws|home)-[A-Za-z0-9]{6}(\/|$)/.test(wsPath);
+  if (typeof wsPath !== "string" || !path.posix.isAbsolute(wsPath)) return false;
+  const base = path.posix.basename(wsPath);
+  const parent = path.posix.dirname(wsPath);
+  if (wsPath !== `${parent === "/" ? "" : parent}/${base}`) return false;
+  const roots = new Set(["/tmp", os.tmpdir().replace(/\/+$/, "")]);
+  return roots.has(parent) && TEST_DIRECTORY_SHAPE.test(base);
 }
 
 function safeStat(p: string): fs.Stats | null {
@@ -1493,6 +1506,12 @@ export async function maybeRunDailyGc(options: { home?: string; stateDir?: strin
   }
 
   if (!gcState.acknowledged) {
+    // Every launch would otherwise walk the store (up to the whole budget on a large one) just to repeat the same
+    // notice: estimate and show it once a day. The time lives in its own marker so gc_state.json stays untouched.
+    const noticeMarker = path.join(home, ".nexus", "gc_notice_at");
+    try {
+      if (Date.now() - fs.statSync(noticeMarker).mtimeMs < 24 * 60 * 60 * 1000) return { status: "needs_acknowledgement" };
+    } catch {}
     // The estimate spends the same budget as a run: an expired or short deadline does less work and says so.
     const estimateDeadline = options.deadline !== undefined ? options.deadline : Date.now() + (options.timeBudgetMs ?? DEFAULT_AUTO_GC_TIME_BUDGET_MS);
     const dryRunPlan = planRetention({ home, stateDir, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
@@ -1501,6 +1520,7 @@ export async function maybeRunDailyGc(options: { home?: string; stateDir?: strin
       ? `at least ${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable so far (the estimate is incomplete: its time budget ran out)`
       : `${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable`;
     const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${estimate}). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    try { ensurePrivateDir(path.dirname(noticeMarker)); writePrivateFile(noticeMarker, new Date().toISOString()); } catch {}
     return { status: "needs_acknowledgement", notice };
   }
 

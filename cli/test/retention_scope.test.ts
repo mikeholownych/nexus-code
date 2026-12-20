@@ -95,13 +95,27 @@ describe("DR108 D219: preview, execution and automatic cleanup use the configure
 });
 
 describe("DR108 D220: test-pollution selection is limited to demonstrable test records", () => {
-  test("path classification", () => {
-    for (const yes of ["/tmp/nexus-app-test-123/repo", "/tmp/nexus-test-café-🚀", "/tmp/nexus-test-AbC123", "/tmp/perm-ws-AbC123", "/tmp/perm-home-Zz9Yy8", "/tmp/perm-ws-AbC123/src"]) {
-      assert.equal(isTestPollutionPath(yes), true, yes);
-    }
-    for (const no of ["/tmp/perm-project", "/tmp/perm-", "/tmp/permanent-notes", "/tmp/perm-ws-", "/tmp/perm-ws-AbC123456", "/tmp/perm-wsx-AbC123", "/home/user/perm-ws-AbC123", "/tmp/other/nexus-test-AbC123", undefined, ""]) {
-      assert.equal(isTestPollutionPath(no as string | undefined), false, String(no));
-    }
+  test("path classification: only the exact generated shapes of the test helpers, directly under a temp root", () => {
+    const real = ["nexus-app-test-AbC123", "nexus-test-home-AbC123", "nexus-test-shards-x9Y8z7", "nexus-test-pkg-000000", "perm-ws-AbC123", "perm-home-Zz9Yy8"];
+    for (const root of new Set(["/tmp", os.tmpdir()])) for (const name of real) assert.equal(isTestPollutionPath(`${root}/${name}`), true, `${root}/${name}`);
+    const NEGATIVE = [
+      // real-looking project names under the prefixes
+      "/tmp/nexus-test-myproject", "/tmp/nexus-test-", "/tmp/nexus-test-workspace", "/tmp/nexus-app-test-", "/tmp/nexus-app-test-myapp",
+      "/tmp/nexus-test-home-", "/tmp/nexus-test-real-project", "/tmp/perm-project", "/tmp/perm-", "/tmp/permanent-notes", "/tmp/perm-ws-", "/tmp/perm-wsx-AbC123",
+      // wrong suffix length or charset
+      "/tmp/nexus-app-test-123", "/tmp/nexus-app-test-AbC1234", "/tmp/perm-ws-AbC123456", "/tmp/nexus-test-home-AbC12!", "/tmp/nexus-test-home-AbC-23", "/tmp/nexus-test-café-🚀",
+      // traversal tails and non-normal forms
+      "/tmp/perm-ws-abcdef/../../home/u/proj", "/tmp/perm-ws-abcdef/..", "/tmp/x/../perm-ws-AbC123", "/tmp/./perm-ws-AbC123", "/tmp//perm-ws-AbC123", "/tmp/perm-ws-AbC123/.",
+      // nested paths and trailing slashes
+      "/tmp/perm-ws-AbC123/src", "/tmp/nexus-app-test-AbC123/repo", "/tmp/perm-ws-AbC123/", "/tmp/nexus-test-home-AbC123/",
+      // case variants
+      "/tmp/Perm-ws-AbC123", "/tmp/PERM-WS-AbC123", "/tmp/NEXUS-TEST-home-AbC123", "/TMP/perm-ws-AbC123",
+      // not under a temp root, relative, or hostile
+      "/home/user/perm-ws-AbC123", "/tmp/other/nexus-test-home-AbC123", "/var/tmp/x/perm-ws-AbC123", "tmp/perm-ws-AbC123", "perm-ws-AbC123", "./perm-ws-AbC123",
+      "/tmp/perm-ws-AbC123\u0000", "/tmp/perm-ws-AbC123\n", "",
+    ];
+    for (const no of NEGATIVE) assert.equal(isTestPollutionPath(no), false, JSON.stringify(no));
+    assert.equal(isTestPollutionPath(undefined), false);
   });
 
   test("an ordinary project under /tmp/perm-* is not selected; genuine fixtures are; pinned and current controls survive", () => {
@@ -110,14 +124,19 @@ describe("DR108 D220: test-pollution selection is limited to demonstrable test r
       const sessions = path.join(home, ".nexus", "sessions");
       const fixtures = [
         record(sessions, "fixture-perm-ws", 1, { workspace: "/tmp/perm-ws-AbC123" }),
-        record(sessions, "fixture-app-test", 1, { workspace: "/tmp/nexus-app-test-42/repo" }),
+        record(sessions, "fixture-app-test", 1, { workspace: "/tmp/nexus-app-test-Zz42Qq" }),
       ];
-      const ordinary = record(sessions, "ordinary-perm-project", 1, { workspace: "/tmp/perm-project" });
+      const ordinary = [
+        record(sessions, "ordinary-perm-project", 1, { workspace: "/tmp/perm-project" }),
+        record(sessions, "ordinary-nexus-test-project", 1, { workspace: "/tmp/nexus-test-myproject" }),
+        record(sessions, "ordinary-traversal", 1, { workspace: "/tmp/perm-ws-abcdef/../../home/u/proj" }),
+        record(sessions, "ordinary-nested", 1, { workspace: "/tmp/nexus-app-test-AbC123/repo" }),
+      ];
       const pinned = record(sessions, "pinned-fixture", 1, { workspace: "/tmp/perm-ws-AbC123", pinned: true });
       const current = record(sessions, "current-fixture", 1, { workspace: "/tmp/perm-ws-AbC123" });
       const plan = planRetention({ home, onlyTestPollution: true, currentSessionId: "current-fixture" });
       assert.deepEqual(plan.reclaimableItems.map((i) => i.primaryFile).sort(), [...fixtures].sort());
-      for (const file of [ordinary, pinned, current]) assert.ok(!plan.reclaimableItems.some((i) => i.primaryFile === file), file);
+      for (const file of [...ordinary, pinned, current]) assert.ok(!plan.reclaimableItems.some((i) => i.primaryFile === file), file);
     } finally { fs.rmSync(home, { recursive: true, force: true }); }
   });
 
