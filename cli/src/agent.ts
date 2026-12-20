@@ -27,7 +27,7 @@ import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
 import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
-import { projectMemory } from "./core/memory_admission.js";
+import { projectMemory, type FrozenMemoryPrefix } from "./core/memory_admission.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
@@ -402,6 +402,8 @@ export class AutonomousAgent {
   private lastRequestCount?: RequestCount & { estimate: number; step: number; admitted?: AdmissionReport; workerDiffers?: boolean };
   private inferenceContextManifests: InferenceContextManifest[] = [];
   private inferenceContextSequence = 0;
+  /** Stored Prefix epoch rendered into messages[0]: request additions exclude these IDs and reserve their usage. */
+  private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], tokens: 0, bytes: 0 };
   /** Why capabilities must be re-read before the next request (a capacity rejection or a changed admission), if so. */
   private capabilitiesStale?: string;
   /** Measured/estimated ratio of the last counted request: admission estimates are scaled by it (0.5..4). */
@@ -3323,10 +3325,14 @@ export class AutonomousAgent {
         sessionId: this.currentTaskId,
         targets: this.memoryTargetsFromMessages(messages),
         branch: this.memoryBranchContext(),
+        frozenPrefix: this.memoryPrefixEpoch,
       });
-      if (projection.recall) {
-        messages = [messages[0], { role: "system", content: projection.recall.text }, ...messages.slice(1)];
-      }
+      // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
+      // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
+      const memoryPrelude: ChatMessage[] = [];
+      if (projection.prefix) memoryPrelude.push({ role: "system", content: projection.prefix.text });
+      if (projection.recall) memoryPrelude.push({ role: "system", content: projection.recall.text });
+      if (memoryPrelude.length) messages = [messages[0], ...memoryPrelude, ...messages.slice(1)];
       if (projection.working) {
         let lastUser = -1;
         for (let i = messages.length - 1; i >= 0; i--) {
@@ -5213,6 +5219,7 @@ export class AutonomousAgent {
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     let memoryPrefix: string | null = null;
+    this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
     if (this.depth === 0 && !this.isolatedReviewer) {
       try {
         const projection = projectMemory({
@@ -5220,9 +5227,16 @@ export class AutonomousAgent {
           homeDir: operatorConfigHome(),
           trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
           sessionId: this.currentTaskId,
-          targets: [],
+          targets: this.memoryTargetsFromMessages([]),
         });
         memoryPrefix = projection.prefix?.text ?? null;
+        if (projection.prefix) {
+          this.memoryPrefixEpoch = {
+            factIds: [...projection.prefix.factIds],
+            tokens: projection.prefix.tokens,
+            bytes: projection.prefix.bytes,
+          };
+        }
       } catch {
         memoryPrefix = null;
       }

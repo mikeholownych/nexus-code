@@ -12,6 +12,7 @@ import { decodeMemory } from "../src/core/memory_schema.js";
 import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
 import type { ChatMessage } from "../src/types.js";
+import { startGateway } from "./helpers/provider_fixture.js";
 
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-command-"));
@@ -391,6 +392,118 @@ test("dry-run add on a fresh operator home creates no lock directory or store fi
     assert.equal(projectDry.mutated, false);
     assert.equal(fs.existsSync(path.join(f.workspace, ".nexus")), false, "project dry-run does not create workspace memory state");
   } finally {
+    f.cleanup();
+  }
+});
+
+test("request path admits scoped global and pinned project facts only for matching targets without changing the frozen prefix", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  let deliverableAgent: AutonomousAgent | undefined;
+  try {
+    executeMemoryCommand('add invariant "UNSCOPED-FROZEN-PREFIX" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    executeMemoryCommand('add invariant "SCOPED-GLOBAL-REQUEST" --global --path "src/**"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    executeMemoryCommand('add invariant "SCOPED-PROJECT-REQUEST" --pinned --path "src/**"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const storedPrefix = String(agent.getMessages()[0]?.content ?? "");
+    assert.match(storedPrefix, /UNSCOPED-FROZEN-PREFIX/);
+    assert.ok(!storedPrefix.includes("SCOPED-GLOBAL-REQUEST"), "startup with no targets keeps scoped global facts out of the frozen prefix");
+    assert.ok(!storedPrefix.includes("SCOPED-PROJECT-REQUEST"), "startup with no targets keeps scoped pinned project facts out of the frozen prefix");
+    const requestMessages = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
+    const sourceFor = (active: AutonomousAgent, target: string): ChatMessage[] => [
+      { role: "system", content: String(active.getMessages()[0]?.content ?? "") },
+      { role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: target }) } }] },
+      { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fixture content" },
+      { role: "user", content: "continue" },
+    ];
+    const matching = requestMessages.call(agent, sourceFor(agent, "src/a.ts"));
+    const addition = matching.find((message) => message.role === "system" && String(message.content).includes("SCOPED-GLOBAL-REQUEST"));
+    assert.ok(addition, "matching request target reaches inference with scoped global and pinned project facts");
+    assert.match(String(addition?.content), /SCOPED-GLOBAL-REQUEST/);
+    assert.match(String(addition?.content), /SCOPED-PROJECT-REQUEST/);
+    assert.ok(!String(addition?.content).includes("UNSCOPED-FROZEN-PREFIX"), "frozen prefix facts are not repeated");
+    assert.ok(matching.indexOf(addition!) > 0, "scoped addition follows the stable system prompt");
+    assert.equal(String(agent.getMessages()[0]?.content ?? ""), storedPrefix, "request projection leaves the stored frozen prefix byte-identical");
+    const nonmatching = requestMessages.call(agent, sourceFor(agent, "docs/a.md"));
+    assert.equal(nonmatching.some((message) => message.role === "system" && String(message.content).includes("SCOPED-GLOBAL-REQUEST")), false, "nonmatching target gets no scoped global fact");
+    assert.equal(nonmatching.some((message) => message.role === "system" && String(message.content).includes("SCOPED-PROJECT-REQUEST")), false, "nonmatching target gets no scoped pinned project fact");
+    assert.equal(String(agent.getMessages()[0]?.content ?? ""), storedPrefix);
+
+    const deliverableConfig = buildConfig({
+      workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model",
+      deliverableFile: ["src/a.ts"],
+    });
+    deliverableAgent = new AutonomousAgent(deliverableConfig, 0, { durable: false });
+    const deliverablePrompt = String(deliverableAgent.getMessages()[0]?.content ?? "");
+    assert.match(deliverablePrompt, /SCOPED-GLOBAL-REQUEST/, "operator-declared deliverable establishes scoped global eligibility at startup");
+    assert.match(deliverablePrompt, /SCOPED-PROJECT-REQUEST/, "operator-declared deliverable establishes scoped pinned project eligibility at startup");
+    const deliverableRequest = (deliverableAgent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(deliverableAgent, sourceFor(deliverableAgent, "src/a.ts"));
+    const deliverableMatches = deliverableRequest.filter((message) => message.content.includes("SCOPED-GLOBAL-REQUEST"));
+    assert.equal(deliverableMatches.length, 1, "frozen scoped facts are not duplicated in request additions");
+    assert.equal(deliverableMatches[0], deliverableRequest[0], "only the stored frozen prefix carries the scoped fact");
+  } finally {
+    agent?.shutdown();
+    deliverableAgent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("end-to-end provider payload carries scoped global and pinned project facts only for active targets", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.mkdirSync(path.join(f.workspace, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "a.ts"), "export const value = 1;\n");
+  fs.writeFileSync(path.join(f.workspace, "docs", "b.md"), "out of scope\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const gw = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "read_file", args: { path: "src/a.ts" } }] }
+    : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Read the scoped fixture." } }] });
+  let agent: AutonomousAgent | undefined;
+  try {
+    executeMemoryCommand('add invariant "E2E-SCOPED-GLOBAL-MATCH" --global --path "src/**"', options);
+    executeMemoryCommand('add invariant "E2E-SCOPED-PROJECT-MATCH" --pinned --path "src/**"', options);
+    executeMemoryCommand('add invariant "E2E-OUT-OF-SCOPE-GLOBAL" --global --path "docs/**"', options);
+    executeMemoryCommand('add invariant "E2E-OUT-OF-SCOPE-PROJECT" --pinned --path "docs/**"', options);
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const result = await agent.runTurn("Read src/a.ts and then complete the task.");
+    assert.notEqual(result.execution, "BLOCKED", `turn should complete, got ${result.reason ?? result.execution}`);
+    assert.ok(gw.requests.length >= 2, `provider should receive the follow-up request after read_file, saw ${gw.requests.length}`);
+    const payloadText = (index: number): string => {
+      const messages = Array.isArray(gw.requests[index]?.body?.messages) ? gw.requests[index]!.body.messages : [];
+      return messages.map((message: any) => typeof message?.content === "string"
+        ? message.content
+        : Array.isArray(message?.content) ? message.content.map((part: any) => typeof part?.text === "string" ? part.text : "").join("\n") : "").join("\n");
+    };
+    const secondPayload = payloadText(1);
+    assert.match(secondPayload, /E2E-SCOPED-GLOBAL-MATCH/, "matching target sends scoped global fact to the provider");
+    assert.match(secondPayload, /E2E-SCOPED-PROJECT-MATCH/, "matching target sends scoped pinned project fact to the provider");
+    assert.doesNotMatch(secondPayload, /E2E-OUT-OF-SCOPE-GLOBAL/, "nonmatching scoped global fact is excluded from the provider payload");
+    assert.doesNotMatch(secondPayload, /E2E-OUT-OF-SCOPE-PROJECT/, "nonmatching scoped pinned project fact is excluded from the provider payload");
+    const firstSystem = String(gw.requests[0]?.body?.messages?.[0]?.content ?? "");
+    const secondSystem = String(gw.requests[1]?.body?.messages?.[0]?.content ?? "");
+    assert.ok(secondSystem.startsWith(firstSystem), "the stored system prompt remains the byte-identical provider prefix; scoped facts are appended ephemerally after it");
+    assert.ok(secondSystem.slice(firstSystem.length).includes("E2E-SCOPED-GLOBAL-MATCH"), "the provider payload scoped addition lands after the stable prefix boundary");
+    assert.equal(String(agent.getMessages()[0]?.content ?? ""), firstSystem, "the stored conversation system prompt is unchanged by request-time scoped additions");
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
   }
 });

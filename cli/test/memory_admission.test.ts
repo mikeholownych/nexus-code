@@ -202,3 +202,37 @@ test("prefix excludes scoped global and pinned project facts unless target eligi
   assert.ok((eligible.prefix?.text ?? "").includes(scopedGlobal.id), "matching target establishes global scope eligibility");
   assert.ok((eligible.prefix?.text ?? "").includes(scopedPinned.id), "matching target establishes pinned project scope eligibility");
 });
+
+test("frozen Prefix reserves stored bytes/tokens and returns only newly eligible scoped facts", () => {
+  const frozenGlobal = fact("frozen-global");
+  const scopedGlobal = fact("scoped-global", { scope_paths: ["src/**"] });
+  const scopedPinned = fact("scoped-pinned", { pinned: true, scope_paths: ["src/**"] });
+  const startup = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [frozenGlobal, scopedGlobal], project: [scopedPinned], working: null, digests: [] },
+  });
+  assert.ok(startup.prefix);
+  assert.ok(!startup.prefix!.text.includes(scopedGlobal.id));
+  const request = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    targets: ["src/a.ts"],
+    frozenPrefix: { factIds: startup.prefix!.factIds, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
+    facts: { user: [frozenGlobal, scopedGlobal], project: [scopedPinned], working: null, digests: [] },
+  });
+  const additions = request.prefix?.text ?? "";
+  assert.ok(request.prefix);
+  assert.ok(additions.includes(scopedGlobal.id));
+  assert.ok(additions.includes(scopedPinned.id));
+  assert.ok(!additions.includes(frozenGlobal.id), "already-rendered frozen fact is not repeated");
+  assert.deepEqual(request.prefix!.factIds.slice().sort(), [scopedGlobal.id, scopedPinned.id].sort());
+  assert.ok(request.tokens >= startup.prefix!.tokens + request.prefix!.tokens, "combined accounting reserves the stored Prefix");
+  assert.ok(request.tokens <= MEMORY_ADMISSION_LIMITS.totalTokens);
+  assert.ok(request.bytes <= MEMORY_ADMISSION_LIMITS.totalBytes);
+  const withoutTargets = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    frozenPrefix: { factIds: startup.prefix!.factIds, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
+    facts: { user: [frozenGlobal, scopedGlobal], project: [scopedPinned], working: null, digests: [] },
+  });
+  assert.equal(withoutTargets.prefix, null, "nonmatching or absent targets add no scoped Prefix slot");
+  assert.equal(withoutTargets.tokens, startup.prefix!.tokens);
+});

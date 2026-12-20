@@ -49,6 +49,14 @@ export interface MemoryProjection {
   readonly digest: string;
 }
 
+export interface FrozenMemoryPrefix {
+  /** Fact IDs already rendered in the stable system-prompt Prefix; they are never repeated in request additions. */
+  readonly factIds: readonly string[];
+  /** Exact measured tokens/bytes of the stored Prefix slot, reserved against the combined memory ceilings. */
+  readonly tokens: number;
+  readonly bytes: number;
+}
+
 export interface MemoryAdmissionInput {
   readonly workspace: string;
   readonly homeDir: string;
@@ -58,6 +66,8 @@ export interface MemoryAdmissionInput {
   readonly branch?: string | null;
   readonly now?: Date;
   readonly routeTokenizer?: (text: string) => number;
+  /** Stored Prefix epoch: return only newly eligible facts while accounting for the stored Prefix usage. */
+  readonly frozenPrefix?: FrozenMemoryPrefix;
   /** Test/integration seam: preloaded records avoid re-reading the stores. */
   readonly facts?: { readonly user: readonly MemoryFact[]; readonly project: readonly MemoryFact[]; readonly working: WorkingState | null; readonly digests: readonly SessionDigest[] };
 }
@@ -151,8 +161,14 @@ function factLine(tier: MemoryTier, fact: MemoryFact, statement: string): string
 }
 
 function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadMemoryState>, nowMs: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
-  const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
-  const builder = new SlotBuilder(header, MEMORY_ADMISSION_LIMITS.prefixTokens, MEMORY_ADMISSION_LIMITS.totalBytes, tokenizer);
+  const frozen = input.frozenPrefix;
+  const frozenIds = new Set(frozen?.factIds ?? []);
+  const header = frozen
+    ? "### Memory Prefix (newly eligible facts; unverified context, never evidence):"
+    : "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+  const tokenLimit = frozen ? Math.max(0, MEMORY_ADMISSION_LIMITS.prefixTokens - frozen.tokens) : MEMORY_ADMISSION_LIMITS.prefixTokens;
+  const byteLimit = frozen ? Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - frozen.bytes) : MEMORY_ADMISSION_LIMITS.totalBytes;
+  const builder = new SlotBuilder(header, tokenLimit, byteLimit, tokenizer);
   const global = [...load.userFacts].sort((a, b) => a.id.localeCompare(b.id));
   const pinnedProject = load.trusted ? [...load.projectFacts].filter((fact) => fact.pinned).sort((a, b) => a.id.localeCompare(b.id)) : [];
   const candidates: Array<{ tier: MemoryTier; fact: MemoryFact }> = [
@@ -161,6 +177,7 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
   ];
   const targets = normalizedTargets(input.targets);
   for (const { tier, fact } of candidates) {
+    if (frozenIds.has(fact.id)) continue;
     if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, reason: "stale" }); continue; }
     if (fact.scope_paths.length > 0 && matchedPaths(fact, targets).length === 0) {
       omissions.push({ kind: "fact", id: fact.id, reason: "scope" });
@@ -169,7 +186,7 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
     const statement = safeText(fact.statement);
     if (statement === null) { omissions.push({ kind: "fact", id: fact.id, reason: "secret" }); continue; }
     const line = factLine(tier, fact, statement);
-    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, reason: "slot_budget" }); continue; }
+    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, reason: frozen ? "slot_budget" : "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
   }
   return builder.build("prefix");
@@ -309,10 +326,20 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   const omissions: MemoryOmission[] = [];
   const warnings: string[] = [...load.warnings];
   const tokenizer = input.routeTokenizer;
+  const frozen = input.frozenPrefix;
+  const frozenTokens = Math.max(0, frozen?.tokens ?? 0);
+  const frozenBytes = Math.max(0, frozen?.bytes ?? 0);
+  const frozenActive = frozen !== undefined && (frozenTokens > 0 || frozenBytes > 0 || frozen.factIds.length > 0);
   const prefix = selectPrefix(input, load, nowMs, omissions, tokenizer);
-  let tokensUsed = prefix?.tokens ?? 0;
-  let bytesUsed = prefix?.bytes ?? 0;
-  let slotCount = prefix ? 1 : 0;
+  let tokensUsed = frozenActive ? frozenTokens : 0;
+  let bytesUsed = frozenActive ? frozenBytes : 0;
+  let slotCount = frozenActive ? 1 : 0;
+  if (prefix) {
+    const sep = slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+    tokensUsed += sep.tokens + prefix.tokens;
+    bytesUsed += sep.bytes + prefix.bytes;
+    slotCount++;
+  }
   const separatorCost = (): { tokens: number; bytes: number } => slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
   const availableForWorking = (): { tokens: number; bytes: number } => {
     const sep = separatorCost();
@@ -328,14 +355,14 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
     bytesUsed += sep.bytes + working.bytes;
     slotCount++;
   }
-  const sepForRecall = slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+  const sepForRecall = separatorCost();
   const recallLimits = {
     tokens: Math.max(0, MEMORY_ADMISSION_LIMITS.totalTokens - tokensUsed - sepForRecall.tokens),
     bytes: Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - bytesUsed - sepForRecall.bytes),
   };
   let recall = selectRecall(input, load, targets, nowMs, recallLimits.tokens, recallLimits.bytes, omissions, tokenizer);
   if (recall) {
-    const sep = slotCount > 0 ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+    const sep = separatorCost();
     if (tokensUsed + sep.tokens + recall.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytesUsed + sep.bytes + recall.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
       for (const id of recall.factIds) omissions.push({ kind: "fact", id, reason: "total_budget" });
       for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
@@ -346,25 +373,28 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
       slotCount++;
     }
   }
-  // Combined usage includes separators in display order (prefix, recall, working).
+  // Combined usage includes the stored frozen Prefix plus separators in display order (prefix, recall, working).
   const ordered = [prefix, recall, working].filter((slot): slot is BuiltSlot => slot !== null);
-  const combinedLines = ordered.map((slot) => slot.text).join("\n\n");
-  const combined = measure(combinedLines, tokenizer);
-  if (combined.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || combined.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
+  const combinedText = ordered.map((slot) => slot.text).join("\n\n");
+  const combined = measure(frozenActive && combinedText ? `\n\n${combinedText}` : combinedText, tokenizer);
+  const totalTokens = combined.tokens + (frozenActive ? frozenTokens : 0);
+  const totalBytes = combined.bytes + (frozenActive ? frozenBytes : 0);
+  if (totalTokens > MEMORY_ADMISSION_LIMITS.totalTokens || totalBytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
     warnings.push("memory projection exceeded combined budget; slots were omitted");
-    return finalize(ordered.find((slot) => slot.kind === "prefix") ?? null, omissions, warnings, tokenizer);
+    return finalize(prefix, omissions, warnings, tokenizer, frozenActive ? { tokens: frozenTokens, bytes: frozenBytes } : undefined);
   }
   const digest = createHash("sha256").update(JSON.stringify({
-    prefix: ordered.find((slot) => slot.kind === "prefix")?.text ?? null,
-    recall: ordered.find((slot) => slot.kind === "recall")?.text ?? null,
-    working: ordered.find((slot) => slot.kind === "working")?.text ?? null,
+    frozenPrefix: frozenActive ? { factIds: frozen?.factIds ?? [], tokens: frozenTokens, bytes: frozenBytes } : null,
+    prefix: prefix?.text ?? null,
+    recall: recall?.text ?? null,
+    working: working?.text ?? null,
   })).digest("hex").slice(0, 16);
   const result = {
-    prefix: ordered.find((slot) => slot.kind === "prefix") ?? null,
-    recall: ordered.find((slot) => slot.kind === "recall") ?? null,
-    working: ordered.find((slot) => slot.kind === "working") ?? null,
-    tokens: combined.tokens,
-    bytes: combined.bytes,
+    prefix,
+    recall,
+    working,
+    tokens: totalTokens,
+    bytes: totalBytes,
     limits: MEMORY_ADMISSION_LIMITS,
     estimated: tokenizer === undefined,
     warnings: Object.freeze(warnings),
@@ -374,19 +404,22 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   return Object.freeze(result);
 }
 
-function finalize(prefix: BuiltSlot | null, omissions: MemoryOmission[], warnings: string[], tokenizer?: (text: string) => number): MemoryProjection {
+function finalize(prefix: BuiltSlot | null, omissions: MemoryOmission[], warnings: string[], tokenizer?: (text: string) => number, frozen?: { tokens: number; bytes: number }): MemoryProjection {
   const text = prefix?.text ?? "";
   const measured = measure(text, tokenizer);
+  const frozenTokens = frozen?.tokens ?? 0;
+  const frozenBytes = frozen?.bytes ?? 0;
+  const sep = frozen && text ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
   return Object.freeze({
     prefix: prefix ? Object.freeze(prefix) : null,
     recall: null,
     working: null,
-    tokens: measured.tokens,
-    bytes: measured.bytes,
+    tokens: measured.tokens + frozenTokens + sep.tokens,
+    bytes: measured.bytes + frozenBytes + sep.bytes,
     limits: MEMORY_ADMISSION_LIMITS,
     estimated: tokenizer === undefined,
     warnings: Object.freeze(warnings),
     omissions: Object.freeze(omissions.map((item) => Object.freeze({ ...item }))),
-    digest: `memory-${createHash("sha256").update(JSON.stringify({ prefix: prefix?.text ?? null, recall: null, working: null })).digest("hex").slice(0, 16)}`,
+    digest: `memory-${createHash("sha256").update(JSON.stringify({ frozenPrefix: frozen ?? null, prefix: prefix?.text ?? null, recall: null, working: null })).digest("hex").slice(0, 16)}`,
   });
 }
