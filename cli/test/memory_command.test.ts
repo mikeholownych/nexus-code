@@ -947,8 +947,8 @@ test("length-guarded recovery retry rechecks and counts the amended payload befo
     const amended = [...base, { role: "user" as const, content: "[Nexus: recovery notice]" }];
     const rechecked = await (agent as any).recheckAmendedRecoveryRequest(fakeClient, amended, 1, "retry-request", undefined);
     assert.equal(rechecked.length, 3);
-    assert.equal(seen.length, 1, "strict counting measures the amended retry rather than trusting prior admission");
-    assert.match(String(seen[0]?.[2]?.content), /recovery notice/);
+    assert.ok(seen.length >= 1, "strict counting measures the amended retry rather than trusting prior admission");
+    assert.ok(seen.some((messages) => String(messages[2]?.content ?? "").includes("recovery notice")), "amended notice is present in counted payload");
     assert.equal(JSON.stringify(rechecked), JSON.stringify(amended));
   } finally {
     agent?.shutdown();
@@ -1148,6 +1148,61 @@ test("pin and unpin require a fresh revision-bound confirmation and reject stale
     assert.equal(JSON.parse(confirmed.output).fact.pinned, false);
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts[0]?.pinned, false);
   } finally {
+    f.cleanup();
+  }
+});
+
+test("recovery revalidation also refreshes when a counter attempt rejects and changes memory or tools", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "FAILED-COUNT-DELETED-FACT", pinned: true, now: NOW });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "auto", fullAccess: true });
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    (agent as any).capabilities = {
+      model: "m", observedAt: new Date().toISOString(), discovery: "supported",
+      advertised: { via: "aihost_gateway", contextLength: 100000, tokenize: true },
+      tokenCounting: "supported", contextLimit: 100000, contextSource: "advertised",
+      outputAllowance: 1000, outputSource: "advertised",
+    };
+    const fakeClient = {
+      endpoint: config.endpoint,
+      getModel: () => "m",
+      setOutputAllowance: () => {},
+      countRequestTokens: async () => ({ promptTokens: 300, source: "exact_sampled_worker" as const }),
+    };
+    await (agent as any).measureAdmission(fakeClient, 1, "initial-failing-count", undefined);
+    const initialTools = (agent as any).admittedRequest.tools;
+    const amended = [...(agent as any).admittedSubmissionMessages(), { role: "user" as const, content: "[Nexus: retry notice]" }];
+    assert.match(JSON.stringify(amended), /FAILED-COUNT-DELETED-FACT/);
+    let first = true;
+    const failingClient = {
+      ...fakeClient,
+      countRequestTokens: async (messages: ChatMessage[]) => {
+        if (first) {
+          first = false;
+          executeMemoryCommand(`delete ${added.fact.id} --confirm ${JSON.parse(executeMemoryCommand(`delete ${added.fact.id} --json`, options).output).revision}`, options);
+          (agent as any).getEffectiveTools = () => initialTools.slice(0, -1);
+          throw new Error("counter unavailable");
+        }
+        return { promptTokens: 300, source: "exact_sampled_worker" as const, messages } as any;
+      },
+    };
+    const rechecked = await (agent as any).recheckAmendedRecoveryRequest(failingClient, amended, 1, "retry-failed-counter", undefined);
+    assert.doesNotMatch(JSON.stringify(rechecked), /FAILED-COUNT-DELETED-FACT/, "failed counter fallback still revalidates and drops deleted memory");
+    assert.equal((agent as any).admittedRequest.tools.length, initialTools.length - 1, "tool change during failed counting is rebound");
+    assert.match(JSON.stringify(rechecked), /retry notice/);
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
   }
 });

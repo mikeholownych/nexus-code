@@ -3538,7 +3538,38 @@ export class AutonomousAgent {
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
     if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
         !first.content.includes("### Operating Rules:")) return;
-    this.messages[0] = { ...first, content: this.buildSystemPrompt() };
+    const fresh = this.currentMemoryPrefix();
+    this.memoryPrefixEpoch = fresh
+      ? { factIds: fresh.factIds, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = fresh?.digest ?? "";
+    const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+    const marker = `\n${header}\n`;
+    const start = first.content.indexOf(marker);
+    let content = first.content;
+    if (start >= 0) {
+      let cursor = start + marker.length;
+      while (cursor < content.length && content.startsWith("- [", cursor)) {
+        const next = content.indexOf("\n", cursor);
+        if (next < 0) { cursor = content.length; break; }
+        cursor = next + 1;
+      }
+      const replacement = fresh ? `\n${fresh.text}\n` : "";
+      content = content.slice(0, start) + replacement + content.slice(cursor);
+    } else if (fresh) {
+      const anchors = [
+        "\n### Specialized Agent Skills Available:",
+        "\n### Persistent Project Knowledge & Conventions",
+        `\n\n${NEXUS_RUNTIME_IDENTITY}`,
+      ];
+      let at = content.length;
+      for (const anchor of anchors) {
+        const index = content.indexOf(anchor);
+        if (index >= 0 && index < at) at = index;
+      }
+      content = `${content.slice(0, at)}\n${fresh.text}\n${content.slice(at)}`;
+    }
+    if (content !== first.content) this.messages[0] = { ...first, content };
   }
 
   /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */
@@ -3885,6 +3916,7 @@ export class AutonomousAgent {
   private async measureAdmission(client: LocalLlmClient, step: number, requestId: string, signal?: AbortSignal): Promise<void> {
     const strict = Boolean(this.config.strictTokenCount);
     let memoryRetries = 0;
+    let estimateRetries = 0;
     for (let round = 0; ; round++) {
       const limit = this.contextLimit();
       const reserves = this.getContextReserves();
@@ -3960,7 +3992,7 @@ export class AutonomousAgent {
           this.admittedRequest = { messages, tools, memoryDigest };
           return;
         }
-        if (this.shedNextMemoryStage(step, requestId, "estimate_overflow")) {
+        if (this.shedNextMemoryStage(step, requestId, "estimate_overflow") || estimateRetries++ < 2) {
           this.admittedRequest = undefined;
           await this.admitWithFindings(client, step, requestId, signal);
           round = -1;
@@ -4783,15 +4815,14 @@ export class AutonomousAgent {
           unmeasured = `request counting ${this.tokenCountingDetail}`;
         }
       }
-      if (count) {
-        this.requestMessages(this.messages);
-        const memoryChanged = boundMemoryDigest !== undefined && this.lastRequestMemoryDigest !== boundMemoryDigest;
-        const toolsChanged = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
-        if (memoryChanged || toolsChanged) {
-          const fresh = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
-          current = [...fresh.messages, notice];
-          continue;
-        }
+      // Revalidate after every asynchronous count attempt, including rejection/estimate fallback.
+      this.requestMessages(this.messages);
+      const memoryChanged = boundMemoryDigest === undefined ? this.admittedRequest === undefined : this.lastRequestMemoryDigest !== boundMemoryDigest;
+      const toolsChanged = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+      if (memoryChanged || toolsChanged) {
+        const fresh = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
+        current = [...fresh.messages, notice];
+        continue;
       }
       const source: CountSource = count?.source ?? "client_estimate";
       const tokens = count?.promptTokens ?? scaled;
@@ -5104,6 +5135,11 @@ export class AutonomousAgent {
       id, trigger: meta.trigger, durable, archived: replaced.length, beforeTokens: meta.beforeTokens, afterTokens: meta.afterTokens, records, message,
     });
     if (!replaced.length) {
+      // A pass may only refresh generated system records (e.g. re-budgeted durable notes) without removing a
+      // conversation message; publish that refreshed view so admission and dispatch see the fitting revision.
+      if (compacted !== original && compacted.some((message, index) => message !== original[index] || message.content !== original[index]?.content)) {
+        this.messages = compacted;
+      }
       // Nothing earlier could be removed: no compaction (no id, no archive lines). Under pressure alone, that is
       // still thrash evidence: the same attempt would recur every step without reducing anything.
       if (tracker && meta.pressureOnly) {

@@ -144,6 +144,7 @@ test("invalid, secret, malformed and oversized input fails closed without changi
       { category: "invariant", statement: "Control \u0000 here", error: /MEMORY_STATEMENT_INVALID/ },
       { category: "invariant", statement: "z".repeat(401), error: /MEMORY_STATEMENT_OVERSIZE/ },
       { category: "invariant", statement: "Traceback (most recent call last):\n  File \"x.py\", line 1", error: /raw stack traces/ },
+      { category: "invariant", statement: "Error: short trace\n    at run (/tmp/x.js:12:4)", error: /raw stack traces/ },
       { category: "build_env", statement: "The build environment is nice", error: /concrete repository path/ },
       { category: "invariant", statement: "Valid scope", scopePaths: ["../escape"], error: /MEMORY_SCOPE_INVALID/ },
       { category: "invariant", statement: "Valid scope", scopePaths: ["/absolute"], error: /MEMORY_SCOPE_INVALID/ },
@@ -809,6 +810,66 @@ test("prefixOnly loads skip working state and session digest reads", () => {
     assert.deepEqual(prefix.digests, []);
     assert.equal(prefix.diagnostics.length, 0);
   } finally {
+    f.cleanup();
+  }
+});
+
+test("digest retention reports incomplete when a stale digest cannot be removed", () => {
+  const f = fixture();
+  const originalUnlink = fs.unlinkSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    for (let i = 0; i < 11; i++) {
+      const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
+      const digest: SessionDigest = { session_id: `s-${i}`, timestamp, branch: "main", summary: `summary-${i}`, touched_paths: [], promoted_fact_ids: [], tokens: 1 };
+      fs.writeFileSync(path.join(paths.sessionsDir, `s-${i}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    (fs as any).unlinkSync = (file: fs.PathLike) => {
+      if (String(file).endsWith("s-0.json")) throw new Error("injected unlink denial");
+      return originalUnlink(file);
+    };
+    syncBuiltinESMExports();
+    const retention = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { session_id: "s-new", timestamp: "2026-12-20T00:00:00.000Z", branch: "main", summary: "new", touched_paths: [], promoted_fact_ids: [], tokens: 1 },
+    });
+    assert.equal(retention.incomplete, true, "failed stale deletion reports incomplete retention");
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "s-0.json")));
+  } finally {
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    f.cleanup();
+  }
+});
+
+test("delete recovery stops on conflicting active revision after interruption", () => {
+  const f = fixture();
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const originalRename = fs.renameSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Conflicting delete original fact", pinned: true, now: NOW });
+    const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id });
+    (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === paths.projectFacts) throw new Error("injected active failure for conflict test");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, expectedRevision: preview.revision }), /MEMORY_WRITE_FAILED/);
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    const current = decodeMemory("project", fs.readFileSync(paths.projectFacts))[0]!;
+    const changed = { ...current, statement: "Changed by another writer after interruption" };
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [changed]), { mode: 0o600 });
+    const pendingRevision = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")).entries.find((entry: { id: string }) => entry.id === added.fact.id).revision;
+    assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, expectedRevision: pendingRevision }), /MEMORY_DELETE_CONFLICT/);
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts))[0]?.statement, "Changed by another writer after interruption", "conflicting newer fact is preserved");
+  } finally {
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
   }
 });

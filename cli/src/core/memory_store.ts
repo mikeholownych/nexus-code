@@ -338,6 +338,11 @@ interface DeleteStateEntry {
   readonly stage: "prepared" | "complete";
   /** Private copy of the target fact retained while deletion is unresolved, so an interrupted deletion can settle. */
   readonly fact?: MemoryFact;
+  /** Expected pre/post active and archive digests bound to this deletion intent. */
+  readonly oldActiveDigest?: string;
+  readonly newActiveDigest?: string;
+  readonly oldArchiveDigest?: string;
+  readonly newArchiveDigest?: string;
 }
 
 function deleteStatePath(paths: MemoryPaths, tier: MemoryTier): string {
@@ -379,7 +384,14 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
         throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry fact is invalid");
       }
     }
-    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(fact ? { fact } : {}) });
+    const digests: { oldActiveDigest?: string; newActiveDigest?: string; oldArchiveDigest?: string; newArchiveDigest?: string } = {};
+    for (const key of ["oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest"] as const) {
+      const value = entry[key];
+      if (value === undefined) continue;
+      if (typeof value !== "string" || !/^(?:absent|[a-f0-9]{64})$/.test(value)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest is invalid");
+      digests[key] = value;
+    }
+    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(fact ? { fact } : {}), ...digests });
   }
   return entries;
 }
@@ -446,21 +458,56 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   const active = new Map(loaded.facts.map((fact) => [fact.id, fact]));
   const recovered = new Map<string, MemoryFact>();
   const archivePurgedByFact = new Map<string, number>();
+  let kept = [...loaded.facts];
+  let activeDirty = false;
+  let activeDigest = bytesDigest(readOptionalRegular(target, limit, root));
+  let archiveDigest = bytesDigest(readOptionalRegular(archive, MEMORY_LIMITS.archiveBytes, root));
   for (const entry of prepared) {
-    archivePurgedByFact.set(entry.id, purgeArchiveId(paths, root, archive, entry.id));
+    const hasDigests = entry.oldActiveDigest !== undefined && entry.newActiveDigest !== undefined
+      && entry.oldArchiveDigest !== undefined && entry.newArchiveDigest !== undefined;
+    if (!hasDigests) {
+      archivePurgedByFact.set(entry.id, purgeArchiveId(paths, root, archive, entry.id));
+      const next = kept.filter((fact) => fact.id !== entry.id);
+      if (next.length !== kept.length) { kept = next; activeDirty = true; }
+      const fact = active.get(entry.id) ?? entry.fact;
+      if (fact) recovered.set(entry.id, fact);
+      archiveDigest = bytesDigest(readOptionalRegular(archive, MEMORY_LIMITS.archiveBytes, root));
+      activeDigest = bytesDigest(encodeMemory(kind, kept));
+      continue;
+    }
+    if (activeDigest !== entry.oldActiveDigest && activeDigest !== entry.newActiveDigest) {
+      throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "active memory changed after deletion was prepared; refusing to recover over a conflicting revision");
+    }
+    if (archiveDigest !== entry.oldArchiveDigest && archiveDigest !== entry.newArchiveDigest) {
+      throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "memory archive changed after deletion was prepared; refusing to recover over a conflicting revision");
+    }
+    if (activeDigest === entry.oldActiveDigest && entry.oldActiveDigest !== entry.newActiveDigest) {
+      const next = kept.filter((fact) => fact.id !== entry.id);
+      if (bytesDigest(encodeMemory(kind, next)) !== entry.newActiveDigest) {
+        throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "active memory post-state does not match the prepared deletion intent");
+      }
+      kept = next;
+      activeDirty = true;
+      activeDigest = entry.newActiveDigest;
+    }
+    let purged = 0;
+    if (archiveDigest === entry.oldArchiveDigest && entry.oldArchiveDigest !== entry.newArchiveDigest) {
+      purged = purgeArchiveId(paths, root, archive, entry.id);
+      const after = bytesDigest(readOptionalRegular(archive, MEMORY_LIMITS.archiveBytes, root));
+      if (after !== entry.newArchiveDigest) throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "archive post-state does not match the prepared deletion intent");
+      archiveDigest = after;
+    }
+    archivePurgedByFact.set(entry.id, purged);
     const fact = active.get(entry.id) ?? entry.fact;
     if (fact) recovered.set(entry.id, fact);
   }
-  const ids = new Set(prepared.map((entry) => entry.id));
-  const kept = loaded.facts.filter((fact) => !ids.has(fact.id));
-  if (kept.length !== loaded.facts.length) writeCanonical(paths, root, target, kind, kept);
+  if (activeDirty) writeCanonical(paths, root, target, kind, kept);
   const updated = entries.map((entry) => entry.stage === "prepared" && entry.tier === tier
     ? { id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: "complete" as const }
     : entry);
   writeDeleteState(stateFile, root, boundDeleteEntries(updated));
   return { recovered, archivePurgedByFact };
 }
-
 /** Read-only tombstone view for admission; malformed private metadata never blocks inspection. */
 function deletedIds(file: string, root: string): Set<string> {
   try {
@@ -590,7 +637,12 @@ export function normalizeMemoryStatement(input: unknown, category?: MemoryCatego
   if (typeof input !== "string") throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement must be a string");
   const scalarsBefore = [...input].length;
   if (scalarsBefore > MEMORY_LIMITS.statementScalars) throw new MemoryStoreError("MEMORY_STATEMENT_OVERSIZE", "statement exceeds 400 characters");
-  const normalized = input.normalize("NFKC").replace(/\s+/gu, " ").trim();
+  const raw = input.normalize("NFKC");
+  // Inspect original line structure before whitespace collapse so JS/Rust frame lines remain anchored.
+  if (/Traceback \(most recent call last\):/i.test(raw) || /(?:^|\r?\n)\s+at .+\(.+:\d+:\d+\)/.test(raw) || /(?:^|\r?\n)\s*#\d+\s+\S/.test(raw)) {
+    throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "raw stack traces cannot be stored as memory");
+  }
+  const normalized = raw.replace(/\s+/gu, " ").trim();
   const scalars = [...normalized].length;
   if (scalars < 1 || scalars > MEMORY_LIMITS.statementScalars) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement must contain 1-400 characters");
   if (/[\p{Cc}\p{Cs}]/u.test(normalized)) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement contains control characters");
@@ -1320,6 +1372,24 @@ function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: s
   return purged;
 }
 
+function archiveDigestAfterPurge(root: string, archive: string, id: string): string {
+  const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (read.status === "absent") return "absent";
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion requires archive access");
+  const bytes = read.bytes!;
+  const lines = bytes.toString("utf8").split("\n").filter(Boolean);
+  const kept: string[] = [];
+  let changed = false;
+  for (const line of lines) {
+    let matches = false;
+    try { matches = (JSON.parse(line) as { id?: unknown }).id === id; } catch {}
+    if (matches) changed = true;
+    else kept.push(line);
+  }
+  if (!changed) return bytesDigest(bytes);
+  return bytesDigest(Buffer.from(kept.length ? kept.join("\n") + "\n" : "", "utf8"));
+}
+
 export interface MemoryDeletePreview {
   readonly id: string;
   readonly tier: MemoryTier;
@@ -1475,7 +1545,14 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         if (ignoreWarning) warnings.push(ignoreWarning);
       }
       const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
-      const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", fact: targetFact };
+      const oldActiveDigest = bytesDigest(encodeMemory(kind, loaded.facts));
+      const newActiveDigest = bytesDigest(encodeMemory(kind, loaded.facts.filter((fact) => fact.id !== input.id)));
+      const oldArchiveDigest = snapshot.digest;
+      const newArchiveDigest = archiveDigestAfterPurge(root, archive, input.id);
+      const prepared: DeleteStateEntry = {
+        id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", fact: targetFact,
+        oldActiveDigest, newActiveDigest, oldArchiveDigest, newArchiveDigest,
+      };
       const preparedEntries = boundDeleteEntries([...entries, prepared]);
       writeDeleteState(stateFile, root, preparedEntries);
       // Archive purge is published and verified before the active record is removed. If anything below fails,
@@ -1690,16 +1767,19 @@ function pruneSessionDigests(paths: MemoryPaths): SessionDigestRetention {
   }
   decoded.sort((a, b) => b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
   let pruned = 0;
+  let incomplete = false;
   for (const stale of decoded.slice(MEMORY_LIMITS.sessionDigests)) {
     const file = path.join(paths.sessionsDir, stale.name);
     try {
-      if (contained(paths.workspace, file)) {
-        fs.unlinkSync(file);
-        pruned++;
-      }
-    } catch {}
+      if (!contained(paths.workspace, file)) { incomplete = true; continue; }
+      fs.unlinkSync(file);
+      if (fs.existsSync(file)) { incomplete = true; continue; }
+      pruned++;
+    } catch {
+      incomplete = true;
+    }
   }
-  return { pruned, incomplete: false };
+  return { pruned, incomplete };
 }
 
 export function saveSessionDigest(input: { workspace: string; homeDir: string; trusted?: boolean; digest: SessionDigest }): SessionDigestRetention {
