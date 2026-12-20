@@ -7,11 +7,17 @@ import type { WorkflowStage } from "./scope.js";
 import { resolveRules, type RulesEntry, type RulesResolution } from "./projection.js";
 import { redactSecrets } from "../ui.js";
 
+/** Single-line, terminal-safe display text: secrets redacted and control/line-separator characters escaped. */
+function safeText(value: string): string {
+  return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+}
+
 export interface RulesCommandOptions {
   readonly workspace: string;
   readonly homeDir: string;
   readonly trusted?: boolean;
   readonly config?: RulesConfig;
+  readonly configError?: { readonly field: string; readonly source: string; readonly message: string };
   readonly fs?: RuleFs;
   readonly isIgnoredLocal?: (relPath: string) => boolean | undefined;
   readonly allowLocalOutsideGit?: boolean;
@@ -81,9 +87,9 @@ function jsonReport(resolution: RulesResolution, counts: {
 }): string {
   return JSON.stringify({
     schemaVersion: 1,
-    generation: resolution.generation,
+    generation: safeText(resolution.generation),
     stage: resolution.stage,
-    targets: resolution.targets,
+    targets: resolution.targets.map(safeText),
     status: resolution.blocksCertification ? "blocked" : "ok",
     counts,
     known_complete: resolution.knownComplete,
@@ -93,20 +99,20 @@ function jsonReport(resolution: RulesResolution, counts: {
       max_bytes: resolution.limits.maxBytes,
       max_tokens: resolution.limits.maxTokens,
     },
-    warnings: resolution.warnings,
-    checks: resolution.obligations.map((item) => ({ id: item.checkId, source_id: item.sourceId, approval: "not_evaluated" })),
+    warnings: resolution.warnings.map(safeText),
+    checks: resolution.obligations.map((item) => ({ id: safeText(item.checkId), source_id: safeText(item.sourceId), approval: "not_evaluated" })),
     entries: resolution.entries.map((entry) => ({
-      id: entry.id,
+      id: safeText(entry.id),
       tier: entry.tier,
-      source: entry.relPath,
-      scope_roots: entry.scopeRoot === "~" ? ["~"] : [entry.scopeRoot],
-      reasons: entry.reasons,
+      source: safeText(entry.relPath),
+      scope_roots: entry.scopeRoot === "~" ? ["~"] : [safeText(entry.scopeRoot)],
+      reasons: entry.reasons.map(safeText),
       stage: entry.stage,
-      matched_paths: entry.matchedPaths,
+      matched_paths: entry.matchedPaths.map(safeText),
       trust: entry.trust,
       projection_status: entry.projectionStatus,
       estimated_tokens: entry.estimatedTokens,
-      check_ids: entry.checks,
+      check_ids: entry.checks.map(safeText),
       disposition: entryDisposition(entry),
     })),
   });
@@ -135,10 +141,10 @@ function summaryText(resolution: RulesResolution, includeAll: boolean): string {
     lines.push("");
     const width = Math.min(24, Math.max(6, ...rows.map((entry) => entry.tier.length)));
     for (const entry of rows) {
-      const reason = entry.projectionStatus === "INACTIVE" ? `inactive (${entry.reasons.join(", ") || "not applicable"})`
-        : entry.projectionStatus === "INVALID" ? `invalid (${entry.diagnostics.join(", ") || "header"})`
+      const reason = entry.projectionStatus === "INACTIVE" ? `inactive (${safeText(entry.reasons.join(", ")) || "not applicable"})`
+        : entry.projectionStatus === "INVALID" ? `invalid (${safeText(entry.diagnostics.join(", ")) || "header"})`
           : `${entry.stage}${entry.paths.length ? " + path" : ""}${entry.projectionStatus === "PARTIAL" ? " · partial" : entry.projectionStatus === "OMITTED" ? " · omitted" : ""}`;
-      lines.push(`${entry.tier.padEnd(width)} ${entry.relPath}  ${reason}  ${entry.estimatedTokens}`);
+      lines.push(`${entry.tier.padEnd(width)} ${safeText(entry.relPath)}  ${reason}  ${entry.estimatedTokens}`);
     }
   } else {
     lines.push("");
@@ -147,11 +153,11 @@ function summaryText(resolution: RulesResolution, includeAll: boolean): string {
   if (resolution.obligations.length) {
     lines.push("");
     lines.push(`Checks ${resolution.obligations.length} required · approval not evaluated`);
-    for (const item of resolution.obligations) lines.push(`  ${item.checkId}  ${redactSecrets(item.command)}`);
+    for (const item of resolution.obligations) lines.push(`  ${safeText(item.checkId)}  ${safeText(item.command)}`);
   }
   if (resolution.warnings.length) {
     lines.push("");
-    for (const warning of resolution.warnings.slice(0, 20)) lines.push(`! ${warning}`);
+    for (const warning of resolution.warnings.slice(0, 20)) lines.push(`! ${safeText(warning)}`);
     if (resolution.warnings.length > 20) lines.push(`! ... ${resolution.warnings.length - 20} more warning(s)`);
   }
   return lines.join("\n");
@@ -159,21 +165,21 @@ function summaryText(resolution: RulesResolution, includeAll: boolean): string {
 
 function showText(entry: RulesEntry): string {
   const lines = [
-    `Rule ${entry.id}`,
+    `Rule ${safeText(entry.id)}`,
     `Tier: ${entry.tier}`,
-    `Source: ${entry.relPath}`,
-    `Scope: ${entry.scopeRoot === "~" ? "~" : entry.scopeRoot}`,
+    `Source: ${safeText(entry.relPath)}`,
+    `Scope: ${entry.scopeRoot === "~" ? "~" : safeText(entry.scopeRoot)}`,
     `Trust: ${entry.trust}`,
     `Stage: ${entry.stage}`,
-    `Paths: ${entry.paths.length ? entry.paths.join(", ") : "all"}`,
+    `Paths: ${entry.paths.length ? safeText(entry.paths.join(", ")) : "all"}`,
     `Status: ${entry.projectionStatus} (${entryDisposition(entry)})`,
     `Footprint: ${entry.projectedBytes} projected bytes · ~${entry.estimatedTokens} tokens · ${entry.bytes} source bytes`,
-    `Digest: ${entry.digest.slice(0, 16)}`,
-    `Imports: ${entry.imports.length ? entry.imports.join(", ") : "none"}`,
-    `Refused imports: ${entry.refusedImports.length ? entry.refusedImports.map((item) => `${item.ref}:${item.code}`).join(", ") : "none"}`,
-    `Checks: ${entry.checks.length} required${entry.checks.length ? ` (${entry.checks.join(", ")})` : ""} · approval not evaluated`,
+    `Digest: ${safeText(entry.digest.slice(0, 16))}`,
+    `Imports: ${entry.imports.length ? safeText(entry.imports.join(", ")) : "none"}`,
+    `Refused imports: ${entry.refusedImports.length ? safeText(entry.refusedImports.map((item) => `${item.ref}:${item.code}`).join(", ")) : "none"}`,
+    `Checks: ${entry.checks.length} required${entry.checks.length ? ` (${safeText(entry.checks.join(", "))})` : ""} · approval not evaluated`,
   ];
-  if (entry.diagnostics.length) lines.push(`Diagnostics: ${entry.diagnostics.join(", ")}`);
+  if (entry.diagnostics.length) lines.push(`Diagnostics: ${safeText(entry.diagnostics.join(", "))}`);
   return lines.join("\n");
 }
 
@@ -196,6 +202,15 @@ export function executeRulesCommand(args: string, options: RulesCommandOptions):
   if (tokens === null) return { success: false, output: "Usage: /rules [list [--json] | show <id> | explain <path> [--stage dev|test|release] [--json]]" };
   const command = tokens[0]?.toLowerCase();
   const json = tokens.includes("--json");
+  if (options.configError) {
+    const { field, source, message } = options.configError;
+    return {
+      success: false,
+      output: json
+        ? JSON.stringify({ schemaVersion: 1, status: "blocked", error: { field: safeText(field), source: safeText(source), message: safeText(message) } })
+        : safeText(`Rules configuration invalid in ${source} (${field}): ${message}. Execution is blocked until the configuration is fixed.`),
+    };
+  }
   try {
     if (!command || command === "list" || command === "summary") {
       if (command !== undefined && tokens.slice(1).some((token) => token !== "--json")) {
@@ -210,7 +225,7 @@ export function executeRulesCommand(args: string, options: RulesCommandOptions):
       if (!id || tokens.length > 2) return { success: false, output: "Usage: /rules show <id>" };
       const resolution = resolveFor(options, [], "dev");
       const entry = resolution.entries.find((item) => item.id === id);
-      if (!entry) return { success: false, output: `Unknown rule: ${redactSecrets(id)}. Run /rules list.` };
+      if (!entry) return { success: false, output: `Unknown rule: ${safeText(id)}. Run /rules list.` };
       return { success: true, output: showText(entry) };
     }
     if (command === "explain") {
@@ -232,29 +247,32 @@ export function executeRulesCommand(args: string, options: RulesCommandOptions):
           stage = parsed;
           continue;
         }
-        if (token.startsWith("--")) return { success: false, output: `Unknown option: ${token}` };
+        if (token.startsWith("--")) return { success: false, output: `Unknown option: ${safeText(token)}` };
         if (target !== undefined) return { success: false, output: "Usage: /rules explain <path> [--stage dev|test|release]" };
         target = token;
       }
       if (!target) return { success: false, output: "Usage: /rules explain <path> [--stage dev|test|release]" };
       const resolution = resolveFor(options, [target], stage);
       if (resolution.selection.invalidTargets.length > 0) {
-        return { success: false, output: `Invalid workspace-relative target: ${redactSecrets(target)}` };
+        return { success: false, output: `Invalid workspace-relative target: ${safeText(target)}` };
       }
       if (json) return { success: true, output: jsonReport(resolution, countsOf(resolution)) };
       const matched = resolution.entries.filter((entry) => entry.matchedPaths.length > 0 || entry.reasons.includes("active"));
       const lines = [
-        `Rules for ${resolution.stage}: ${redactSecrets(target)}`,
+        `Rules for ${resolution.stage}: ${safeText(target)}`,
         `Active: ${resolution.selection.active.length} · Checks ${resolution.obligations.length} required · approval not evaluated`,
         ...(matched.length
-          ? matched.map((entry) => `- ${entry.tier} ${entry.relPath} · ${entry.reasons.join(", ")}${entry.matchedPaths.length ? ` · matched ${entry.matchedPaths.join(", ")}` : ""}`)
+          ? matched.map((entry) => `- ${entry.tier} ${safeText(entry.relPath)} · ${safeText(entry.reasons.join(", "))}${entry.matchedPaths.length ? ` · matched ${safeText(entry.matchedPaths.join(", "))}` : ""}`)
           : ["- none"]),
-        ...(resolution.warnings.length ? ["", ...resolution.warnings.slice(0, 12).map((warning) => `! ${warning}`)] : []),
+        ...(resolution.obligations.length
+          ? ["", `Checks ${resolution.obligations.length} required · approval not evaluated`, ...resolution.obligations.slice(0, 12).map((item) => `  ${safeText(item.checkId)}  ${safeText(item.command)}`)]
+          : []),
+        ...(resolution.warnings.length ? ["", ...resolution.warnings.slice(0, 12).map((warning) => `! ${safeText(warning)}`)] : []),
       ];
       return { success: true, output: lines.join("\n") };
     }
     return { success: false, output: "Usage: /rules [list [--json] | show <id> | explain <path> [--stage dev|test|release] [--json]]" };
   } catch (error) {
-    return { success: false, output: redactSecrets(error instanceof Error ? error.message : String(error)) };
+    return { success: false, output: safeText(error instanceof Error ? error.message : String(error)) };
   }
 }

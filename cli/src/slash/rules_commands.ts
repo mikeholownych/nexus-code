@@ -9,8 +9,9 @@ export function rules({ host, args }: SlashContext): SlashOutcome {
   const result = executeRulesCommand(args, {
     workspace: config.workspace,
     homeDir: operatorConfigHome(),
-    trusted: isWorkspaceTrusted(config.workspace, Boolean(config.readOnly)),
+    trusted: isWorkspaceTrusted(config.workspace),
     ...(config.rules ? { config: config.rules } : {}),
+    ...(config.rulesConfigError ? { configError: config.rulesConfigError } : {}),
   });
   return reply("rules", result.output, result.success);
 }

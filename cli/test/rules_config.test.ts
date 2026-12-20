@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import "./helpers/leak_guard.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { test } from "node:test";
-import { loadRulesConfig, RULES_CONFIG_DEFAULTS, RulesConfigError } from "../src/rules/config.js";
-import { buildConfig } from "../src/config.js";
+import { loadRulesConfig, readBoundedToml, RULES_CONFIG_DEFAULTS, RulesConfigError } from "../src/rules/config.js";
+import { buildConfig, reloadRulesConfigForWorkspace } from "../src/config.js";
 
 function fixture(): { home: string; workspace: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-rules-config-"));
@@ -123,6 +124,8 @@ test("malformed, unknown, duplicate, out-of-range and oversize rules configurati
     [`[rules]\nmax_bytes = "12"\n`, /rules\.max_bytes/],
     [`[rules]\ninstruction_files = ["CLAUDE.md"]\n`, /rules\.instruction_files/],
     [`[rules]\ninstruction_files = ["AGENTS.md", "../AGENTS.md"]\n`, /rules\.instruction_files/],
+    [`[rules]\ninstruction_files = ["AGENTS.md", ".env"]\n`, /rules\.instruction_files/],
+    [`[rules]\ninstruction_files = ["AGENTS.md", "credentials.md"]\n`, /rules\.instruction_files/],
     [`[rules]\nmax_bytes = 1\nmax_bytes = 2\n`, /malformed|duplicate|rules/i],
     [`[rules\nmax_bytes = 1\n`, /toml/i],
   ];
@@ -204,6 +207,110 @@ test("a FIFO or non-regular project config is rejected without blocking", () => 
     assert.throws(() => loadRulesConfig({ workspace: f.workspace, homeDir: f.home, trustedWorkspace: true }),
       (error: unknown) => error instanceof RulesConfigError && /regular file/.test(error.message));
   } finally {
+    f.cleanup();
+  }
+});
+
+test("a project cannot choose non-legacy instruction filenames without an operator allowlist", () => {
+  const f = fixture();
+  try {
+    projectToml(f, `[rules]\ninstruction_files = ["AGENTS.md", "TEAM.md"]\n`);
+    assert.throws(() => loadRulesConfig({ workspace: f.workspace, homeDir: f.home, trustedWorkspace: true }),
+      (error: unknown) => error instanceof RulesConfigError && error.field === "rules.instruction_files" && /legacy filenames/.test(error.message));
+    operatorToml(f, `[rules]\ninstruction_files = ["AGENTS.md", "TEAM.md"]\n`);
+    const allowed = loadRulesConfig({ workspace: f.workspace, homeDir: f.home, trustedWorkspace: true });
+    assert.deepEqual(allowed.instructionFiles, ["AGENTS.md", "TEAM.md"]);
+    operatorToml(f, `[rules]\ninstruction_files = ["AGENTS.md", ".env"]\n`);
+    assert.throws(() => loadRulesConfig({ workspace: f.workspace, homeDir: f.home, trustedWorkspace: true }), /rules\.instruction_files/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("malformed TOML reports only line and column, never file contents", () => {
+  const f = fixture();
+  try {
+    operatorToml(f, `[rules]\nmax_bytes = SECRET-TOML-CONTENT-12345\n`);
+    assert.throws(() => loadRulesConfig({ workspace: f.workspace, homeDir: f.home, trustedWorkspace: true }),
+      (error: unknown) => error instanceof RulesConfigError
+        && /malformed TOML at line 2/.test(error.message)
+        && !error.message.includes("SECRET-TOML-CONTENT-12345")
+        && !error.message.includes("max_bytes"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("config reader rejects an opened file whose identity differs from lstat", () => {
+  const f = fixture();
+  try {
+    operatorToml(f, `[rules]\nmax_bytes = 2048\n`);
+    const other = path.join(path.dirname(f.home), "other.toml");
+    fs.writeFileSync(other, `[rules]\nmax_bytes = 1024\n`);
+    const file = path.join(f.home, ".config", "nexus", "nexus.toml");
+    assert.throws(() => readBoundedToml(file, "operator nexus.toml", true, {
+      ...fs,
+      openSync: (() => fs.openSync(other, fs.constants.O_RDONLY)) as typeof fs.openSync,
+    }), (error: unknown) => error instanceof RulesConfigError && /changed during read/.test(error.message));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("rules configuration errors leave inspection available and block agent turns instead of stopping startup", async () => {
+  const f = fixture();
+  const saved = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    projectToml(f, `[rules]\nmax_bytes = 999999\n`);
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+    assert.equal(config.rules, undefined);
+    assert.equal(config.rulesConfigError?.field, "rules.max_bytes");
+    assert.equal(config.rulesConfigError?.source, "project nexus.toml");
+    const { executeRulesCommand } = await import("../src/rules/command.js");
+    const diagnostic = executeRulesCommand("list", { workspace: f.workspace, homeDir: f.home, trusted: true, configError: config.rulesConfigError });
+    assert.equal(diagnostic.success, false);
+    assert.match(diagnostic.output, /Rules configuration invalid in project nexus\.toml \(rules\.max_bytes\)/);
+    const { AutonomousAgent } = await import("../src/agent.js");
+    const agent = new AutonomousAgent(config, 0, { durable: false });
+    try {
+      await assert.rejects(() => agent.runTurn("must be blocked"), (error: unknown) => error instanceof Error && /RULES_CONFIG_INVALID/.test(error.message));
+    } finally {
+      agent.shutdown();
+    }
+  } finally {
+    if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
+    else process.env.NEXUS_TRUST_WORKSPACE = saved;
+    f.cleanup();
+  }
+});
+
+test("workspace switch reloads project rules config while preserving explicit flags", () => {
+  const f = fixture();
+  const saved = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    const second = path.join(path.dirname(f.workspace), "second");
+    fs.mkdirSync(second, { recursive: true });
+    projectToml(f, `[rules]\nmax_bytes = 4096\n`);
+    fs.writeFileSync(path.join(second, "nexus.toml"), `[rules]\nmax_bytes = 2048\nmax_tokens = 512\n`);
+    operatorToml(f, `[rules]\nmax_bytes = 8192\n`);
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+    assert.equal(config.rules?.maxBytes, 4096);
+    config.workspace = second;
+    reloadRulesConfigForWorkspace(config);
+    assert.equal(config.rules?.maxBytes, 2048);
+    assert.equal(config.rules?.maxTokens, 512);
+    assert.equal(config.rulesConfigError, undefined);
+    const flagged = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", rulesMaxBytes: "1024" });
+    assert.equal(flagged.rules?.origins.maxBytes, "flag");
+    flagged.workspace = second;
+    reloadRulesConfigForWorkspace(flagged);
+    assert.equal(flagged.rules?.maxBytes, 1024);
+    assert.equal(flagged.rules?.origins.maxBytes, "flag");
+  } finally {
+    if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
+    else process.env.NEXUS_TRUST_WORKSPACE = saved;
     f.cleanup();
   }
 });

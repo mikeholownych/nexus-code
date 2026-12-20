@@ -3,7 +3,6 @@
  * The public resolution is content-free; only `prompt` carries rendered rule text for system-prompt admission.
  */
 import { createHash } from "node:crypto";
-import { spawnSync } from "node:child_process";
 import path from "node:path";
 import { countTokens } from "../tokens.js";
 import { fenceSuspected, scanForInjection } from "../core/injection_scanner.js";
@@ -11,6 +10,7 @@ import { discoverRuleSources, nodeRuleFs, type RuleFs, type RuleSource, type Rul
 import { expandImports } from "./imports.js";
 import { matchRulePath, parseRuleHeader, selectActiveRules, type InvalidHeaderInfo, type RuleHeader, type RuleSelection, type RuleStage, type RuleScopeSource, type WorkflowStage } from "./scope.js";
 import { loadRulesConfig, type RulesConfig } from "./config.js";
+import { git as hardenedGit } from "../worktrunk/git.js";
 
 export type RuleProjectionStatus = "INCLUDED" | "PARTIAL" | "OMITTED" | "INACTIVE" | "INVALID";
 
@@ -99,14 +99,20 @@ const byteLen = (s: string): number => Buffer.byteLength(s, "utf8");
 const byteCompare = (a: string, b: string): number => Buffer.compare(Buffer.from(a, "utf8"), Buffer.from(b, "utf8"));
 
 function gitLocalIgnored(workspace: string, relPath: string): boolean | undefined {
-  const inside = spawnSync("git", ["-C", workspace, "rev-parse", "--is-inside-work-tree"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
-  if (inside.status !== 0 || inside.stdout.trim() !== "true") return undefined;
-  const tracked = spawnSync("git", ["-C", workspace, "ls-files", "--error-unmatch", "--", relPath], { stdio: "ignore" });
-  if (tracked.status === 0) return false;
-  const ignored = spawnSync("git", ["-C", workspace, "check-ignore", "-q", "--", relPath], { stdio: "ignore" });
-  if (ignored.status === 0) return true;
-  if (ignored.status === 1) return false;
-  return undefined;
+  // Never run repository-configured Git commands: the hardened helper verifies the checkout and pins
+  // core.fsmonitor/core.hooksPath/external transports off before any repository config is consulted.
+  try {
+    const inside = hardenedGit(workspace, ["rev-parse", "--is-inside-work-tree"], { allowFailure: true, timeoutMs: 5000 });
+    if (inside.status !== 0 || inside.stdout.trim() !== "true") return undefined;
+    const tracked = hardenedGit(workspace, ["ls-files", "--error-unmatch", "--", relPath], { allowFailure: true, timeoutMs: 5000 });
+    if (tracked.status === 0) return false;
+    const ignored = hardenedGit(workspace, ["check-ignore", "-q", "--", relPath], { allowFailure: true, timeoutMs: 5000 });
+    if (ignored.status === 0) return true;
+    if (ignored.status === 1) return false;
+    return undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function isModuleSource(source: Pick<RuleSource, "tier" | "relPath">): boolean {
@@ -118,14 +124,6 @@ function importSourceRel(source: Pick<RuleSource, "tier" | "relPath">): string {
   return source.relPath;
 }
 
-function fencesClosed(text: string): boolean {
-  let open = false;
-  for (const line of text.split("\n")) {
-    if (/^\s*(```|~~~)/.test(line)) open = !open;
-  }
-  return !open;
-}
-
 function cleanPath(relPath: string): string {
   const p = relPath.replace(/\\/g, "/");
   const parts = p.split("/");
@@ -133,17 +131,23 @@ function cleanPath(relPath: string): string {
   return bad ? "rule" : p;
 }
 
+/** Neutralize lines that would imitate a generated global/project rules heading inside untrusted repository text. */
+function neutralizeUntrustedHeadings(body: string): string {
+  return body.replace(/^([ \t]{0,3})(#{1,6})[ \t]+(Rules|Project Instructions)(?=[ \t(])/gm, "$1\\$2 $3");
+}
+
 function blockText(entry: InternalEntry, body: string): string {
   const rel = cleanPath(entry.base.relPath);
   const imports = entry.imports;
+  const renderedBody = entry.base.tier === "global" ? body : neutralizeUntrustedHeadings(body);
   if (entry.base.tier === "project" && !entry.base.relPath.includes("/") && !entry.module) {
     const loaded = imports.length ? `${rel}; imports: ${imports.join(", ")}` : rel;
-    return `### Project Instructions (loaded from ${loaded}) [untrusted repository data]:\n${body}`;
+    return `### Project Instructions (loaded from ${loaded}) [untrusted repository data]:\n${renderedBody}`;
   }
   const scope = entry.base.scopeRoot === "." ? "" : ` ${entry.base.scopeRoot === "~" ? "~" : cleanPath(entry.base.scopeRoot)}`;
   const trust = entry.base.tier === "global" ? "operator user guidance" : "untrusted repository data";
   const importLine = imports.length ? `\nImports: ${imports.join(", ")}` : "";
-  return `### Rules (${entry.base.tier}${scope}, ${rel}) [${trust}]:${importLine}\n${body}`;
+  return `### Rules (${entry.base.tier}${scope}, ${rel}) [${trust}]:${importLine}\n${renderedBody}`;
 }
 
 function fits(bytes: number, tokens: number, maxBytes: number, maxTokens: number): boolean {
@@ -165,6 +169,115 @@ function trimWarnings(lines: readonly string[], maxBytes: number, maxTokens: num
     tokens += t;
   }
   return out.join("\n");
+}
+
+interface TruncationCandidate { block: string; bytes: number; tokens: number }
+
+/** End offsets of lines where the cumulative code-fence state is closed (safe places to cut prose). */
+function safeLineCuts(body: string): number[] {
+  const cuts: number[] = [];
+  let open = false;
+  let start = 0;
+  while (start < body.length) {
+    const newline = body.indexOf("\n", start);
+    const lineEnd = newline === -1 ? body.length : newline;
+    if (/^\s*(```|~~~)/.test(body.slice(start, lineEnd))) open = !open;
+    if (!open && lineEnd > 0 && lineEnd < body.length) cuts.push(lineEnd);
+    if (newline === -1) break;
+    start = newline + 1;
+  }
+  return cuts;
+}
+
+/**
+ * Largest safe prefix of `entry.body` that fits the remaining budget, found by binary search over safe cuts.
+ * Only advisory prose is truncated; open fences, suspected-content wrappers and UTF-8 code points are never split.
+ */
+function bestTruncation(
+  entry: InternalEntry,
+  usedBytes: number,
+  usedTokens: number,
+  usedBlocks: number,
+  blockBytesBudget: number,
+  blockTokensBudget: number,
+  separatorBytes: number,
+  separatorTokens: number,
+): TruncationCandidate | undefined {
+  const body = entry.body;
+  const totalBytes = byteLen(body);
+  const joinBytes = usedBlocks > 0 ? separatorBytes : 0;
+  const joinTokens = usedBlocks > 0 ? separatorTokens : 0;
+  const candidateAt = (cut: number): TruncationCandidate | undefined => {
+    if (cut <= 0 || cut >= body.length) return undefined;
+    const prefix = body.slice(0, cut);
+    const omitted = totalBytes - byteLen(prefix);
+    if (omitted <= 0) return undefined;
+    const block = blockText(entry, `${prefix}\n\n[... ${omitted} bytes omitted by the rules budget ...]`);
+    const bytes = byteLen(block);
+    const tokens = countTokens(block);
+    return fits(usedBytes + joinBytes + bytes, usedTokens + joinTokens + tokens, blockBytesBudget, blockTokensBudget)
+      ? { block, bytes, tokens }
+      : undefined;
+  };
+  const lineCuts = safeLineCuts(body);
+  if (lineCuts.length > 0) {
+    let lo = 0;
+    let hi = lineCuts.length - 1;
+    let bestIndex = -1;
+    let best: TruncationCandidate | undefined;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = candidateAt(lineCuts[mid]!);
+      if (candidate) {
+        best = candidate;
+        bestIndex = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (best && bestIndex >= 0) {
+      // Marker length can change by a couple of bytes as the omitted count shrinks; verify neighbours.
+      while (bestIndex + 1 < lineCuts.length) {
+        const next = candidateAt(lineCuts[bestIndex + 1]!);
+        if (!next) break;
+        best = next;
+        bestIndex++;
+      }
+      while (bestIndex >= 0) {
+        const current = candidateAt(lineCuts[bestIndex]!);
+        if (current) { best = current; break; }
+        bestIndex--;
+      }
+      if (bestIndex >= 0) return best;
+    }
+    return undefined;
+  }
+  if (/(```|~~~)/.test(body)) return undefined;
+  // A single very long prose line with no fence can still be safely cut at a code-point boundary.
+  const snap = (index: number): number => {
+    if (index > 0 && index < body.length) {
+      const code = body.charCodeAt(index);
+      if (code >= 0xdc00 && code <= 0xdfff) return index - 1;
+    }
+    return index;
+  };
+  let lo = 1;
+  let hi = body.length - 1;
+  let bestCut = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    const cut = snap(mid);
+    if (cut < 1) { lo = mid + 1; continue; }
+    if (candidateAt(cut)) {
+      bestCut = cut;
+      lo = mid + 1;
+    } else {
+      hi = cut - 1;
+    }
+  }
+  if (bestCut < 1) return undefined;
+  return candidateAt(bestCut);
 }
 
 function normalizeTarget(target: string): string | null {
@@ -202,12 +315,13 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
 
   const globalRulesDir = path.join(input.homeDir, ".nexus");
   const internals: InternalEntry[] = [];
-  const initialWarnings: string[] = [];
-  for (const warning of discovery.warnings) initialWarnings.push(`Rules warning: ${warning}`);
-  if (!trusted) initialWarnings.push("Project rules not loaded: workspace is not trusted");
+  const sourceWarnings: string[] = [];
+  const importWarnings: string[] = [];
+  for (const warning of discovery.warnings) sourceWarnings.push(`Rules warning: ${warning}`);
+  if (!trusted) sourceWarnings.push("Project rules not loaded: workspace is not trusted");
   for (const skip of discovery.skipped) {
     if (skip.code === "RULE_SOURCE_EMPTY") continue;
-    initialWarnings.push(`Rules ${cleanPath(skip.relPath)}: ${skip.code}`);
+    sourceWarnings.push(`Rules ${cleanPath(skip.relPath)}: ${skip.code} (source not loaded)`);
   }
   for (const source of discovery.sources) {
     const module = isModuleSource(source);
@@ -244,7 +358,8 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       importDigests = expanded.imports.map((record) => record.digest);
       refusedImports = expanded.refused.map((record) => Object.freeze({ ref: record.ref, code: record.code }));
       expandedComplete = expanded.complete;
-      for (const refused of refusedImports) initialWarnings.push(`Rules import ${refused.ref}: ${refused.code}`);
+      for (const refused of refusedImports.slice(0, 8)) importWarnings.push(`Rules import ${refused.ref}: ${refused.code}`);
+      if (refusedImports.length > 8) importWarnings.push(`Rules ${cleanPath(source.relPath)}: ${refusedImports.length - 8} more refused import(s)`);
     }
     const trimmed = expandedText.trim();
     let renderedBody = trimmed;
@@ -282,7 +397,7 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       entry.status = "INVALID";
       entry.reasons = ["invalid-header"];
       const invalid = entry.invalid;
-      if (invalid) initialWarnings.push(`Rules ${cleanPath(entry.base.relPath)}: ${invalid.code} at line ${invalid.line}`);
+      if (invalid) sourceWarnings.push(`Rules ${cleanPath(entry.base.relPath)}: ${invalid.code} at line ${invalid.line}`);
       continue;
     }
     if (activeIds.has(entry.base.id)) {
@@ -306,19 +421,21 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
   if (input.availableInputTokens !== undefined && Number.isFinite(input.availableInputTokens)) {
     maxTokens = Math.max(0, Math.min(maxTokens, Math.floor(input.availableInputTokens * 0.2)));
   }
-  const initialWarningText = trimWarnings(initialWarnings, maxBytes, maxTokens);
+  const warningCapBytes = Math.min(Math.floor(maxBytes * 0.25), 2048);
+  const warningCapTokens = Math.min(Math.floor(maxTokens * 0.25), 512);
+  const initialWarningText = trimWarnings([...sourceWarnings, ...importWarnings], warningCapBytes, warningCapTokens);
   const warningBytes = byteLen(initialWarningText);
   const warningTokens = initialWarningText ? countTokens(initialWarningText) : 0;
-  const separatorReserve = 2;
-  const blockBytesBudget = Math.max(0, maxBytes - warningBytes - (warningBytes ? separatorReserve : 0));
-  const blockTokensBudget = Math.max(0, maxTokens - warningTokens - (warningTokens ? 1 : 0));
-
-  const activeEntries = internals.filter((entry) => entry.active && entry.body.trim() !== "").sort((a, b) => a.base.priority - b.base.priority || byteCompare(a.base.id, b.base.id));
-  const allocationOrder = [...activeEntries].sort((a, b) => b.base.priority - a.base.priority || byteCompare(a.base.id, b.base.id));
-  const extraWarnings: string[] = [];
   const blockSeparator = "\n\n";
   const separatorBytes = byteLen(blockSeparator);
   const separatorTokens = countTokens(blockSeparator);
+  const blockBytesBudget = Math.max(0, maxBytes - (warningBytes ? warningBytes + separatorBytes : 0));
+  const blockTokensBudget = Math.max(0, maxTokens - (warningTokens ? warningTokens + separatorTokens : 0));
+
+  const activeEntries = internals.filter((entry) => entry.active && entry.body.trim() !== "").sort((a, b) => a.base.priority - b.base.priority || byteCompare(a.base.id, b.base.id));
+  const allocationOrder = [...activeEntries].sort((a, b) =>
+    Number(b.mandatory) - Number(a.mandatory) || b.base.priority - a.base.priority || byteCompare(a.base.id, b.base.id));
+  const budgetWarnings: string[] = [];
   let usedBytes = 0;
   let usedTokens = 0;
   let usedBlocks = 0;
@@ -338,39 +455,16 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       usedBlocks++;
       continue;
     }
-    if (entry.mandatory) {
-      entry.status = "OMITTED";
-      extraWarnings.push(`Rules warning: mandatory rules source ${cleanPath(entry.base.relPath)} exceeds the rules budget`);
-      continue;
-    }
     if (entry.suspected) {
       entry.status = "OMITTED";
-      extraWarnings.push(`Rules warning: fenced rules source ${cleanPath(entry.base.relPath)} omitted whole to keep its untrusted wrapper intact`);
+      if (entry.mandatory) {
+        budgetWarnings.push(`Rules warning: mandatory rules source ${cleanPath(entry.base.relPath)} exceeds the rules budget`);
+      } else {
+        budgetWarnings.push(`Rules warning: fenced rules source ${cleanPath(entry.base.relPath)} omitted whole to keep its untrusted wrapper intact`);
+      }
       continue;
     }
-    const paragraphs = entry.body.split(/\n\n+/);
-    let best: { block: string; bytes: number; tokens: number } | undefined;
-    let prefix = "";
-    for (let i = 0; i < paragraphs.length; i++) {
-      const next = prefix ? `${prefix}\n\n${paragraphs[i]}` : paragraphs[i]!;
-      if (!fencesClosed(next)) {
-        prefix = next;
-        continue;
-      }
-      prefix = next;
-      const omitted = byteLen(entry.body) - byteLen(prefix);
-      if (omitted <= 0) continue;
-      const candidate = blockText(entry, `${prefix}\n\n[... ${omitted} bytes omitted by the rules budget ...]`);
-      const bytes = byteLen(candidate);
-      const tokens = countTokens(candidate);
-      const prefixJoinBytes = usedBlocks > 0 ? separatorBytes : 0;
-      const prefixJoinTokens = usedBlocks > 0 ? separatorTokens : 0;
-      if (fits(usedBytes + prefixJoinBytes + bytes, usedTokens + prefixJoinTokens + tokens, blockBytesBudget, blockTokensBudget)) {
-        best = { block: candidate, bytes, tokens };
-      } else {
-        break;
-      }
-    }
+    const best = bestTruncation(entry, usedBytes, usedTokens, usedBlocks, blockBytesBudget, blockTokensBudget, separatorBytes, separatorTokens);
     if (best) {
       entry.status = "PARTIAL";
       entry.block = best.block;
@@ -379,21 +473,24 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       usedBytes += (usedBlocks > 0 ? separatorBytes : 0) + best.bytes;
       usedTokens += (usedBlocks > 0 ? separatorTokens : 0) + best.tokens;
       usedBlocks++;
-      extraWarnings.push(`Rules warning: rules source ${cleanPath(entry.base.relPath)} was truncated to fit the budget`);
+      budgetWarnings.push(`Rules warning: rules source ${cleanPath(entry.base.relPath)} was truncated to fit the budget`);
     } else {
       entry.status = "OMITTED";
-      extraWarnings.push(`Rules warning: rules source ${cleanPath(entry.base.relPath)} omitted to fit the rules budget`);
+      budgetWarnings.push(entry.mandatory
+        ? `Rules warning: mandatory rules source ${cleanPath(entry.base.relPath)} exceeds the rules budget`
+        : `Rules warning: rules source ${cleanPath(entry.base.relPath)} omitted to fit the rules budget`);
     }
   }
-  const contextLimitReached = extraWarnings.some((warning) => warning.includes("mandatory rules source"));
-  const warnings = [...initialWarnings, ...extraWarnings].map((warning) => warning.replace(/[\r\n]+/g, " ").slice(0, 320));
+  const contextLimitReached = activeEntries.some((entry) => entry.mandatory && entry.status === "OMITTED");
+  const warnings = [...budgetWarnings, ...sourceWarnings, ...importWarnings]
+    .map((warning) => warning.replace(/[\r\n]+/g, " ").slice(0, 320));
   const renderedBlocks = activeEntries.map((entry) => entry.block).filter((block): block is string => Boolean(block));
   const blocksText = renderedBlocks.join("\n\n");
   const blocksBytes = byteLen(blocksText);
   const blocksTokens = blocksText ? countTokens(blocksText) : 0;
-  const remainingBytes = Math.max(0, maxBytes - blocksBytes - (blocksBytes ? separatorReserve : 0));
-  const remainingTokens = Math.max(0, maxTokens - blocksTokens - (blocksTokens ? 1 : 0));
-  const finalWarningText = trimWarnings(warnings, remainingBytes, remainingTokens);
+  const remainingBytes = Math.max(0, maxBytes - blocksBytes - (blocksBytes ? separatorBytes : 0));
+  const remainingTokens = Math.max(0, maxTokens - blocksTokens - (blocksTokens ? separatorTokens : 0));
+  const finalWarningText = trimWarnings(warnings, Math.min(remainingBytes, warningCapBytes), Math.min(remainingTokens, warningCapTokens));
   const promptParts = [finalWarningText, blocksText].filter(Boolean);
   let prompt = promptParts.length ? promptParts.join("\n\n") : null;
   if (prompt && !fits(byteLen(prompt), countTokens(prompt), maxBytes, maxTokens)) {
@@ -418,7 +515,7 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
     checksBySource.set(entry.base.id, Array.from({ length: count }, (_, index) => `${entry.base.id}#check-${index + 1}`));
   }
 
-  const entries: RulesEntry[] = internals.map((entry) => Object.freeze({
+  const enumeratedEntries: RulesEntry[] = internals.map((entry) => Object.freeze({
     id: entry.base.id,
     tier: entry.base.tier,
     relPath: cleanPath(entry.base.relPath),
@@ -440,6 +537,32 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
     estimatedTokens: entry.estimatedTokens,
     digest: entry.base.digest,
   }));
+  const skippedEntries: RulesEntry[] = discovery.skipped
+    .filter((skip) => skip.code !== "RULE_SOURCE_EMPTY" && skip.id !== undefined && skip.tier !== undefined && skip.scopeRoot !== undefined)
+    .map((skip) => Object.freeze({
+      id: skip.id!,
+      tier: skip.tier!,
+      relPath: cleanPath(skip.relPath),
+      scopeRoot: skip.scopeRoot === "~" ? "~" : cleanPath(skip.scopeRoot!),
+      priority: skip.priority ?? 0,
+      trust: skip.tier === "global" ? "trusted" : "untrusted",
+      stage: "always",
+      paths: [],
+      verify: [],
+      projectionStatus: "OMITTED",
+      matchedPaths: [],
+      reasons: [`omitted:${skip.code}`],
+      imports: [],
+      refusedImports: [],
+      diagnostics: [skip.code],
+      checks: [],
+      bytes: 0,
+      projectedBytes: 0,
+      estimatedTokens: 0,
+      digest: "",
+    }));
+  const entries: RulesEntry[] = [...enumeratedEntries, ...skippedEntries]
+    .sort((a, b) => a.priority - b.priority || byteCompare(a.id, b.id));
   const generation = createHash("sha256").update(JSON.stringify({
     config: config.digest,
     stage,

@@ -111,6 +111,7 @@ const wrapPath = (value: string, width: number): string[] => wrapTokens(value.ma
 /** Project instructions are untrusted workspace input and are injected only after the operator explicitly trusts it. */
 export interface TrustedProjectRulesOptions {
   readonly rules?: RulesConfig;
+  /** Retained for callers; folder trust for instruction reading is independent of read-only tool authority. */
   readonly readOnly?: boolean;
   /** Remaining model input capacity; rules receive at most 20% of this after reserves. */
   readonly availableInputTokens?: number;
@@ -132,13 +133,22 @@ export class RulesContextLimitError extends Error {
   }
 }
 
+/** Invalid rules configuration keeps inspection available but blocks execution that would depend on it. */
+export class RulesConfigurationError extends Error {
+  readonly code = "RULES_CONFIG_INVALID" as const;
+  constructor(readonly field: string, readonly source: string, message: string) {
+    super(`RULES_CONFIG_INVALID: ${source} (${field}): ${message}`);
+    this.name = "RulesConfigurationError";
+  }
+}
+
 /** Startup-facing resolution carrying the mandatory-overflow signal instead of dropping it behind a nullable prompt. */
 export function resolveTrustedProjectRules(
   workspace: string,
   isTrusted?: (workspace: string) => boolean,
   options: TrustedProjectRulesOptions = {},
 ): TrustedProjectRulesResult {
-  const trusted = (isTrusted ?? ((candidate: string) => isWorkspaceTrusted(candidate, Boolean(options.readOnly))))(workspace);
+  const trusted = (isTrusted ?? ((candidate: string) => isWorkspaceTrusted(candidate)))(workspace);
   const resolution = resolveRules({
     workspace,
     homeDir: operatorConfigHome(),

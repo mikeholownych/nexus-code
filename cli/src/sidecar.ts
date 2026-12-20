@@ -1994,6 +1994,8 @@ async function main(argv: string[]): Promise<void> {
     .option("--shell <type>", "Shell for commands", "bash")
     .option("--fallback <urls>", "Comma-separated fallback LLM endpoints")
     .option("--context-limit <tokens>", "Model context window limit in tokens")
+    .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
+    .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
     .option("--dry-run", "Simulate file modifications without writing changes to disk")
     .option("--read-only", "Reject all mutating tool executions and commands")
     .option("--sandbox [mode]", "Isolate command execution using bubblewrap or Docker")

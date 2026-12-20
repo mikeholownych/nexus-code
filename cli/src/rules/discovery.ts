@@ -47,7 +47,15 @@ export interface RuleSource {
   readonly diagnostics: readonly string[];
 }
 
-export interface RuleSkip { readonly relPath: string; readonly code: string }
+export interface RuleSkip {
+  readonly relPath: string;
+  readonly code: string;
+  /** Present when the skip corresponds to a specific discovered source that failed before inclusion. */
+  readonly id?: string;
+  readonly tier?: RuleTier;
+  readonly scopeRoot?: string;
+  readonly priority?: number;
+}
 
 export interface RuleDiscovery {
   readonly sources: readonly RuleSource[];
@@ -75,9 +83,20 @@ export const RULE_LIMITS = Object.freeze({
   totalBytes: 4 * 1024 * 1024,
 });
 
-const LEGACY_FILES: readonly string[] = ["AGENTS.md", "CLAUDE.md", "CODEX.md", ".nexusrules"];
+export const LEGACY_INSTRUCTION_FILES: readonly string[] = ["AGENTS.md", "CLAUDE.md", "CODEX.md", ".nexusrules"];
 const TIER_BASE: Record<RuleTier, number> = { global: 1000, project: 2000, subpath: 3000, local: 4000 };
 const LOCAL_FILE = "AGENTS.local.md";
+
+const DENY_EXACT = new Set([".ssh", ".aws", ".gnupg", ".git", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "nexus-claims", "auth.json"]);
+// Names are matched lower-cased. `token` counts only as a whole word (`my-token.md`, `tokens/`), so `tokenizer.md` still imports.
+const DENY_NAME: readonly RegExp[] = [/^\.env(\..+)?$/, /\.env$/, /\.(pem|key|p12|pfx|jks)$/, /^id_(rsa|dsa|ecdsa|ed25519)/, /credentials/, /secret/, /(^|[-_.])tokens?([-_.]|$)/, /keychain/];
+
+/** Credential, operation-state and key material; matched per path component, case-insensitively. */
+export function isDeniedRulePath(rel: string): boolean {
+  const parts = rel.toLowerCase().split("/");
+  const named = parts.some((p) => DENY_EXACT.has(p) || DENY_NAME.some((re) => re.test(p)));
+  return named || parts.some((p, i) => p === ".nexus" && parts[i + 1] === "state");
+}
 
 export const nodeRuleFs: RuleFs = {
   lstat: (p) => nodeFs.lstatSync(p),
@@ -122,8 +141,12 @@ const byteCompare = (a: string, b: string): number => Buffer.compare(Buffer.from
 const errCode = (e: unknown): string | undefined => (e as NodeJS.ErrnoException | undefined)?.code;
 const isAbsent = (e: unknown): boolean => errCode(e) === "ENOENT" || errCode(e) === "ENOTDIR";
 
-function note(ctx: Ctx, relPath: string, code: string, fatal = true): void {
-  ctx.skipped.push({ relPath, code });
+interface SkipSource { readonly tier: RuleTier; readonly scopeRoot: string; readonly priority: number; readonly rel?: string }
+
+function note(ctx: Ctx, relPath: string, code: string, fatal = true, source?: SkipSource): void {
+  ctx.skipped.push(source
+    ? { relPath, code, id: `${source.tier}:${source.rel ?? relPath}`, tier: source.tier, scopeRoot: source.scopeRoot, priority: source.priority }
+    : { relPath, code });
   if (fatal) ctx.complete = false;
 }
 
@@ -133,6 +156,7 @@ export function validInstructionFiles(list: readonly string[]): boolean {
   return list.every((n) => {
     const len = Buffer.byteLength(n);
     if (len < 1 || len > 128 || fold(n) === fold(LOCAL_FILE) || n === "." || n === "..") return false;
+    if (isDeniedRulePath(n)) return false;
     return !/[\\/*?[\]{}!\0]/.test(n) && !n.includes("..");
   });
 }
@@ -145,9 +169,9 @@ function normalizeTarget(raw: string): string | null {
   return norm === "." ? null : norm;
 }
 
-function classify(ctx: Ctx, rel: string, e: unknown): Outcome {
+function classify(ctx: Ctx, s: Spec, e: unknown): Outcome {
   if (isAbsent(e)) return "absent";
-  note(ctx, rel, "RULE_UNREADABLE");
+  note(ctx, s.rel, "RULE_UNREADABLE", true, s);
   return "failed";
 }
 
@@ -157,12 +181,12 @@ function readChecked(ctx: Ctx, s: Spec, before: RuleFileStat): Outcome | Uint8Ar
     got = ctx.fs.readFile(s.abs, RULE_LIMITS.sourceBytes);
   } catch (e) {
     const code = errCode(e);
-    note(ctx, s.rel, code === "ELOOP" ? "RULE_SYMLINK_REJECTED" : code === "ENOTREG" ? "RULE_NOT_REGULAR" : "RULE_UNREADABLE");
+    note(ctx, s.rel, code === "ELOOP" ? "RULE_SYMLINK_REJECTED" : code === "ENOTREG" ? "RULE_NOT_REGULAR" : "RULE_UNREADABLE", true, s);
     return "failed";
   }
   const same = got.stat.dev === before.dev && got.stat.ino === before.ino && got.stat.size === before.size;
   if (!same || got.bytes.length !== before.size) {
-    note(ctx, s.rel, "RULE_IDENTITY_CHANGED");
+    note(ctx, s.rel, "RULE_IDENTITY_CHANGED", true, s);
     return "failed";
   }
   ctx.bytesRead += got.bytes.length;
@@ -174,14 +198,14 @@ function precheck(ctx: Ctx, s: Spec): RuleFileStat | Outcome {
   try {
     st = ctx.fs.lstat(s.abs);
   } catch (e) {
-    return classify(ctx, s.rel, e);
+    return classify(ctx, s, e);
   }
-  const reject = (code: string): Outcome => (note(ctx, s.rel, code), "failed");
+  const reject = (code: string): Outcome => (note(ctx, s.rel, code, true, s), "failed");
   if (st.isSymbolicLink()) return reject("RULE_SYMLINK_REJECTED");
   if (!st.isFile()) return reject("RULE_NOT_REGULAR");
   if (st.size > RULE_LIMITS.sourceBytes) return reject("RULE_SOURCE_OVERSIZE");
   if (ctx.bytesRead + st.size > RULE_LIMITS.totalBytes) {
-    if (!ctx.budgetReported) note(ctx, s.rel, "RULES_TOTAL_BYTES_EXCEEDED");
+    if (!ctx.budgetReported) note(ctx, s.rel, "RULES_TOTAL_BYTES_EXCEEDED", true, s);
     ctx.budgetReported = true;
     return "failed";
   }
@@ -207,7 +231,7 @@ function containment(ctx: Ctx, s: Spec): Containment {
 }
 
 function refuse(ctx: Ctx, s: Spec, why: Containment): Outcome {
-  note(ctx, s.rel, why === "escape" ? "RULE_PATH_ESCAPE" : "RULE_UNREADABLE");
+  note(ctx, s.rel, why === "escape" ? "RULE_PATH_ESCAPE" : "RULE_UNREADABLE", true, s);
   return "failed";
 }
 
@@ -228,7 +252,7 @@ function loadFile(ctx: Ctx, s: Spec): Outcome {
   try {
     text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   } catch {
-    note(ctx, s.rel, "RULE_INVALID_UTF8");
+    note(ctx, s.rel, "RULE_INVALID_UTF8", true, s);
     return "failed";
   }
   if (!text.trim()) {
@@ -377,7 +401,7 @@ function makeCtx(input: DiscoverInput, complete: boolean): Ctx {
   const list = input.instructionFiles;
   return {
     fs: input.fs ?? nodeRuleFs, root: input.workspaceRoot, home: input.homeDir, input,
-    names: list ?? LEGACY_FILES, firstOnly: list !== undefined,
+    names: list ?? LEGACY_INSTRUCTION_FILES, firstOnly: list !== undefined,
     drafts: [], skipped: [], warnings: [], ordinals: { global: 0, project: 0, subpath: 0, local: 0 },
     complete, bytesRead: 0, budgetReported: false,
   };

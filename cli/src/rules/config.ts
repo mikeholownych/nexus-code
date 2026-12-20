@@ -6,7 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { createHash } from "node:crypto";
 import { parse as parseToml } from "smol-toml";
-import { validInstructionFiles } from "./discovery.js";
+import { LEGACY_INSTRUCTION_FILES, validInstructionFiles } from "./discovery.js";
 
 export type RulesConfigOrigin = "default" | "operator" | "project" | "flag";
 
@@ -66,10 +66,30 @@ function flagInt(value: unknown, field: string, maximum: number): number | undef
   return positiveInt(parsed, `--rules-${field === "maxBytes" ? "max-bytes" : "max-tokens"}`, "command line", maximum);
 }
 
-function readBoundedToml(file: string, source: string, allowSymlink: boolean): Record<string, unknown> | undefined {
+/** Validate explicit operator flags before any configuration file is read. */
+export function parseRulesFlags(flags?: RulesConfigFlags): { maxBytes?: number; maxTokens?: number } {
+  const maxBytes = flagInt(flags?.maxBytes, "maxBytes", RULES_CONFIG_DEFAULTS.maxBytesLimit);
+  const maxTokens = flagInt(flags?.maxTokens, "maxTokens", RULES_CONFIG_DEFAULTS.maxTokensLimit);
+  return {
+    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    ...(maxTokens !== undefined ? { maxTokens } : {}),
+  };
+}
+
+export interface BoundedFsOps {
+  lstatSync: typeof fs.lstatSync;
+  statSync: typeof fs.statSync;
+  openSync: typeof fs.openSync;
+  fstatSync: typeof fs.fstatSync;
+  readSync: typeof fs.readSync;
+  closeSync: typeof fs.closeSync;
+  readonly constants: typeof fs.constants;
+}
+
+export function readBoundedToml(file: string, source: string, allowSymlink: boolean, ops: BoundedFsOps = fs): Record<string, unknown> | undefined {
   let link: fs.Stats;
   try {
-    link = fs.lstatSync(file);
+    link = ops.lstatSync(file);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw new RulesConfigError("file", source, "file is unreadable");
@@ -78,17 +98,17 @@ function readBoundedToml(file: string, source: string, allowSymlink: boolean): R
   if (link.isSymbolicLink()) {
     if (!allowSymlink) throw new RulesConfigError("file", source, "symlinks are not allowed");
     try {
-      stat = fs.statSync(file);
+      stat = ops.statSync(file);
     } catch {
       throw new RulesConfigError("file", source, "symlink target does not exist");
     }
   }
   if (!stat.isFile()) throw new RulesConfigError("file", source, "expected a regular file");
   if (stat.size > RULES_CONFIG_DEFAULTS.configBytes) throw new RulesConfigError("file", source, "file exceeds the 256 KiB limit");
-  const openFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (allowSymlink ? 0 : fs.constants.O_NOFOLLOW);
+  const openFlags = ops.constants.O_RDONLY | ops.constants.O_NONBLOCK | (allowSymlink ? 0 : ops.constants.O_NOFOLLOW);
   let fd: number;
   try {
-    fd = fs.openSync(file, openFlags);
+    fd = ops.openSync(file, openFlags);
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ELOOP") throw new RulesConfigError("file", source, "symlinks are not allowed");
@@ -97,21 +117,21 @@ function readBoundedToml(file: string, source: string, allowSymlink: boolean): R
   let text: string;
   try {
     try {
-      const opened = fs.fstatSync(fd);
+      const opened = ops.fstatSync(fd);
       if (!opened.isFile()) throw new RulesConfigError("file", source, "expected a regular file");
       if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new RulesConfigError("file", source, "file changed during read");
       if (opened.size > RULES_CONFIG_DEFAULTS.configBytes) throw new RulesConfigError("file", source, "file exceeds the 256 KiB limit");
       const buffer = Buffer.allocUnsafe(RULES_CONFIG_DEFAULTS.configBytes + 1);
       let total = 0;
       while (total < buffer.length) {
-        const n = fs.readSync(fd, buffer, total, buffer.length - total, null);
+        const n = ops.readSync(fd, buffer, total, buffer.length - total, null);
         if (n === 0) break;
         total += n;
       }
       if (total > RULES_CONFIG_DEFAULTS.configBytes) throw new RulesConfigError("file", source, "file exceeds the 256 KiB limit");
       text = new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, total));
     } finally {
-      fs.closeSync(fd);
+      ops.closeSync(fd);
     }
   } catch (error) {
     if (error instanceof RulesConfigError) throw error;
@@ -121,8 +141,11 @@ function readBoundedToml(file: string, source: string, allowSymlink: boolean): R
   try {
     parsed = parseToml(text);
   } catch (error) {
-    const message = error instanceof Error ? error.message : "malformed TOML";
-    throw new RulesConfigError("toml", source, message.replace(/[\r\n]+/g, " ").slice(0, 240));
+    const details = error as { line?: unknown; column?: unknown } | undefined;
+    const line = typeof details?.line === "number" && Number.isFinite(details.line) ? details.line : undefined;
+    const column = typeof details?.column === "number" && Number.isFinite(details.column) ? details.column : undefined;
+    const location = line !== undefined ? ` at line ${line}${column !== undefined ? `, column ${column}` : ""}` : "";
+    throw new RulesConfigError("toml", source, `malformed TOML${location}; file contents are not echoed`);
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new RulesConfigError("toml", source, "expected a table document");
   return parsed as Record<string, unknown>;
@@ -167,11 +190,18 @@ function parseRulesTable(doc: Record<string, unknown> | undefined, source: strin
  * instruction-file allowlist and tighten limits, never expand or raise them. Errors name the field and source only.
  */
 export function loadRulesConfig(input: LoadRulesConfigInput): RulesConfig {
+  const parsedFlags = parseRulesFlags(input.flags);
   const operatorPath = path.join(input.homeDir, ".config", "nexus", "nexus.toml");
   const operator = parseRulesTable(readBoundedToml(operatorPath, OPERATOR_FILE, true), OPERATOR_FILE);
   const project = input.trustedWorkspace
     ? parseRulesTable(readBoundedToml(path.join(input.workspace, "nexus.toml"), PROJECT_FILE, false), PROJECT_FILE)
     : {};
+  if (project.instructionFiles && !operator.instructionFiles) {
+    const legacy = new Set(LEGACY_INSTRUCTION_FILES);
+    if (!project.instructionFiles.every((name) => legacy.has(name))) {
+      throw new RulesConfigError("rules.instruction_files", PROJECT_FILE, "project instruction_files must use the legacy filenames unless the operator sets an allowlist");
+    }
+  }
 
   let instructionFiles: readonly string[] | undefined;
   let instructionOrigin: RulesConfigOrigin = "default";
@@ -203,7 +233,7 @@ export function loadRulesConfig(input: LoadRulesConfigInput): RulesConfig {
     maxBytes = project.maxBytes;
     maxBytesOrigin = "project";
   }
-  const flagBytes = flagInt(input.flags?.maxBytes, "maxBytes", RULES_CONFIG_DEFAULTS.maxBytesLimit);
+  const flagBytes = parsedFlags.maxBytes;
   if (flagBytes !== undefined) {
     maxBytes = flagBytes;
     maxBytesOrigin = "flag";
@@ -222,7 +252,7 @@ export function loadRulesConfig(input: LoadRulesConfigInput): RulesConfig {
     maxTokens = project.maxTokens;
     maxTokensOrigin = "project";
   }
-  const flagTokens = flagInt(input.flags?.maxTokens, "maxTokens", RULES_CONFIG_DEFAULTS.maxTokensLimit);
+  const flagTokens = parsedFlags.maxTokens;
   if (flagTokens !== undefined) {
     maxTokens = flagTokens;
     maxTokensOrigin = "flag";
