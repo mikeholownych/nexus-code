@@ -1,0 +1,659 @@
+/** GOAL1 live runtime: frozen contract admission, durable journal transitions and deterministic verification wiring. */
+import { createHash, randomUUID } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+import {
+  admitGoalContract,
+  createGoalRecord,
+  reduceGoalEvent,
+  validateGoalRecord,
+  type GoalAdmissionError,
+  type GoalAdmissionResult,
+  type GoalCandidateSnapshot,
+  type GoalCheckAuthority,
+  type GoalContract,
+  type GoalEvent,
+  type GoalRecord,
+  type GoalReduceResult,
+} from "./goal_reducer.js";
+import {
+  runGoalVerificationPlan,
+  type GoalCheckDefinition,
+  type GoalRunCommandRequest,
+  type GoalVerificationPlanContext,
+} from "./goal_verification.js";
+import { workingState } from "./worktrunk/verification.js";
+import { statusOf } from "./worktrunk/core.js";
+import { verificationMaterialDigest } from "./core/operation_verification_material.js";
+import type { OperationVerificationCheck } from "./core/operation_verification.js";
+import { applyRequirementUpdates, recordAttempt, type ObjectiveLedger, type VerificationAttempt } from "./core/objective.js";
+import type { DurableOperationState, UnitRunResult } from "./core/operation.js";
+import type { UnitRunContext, WorkUnitExecutor } from "./core/operation_runner.js";
+import type { OperationStore } from "./core/operation_runner_persistence.js";
+import type { ResourceDescriptor } from "./core/resources.js";
+import type { ExecutionResult, HarnessConfig } from "./types.js";
+import { RustCoreBridge } from "./tools.js";
+
+function sha256(text: string): string {
+  return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
+}
+
+function failedResult(title: string, reason: string): UnitRunResult {
+  const clipped = reason.slice(0, 400);
+  return {
+    kind: "failed",
+    cause: "EXECUTION_FAILED",
+    reason: clipped,
+    question: `${title}: ${clipped}. Retry it, or stop?`,
+    options: [
+      { label: "retry", action: { kind: "retry" } },
+      { label: "stop the operation", action: { kind: "cancel_operation" } },
+    ],
+  };
+}
+
+export interface GoalWorktreeIdentity {
+  worktreeRoot: string;
+  repoId: string;
+  branch: string;
+  head: string;
+  tree: string;
+}
+
+function gitOut(workspace: string, args: readonly string[]): string {
+  return execFileSync("git", [...args], { cwd: workspace, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+/** Resolve the admitted worktree identity; a detached checkout or non-repository fails closed. */
+export function captureGoalWorktreeIdentity(workspace: string): GoalWorktreeIdentity {
+  const root = fs.realpathSync(gitOut(workspace, ["rev-parse", "--show-toplevel"]));
+  const commonRaw = gitOut(workspace, ["rev-parse", "--git-common-dir"]);
+  const common = fs.realpathSync(path.isAbsolute(commonRaw) ? commonRaw : path.resolve(workspace, commonRaw));
+  let branch: string;
+  try {
+    branch = gitOut(workspace, ["symbolic-ref", "--short", "HEAD"]);
+  } catch {
+    throw new Error("GOAL1 verified goals require a branch checkout (detached HEAD is not supported)");
+  }
+  const head = gitOut(workspace, ["rev-parse", "--verify", "HEAD"]);
+  const tree = gitOut(workspace, ["rev-parse", "--verify", "HEAD^{tree}"]);
+  // Short ids stay below the persistence high-entropy heuristic; the 48-bit hash is stable per common Git dir.
+  return { worktreeRoot: root, repoId: `repo-${sha256(common).slice(0, 12)}`, branch, head, tree };
+}
+
+export function goalPolicyDigest(contract: GoalContract): string {
+  return sha256(JSON.stringify([
+    "goal-policy-v1",
+    contract.bounds.maxTurns,
+    contract.bounds.maxTokens,
+    contract.bounds.timeoutMs,
+    contract.bounds.checkTimeoutMs,
+    contract.checks.map((check) => [check.id, check.definitionDigest, check.authority, check.profileDigest]),
+    contract.review.independentRequired,
+    contract.review.approvedBy,
+    contract.review.approvalDigest,
+  ]));
+}
+
+/** Capture the current candidate snapshot (working tree, material inputs and identity) in the admitted worktree. */
+export function captureGoalSnapshot(workspace: string, contract: GoalContract): GoalCandidateSnapshot {
+  const identity = captureGoalWorktreeIdentity(workspace);
+  if (identity.repoId !== contract.worktree.repoId || identity.branch !== contract.worktree.branch || identity.worktreeRoot !== contract.worktree.worktreeRoot) {
+    throw new Error("GOAL1 worktree identity no longer matches the admitted contract");
+  }
+  const dirty = statusOf(identity.worktreeRoot).total > 0;
+  const state = workingState(identity.worktreeRoot, dirty);
+  const checks: OperationVerificationCheck[] = contract.checks.map((check) => ({
+    id: check.id,
+    purpose: check.id,
+    command: check.command,
+    requirement: "required",
+    cwd: check.cwd,
+    timeoutMs: check.timeoutMs,
+  }));
+  const materialHash = verificationMaterialDigest(identity.worktreeRoot, checks);
+  const candidateId = `cand-${sha256([identity.head, state.tree, materialHash].join("\n")).slice(0, 12)}`;
+  return {
+    repoId: identity.repoId,
+    branch: identity.branch,
+    head: identity.head,
+    tree: state.tree,
+    materialHash,
+    candidateId,
+    scopeRevision: 0,
+    worktreeRoot: identity.worktreeRoot,
+  };
+}
+
+export function inferGoalCheckKind(command: string): "test" | "build" | "lint" {
+  if (/(?:^|[\s;&|])(?:npm\s+(?:run\s+)?test|npm\s+t|yarn\s+test|pnpm\s+test|pytest|python\d?\s+-m\s+(?:pytest|unittest)|node\s+--test|vitest|jest|mocha|cargo\s+test|go\s+test|make\s+test)(?=$|[\s;&|])/i.test(command)) return "test";
+  if (/(?:^|[\s;&|])(?:eslint|clippy|fmt|lint|ruff|flake8|tsc)(?=$|[\s;&|])/i.test(command)) return "lint";
+  return "build";
+}
+
+export interface VerifiedGoalAdmissionOptions {
+  goalId: string;
+  sessionId: string;
+  objective: string;
+  workspace: string;
+  ledger: ObjectiveLedger;
+  verify: readonly string[];
+  bounds?: {
+    maxTurns?: number | null;
+    maxTokens?: number | null;
+    timeoutMs?: number | null;
+    checkTimeoutMs?: number;
+  };
+  maxAllowedTokens?: number;
+  authority?: GoalCheckAuthority;
+  profileDigest?: string;
+}
+
+/** Build the frozen admission input from /goal flags and the objective ledger (hard requirements bind only to their operator verifier). */
+export function admitVerifiedGoal(options: VerifiedGoalAdmissionOptions): GoalAdmissionResult {
+  let worktree: GoalWorktreeIdentity;
+  try {
+    worktree = captureGoalWorktreeIdentity(options.workspace);
+  } catch (error) {
+    return { ok: false, errors: [{ code: "INVALID_WORKTREE", path: "worktree", message: String(error instanceof Error ? error.message : error) }] };
+  }
+  const errors: GoalAdmissionError[] = [];
+  if (!Array.isArray(options.verify) || options.verify.length === 0) {
+    errors.push({ code: "NO_CHECKS", path: "checks", message: "--verify requires at least one deterministic check command" });
+  }
+  const authority: GoalCheckAuthority = options.authority ?? "operator";
+  const checks = (options.verify ?? []).map((raw, index) => {
+    const command = raw.trim();
+    const requirementIds = options.ledger.requirements.filter((requirement) => {
+      if (requirement.kind === "constraint" || requirement.kind === "invariant") {
+        return requirement.verifierSource === "operator" && typeof requirement.verifier === "string" && requirement.verifier === command;
+      }
+      return true;
+    }).map((requirement) => requirement.id).sort();
+    if (requirementIds.length === 0) {
+      errors.push({ code: "CHECK_COVERS_NO_REQUIREMENT", path: `checks[${index}]`, message: `check '${command}' does not cover an in-scope requirement` });
+    }
+    return {
+      id: `check-${index + 1}`,
+      kind: inferGoalCheckKind(command),
+      command,
+      cwd: ".",
+      requirement: "required" as const,
+      requirementIds,
+      authority,
+      ...(authority === "approved-profile" && options.profileDigest !== undefined ? { profileDigest: options.profileDigest } : {}),
+    };
+  });
+  if (errors.length > 0) return { ok: false, errors };
+  const requirements = options.ledger.requirements.map((requirement) => ({
+    id: requirement.id,
+    kind: requirement.kind ?? "feature" as const,
+  }));
+  return admitGoalContract({
+    goalId: options.goalId,
+    sessionId: options.sessionId,
+    objective: options.objective,
+    worktree,
+    bounds: options.bounds,
+    maxAllowedTokens: options.maxAllowedTokens,
+    checks,
+    requirements,
+    review: { independentRequired: true },
+  });
+}
+
+type GoalEventBody = GoalEvent extends infer T
+  ? T extends GoalEvent
+    ? T extends { driverGeneration: number } ? Omit<T, "driverGeneration"> : never
+    : never
+  : never;
+
+/** Durable reducer handle. A record is persisted before the in-memory record advances, so a crash never loses a transition. */
+export class GoalRuntime {
+  private recordValue: GoalRecord;
+
+  constructor(private readonly store: OperationStore, readonly goalId: string, record: GoalRecord) {
+    const validated = validateGoalRecord(record);
+    if (!validated.ok) throw new Error(`Invalid goal journal for '${goalId}': ${validated.errors[0]?.message ?? "validation failed"}`);
+    this.recordValue = validated.record;
+  }
+
+  static load(store: OperationStore, goalId: string): GoalRuntime | undefined {
+    const record = store.loadGoalJournal(goalId);
+    return record ? new GoalRuntime(store, goalId, record) : undefined;
+  }
+
+  get record(): GoalRecord {
+    return this.recordValue;
+  }
+
+  apply(event: GoalEventBody): GoalReduceResult {
+    const full = { ...event, driverGeneration: this.recordValue.driverGeneration } as GoalEvent;
+    const result = reduceGoalEvent(this.recordValue, full);
+    if (result.record !== this.recordValue) {
+      this.store.saveGoalJournal(this.goalId, result.record);
+      this.recordValue = result.record;
+    }
+    return result;
+  }
+
+  require(event: GoalEventBody): GoalRecord {
+    const result = this.apply(event);
+    if (!result.accepted) throw new Error(`GOAL1 journal rejected ${event.type}: ${result.reason ?? "unknown reason"}`);
+    return result.record;
+  }
+
+  /** Reduce without persisting, used to compose the seal transition with the ledger update atomically. */
+  preview(event: GoalEventBody): GoalReduceResult {
+    const full = { ...event, driverGeneration: this.recordValue.driverGeneration } as GoalEvent;
+    return reduceGoalEvent(this.recordValue, full);
+  }
+
+  /** Atomically persist a prepared sealed record and objective ledger, then advance the in-memory record. */
+  commitSeal(record: GoalRecord, objective: ObjectiveLedger): GoalRecord {
+    const validated = validateGoalRecord(record);
+    if (!validated.ok) throw new Error(`Invalid sealed goal journal: ${validated.errors[0]?.message ?? "validation failed"}`);
+    const saved = this.store.saveGoalSeal(this.goalId, validated.record, objective);
+    this.recordValue = saved;
+    return saved;
+  }
+
+  /** A dispatched attempt with no durable outcome is never blindly repeated; pause for reconciliation. */
+  recoverInterrupted(): boolean {
+    const active = this.recordValue.activeAttempt;
+    if (active?.status === "DISPATCHED" && active.dispatchIntent) {
+      if (this.recordValue.status === "ACTIVE") {
+        this.apply({
+          type: "block",
+          // Keep the decision id below the persistence high-entropy token threshold; the attempt id stays in the reason.
+          decisionId: `reconcile-turn-${active.turn}`,
+          reason: `Attempt ${active.attemptId} (turn ${active.turn}) was dispatched without a durable outcome; reconcile before retrying.`,
+        });
+      }
+      return true;
+    }
+    if (this.recordValue.status === "BLOCKED" && this.recordValue.pendingDecision?.decisionId.startsWith("reconcile-")) return true;
+    if (this.recordValue.phase === "ADMIT" && this.recordValue.status === "ACTIVE") this.apply({ type: "start_planning" });
+    return false;
+  }
+
+  recordActiveTime(deltaMs: number): void {
+    if (deltaMs <= 0 || this.recordValue.status !== "ACTIVE") return;
+    this.apply({ type: "record_active_time", deltaMs: Math.max(0, Math.round(deltaMs)) });
+  }
+
+  pause(detail?: string): void {
+    if (this.recordValue.status !== "ACTIVE" && this.recordValue.status !== "WAITING") return;
+    this.apply({ type: "pause", ...(detail ? { detail: detail.slice(0, 500) } : {}) });
+  }
+
+  resumeJournal(): void {
+    if (this.recordValue.status !== "PAUSED") return;
+    this.require({ type: "resume" });
+  }
+
+  cancelJournal(actor = "operator", reason?: string): void {
+    if (this.recordValue.status === "SETTLED" || this.recordValue.status === "CANCELLED") return;
+    this.apply({ type: "cancel", actor, ...(reason ? { reason: reason.slice(0, 500) } : {}) });
+  }
+}
+
+/** Coverage/authority/review proof problem before SEAL; undefined means the journal may be sealed. */
+export function goalSealProblem(contract: GoalContract, record: GoalRecord): string | undefined {
+  const candidate = record.candidate;
+  if (!candidate) return "NO_CANDIDATE";
+  if (candidate.repoId !== contract.worktree.repoId || candidate.branch !== contract.worktree.branch || candidate.worktreeRoot !== contract.worktree.worktreeRoot) return "CANDIDATE_BINDING_MISMATCH";
+  if (!record.lastCheck || record.lastCheck.outcome !== "PASSED" || record.lastCheck.planDigest !== contract.planDigest || record.lastCheck.failureKind !== null) return "CHECKS_NOT_PASSED";
+  if (record.lastCheck.candidateId !== candidate.candidateId) return "CANDIDATE_MISMATCH";
+  const requiredChecks = contract.checks.filter((check) => check.requirement === "required");
+  if (record.lastCheck.evidenceDigests.length < requiredChecks.length) return "CHECK_EVIDENCE_INCOMPLETE";
+  for (const requirement of contract.requirements) {
+    if (requirement.evidenceClass === "check") {
+      if (requirement.checkIds.length === 0) return `REQUIREMENT_UNCOVERED:${requirement.id}`;
+      let operatorBound = false;
+      for (const checkId of requirement.checkIds) {
+        const check = contract.checks.find((candidateCheck) => candidateCheck.id === checkId);
+        if (!check || check.requirement !== "required" || !check.requirementIds.includes(requirement.id)) return `REQUIREMENT_UNCOVERED:${requirement.id}`;
+        if (check.authority === "operator") operatorBound = true;
+      }
+      if ((requirement.kind === "constraint" || requirement.kind === "invariant") && !operatorBound) return `HARD_REQUIREMENT_UNBOUND:${requirement.id}`;
+    } else if (!contract.review.independentRequired) {
+      return `REVIEW_POLICY:${requirement.id}`;
+    }
+  }
+  if (contract.review.independentRequired) {
+    if (record.review.state !== "PASSED" || record.review.candidateId !== candidate.candidateId || record.review.verdictDigest === null) return "REVIEW_NOT_PASSED";
+  } else if (record.review.state !== "NOT_REQUIRED" || record.review.candidateId !== candidate.candidateId) {
+    return "REVIEW_NOT_REQUIRED_NOT_RECORDED";
+  }
+  if (record.usage.reservedTokens !== 0) return "ACCOUNTING_UNSETTLED";
+  return undefined;
+}
+
+function verifyLedgerRequirements(
+  ledger: ObjectiveLedger,
+  contract: GoalContract,
+  record: GoalRecord,
+  now: () => number,
+): { ok: true } | { ok: false; reason: string } {
+  const candidate = record.candidate;
+  if (!candidate) return { ok: false, reason: "NO_CANDIDATE" };
+  const at = new Date(now()).toISOString();
+  const attempts: VerificationAttempt[] = [];
+  let generalPass: VerificationAttempt | undefined;
+  const requiredChecks = contract.checks.filter((check) => check.requirement === "required");
+  const updates: Array<{ id: string; status: "verified"; evidence: string[] }> = [];
+  for (const requirement of ledger.requirements) {
+    const mapped = contract.requirements.find((entry) => entry.id === requirement.id);
+    if (!mapped) return { ok: false, reason: `UNCOVERED_REQUIREMENT:${requirement.id}` };
+    if (requirement.kind === "constraint" || requirement.kind === "invariant") {
+      const bound = requiredChecks.find((check) => check.authority === "operator" && check.requirementIds.includes(requirement.id) && check.command === requirement.verifier);
+      if (!bound) return { ok: false, reason: `HARD_REQUIREMENT_UNBOUND:${requirement.id}` };
+      const attempt = recordAttempt(ledger, {
+        command: bound.command,
+        inputs: candidate.materialHash,
+        status: "PASSED",
+        isDeliverableBound: true,
+        independent: true,
+        filtered: false,
+        requirementId: requirement.id,
+      }, at);
+      attempts.push(attempt);
+      updates.push({ id: requirement.id, status: "verified", evidence: [`GOAL1 deterministic check passed: ${bound.command}`] });
+    } else {
+      if (!generalPass) {
+        const check = requiredChecks.find((candidateCheck) => candidateCheck.kind === "test") ?? requiredChecks[0];
+        if (!check) return { ok: false, reason: "NO_REQUIRED_CHECK" };
+        generalPass = recordAttempt(ledger, {
+          command: check.command,
+          inputs: candidate.materialHash,
+          status: "PASSED",
+          isDeliverableBound: true,
+          independent: true,
+          filtered: false,
+        }, at);
+        attempts.push(generalPass);
+      }
+      updates.push({ id: requirement.id, status: "verified", evidence: [`GOAL1 deterministic checks passed: ${mapped.checkIds.join(", ") || "review"}`] });
+    }
+  }
+  const applied = applyRequirementUpdates(
+    ledger,
+    updates,
+    undefined,
+    at,
+    generalPass,
+    (command, requirementId) => attempts.find((attempt) => attempt.requirementId === requirementId && attempt.command === command && attempt.status === "PASSED"),
+  );
+  if (!applied.ok) return { ok: false, reason: applied.errors.join("; ") || "requirement update rejected" };
+  return { ok: true };
+}
+
+/** Mark covered requirements verified and seal only after coverage, authority, evidence and independent review pass. */
+export function finalizeVerifiedGoal(
+  store: OperationStore,
+  goalId: string,
+  workspace: string,
+  runtime: GoalRuntime,
+  now: () => number = Date.now,
+): { sealed: boolean; reason?: string } {
+  const record = runtime.record;
+  if (record.status !== "ACTIVE" || record.phase !== "EVALUATE") return { sealed: false, reason: `journal is ${record.status}/${record.phase}` };
+  const problem = goalSealProblem(record.contract, record);
+  if (problem) return { sealed: false, reason: problem };
+  const state = store.manager.loadTaskState(goalId, workspace);
+  const ledger = state.objective;
+  if (!ledger) return { sealed: false, reason: "objective ledger missing" };
+  const requirements = verifyLedgerRequirements(ledger, record.contract, record, now);
+  if (!requirements.ok) return { sealed: false, reason: requirements.reason };
+  const candidate = record.candidate!;
+  const manifestDigest = sha256(JSON.stringify([
+    "goal-seal-v1", record.contract.planDigest, candidate.candidateId, candidate.tree, candidate.materialHash,
+    record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
+  ]));
+  const intentId = `seal-${goalId}`;
+  const prepared = runtime.preview({ type: "prepare_seal", intentId, manifestDigest });
+  if (!prepared.accepted) return { sealed: false, reason: `prepare_seal: ${prepared.reason ?? "refused"}` };
+  const receiptDigest = sha256(JSON.stringify([
+    "goal-local-receipt-v1", intentId, manifestDigest, candidate.candidateId,
+    record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
+  ]));
+  const committed = reduceGoalEvent(prepared.record, {
+    type: "commit_seal",
+    driverGeneration: prepared.record.driverGeneration,
+    intentId,
+    receiptDigest,
+  });
+  if (!committed.accepted) return { sealed: false, reason: `commit_seal: ${committed.reason ?? "refused"}` };
+  try {
+    // Neither the sealed journal nor promoted requirements become durable unless both publish together.
+    runtime.commitSeal(committed.record, ledger);
+    return { sealed: true };
+  } catch (error) {
+    return { sealed: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+export interface GoalCommandRunnerHandle {
+  run: (request: GoalRunCommandRequest) => Promise<ExecutionResult>;
+  shutdown: () => Promise<void>;
+}
+
+/** Production runner: Rust worker RPC with capture_streams enabled. */
+export function createRustGoalCommandRunner(config: HarnessConfig): GoalCommandRunnerHandle {
+  const bridge = new RustCoreBridge(
+    config.workspace,
+    config.shell,
+    config.coreBinaryPath,
+    config.dryRun ?? false,
+    config.readOnly ?? false,
+    config.sandbox ?? false,
+    false,
+  );
+  bridge.setVerifierTimeoutSecs(config.verifierTimeoutSecs);
+  return {
+    run: (request) => bridge.executeTool("run_command", {
+      command: request.command,
+      ...(request.cwd ? { cwd: request.cwd } : {}),
+      timeout_secs: request.timeout_secs,
+      capture_streams: true,
+    }),
+    shutdown: () => bridge.shutdown(),
+  };
+}
+
+export interface GoalWiringOptions {
+  store: OperationStore;
+  workspace: string;
+  config: HarnessConfig;
+  runCommand: (request: GoalRunCommandRequest) => Promise<ExecutionResult>;
+  now?: () => number;
+}
+
+class GoalWiringExecutor implements WorkUnitExecutor {
+  constructor(private readonly base: WorkUnitExecutor, private readonly runtime: GoalRuntime, private readonly options: GoalWiringOptions) {}
+
+  prepareInputs(unit: Parameters<WorkUnitExecutor["run"]>[0], ctx: Parameters<NonNullable<WorkUnitExecutor["prepareInputs"]>>[1]) {
+    return this.base.prepareInputs ? this.base.prepareInputs(unit, ctx) : { why: {} };
+  }
+
+  integrationPolicy() {
+    return this.base.integrationPolicy?.() ?? {};
+  }
+
+  probe(resource: ResourceDescriptor, signal?: AbortSignal) {
+    return this.base.probe ? this.base.probe(resource, signal) : Promise.resolve({ available: true });
+  }
+
+  refresh(registry: Parameters<NonNullable<WorkUnitExecutor["refresh"]>>[0], signal?: AbortSignal) {
+    return this.base.refresh ? this.base.refresh(registry, signal) : Promise.resolve();
+  }
+
+  taskHasUnresolvedOperation(taskId: string): boolean {
+    return this.base.taskHasUnresolvedOperation?.(taskId) === true;
+  }
+
+  taskUnresolvedOperationDetails(taskId: string) {
+    return this.base.taskUnresolvedOperationDetails?.(taskId);
+  }
+
+  async run(unit: Parameters<WorkUnitExecutor["run"]>[0], resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult> {
+    if (unit.id === "implement") return this.runImplement(unit, resource, ctx);
+    if (unit.id === "verify") return this.runVerify(unit);
+    if (unit.id === "review") return this.runReview(unit, resource, ctx);
+    return this.base.run(unit, resource, ctx);
+  }
+
+  private async runImplement(unit: Parameters<WorkUnitExecutor["run"]>[0], resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult> {
+    const started = (this.options.now ?? Date.now)();
+    let current = this.runtime.record;
+    if (current.status === "ACTIVE" && current.phase === "EVALUATE") {
+      const retried = this.runtime.apply({ type: "request_retry" });
+      if (!retried.accepted) return failedResult(unit.title, `GOAL1 retry refused: ${retried.reason ?? "no failed attempt or review to retry"}`);
+      current = this.runtime.record;
+    }
+    if (current.status !== "ACTIVE" || (current.phase !== "PLAN" && current.phase !== "IMPLEMENT")) {
+      return failedResult(unit.title, `GOAL1 journal is ${current.status}/${current.phase} (${current.pause?.reason ?? current.pendingDecision?.reason ?? "not ready"})`);
+    }
+    if (current.activeAttempt?.status === "DISPATCHED") {
+      return failedResult(unit.title, "GOAL1 attempt was dispatched without a durable outcome; reconcile before retry");
+    }
+    if (!current.activeAttempt) {
+      const attemptId = `att-${current.turnsUsed + 1}-${randomUUID().slice(0, 8)}`;
+      const reserved = this.runtime.apply({ type: "reserve_attempt", attemptId });
+      if (!reserved.accepted) return failedResult(unit.title, `GOAL1 journal refused attempt reservation: ${reserved.reason ?? "unknown"}`);
+    }
+    const dispatched = this.runtime.apply({ type: "dispatch_attempt" });
+    if (!dispatched.accepted) return failedResult(unit.title, `GOAL1 journal refused dispatch: ${dispatched.reason ?? "unknown"}`);
+    // No exception is caught here: an abrupt child/process failure leaves the dispatched journal entry for reconciliation.
+    const result = await this.base.run(unit, resource, ctx);
+    if (result.kind === "completed") {
+      const snapshot = captureGoalSnapshot(this.options.workspace, this.runtime.record.contract);
+      const settled = this.runtime.apply({ type: "settle_attempt", outcome: "candidate", candidate: snapshot, summaryDigest: sha256(result.summary) });
+      if (!settled.accepted) return failedResult(unit.title, `GOAL1 journal refused candidate settlement: ${settled.reason ?? "unknown"}`);
+    } else {
+      const outcome = result.kind === "cancelled" ? "interrupted" : "failed";
+      const summary = result.kind === "failed" ? result.reason : result.kind;
+      this.runtime.apply({ type: "settle_attempt", outcome, summaryDigest: sha256(String(summary)) });
+    }
+    this.runtime.recordActiveTime((this.options.now ?? Date.now)() - started);
+    return result;
+  }
+
+  private async runVerify(unit: Parameters<WorkUnitExecutor["run"]>[0]): Promise<UnitRunResult> {
+    const started = (this.options.now ?? Date.now)();
+    const record = this.runtime.record;
+    if (record.status !== "ACTIVE" || record.phase !== "CHECK" || !record.candidate) {
+      return failedResult(unit.title, `GOAL1 deterministic verification cannot run in ${record.status}/${record.phase} (${record.pause?.reason ?? record.pendingDecision?.reason ?? "no candidate"})`);
+    }
+    const contract = record.contract;
+    const candidate = record.candidate;
+    const checks: GoalCheckDefinition[] = contract.checks.map((check) => ({
+      id: check.id,
+      requirement: check.requirement,
+      kind: check.kind,
+      command: check.command,
+      cwd: check.cwd,
+      timeoutMs: check.timeoutMs,
+      requirementIds: check.requirementIds,
+      definitionDigest: check.definitionDigest,
+      authority: check.authority,
+      profileDigest: check.profileDigest,
+    }));
+    const context: GoalVerificationPlanContext = {
+      goalId: contract.goalId,
+      sessionId: contract.sessionId,
+      attemptId: record.attempts[record.attempts.length - 1]?.attemptId ?? "attempt-1",
+      turn: record.turnsUsed,
+      planDigest: contract.planDigest,
+      policyDigest: goalPolicyDigest(contract),
+      executor: "rust-worker",
+      enforcement: this.options.config.sandbox && this.options.config.sandbox !== "none" ? "enforced" : "unenforced",
+      definitionBound: true,
+      expected: candidate,
+      now: this.options.now ?? Date.now,
+    };
+    const plan = await runGoalVerificationPlan({
+      checks,
+      context,
+      observe: async () => captureGoalSnapshot(this.options.workspace, contract),
+      runCommand: this.options.runCommand,
+    });
+    const evidenceDigests = plan.entries.flatMap((entry) => entry.result?.evidence ? [sha256(JSON.stringify(entry.result.evidence))] : []);
+    const outcome = plan.plan.verdict === "PASSED" ? "PASSED" : plan.plan.verdict === "FAILED" ? "FAILED" : "INCOMPLETE";
+    const failedEntry = plan.entries.find((entry) => entry.outcome !== "PASSED" && entry.result);
+    let failureKind: string | null = null;
+    if (outcome !== "PASSED") {
+      const failure = failedEntry?.result?.evidence?.verdict.failureKind ?? null;
+      failureKind = failure ?? (outcome === "FAILED" ? "PRODUCT_FAILURE" : "EVIDENCE_INCOMPLETE");
+      if (!failureKind) failureKind = "EVIDENCE_INCOMPLETE";
+    }
+    const recorded = this.runtime.apply({
+      type: "record_check_result",
+      planDigest: contract.planDigest,
+      candidateId: candidate.candidateId,
+      outcome,
+      evidenceDigests,
+      failureKind,
+    });
+    this.runtime.recordActiveTime((this.options.now ?? Date.now)() - started);
+    if (!recorded.accepted) return failedResult(unit.title, `GOAL1 journal refused check evidence: ${recorded.reason ?? "unknown"}`);
+    if (outcome !== "PASSED") {
+      const detail = failedEntry?.result?.qualification.reasons.join(", ") || failedEntry?.result?.adapterFailure || plan.plan.verdict;
+      return failedResult(unit.title, `GOAL1 deterministic verification ${plan.plan.verdict}: ${detail}`);
+    }
+    const testExecuted = plan.entries.some((entry) => {
+      const check = contract.checks.find((candidateCheck) => candidateCheck.id === entry.checkId);
+      const executed = entry.result?.evidence?.verdict.executed;
+      return check?.kind === "test" && typeof executed === "number" && executed > 0;
+    });
+    return {
+      kind: "completed",
+      summary: `GOAL1 deterministic checks passed (${plan.entries.length})`,
+      outcome: "VERIFIED",
+      verification: {
+        command: contract.checks.map((check) => check.command).join(" && "),
+        status: "PASSED",
+        hasExecutedTests: testExecuted,
+        candidateId: candidate.candidateId,
+      },
+    };
+  }
+
+  private async runReview(unit: Parameters<WorkUnitExecutor["run"]>[0], resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult> {
+    const record = this.runtime.record;
+    if (record.status !== "ACTIVE" || record.phase !== "EVALUATE" || record.lastCheck?.outcome !== "PASSED" || !record.candidate) {
+      return failedResult(unit.title, `GOAL1 independent review is gated until deterministic checks pass (${record.phase}/${record.lastCheck?.outcome ?? "none"})`);
+    }
+    const candidateId = record.candidate.candidateId;
+    const result = await this.base.run(unit, resource, ctx);
+    if (result.kind === "completed" && result.summary.trim().startsWith("ACCEPT:")) {
+      let operation: DurableOperationState;
+      try {
+        operation = this.options.store.load(this.runtime.goalId);
+      } catch {
+        return failedResult(unit.title, "GOAL1 independent review could not read the operation's implementer model identity");
+      }
+      const implementer = operation.units.find((candidateUnit) => candidateUnit.id === "implement");
+      const implementerModels = new Set(implementer?.modelsUsed ?? []);
+      const independent = implementerModels.size > 0
+        && unit.modelsUsed.length > 0
+        && unit.modelsUsed.every((model) => !implementerModels.has(model))
+        && (unit.requires.independentOf ?? []).includes("implement");
+      if (!independent) {
+        this.runtime.apply({ type: "record_review", candidateId, verdict: "INSUFFICIENT", digest: sha256(result.summary), decisionId: "review-independence" });
+        return failedResult(unit.title, "GOAL1 independent review required: the reviewer model is not independent of the implementer");
+      }
+      this.runtime.require({ type: "record_review", candidateId, verdict: "PASS", digest: sha256(result.summary) });
+      return result;
+    }
+    if (result.kind === "completed") this.runtime.apply({ type: "record_review", candidateId, verdict: "FAIL", digest: sha256(result.summary) });
+    else if (result.kind === "failed") this.runtime.apply({ type: "record_review", candidateId, verdict: "FAIL", digest: sha256(result.reason) });
+    return result;
+  }
+}
+
+export function wrapGoalExecutor(base: WorkUnitExecutor, runtime: GoalRuntime, options: GoalWiringOptions): WorkUnitExecutor {
+  return new GoalWiringExecutor(base, runtime, options);
+}
