@@ -1,0 +1,26 @@
+# Markdown rules resolution, prompt projection and /rules inspection
+
+Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`.
+
+This slice completes the bounded Markdown-rules path over the already-landed RULES1a/b/c discovery, import and scope modules:
+
+- `cli/src/rules/config.ts` reads a bounded, rules-only `[rules]` table from operator `nexus.toml` and, only for trusted workspaces, project `nexus.toml`. It validates `instruction_files` (AGENTS.md first, 1-8 literal basenames), `max_bytes` (1-262144) and `max_tokens` (1-32768), rejects unknown/duplicate/malformed/oversize input with field/source diagnostics, ignores unrelated tables, rejects project symlinks, and resolves defaults -> operator -> trusted project -> explicit operator flags. A project can narrow the instruction allowlist and tighten limits but cannot expand or raise them. `buildConfig` attaches the effective `HarnessConfig.rules` and the CLI accepts `--rules-max-bytes`/`--rules-max-tokens`.
+- `cli/src/rules/projection.ts` resolves one deterministic projection: discovery (global, project, modular `.nexus/rules`, subpath ancestors, ignored local override), trust-gated file reads (untrusted workspaces never read project files), module-only YAML frontmatter parsing, `@path` import containment/refusal reporting, injection scanning/fencing, stage/path/ancestor selection, per-source status, and byte/token budgeting. Active high-priority sources allocate first and render low-to-high precedence. Advisory prose is truncated only at balanced paragraph boundaries with an explicit omitted-byte marker; injection-fenced and mandatory unscoped always blocks are omitted whole rather than splitting wrappers or silently truncating invariants, and a mandatory overflow sets `contextLimitReached`/`blocksCertification` with a warning. Rules receive at most 20% of supplied remaining input capacity, bounded by the configured token/byte ceilings.
+- `cli/src/startup_trust.ts` now builds the system-prompt rules section through the resolver. Global guidance may apply without project trust, project/module/subpath/local content stays fenced as untrusted repository data, and untrusted workspaces with no global rules keep the previous null behavior.
+- `cli/src/rules/command.ts` and `cli/src/slash/rules_commands.ts` add read-only `/rules`, `/rules list [--json]`, `/rules show <id>` and `/rules explain <relative-path> [--stage dev|test|release] [--json]` through the shared slash router (REPL and sidecar/TUI catalogue). Output is content-free and sanitized (no rule bodies, commands in JSON, home paths or absolute workspace paths), reports warnings and check obligations without evaluating approval or executing any command, and is allowed in read-only contexts without blocking a running turn.
+- Existing `getProjectRules` remains the legacy facade for callers that have not moved; module frontmatter and scoped selection apply to the new resolver path.
+
+## Validation
+
+Run at `6bdddc347` with throwaway `HOME` and `TMPDIR`:
+
+- Node 24.21.0, `cd cli && node --import tsx --test test/rules_config.test.ts test/rules_resolution.test.ts test/rules_discovery.test.ts test/rules_imports.test.ts test/rules_scope.test.ts test/project_rules_imports.test.ts test/startup_trust_prompt.test.ts`: 348 passed, 0 failed.
+- Node 22.22.2, same command: 348 passed, 0 failed.
+- `test/config.test.ts`, `test/operator_config_startup.test.ts` and `test/context_discovery.test.ts`: 33 passed after a transient startup-spawn timeout was rerun alone (8/8 passed in isolation).
+- `npx --prefix cli tsc --noEmit -p cli/tsconfig.json`, `npm --prefix cli run build`: exit 0.
+- `node cli/scripts/check_no_new_any.mjs --base origin/release/v1.4.2`, `node cli/scripts/check_sdk_first.mjs --base origin/release/v1.4.2` and `cli/scripts/check_critical_complexity.ts`: exit 0.
+- `make lint`: see final PR validation; Rust sources are unchanged.
+
+## Scope notes
+
+This slice covers RULES1 rules-only configuration/trust/import confinement/ordering/accounting, RULES2 module frontmatter/path-stage selection/bounded prompt projection, and the RULES4 `/rules` inspection command shared with the TUI sidecar catalogue. Receipt-binding and mandatory execution of YAML `verify` checks (RULES3), `/init --preview`/`--rules` manifest scaffolding, sidecar `session.state` rules summary and the Ratatui inspector row remain follow-up RULES3/RULES4 slices; check obligations are surfaced as metadata and never executed by discovery or inspection.
