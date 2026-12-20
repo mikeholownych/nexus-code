@@ -192,6 +192,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Add preview output labels the provisional ID as `provisional_id` and omits it as the committed ID in text/JSON;
   tests verify committed adds return the real ID.
 
+`e7446f045` addresses the twelfth independent review of `fc8c68202`:
+
+- Prepared deletions include the private target fact in their journal entry and are reconciled under the tier lock before
+  every mutation, including when the active record is already gone; preview/confirm recover an interrupted deletion and
+  tombstone it complete. Delete journal rotation never drops unresolved entries. Tests cover interruption between active
+  removal and completion plus full-journal reconciliation.
+- Add preview revisions now bind the planned superseded and evicted IDs (and duplicate target), so near-tied eviction
+  plans cannot change between preview and confirmation under one digest.
+- Length-guarded recovery retries append the cut-response notice and now recheck/count the amended payload against
+  reserves and the fallback ceiling, shedding/re-admitting if needed before sending; test verifies strict counting
+  measures the amended request.
+- `/memory list`/`show` label admission as an untargeted preview so command output is not mistaken for the live request
+  projection's targets, branch, frozen prefix and shedding policy.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
