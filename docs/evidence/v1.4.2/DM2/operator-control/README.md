@@ -313,6 +313,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Error containment reports invalid/unreadable deletion journals with diagnostics/warnings and withholds the tier from
   both full and prefix-only admission; partial/legacy journal guidance points to repair/removal.
 
+`d9c72ab15` addresses the twenty-third independent review of `e1fa102c5`:
+
+- The system prompt message now persists verified provenance (`promptDigest`, `memoryStart`, `memoryEnd`, `insertAt`):
+  resume validates the digest and span shape, replaces or removes only that verified span, and binds the fresh Prefix
+  only after checking the resulting bytes. Saved rules, quoted markers, catalogs and separators stay byte-identical.
+- Legacy prompts without provenance locate the last strictly formatted generated memory section and a boundary derived
+  from the current rule block or generated tail; when a changed catalog/rules make that ambiguous they rebuild the
+  generated prompt from current state. Tests cover metadata and stripped-legacy paths with absent, changed and shortened
+  rules, quoted full skills/knowledge/memory markers and no actual catalog, no-op byte equality, and catalog changes.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -363,4 +373,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `3ee269bcd`: same gates exit 0; focused suites 133 passed on Node 24 and 133 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
 - Follow-up `2f1cb00b4`: same gates exit 0; focused suites 133 passed on Node 24 and 133 on Node 22; isolated
+  `request_shape` and `context_convergence` tests pass.
+- Follow-up `d9c72ab15`: same gates exit 0; focused suites 134 passed on Node 24 and 134 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
