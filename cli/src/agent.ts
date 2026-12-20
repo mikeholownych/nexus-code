@@ -3544,49 +3544,38 @@ export class AutonomousAgent {
       : { factIds: [], tokens: 0, bytes: 0 };
     this.memoryPrefixDigest = fresh?.digest ?? "";
     const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
-    const marker = `\n${header}\n`;
     let content = first.content;
-    const candidates: Array<{ start: number; end: number }> = [];
-    let searchFrom = 0;
-    for (;;) {
-      const start = content.indexOf(marker, searchFrom);
-      if (start < 0) break;
-      let cursor = start + marker.length;
-      for (;;) {
-        const newline = content.indexOf("\n", cursor);
-        const line = newline < 0 ? content.slice(cursor) : content.slice(cursor, newline);
-        if (!line.startsWith("- [global:") && !line.startsWith("- [project:")) break;
-        if (newline < 0) { cursor = content.length; break; }
-        cursor = newline + 1;
+    // Locate the generated section boundary outside the (untrusted) rule block. Skills are identified by their
+    // heading+intro pair (rules may quote the heading), knowledge by its full generated header plus entry shape,
+    // and the runtime identity is always the appended tail.
+    const skillMarker = "\n### Specialized Agent Skills Available:\nYou have access to specialized skills.";
+    const knowledgePattern = /\n### Persistent Project Knowledge & Conventions \[source: [^\n]+\] \[trust: unverified memory; not evidence\]:\n- \[/g;
+    const boundaries: number[] = [];
+    const skillAt = content.lastIndexOf(skillMarker);
+    if (skillAt >= 0) boundaries.push(skillAt);
+    let knowledgeAt = -1;
+    for (const match of content.matchAll(knowledgePattern)) knowledgeAt = match.index ?? knowledgeAt;
+    if (knowledgeAt >= 0) boundaries.push(knowledgeAt);
+    const runtimeAt = content.lastIndexOf(`\n\n${NEXUS_RUNTIME_IDENTITY}`);
+    if (runtimeAt >= 0) boundaries.push(runtimeAt);
+    const boundary = boundaries.length ? Math.min(...boundaries) : content.length;
+    // The generated memory section, when present, is the header + fact lines immediately preceding this boundary
+    // (only newlines between its final line and the next generated section).
+    const beforeBoundary = content.slice(0, boundary);
+    const trimmed = beforeBoundary.replace(/\n+$/u, "");
+    const candidateStart = trimmed.lastIndexOf(`\n${header}\n`);
+    let generatedStart = -1;
+    if (candidateStart >= 0) {
+      const lines = trimmed.slice(candidateStart + 1 + header.length + 1).split("\n");
+      if (lines.length > 0 && lines.every((line) => line.startsWith("- [global:") || line.startsWith("- [project:"))) {
+        generatedStart = candidateStart;
       }
-      let anchorAt = cursor;
-      while (content[anchorAt] === "\n") anchorAt++;
-      const remainder = content.slice(anchorAt);
-      const anchored = remainder.startsWith("### Specialized Agent Skills Available:")
-        || remainder.startsWith("### Persistent Project Knowledge & Conventions")
-        || remainder.startsWith(NEXUS_RUNTIME_IDENTITY);
-      if (anchored) candidates.push({ start, end: cursor });
-      searchFrom = start + 1;
     }
-    if (candidates.length > 1) {
-      throw new Error("Ambiguous generated memory prefix section in restored prompt; refusing to rewrite it");
-    }
-    if (candidates.length === 1) {
-      const { start, end } = candidates[0]!;
+    if (generatedStart >= 0) {
       const replacement = fresh ? `\n${fresh.text}\n` : "";
-      content = content.slice(0, start) + replacement + content.slice(end);
+      content = content.slice(0, generatedStart) + replacement + content.slice(boundary);
     } else if (fresh) {
-      const anchors = [
-        "\n### Specialized Agent Skills Available:",
-        "\n### Persistent Project Knowledge & Conventions",
-        `\n\n${NEXUS_RUNTIME_IDENTITY}`,
-      ];
-      let at = content.length;
-      for (const anchor of anchors) {
-        const index = content.indexOf(anchor);
-        if (index >= 0 && index < at) at = index;
-      }
-      content = `${content.slice(0, at)}\n${fresh.text}\n${content.slice(at)}`;
+      content = `${content.slice(0, boundary)}\n${fresh.text}\n${content.slice(boundary)}`;
     }
     if (content !== first.content) this.messages[0] = { ...first, content };
   }

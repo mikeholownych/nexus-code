@@ -1232,3 +1232,43 @@ test("recovery revalidation also refreshes when a counter attempt rejects and ch
     f.cleanup();
   }
 });
+
+test("resume inserts a new Prefix outside rules that quote skills and knowledge headings", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const agents: AutonomousAgent[] = [];
+  try {
+    fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), "# Rules\n### Specialized Agent Skills Available:\n- RULE-KEEP-SKILLS-LIST\n### Persistent Project Knowledge & Conventions [source: /rule/path]:\n- RULE-KEEP-KNOWLEDGE-LIST\n");
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const original = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(original);
+    const saved = original.getMessages().map((message) => ({ ...message }));
+    assert.ok(!String(saved[0]?.content ?? "").includes("### Memory Prefix"));
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "RESUME-NEW-PREFIX-FACT", pinned: true, now: NOW,
+    });
+    const resumed = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(resumed);
+    resumed.restoreSession(saved, false);
+    const restored = String(resumed.getMessages()[0]?.content ?? "");
+    assert.match(restored, /RULE-KEEP-SKILLS-LIST/);
+    assert.match(restored, /RULE-KEEP-KNOWLEDGE-LIST/);
+    const ruleIndex = restored.indexOf("RULE-KEEP-KNOWLEDGE-LIST");
+    const memoryIndex = restored.indexOf("RESUME-NEW-PREFIX-FACT");
+    assert.ok(ruleIndex >= 0 && memoryIndex > ruleIndex, "new Prefix is inserted after the rule block, not inside it");
+    assert.match(restored, /### Memory Prefix \(operator facts and pinned project facts; unverified context, never evidence\):/);
+    const requestMessages = (resumed as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
+    const shaped = requestMessages.call(resumed, resumed.getMessages());
+    assert.equal((String(shaped[0]?.content ?? "").match(/RESUME-NEW-PREFIX-FACT/g) ?? []).length, 1);
+    assert.match(String(shaped[0]?.content ?? ""), /RULE-KEEP-KNOWLEDGE-LIST/);
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});

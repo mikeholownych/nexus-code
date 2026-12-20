@@ -912,6 +912,12 @@ test("partial digest journals are rejected and legacy prepared entries fail clos
     assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1, "legacy prepared entry cannot delete active fact without verified digests");
     const partial = { ...legacy, oldActiveDigest: "b".repeat(64) };
     fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: [partial] }) + "\n", { mode: 0o600 });
+    const withheld = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(withheld.projectFacts.length, 0, "invalid deletion journal withholds project facts instead of re-admitting");
+    assert.ok(withheld.diagnostics.some((item) => item.code === "MEMORY_DELETE_STATE_INVALID"));
+    assert.ok(withheld.warnings.some((warning) => warning.includes("invalid deletion journal")));
+    const withheldPrefix = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true, prefixOnly: true });
+    assert.equal(withheldPrefix.projectFacts.length, 0, "prefix-only read withholds facts for invalid journal");
     assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, expectedRevision: "a".repeat(64) }), /MEMORY_DELETE_STATE_INVALID/);
     assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1);
   } finally {

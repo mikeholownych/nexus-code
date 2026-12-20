@@ -393,7 +393,7 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
       if (typeof value !== "string" || !/^(?:absent|[a-f0-9]{64})$/.test(value)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest is invalid");
       digests[key] = value;
     }
-    if (digestFields > 0 && digestFields < 4) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest set is incomplete");
+    if (digestFields > 0 && digestFields < 4) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest set is incomplete; remove or repair the prepared delete_state.json entry before retrying");
     entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(fact ? { fact } : {}), ...digests });
   }
   return entries;
@@ -462,7 +462,7 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   for (const entry of prepared) {
     if (entry.oldActiveDigest === undefined || entry.newActiveDigest === undefined
         || entry.oldArchiveDigest === undefined || entry.newArchiveDigest === undefined) {
-      throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "prepared deletion lacks verified pre/post digests; confirm the deletion again before recovery");
+      throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "prepared deletion lacks verified pre/post digests; remove or repair the prepared entry in delete_state.json (or recover it with an operator) before retrying");
     }
   }
   const recovered = new Map<string, MemoryFact>();
@@ -505,12 +505,17 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   writeDeleteState(stateFile, root, boundDeleteEntries(updated));
   return { recovered, archivePurgedByFact };
 }
-/** Read-only tombstone view for admission; malformed private metadata never blocks inspection. */
-function deletedIds(file: string, root: string): Set<string> {
+interface DeletedIdsView {
+  readonly ids: Set<string>;
+  readonly valid: boolean;
+}
+
+/** Read-only tombstone view for admission; invalid metadata withholds the tier instead of re-admitting records. */
+function deletedIds(file: string, root: string): DeletedIdsView {
   try {
-    return new Set(readDeleteState(file, root).map((entry) => entry.id));
+    return { ids: new Set(readDeleteState(file, root).map((entry) => entry.id)), valid: true };
   } catch {
-    return new Set();
+    return { ids: new Set(), valid: false };
   }
 }
 
@@ -557,14 +562,26 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
   const warnings: string[] = [];
   const user = decodeFacts("user", paths.userFacts, paths.home, MEMORY_LIMITS.userBytes, diagnostics, "global");
   const userDeleted = deletedIds(paths.operatorDeleteState, paths.home);
-  if (userDeleted.size > 0) user.facts = user.facts.filter((fact) => !userDeleted.has(fact.id));
+  if (!userDeleted.valid) {
+    diagnostics.push({ tier: "global", location: "~/.nexus/memory/delete_state.json", code: "MEMORY_DELETE_STATE_INVALID", message: "operator deletion journal is unreadable or invalid; operator facts withheld until recovery" });
+    user.facts = [];
+    warnings.push("operator memory has an invalid deletion journal and is withheld until recovery");
+  } else if (userDeleted.ids.size > 0) {
+    user.facts = user.facts.filter((fact) => !userDeleted.ids.has(fact.id));
+  }
   let project: { facts: MemoryFact[]; blocked: boolean } = { facts: [], blocked: false };
   let working: WorkingState | null = null;
   const digests: SessionDigest[] = [];
   if (trusted) {
     project = decodeFacts("project", paths.projectFacts, paths.workspace, MEMORY_LIMITS.projectBytes, diagnostics, "project");
     const projectDeleted = deletedIds(paths.projectDeleteState, paths.workspace);
-    if (projectDeleted.size > 0) project.facts = project.facts.filter((fact) => !projectDeleted.has(fact.id));
+    if (!projectDeleted.valid) {
+      diagnostics.push({ tier: "project", location: ".nexus/memory/delete_state.json", code: "MEMORY_DELETE_STATE_INVALID", message: "project deletion journal is unreadable or invalid; project facts withheld until recovery" });
+      project.facts = [];
+      warnings.push("project memory has an invalid deletion journal and is withheld until recovery");
+    } else if (projectDeleted.ids.size > 0) {
+      project.facts = project.facts.filter((fact) => !projectDeleted.ids.has(fact.id));
+    }
     if (input.prefixOnly !== true) {
       working = decodeSingle("working", paths.working, paths.workspace, MEMORY_LIMITS.workingBytes, "session", ".nexus/memory/working_state.json", diagnostics);
       const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
