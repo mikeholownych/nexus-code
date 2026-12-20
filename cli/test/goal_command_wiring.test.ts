@@ -12,6 +12,7 @@ import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_run
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import { projectGoal, type GoalRecord } from "../src/goal_reducer.js";
 import { processStartTicks } from "../src/core/process_identity.js";
+import { InformationFlowBoundary } from "../src/core/egress.js";
 import type { GoalRunCommandRequest } from "../src/goal_verification.js";
 import type { ExecutionResult, HarnessConfig } from "../src/types.js";
 
@@ -241,8 +242,10 @@ const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b
 const nodeReport = (passed: number, failed = 0) =>
   `ℹ tests ${passed + failed}\nℹ suites 0\nℹ pass ${passed}\nℹ fail ${failed}\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n`;
 
-function makeGoalRepo(): string {
-  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-wiring-repo-"));
+const HIGH_ENTROPY_PARENT = "aZ7mK2pQ9x-V4nR8cT1yB6hW3";
+
+function makeGoalRepo(parent: string = os.tmpdir()): string {
+  const repo = fs.mkdtempSync(path.join(parent, "nexus-goal-wiring-repo-"));
   fs.writeFileSync(path.join(repo, "base.txt"), "base\n");
   execFileSync("git", ["init", "-q"], { cwd: repo });
   execFileSync("git", ["config", "user.name", "fixture"], { cwd: repo });
@@ -293,9 +296,11 @@ const resource = (id: string, model: string, rank: number): ResourceDescriptor =
   rank,
 });
 
-function wiringFixture() {
+function wiringFixture(options: { highEntropyParent?: boolean } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-wiring-"));
-  const workspace = makeGoalRepo();
+  const parent = options.highEntropyParent ? path.join(root, HIGH_ENTROPY_PARENT) : os.tmpdir();
+  if (options.highEntropyParent) fs.mkdirSync(parent);
+  const workspace = makeGoalRepo(parent);
   const stateDir = path.join(root, "tasks");
   const config: HarnessConfig = {
     endpoint: "http://127.0.0.1:1/v1", model: "model-a", maxSteps: 4, temperature: 0,
@@ -385,6 +390,30 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     assert.equal(persisted.lastCheck?.outcome, "PASSED");
     assert.equal(persisted.review.state, "PASSED");
     assert.equal(persisted.seal?.receiptDigest?.length, 64);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: high-entropy workspace roots survive journal persistence protection", async () => {
+  const f = wiringFixture({ highEntropyParent: true });
+  const { executor } = wiringExecutor(f.workspace);
+  try {
+    assert.ok(InformationFlowBoundary.getGlobalInstance().classifyText(HIGH_ENTROPY_PARENT).length > 0,
+      "fixture parent is classified as high entropy");
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    const result = await orchestrator.start("Keep the verified journal under a high-entropy root", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    const root = fs.realpathSync(f.workspace);
+    assert.equal(result.journal?.contract.worktree.worktreeRoot, root);
+    const onDisk = fs.readFileSync(path.join(f.store.manager.getBaseDir(), `${result.id}.json`), "utf8");
+    assert.ok(onDisk.includes(HIGH_ENTROPY_PARENT), "validated worktree root is persisted verbatim");
+    const reloaded = f.store.loadGoalJournal(result.id);
+    assert.equal(reloaded?.contract.worktree.worktreeRoot, root);
+    assert.equal(reloaded?.candidate?.worktreeRoot, root);
+    assert.equal(reloaded?.attempts[0]?.candidate?.worktreeRoot, root);
   } finally {
     f.cleanup();
   }

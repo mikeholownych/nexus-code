@@ -301,11 +301,22 @@ export class GoalOrchestrator {
     }
   }
 
-  private finalizeRuntime(goalId: string, runtime: GoalRuntime): void {
+  private finalizeRuntime(goalId: string, runtime: GoalRuntime): string | undefined {
     const release = this.store.acquire(goalId);
-    try { finalizeVerifiedGoal(this.store, goalId, this.config.workspace, runtime, this.options.now ?? Date.now); }
-    catch { /* leave the journal unsealed; the result projection reports BLOCKED */ }
-    finally { release(); }
+    try {
+      const expectsSeal = runtime.record.status === "ACTIVE" && runtime.record.phase === "EVALUATE";
+      const outcome = finalizeVerifiedGoal(this.store, goalId, this.config.workspace, runtime, this.options.now ?? Date.now);
+      return !outcome.sealed && expectsSeal ? `GOAL1 seal failed: ${outcome.reason ?? "unknown reason"}` : undefined;
+    } catch (error) {
+      // Leave the journal unsealed; the result projection reports BLOCKED and this diagnostic names why.
+      return `GOAL1 seal failed: ${error instanceof Error ? error.message : String(error)}`;
+    } finally { release(); }
+  }
+
+  private withReason(result: GoalResult, extra: string | undefined): GoalResult {
+    if (!extra || result.reason?.includes(extra)) return result;
+    const reason = [result.reason, extra].filter((text): text is string => Boolean(text)).join(" ");
+    return { ...result, reason };
   }
 
   async start(objective: string, options: GoalStartOptions = { checkTimeoutMs: GOAL_DEFAULT_CHECK_TIMEOUT_MS }): Promise<GoalResult> {
@@ -386,8 +397,8 @@ export class GoalOrchestrator {
         ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
         entry: "existing",
       });
-      if (runtime) this.finalizeRuntime(id, runtime);
-      return this.result(result);
+      const sealFailure = runtime ? this.finalizeRuntime(id, runtime) : undefined;
+      return this.withReason(this.result(result), sealFailure);
     } finally {
       await runner?.shutdown();
     }
@@ -430,9 +441,9 @@ export class GoalOrchestrator {
         runCommand: runner.run,
         ...(this.options.now ? { now: this.options.now } : {}),
       });
-      const result = await this.driveResumed(fresh, executor);
-      this.finalizeRuntime(fresh.id, runtime);
-      return result;
+      await this.driveResumed(fresh, executor);
+      const sealFailure = this.finalizeRuntime(fresh.id, runtime);
+      return this.withReason(this.result(fresh), sealFailure);
     } finally {
       await runner.shutdown();
     }
