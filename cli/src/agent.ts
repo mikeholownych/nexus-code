@@ -2,7 +2,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
+import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, MemoryPromptProvenance, ToolCall, ToolDefinition } from "./types.js";
 import { LocalLlmClient, operatorSetting } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
@@ -131,6 +131,82 @@ function objectiveStepCeiling(config: HarnessConfig): number {
 
 /** The task checkout a session runs in; a task checkout also records the destination its work merges back into. */
 export type ActiveWorktree = { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } & Partial<WorktreeDestination> & { mergedTip?: string };
+
+const MEMORY_PREFIX_HEADER = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+const MEMORY_PREFIX_MARKER = `\n${MEMORY_PREFIX_HEADER}\n`;
+const MEMORY_FACT_LINE = /^- \[(?:global|project):[0-9a-f]{32}\] \((?:architecture|build_env|user_correction|invariant|pitfall)(?:, pinned)?\) \S/;
+
+function promptDigestOf(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function isSafeOffset(value: unknown, length: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= length;
+}
+
+/** Parse a generated Prefix section starting at `start` (including its leading newline); returns its end or null. */
+function generatedMemorySectionEnd(content: string, start: number, strict: boolean): number | null {
+  if (start < 0 || content.slice(start, start + MEMORY_PREFIX_MARKER.length) !== MEMORY_PREFIX_MARKER) return null;
+  let cursor = start + MEMORY_PREFIX_MARKER.length;
+  let lines = 0;
+  for (;;) {
+    const newline = content.indexOf("\n", cursor);
+    if (newline < 0) break;
+    const line = content.slice(cursor, newline);
+    const valid = strict ? MEMORY_FACT_LINE.test(line) : line.startsWith("- [global:") || line.startsWith("- [project:");
+    if (!valid) break;
+    lines++;
+    cursor = newline + 1;
+  }
+  return lines > 0 ? cursor : null;
+}
+
+/** Validate saved provenance structurally (without the whole-prompt digest check). */
+function validProvenanceOffsets(value: unknown, content: string): MemoryPromptProvenance | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.promptDigest !== "string" || !/^[0-9a-f]{64}$/.test(candidate.promptDigest)) return null;
+  if (!isSafeOffset(candidate.memoryStart, content.length) || !isSafeOffset(candidate.memoryEnd, content.length) ||
+      !isSafeOffset(candidate.insertAt, content.length)) return null;
+  if (candidate.memoryStart > candidate.memoryEnd) return null;
+  if (candidate.memoryStart === candidate.memoryEnd) {
+    if (candidate.insertAt !== candidate.memoryStart) return null;
+  } else {
+    const end = generatedMemorySectionEnd(content, candidate.memoryStart, false);
+    if (end !== candidate.memoryEnd || candidate.insertAt !== candidate.memoryStart) return null;
+  }
+  return {
+    promptDigest: candidate.promptDigest,
+    memoryStart: candidate.memoryStart,
+    memoryEnd: candidate.memoryEnd,
+    insertAt: candidate.insertAt,
+  };
+}
+
+function validatedProvenance(value: unknown, content: string): MemoryPromptProvenance | null {
+  const proven = validProvenanceOffsets(value, content);
+  if (!proven || proven.promptDigest !== promptDigestOf(content)) return null;
+  return proven;
+}
+
+/** Last generated memory section in a legacy saved prompt, verified by strict fact-line format. */
+function legacyMemorySection(content: string): { start: number; end: number } | null {
+  let last: { start: number; end: number } | null = null;
+  let search = 0;
+  for (;;) {
+    const start = content.indexOf(MEMORY_PREFIX_MARKER, search);
+    if (start < 0) break;
+    const end = generatedMemorySectionEnd(content, start, true);
+    if (end !== null) last = { start, end };
+    search = start + 1;
+  }
+  return last;
+}
+
+function withPromptProvenance(message: ChatMessage, content: string, provenance: MemoryPromptProvenance | undefined): ChatMessage {
+  const { memoryPromptProvenance: _previous, ...rest } = message;
+  return provenance ? { ...rest, content, memoryPromptProvenance: provenance } : { ...rest, content };
+}
 
 export class AutonomousAgent {
   private client: LocalLlmClient;
@@ -405,6 +481,8 @@ export class AutonomousAgent {
   /** Stored Prefix epoch rendered into messages[0]: request additions exclude these IDs and reserve their usage. */
   private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], tokens: 0, bytes: 0 };
   private memoryPrefixDigest = "";
+  /** Provenance of the last prompt assembled by buildSystemPrompt, attached to the system message when installed. */
+  private memoryPromptProvenance?: MemoryPromptProvenance;
   /** Ordered optional-memory shedding applied on full-request overflow for the current turn. */
   private memoryShedding: { recall: boolean; working: "full" | "compact" | "omit"; prefix: boolean } = { recall: false, working: "full", prefix: false };
   /** Digest of the memory projection used by the latest request shaping; changes invalidate admission. */
@@ -1103,7 +1181,8 @@ export class AutonomousAgent {
     if (this.isReadOnly() === previousReadOnly) return;
     const first = this.messages?.[0];
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
-    this.messages[0] = { ...first, content: this.buildSystemPrompt() };
+    const content = this.buildSystemPrompt();
+    this.installSystemPromptContent(first, content);
   }
 
   public isReadOnly(): boolean {
@@ -2300,12 +2379,8 @@ export class AutonomousAgent {
     this.archiveForReading = [];
     this.admittedRequest = undefined;
     this.resetMemoryShedding();
-    this.messages = [
-      {
-        role: "system",
-        content: this.buildSystemPrompt(),
-      },
-    ];
+    const systemPrompt = this.buildSystemPrompt();
+    this.messages = [withPromptProvenance({ role: "system", content: systemPrompt }, systemPrompt, this.memoryPromptProvenance)];
     this.restoreFindings(undefined);
   }
 
@@ -3469,10 +3544,11 @@ export class AutonomousAgent {
     const freshDigest = fresh?.digest ?? "";
     if (freshDigest === this.memoryPrefixDigest) return;
     const content = this.buildSystemPrompt();
-    messages[0] = { ...first, content };
+    const provenance = this.memoryPromptProvenance;
+    messages[0] = withPromptProvenance(first, content, provenance);
     const stored = this.messages?.[0];
     if (stored && (stored === first || (stored.role === "system" && stored.content === first.content))) {
-      this.messages[0] = { ...stored, content };
+      this.messages[0] = withPromptProvenance(stored, content, provenance);
     }
   }
 
@@ -3497,7 +3573,8 @@ export class AutonomousAgent {
       if (first && first.role === "system" && typeof first.content === "string" && this.isolatedSystemPrompt === undefined &&
           first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") &&
           first.content.includes("### Operating Rules:")) {
-        this.messages[0] = { ...first, content: this.buildSystemPrompt() };
+        const content = this.buildSystemPrompt();
+        this.installSystemPromptContent(first, content);
       } else {
         this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
         this.memoryPrefixDigest = "";
@@ -3527,7 +3604,8 @@ export class AutonomousAgent {
   /**
    * A restored prompt can carry memory captured in another session before deletions, trust or read-only changes.
    * Regenerate Nexus system prompts from current stores/authority before the first resumed request and bind the
-   * frozen Prefix epoch to the regenerated bytes; arbitrary non-Nexus prompt fixtures carry no memory to invalidate.
+   * frozen Prefix epoch to the regenerated bytes. Saved provenance locates the verified memory span exactly; older
+   * records without it use a conservative reconstruction path that never mistakes quoted rule text for the section.
    */
   private restoreMemoryPrefix(): void {
     this.admittedRequest = undefined;
@@ -3545,6 +3623,39 @@ export class AutonomousAgent {
       return;
     }
     const fresh = this.currentMemoryPrefix();
+    const saved = validatedProvenance(first.memoryPromptProvenance, first.content);
+    if (saved) {
+      this.applyMemoryPrefixRestore(first, saved.memoryStart, saved.memoryEnd, saved.insertAt, fresh);
+      return;
+    }
+    const legacy = legacyMemorySection(first.content);
+    if (legacy) {
+      this.applyMemoryPrefixRestore(first, legacy.start, legacy.end, legacy.start, fresh);
+      return;
+    }
+    const insertAt = this.legacyMemoryInsertAt(first.content);
+    if (insertAt !== null) {
+      this.applyMemoryPrefixRestore(first, insertAt, insertAt, insertAt, fresh);
+      return;
+    }
+    if (!fresh) {
+      // No generated or legacy memory section exists and none is wanted; keep the saved bytes untouched.
+      this.memoryPromptProvenance = undefined;
+      this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      const { memoryPromptProvenance: _old, ...rest } = first;
+      this.messages[0] = rest;
+      return;
+    }
+    // Unrelated rule/catalog changes can make a legacy boundary ambiguous; rebuild the complete generated prompt so
+    // stale memory cannot survive and the fresh Prefix is placed by the builder itself.
+    const rebuilt = this.buildSystemPrompt();
+    const provenance = this.memoryPromptProvenance;
+    this.messages[0] = withPromptProvenance(first, rebuilt, provenance);
+  }
+
+  /** Locate the insertion point for a Prefix in a legacy prompt with no saved memory section. */
+  private legacyMemoryInsertAt(content: string): number | null {
     const limit = this.contextLimit();
     const reserves = this.getContextReserves();
     const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
@@ -3561,56 +3672,58 @@ export class AutonomousAgent {
         projectRules = null;
       }
     }
-    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    if (projectRules) {
+      const rulesSection = `\n${projectRules}\n`;
+      const at = content.indexOf(rulesSection);
+      if (at >= 0) return at + rulesSection.length;
+    }
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
     const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
     const generatedTail = `${skillsSection}${knowledgeSection}\n\n${NEXUS_RUNTIME_IDENTITY}`;
-    let tailStart = -1;
-    if (rulesSection) {
-      const rulesAt = first.content.indexOf(rulesSection);
-      if (rulesAt >= 0) tailStart = rulesAt + rulesSection.length;
-    }
-    if (tailStart < 0 && generatedTail && first.content.endsWith(generatedTail)) {
-      tailStart = first.content.length - generatedTail.length;
-    }
-    if (tailStart < 0) {
-      throw new Error("Unable to locate the generated memory section boundary in the restored prompt; refusing to rewrite it");
-    }
-    const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
-    const marker = `\n${header}\n`;
-    let oldText: string | null = null;
-    let memoryEnd = tailStart;
-    if (first.content.startsWith(marker, tailStart)) {
-      let cursor = tailStart + marker.length;
-      const lines: string[] = [];
-      for (;;) {
-        const newline = first.content.indexOf("\n", cursor);
-        if (newline < 0) break;
-        const line = first.content.slice(cursor, newline);
-        if (!line.startsWith("- [global:") && !line.startsWith("- [project:")) break;
-        lines.push(line);
-        cursor = newline + 1;
-      }
-      if (!lines.length) throw new Error("Malformed generated memory section in restored prompt; refusing to rewrite it");
-      memoryEnd = cursor;
-      oldText = first.content.slice(tailStart + 1, memoryEnd - 1);
-    }
-    let content = first.content;
-    if (fresh && oldText === fresh.text) {
-      // No-op: preserve every byte, including separators between generated sections.
-    } else if (fresh) {
-      content = first.content.slice(0, tailStart) + `\n${fresh.text}\n` + first.content.slice(memoryEnd);
-    } else if (oldText !== null) {
-      content = first.content.slice(0, tailStart) + first.content.slice(memoryEnd);
-    }
+    return content.endsWith(generatedTail) ? content.length - generatedTail.length : null;
+  }
+
+  /** Replace, insert or remove the generated Prefix at the verified span and bind the new epoch after verifying bytes. */
+  private applyMemoryPrefixRestore(
+    first: ChatMessage,
+    memoryStart: number,
+    memoryEnd: number,
+    insertAt: number,
+    fresh: { text: string; factIds: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const original = String(first.content ?? "");
+    const hasOld = memoryStart < memoryEnd;
+    const section = fresh ? `\n${fresh.text}\n` : "";
+    let content = original;
+    const targetAt = hasOld ? memoryStart : insertAt;
     if (fresh) {
-      const expected = `\n${fresh.text}\n`;
-      if (content.slice(tailStart, tailStart + expected.length) !== expected) {
+      const unchanged = hasOld && original.slice(memoryStart, memoryEnd) === section;
+      if (!unchanged) {
+        content = hasOld
+          ? original.slice(0, memoryStart) + section + original.slice(memoryEnd)
+          : original.slice(0, insertAt) + section + original.slice(insertAt);
+      }
+      if (content.slice(targetAt, targetAt + section.length) !== section) {
         throw new Error("Generated memory section verification failed in restored prompt");
       }
+    } else if (hasOld) {
+      content = original.slice(0, memoryStart) + original.slice(memoryEnd);
     }
-    if (content !== first.content) this.messages[0] = { ...first, content };
+    const finalStart = fresh ? targetAt : targetAt;
+    const finalEnd = fresh ? targetAt + section.length : finalStart;
+    const provenance: MemoryPromptProvenance = {
+      promptDigest: promptDigestOf(content),
+      memoryStart: finalStart,
+      memoryEnd: finalEnd,
+      insertAt: finalStart,
+    };
+    this.memoryPromptProvenance = provenance;
+    if (content !== original || first.memoryPromptProvenance?.promptDigest !== provenance.promptDigest ||
+        first.memoryPromptProvenance.memoryStart !== provenance.memoryStart || first.memoryPromptProvenance.memoryEnd !== provenance.memoryEnd ||
+        first.memoryPromptProvenance.insertAt !== provenance.insertAt) {
+      this.messages[0] = withPromptProvenance(first, content, provenance);
+    }
     this.memoryPrefixEpoch = fresh
       ? { factIds: fresh.factIds, tokens: fresh.tokens, bytes: fresh.bytes }
       : { factIds: [], tokens: 0, bytes: 0 };
@@ -3621,7 +3734,22 @@ export class AutonomousAgent {
   public refreshMemoryPromptSection(): void {
     const first = this.messages[0];
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
-    this.messages[0] = { ...first, content: this.buildSystemPrompt() };
+    const content = this.buildSystemPrompt();
+    this.installSystemPromptContent(first, content);
+  }
+
+  /** Install a freshly built system prompt together with matching provenance; stale metadata is never copied. */
+  private installSystemPromptContent(first: ChatMessage, content: string): void {
+    const provenance = this.memoryPromptProvenance?.promptDigest === promptDigestOf(content) ? this.memoryPromptProvenance : undefined;
+    this.memoryPromptProvenance = provenance;
+    this.messages[0] = withPromptProvenance(first, content, provenance);
+  }
+
+  /** Carry saved provenance across an edit after the memory span (skill catalog resizing), refreshing its digest. */
+  private adjustedSystemPromptProvenance(first: ChatMessage, content: string): void {
+    const previous = first.memoryPromptProvenance ?? this.memoryPromptProvenance;
+    const offsets = validProvenanceOffsets(previous, content);
+    this.memoryPromptProvenance = offsets ? { ...offsets, promptDigest: promptDigestOf(content) } : undefined;
   }
 
   /** User messages the pinned ledger already carries (the objective and steering); compaction does not repeat them. */
@@ -5525,7 +5653,9 @@ export class AutonomousAgent {
       const span = findCatalogSpan(first.content);
       if (!span || span.end - span.start <= budget) return;
       const text = this.skillManager.getPromptSection(budget);
-      this.messages[0] = { ...first, content: first.content.slice(0, span.start) + text + first.content.slice(span.end) };
+      const content = first.content.slice(0, span.start) + text + first.content.slice(span.end);
+      this.adjustedSystemPromptProvenance(first, content);
+      this.messages[0] = withPromptProvenance(first, content, this.memoryPromptProvenance);
       this.skillCatalog = { text, limit, discovered: Boolean(this.capabilities) };
       return;
     }
@@ -5539,7 +5669,9 @@ export class AutonomousAgent {
     // A catalog that shrank to nothing (windows under about 3K tokens) is not put back: the per-prompt skill notes
     // and the `activate_skill` lookup reach the skills without it, and rewriting `messages[0]` drops the prefix cache.
     const at = first.content.indexOf(sized.text);
-    this.messages[0] = { ...first, content: first.content.slice(0, at) + text + first.content.slice(at + sized.text.length) };
+    const content = first.content.slice(0, at) + text + first.content.slice(at + sized.text.length);
+    this.adjustedSystemPromptProvenance(first, content);
+    this.messages[0] = withPromptProvenance(first, content, this.memoryPromptProvenance);
     this.skillCatalog = { text, limit, discovered };
   }
 
@@ -5563,6 +5695,7 @@ export class AutonomousAgent {
 
   private buildSystemPrompt(): string {
     if (this.isolatedSystemPrompt !== undefined) {
+      this.memoryPromptProvenance = undefined;
       this.systemPromptSectionReferences = [{
         sourceType: "client_system_prompt",
         sourceLocation: "client:isolated-reviewer-system-prompt",
@@ -5621,7 +5754,7 @@ export class AutonomousAgent {
     const verifierCommand = this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace)?.command;
     // Fixed text first and per-workspace text last: a provider's prompt cache reuses the longest unchanged prefix, so
     // the workspace path and project sections must not sit above the operating rules.
-    const prompt = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
+    const promptHead = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
 You solve coding problems, build features, fix bugs, and refactor codebases by iteratively exploring, reading, editing, and verifying files.
 
 ### Operating Rules:
@@ -5643,9 +5776,18 @@ Always explain your reasoning before or alongside your tool calls.
 ${verifierCommand ? `- Test command (Nexus verifies with it): \`${verifierCommand}\`\n` : ""}${this.objective?.requirements.length ? `
 ### Acceptance Requirements:
 The pinned Objective Ledger lists the operator's requirements; your plan never replaces them. Record progress with \`update_requirements\` (implemented/verified only with evidence; blocked/descoped only with a reason). Steering messages from the operator apply on top of the objective.
-` : ""}${rulesSection}${memorySection}${skillsSection}${knowledgeSection}
+` : ""}${rulesSection}`;
+    const memoryStart = promptHead.length;
+    const memoryEnd = memoryStart + memorySection.length;
+    const prompt = `${promptHead}${memorySection}${skillsSection}${knowledgeSection}
 
 ${NEXUS_RUNTIME_IDENTITY}`;
+    this.memoryPromptProvenance = {
+      promptDigest: promptDigestOf(prompt),
+      memoryStart,
+      memoryEnd,
+      insertAt: memoryStart,
+    };
     const definitions: SystemPromptSectionDefinition[] = [
       { key: "few_shots", sourceType: "few_shot_examples", sourceLocation: "client:fewshots", scope: "profile", trust: "system_instruction", retention: "runtime_prompt", inclusionReason: "canonical examples selected by the client for this request", retrievalMethod: "few_shot_selector", text: fewShotSection },
       ...(tddSection ? [{ key: "tdd_policy", sourceType: "tdd_policy", sourceLocation: "profile:tdd", scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "operator-configured test-driven development policy", retrievalMethod: "agent_config", text: tddSection }] : []),

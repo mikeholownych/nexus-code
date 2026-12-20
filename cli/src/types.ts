@@ -43,6 +43,23 @@ export interface ChatMessage {
    * sessions and never sent to a provider; text that merely looks like a note is the operator's.
    */
   harness?: "skill-note" | "note";
+  /**
+   * Internal provenance for the first system message: the verified byte span of the generated memory Prefix and the
+   * point where one belongs. Kept in saved conversations so resume edits only that generated section, never rules;
+   * never sent to a provider.
+   */
+  memoryPromptProvenance?: MemoryPromptProvenance;
+}
+
+export interface MemoryPromptProvenance {
+  /** SHA-256 of the exact system prompt bytes this provenance describes. */
+  promptDigest: string;
+  /** Start of the generated memory section (including its leading newline); equal to memoryEnd when absent. */
+  memoryStart: number;
+  /** End of the generated memory section (after its trailing newline); equal to memoryStart when absent. */
+  memoryEnd: number;
+  /** Offset where a generated memory section belongs when none is present. */
+  insertAt: number;
 }
 
 export interface ToolParameterProperty {

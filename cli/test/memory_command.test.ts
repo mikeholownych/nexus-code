@@ -1292,3 +1292,108 @@ test("resume inserts a new Prefix outside rules that quote skills and knowledge 
     f.cleanup();
   }
 });
+
+test("resume memory spans survive metadata, legacy, changed rules, quoted full markers and catalog changes", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const agents: AutonomousAgent[] = [];
+  const restoreFrom = (config: ReturnType<typeof buildConfig>, saved: ChatMessage[], legacy: boolean): AutonomousAgent => {
+    const restored = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(restored);
+    const messages = saved.map((message, index) => {
+      if (index !== 0 || !legacy) return { ...message };
+      const { memoryPromptProvenance: _provenance, ...rest } = message;
+      return rest;
+    });
+    restored.restoreSession(messages, false);
+    return restored;
+  };
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const quotedRules = "# Rules\n### Specialized Agent Skills Available:\nYou have access to specialized skills.\n- RULE-FULL-SKILLS-QUOTE\n### Persistent Project Knowledge & Conventions [source: /rule/path] [trust: unverified memory; not evidence]:\n- [NOTE] [validation: current] [freshness: current] **rule-key**: RULE-FULL-KNOWLEDGE-QUOTE\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- [global:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] (invariant) RULE-FULL-MEMORY-QUOTE\n";
+    fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), quotedRules);
+    addConfirmed(options, 'add invariant "RESTORE-METADATA-GLOBAL" --global');
+    const deleted = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "RESTORE-METADATA-DELETED", pinned: true, now: NOW,
+    });
+    const kept = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "RESTORE-METADATA-KEPT", pinned: true, now: NOW,
+    });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const original = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(original);
+    const saved = original.getMessages().map((message) => ({ ...message }));
+    assert.ok(saved[0]?.memoryPromptProvenance, "saved prompt carries verified memory span provenance");
+    const savedPrompt = String(saved[0]?.content ?? "");
+    const provenance = saved[0]!.memoryPromptProvenance!;
+    assert.ok(provenance.memoryStart < provenance.memoryEnd);
+    assert.equal(provenance.insertAt, provenance.memoryStart);
+    const savedPrefixBeforeMemory = savedPrompt.slice(0, provenance.memoryStart);
+    assert.match(savedPrefixBeforeMemory, /RULE-FULL-SKILLS-QUOTE/);
+    assert.match(savedPrefixBeforeMemory, /RULE-FULL-KNOWLEDGE-QUOTE/);
+    assert.match(savedPrefixBeforeMemory, /RULE-FULL-MEMORY-QUOTE/);
+    const preview = JSON.parse(executeMemoryCommand(`delete ${deleted.fact.id} --json`, options).output);
+    assert.equal(executeMemoryCommand(`delete ${deleted.fact.id} --confirm ${preview.revision}`, options).success, true);
+
+    const assertRestored = (agent: AutonomousAgent, label: string) => {
+      const prompt = String(agent.getMessages()[0]?.content ?? "");
+      assert.ok(!prompt.includes("RESTORE-METADATA-DELETED"), `${label}: deleted fact removed`);
+      assert.match(prompt, /RESTORE-METADATA-GLOBAL/);
+      assert.match(prompt, /RESTORE-METADATA-KEPT/);
+      assert.ok(prompt.includes("RULE-FULL-SKILLS-QUOTE"));
+      assert.ok(prompt.includes("RULE-FULL-KNOWLEDGE-QUOTE"));
+      assert.ok(prompt.includes("RULE-FULL-MEMORY-QUOTE"));
+      const request = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages(agent.getMessages());
+      const system = String(request[0]?.content ?? "");
+      assert.equal((system.match(/RESTORE-METADATA-KEPT/g) ?? []).length, 1, `${label}: kept fact appears once`);
+      assert.equal((system.match(/RESTORE-METADATA-GLOBAL/g) ?? []).length, 1, `${label}: global fact appears once`);
+      assert.ok(!request.some((message) => String(message.content).includes("RESTORE-METADATA-DELETED")), `${label}: deleted fact absent from request`);
+    };
+
+    assertRestored(restoreFrom(config, saved, false), "metadata unchanged rules");
+    assertRestored(restoreFrom(config, saved, true), "legacy unchanged rules");
+
+    // Rules edited, shortened and removed after save: saved rule bytes stay untouched in both restore paths.
+    for (const [label, nextRules] of [["changed", "# Changed\nRULE-CHANGED-CURRENT\n"], ["shortened", "# S\n"], ["absent", null]] as const) {
+      if (nextRules === null) fs.rmSync(path.join(f.workspace, "AGENTS.md"));
+      else fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), nextRules);
+      assertRestored(restoreFrom(config, saved, false), `metadata ${label} rules`);
+      assertRestored(restoreFrom(config, saved, true), `legacy ${label} rules`);
+    }
+
+    // Unrelated catalog changes after a prompt without rules or memory do not prevent resume or reintroduce stale facts.
+    const catalogWorkspace = path.join(f.root, "catalog-workspace");
+    fs.mkdirSync(catalogWorkspace, { recursive: true });
+    const catalogConfig = buildConfig({ workspace: catalogWorkspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const beforeCatalog = new AutonomousAgent(catalogConfig, 0, { durable: false });
+    agents.push(beforeCatalog);
+    const noRulesSaved = beforeCatalog.getMessages().map((message) => ({ ...message }));
+    assert.ok(!String(noRulesSaved[0]?.content ?? "").includes("FULL-CATALOG-SKILL"));
+    const skillDir = path.join(f.home, ".agents", "skills", "full-catalog-skill");
+    fs.mkdirSync(skillDir, { recursive: true });
+    fs.writeFileSync(path.join(skillDir, "SKILL.md"), "---\nname: full-catalog-skill\ndescription: Handle full catalog resume verification flows with enough detail to appear in the catalog list.\n---\nBODY\n");
+    addMemoryFact({
+      workspace: catalogWorkspace, homeDir: f.home, tier: "global", trusted: true,
+      category: "invariant", statement: "CATALOG-CHANGE-FRESH-GLOBAL", now: NOW,
+    });
+    for (const legacy of [false, true]) {
+      const restored = restoreFrom(catalogConfig, noRulesSaved, legacy);
+      const prompt = String(restored.getMessages()[0]?.content ?? "");
+      const label = legacy ? "legacy catalog change" : "metadata catalog change";
+      assert.equal((prompt.match(/CATALOG-CHANGE-FRESH-GLOBAL/g) ?? []).length, 1, `${label}: fresh fact once`);
+      assert.ok(!prompt.includes("STALE-MEMORY-SENTINEL"), `${label}: resumes without stale memory`);
+      const request = (restored as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages(restored.getMessages());
+      assert.equal((String(request[0]?.content ?? "").match(/CATALOG-CHANGE-FRESH-GLOBAL/g) ?? []).length, 1);
+    }
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
