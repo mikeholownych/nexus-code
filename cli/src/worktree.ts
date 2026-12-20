@@ -655,7 +655,7 @@ export class WorktreeManager {
             expectedDestinationHead: options.expectedDestinationHead,
             currentDestinationHead,
             ...(patchSummary ? { patchSummary } : {}),
-            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging.`,
+            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging, or accept the new head with \`/worktree merge --advance\`.`,
           };
         }
 

@@ -342,10 +342,12 @@ async function worktree(ctx: SlashContext): Promise<SlashOutcome> {
     if (moveTo) ctx.host.setWorkspace(moveTo);
     return reply("worktree", moveTo ? `${result.output}\nWorkspace changed to ${moveTo}` : result.output, result.success);
   }
-  if (sub === "merge" || sub === "discard") {
-    if (!active) return reply("worktree", `No active speculative worktree to ${sub}.`, false);
-    if (sub === "merge") {
-      const result = agent.mergeActiveWorktree();
+  const advance = sub.split(/\s+/).join(" ") === "merge --advance";
+  if (sub === "merge" || advance || sub === "discard") {
+    if (!active) return reply("worktree", `No active speculative worktree to ${advance ? "merge" : sub}.`, false);
+    if (sub === "merge" || advance) {
+      // Typed by the operator only: the decision to merge onto a moved or unrecorded destination.
+      const result = advance ? agent.mergeActiveWorktree(undefined, undefined, { allowDestinationAdvance: true }) : agent.mergeActiveWorktree();
       return result.success
         ? reply("worktree", `Merged ${result.commitsMerged} speculative commit(s) from ${result.branch}.`)
         : reply("worktree", `Merge failed: ${result.error}`, false);
