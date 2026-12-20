@@ -4684,9 +4684,15 @@ export class AutonomousAgent {
    * take: the same request would run as long and fail the same way. Every later submission of the step says what
    * happened and asks for less at once, and once one completes, so does the step's first tool result.
    */
-  private async submitGuardingLength<T>(guard: { step: number; cutAfterMs: number }, messages: ChatMessage[], send: (messages: ChatMessage[]) => Promise<T>): Promise<T> {
+  private async submitGuardingLength<T>(
+    guard: { step: number; cutAfterMs: number },
+    messages: ChatMessage[],
+    send: (messages: ChatMessage[]) => Promise<T>,
+    recheckAmended?: (request: ChatMessage[]) => Promise<ChatMessage[]>,
+  ): Promise<T> {
     const seconds = Math.round(guard.cutAfterMs / 1000);
-    const request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    let request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    if (guard.cutAfterMs && recheckAmended) request = await recheckAmended(request);
     const manifest = this.captureInferenceContextRequest(request, guard.step);
     const started = this.recoveryClock.now();
     try {
@@ -4700,6 +4706,78 @@ export class AutonomousAgent {
       this.settleInferenceContextRequest(manifest.id, "unknown_effect");
       throw err;
     }
+  }
+
+  /**
+   * A recovery retry with the length-guard notice appended is a different request. Recheck its count/estimate and
+   * admission ceiling; when over budget, shed optional memory and re-admit before resending the amended payload.
+   */
+  private async recheckAmendedRecoveryRequest(
+    client: LocalLlmClient,
+    request: ChatMessage[],
+    step: number,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<ChatMessage[]> {
+    const strict = Boolean(this.config.strictTokenCount);
+    const notice = request[request.length - 1]!;
+    let current = request;
+    let lastTokens = 0;
+    let lastSource: CountSource = "client_estimate";
+    let lastUnmeasured: string | undefined;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const limit = this.contextLimit();
+      const reserves = this.getContextReserves();
+      const tools = this.getEffectiveTools();
+      const estimate = calculateContextBudget(current, tools, limit).totalActiveTokens;
+      const scaled = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
+      const caps = this.capabilities;
+      const canTokenize = Boolean(caps?.advertised?.tokenize || caps?.advertised?.via === "llamacpp" || caps?.advertised?.via === "vllm");
+      let count: RequestCount | undefined;
+      let unmeasured: string | undefined;
+      if (!canTokenize) {
+        unmeasured = "the connection advertises no request counting";
+      } else if (this.tokenCountingState === "unavailable" && Date.now() < this.tokenCountingCooldownUntil) {
+        unmeasured = `request counting unavailable (${this.tokenCountingDetail ?? "no detail"})`;
+      } else if (this.tokenCountingState === "unsupported") {
+        unmeasured = "request counting unsupported";
+      } else {
+        try {
+          count = await client.countRequestTokens(current, tools, requestId, signal);
+          this.tokenCountingState = "supported";
+          if (caps) caps.tokenCounting = "supported";
+        } catch (err: any) {
+          if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
+          const kind = err instanceof TokenCountError ? err.kind : "unavailable";
+          this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
+          this.tokenCountingDetail = `${kind}: ${String(err?.message ?? err).slice(0, 160)}`;
+          this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
+          if (caps) caps.tokenCounting = this.tokenCountingState;
+          unmeasured = `request counting ${this.tokenCountingDetail}`;
+        }
+      }
+      const source: CountSource = count?.source ?? "client_estimate";
+      const tokens = count?.promptTokens ?? scaled;
+      lastTokens = tokens; lastSource = source; lastUnmeasured = unmeasured;
+      this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
+      if (strict && source !== "exact_sampled_worker" && source !== "exact_admitted") {
+        throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, unmeasured: `strict counting: ${unmeasured ?? `only a ${source} count is available`}` });
+      }
+      const ceiling = this.rejectedFallbackTargetTokens;
+      const fits = isContextAdmissible(tokens, limit, reserves.completion, reserves.toolResponse)
+        && (ceiling === undefined || tokens <= ceiling);
+      if (fits) return current;
+      if (!this.shedNextMemoryStage(step, requestId, "recovery_amended_overflow")) {
+        throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, ...(unmeasured ? { unmeasured } : {}) });
+      }
+      this.admittedRequest = undefined;
+      await this.admitWithFindings(client, step, requestId, signal);
+      await this.measureAdmission(client, step, requestId, signal);
+      current = [...this.admittedSubmissionMessages(), notice];
+    }
+    const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    throw new ContextBudgetError(lastTokens, reserves.completion, reserves.toolResponse, limit, { source: lastSource, ...(lastUnmeasured ? { unmeasured: lastUnmeasured } : {}) });
   }
 
   /** Record only source references and measurements for the exact arrays passed to an adapter. */
@@ -6275,8 +6353,12 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           endpoint: activeClient.endpoint,
         }).run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-            this.submitGuardingLength(lengthGuard, admittedMessages, (request) =>
-              activeClient.chatCompletion(request, admittedTools, s.requestId, signal))),
+            this.submitGuardingLength(
+              lengthGuard,
+              admittedMessages,
+              (request: ChatMessage[]) => activeClient.chatCompletion(request, admittedTools, s.requestId, signal),
+              (amended: ChatMessage[]) => this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal),
+            )),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })

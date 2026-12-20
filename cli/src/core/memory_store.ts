@@ -307,7 +307,7 @@ function decodeSingle<K extends "working" | "digest">(kind: K, file: string, roo
   }
 }
 
-const DELETE_STATE_LIMIT = 64 * 1024;
+const DELETE_STATE_LIMIT = 512 * 1024;
 const DELETE_STATE_MAX_ENTRIES = 256;
 
 interface DeleteStateEntry {
@@ -316,6 +316,8 @@ interface DeleteStateEntry {
   readonly revision: string;
   readonly archiveMatches: number;
   readonly stage: "prepared" | "complete";
+  /** Private copy of the target fact retained while deletion is unresolved, so an interrupted deletion can settle. */
+  readonly fact?: MemoryFact;
 }
 
 function deleteStatePath(paths: MemoryPaths, tier: MemoryTier): string {
@@ -346,7 +348,18 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
     if (typeof entry.revision !== "string" || !/^[a-f0-9]{16,64}$/.test(entry.revision)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry revision is invalid");
     if (typeof entry.archiveMatches !== "number" || !Number.isInteger(entry.archiveMatches) || entry.archiveMatches < 0) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry archive count is invalid");
     if (entry.stage !== "prepared" && entry.stage !== "complete") throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry stage is invalid");
-    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage });
+    let fact: MemoryFact | undefined;
+    if (entry.fact !== undefined) {
+      try {
+        const candidate = entry.fact as MemoryFact;
+        if (!candidate || typeof candidate !== "object" || Array.isArray(candidate) || candidate.id !== entry.id) throw new Error("invalid");
+        encodeMemory(entry.tier === "global" ? "user" : "project", [candidate]);
+        fact = candidate;
+      } catch {
+        throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry fact is invalid");
+      }
+    }
+    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(fact ? { fact } : {}) });
   }
   return entries;
 }
@@ -393,6 +406,39 @@ function writeDeleteState(file: string, root: string, entries: readonly DeleteSt
     if (error instanceof MemoryStoreError) throw error;
     throw new MemoryStoreError("MEMORY_DELETE_STATE_FAILED", "memory delete state could not be published");
   }
+}
+
+/** Finish prepared deletions under the tier lock, including when the active record is already absent. */
+function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: string): { recovered: Map<string, MemoryFact>; archivePurged: number } {
+  const stateFile = deleteStatePath(paths, tier);
+  if (!fs.existsSync(stateFile)) return { recovered: new Map(), archivePurged: 0 };
+  const entries = readDeleteState(stateFile, root);
+  const prepared = entries.filter((entry) => entry.stage === "prepared" && entry.tier === tier);
+  if (!prepared.length) return { recovered: new Map(), archivePurged: 0 };
+  if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+  const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+  const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+  const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+  const diagnostics: MemoryDiagnostic[] = [];
+  const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+  if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before recovering deletions");
+  const active = new Map(loaded.facts.map((fact) => [fact.id, fact]));
+  const recovered = new Map<string, MemoryFact>();
+  let archivePurged = 0;
+  for (const entry of prepared) {
+    archivePurged += purgeArchiveId(paths, root, archive, entry.id);
+    const fact = active.get(entry.id) ?? entry.fact;
+    if (fact) recovered.set(entry.id, fact);
+  }
+  const ids = new Set(prepared.map((entry) => entry.id));
+  const kept = loaded.facts.filter((fact) => !ids.has(fact.id));
+  if (kept.length !== loaded.facts.length) writeCanonical(paths, root, target, kind, kept);
+  const updated = entries.map((entry) => entry.stage === "prepared" && entry.tier === tier
+    ? { id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: "complete" as const }
+    : entry);
+  writeDeleteState(stateFile, root, boundDeleteEntries(updated));
+  return { recovered, archivePurged };
 }
 
 /** Read-only tombstone view for admission; malformed private metadata never blocks inspection. */
@@ -1029,20 +1075,27 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
   const warnings: string[] = [];
 
   const compute = (): AddMemoryFactResult => {
-    if (input.dryRun !== true && fs.existsSync(transactionPath(paths, tier))) {
-      if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
-      reconcileAddTransaction(paths, tier, root);
+    if (input.dryRun !== true) {
+      if (fs.existsSync(transactionPath(paths, tier))) {
+        if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+        reconcileAddTransaction(paths, tier, root);
+      }
+      reconcilePreparedDeletes(paths, tier, root);
     }
     const diagnostics: MemoryDiagnostic[] = [];
     const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
-    const revision = createHash("sha256").update(JSON.stringify({
-      schemaVersion: 1, tier, facts: loaded.facts, category, statement,
-      scopePaths: scopes, supersedes: input.supersedes ?? null, pinned: input.pinned ?? null,
-    })).digest("hex");
-    if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
-      throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory store changed since preview; run the add command again for a fresh digest");
-    }
+    const revisionFor = (supersededId: string | null, evictedIds: readonly string[], duplicateId: string | null = null): string =>
+      createHash("sha256").update(JSON.stringify({
+        schemaVersion: 1, tier, facts: loaded.facts, category, statement,
+        scopePaths: scopes, supersedes: input.supersedes ?? null, pinned: input.pinned ?? null,
+        plannedSuperseded: supersededId, plannedEvicted: evictedIds, duplicateId,
+      })).digest("hex");
+    const checkRevision = (revision: string): void => {
+      if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+        throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory store or eviction plan changed since preview; run the add command again for a fresh digest");
+      }
+    };
     let facts = [...loaded.facts];
     let superseded: MemoryFact | null = null;
     if (input.supersedes !== undefined) {
@@ -1052,7 +1105,11 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
       facts = facts.filter((fact) => fact.id !== targetFact.id);
     }
     const duplicate = findDuplicate(facts, category, scopes, statement);
-    if (duplicate && !superseded) return { status: "duplicate", fact: duplicate, superseded: null, evicted: [], warnings, revision };
+    if (duplicate && !superseded) {
+      const revision = revisionFor(null, [], duplicate.id);
+      checkRevision(revision);
+      return { status: "duplicate", fact: duplicate, superseded: null, evicted: [], warnings, revision };
+    }
     if (superseded) {
       const conflict = facts.find((fact) => fact.category === category && sameScope(fact.scope_paths, scopes) && similarity(statement, fact.statement) >= 0.80);
       if (conflict) throw new MemoryStoreError("MEMORY_CONFLICT", "replacement collides with a different active fact; review is required");
@@ -1087,6 +1144,8 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
       evicted = overflow.evicted;
     }
     checkPinCap(kept, tier);
+    const revision = revisionFor(superseded?.id ?? null, evicted.map((item) => item.id));
+    checkRevision(revision);
     if (input.dryRun === true) {
       return { status: "added", fact, superseded, evicted, warnings, revision };
     }
@@ -1230,18 +1289,41 @@ function locateDeleteTarget(input: FactMutationInput): { tier: MemoryTier; fact:
 /** Read-only preview of an explicit deletion: exact tier, fact, pin, archive matches and fresh target digest. */
 export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePreview {
   const located = locateDeleteTarget(input);
-  if (!located) {
-    if (input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
-    throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+  if (located) {
+    return Object.freeze({
+      id: located.fact.id,
+      tier: located.tier,
+      fact: located.fact,
+      pinned: located.fact.pinned,
+      archiveMatches: located.snapshot.matches,
+      revision: located.revision,
+    });
   }
-  return Object.freeze({
-    id: located.fact.id,
-    tier: located.tier,
-    fact: located.fact,
-    pinned: located.fact.pinned,
-    archiveMatches: located.snapshot.matches,
-    revision: located.revision,
-  });
+  // An interrupted deletion whose active record is already gone can still be previewed/confirmed from its
+  // private journal fact and original revision; confirmation settles it under the tier lock.
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  for (const tier of ["global", "project"] as const) {
+    if (tier === "project" && input.trusted !== true) continue;
+    const root = tier === "global" ? paths.home : paths.workspace;
+    try {
+      const entry = readDeleteState(deleteStatePath(paths, tier), root)
+        .find((item) => item.id === input.id && item.tier === tier && item.stage === "prepared" && item.fact);
+      if (entry?.fact) {
+        return Object.freeze({
+          id: entry.fact.id,
+          tier,
+          fact: entry.fact,
+          pinned: entry.fact.pinned,
+          archiveMatches: entry.archiveMatches,
+          revision: entry.revision,
+        });
+      }
+    } catch {
+      // Invalid private metadata cannot authorize a preview.
+    }
+  }
+  if (input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
+  throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
 }
 
 export interface DeleteMemoryFactInput extends FactMutationInput {
@@ -1274,6 +1356,22 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
         reconcileAddTransaction(paths, tier, root);
       }
+      const entriesBefore = readDeleteState(stateFile, root);
+      const recovering = entriesBefore.find((entry) => entry.id === input.id && entry.tier === tier && entry.stage === "prepared");
+      if (recovering && input.expectedRevision !== undefined && input.expectedRevision !== recovering.revision) {
+        throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run the command again for a fresh digest");
+      }
+      const reconciled = reconcilePreparedDeletes(paths, tier, root);
+      if (recovering) {
+        const fact = reconciled.recovered.get(input.id) ?? recovering.fact;
+        if (fact) {
+          return {
+            fact, tier, archiveMatches: recovering.archiveMatches, archivePurged: reconciled.archivePurged,
+            warnings: [],
+          };
+        }
+        throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+      }
       const diagnostics: MemoryDiagnostic[] = [];
       const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
       if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before deleting");
@@ -1290,7 +1388,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         if (ignoreWarning) warnings.push(ignoreWarning);
       }
       const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
-      const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared" };
+      const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", fact: loaded.facts[index]! };
       const preparedEntries = boundDeleteEntries([...entries, prepared]);
       writeDeleteState(stateFile, root, preparedEntries);
       // Archive purge is published and verified before the active record is removed. If anything below fails,
@@ -1298,7 +1396,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       const archivePurged = purgeArchiveId(paths, root, archive, input.id);
       const kept = loaded.facts.filter((fact) => fact.id !== input.id);
       writeCanonical(paths, root, target, kind, kept);
-      const tombstone: DeleteStateEntry = { ...prepared, stage: "complete" };
+      const tombstone: DeleteStateEntry = { id: prepared.id, tier: prepared.tier, revision: prepared.revision, archiveMatches: prepared.archiveMatches, stage: "complete" };
       writeDeleteState(stateFile, root, boundDeleteEntries([...entries, tombstone]));
       return {
         fact: loaded.facts[index]!,
@@ -1331,6 +1429,7 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
           if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
           reconcileAddTransaction(paths, tier, root);
         }
+        reconcilePreparedDeletes(paths, tier, root);
         const diagnostics: MemoryDiagnostic[] = [];
         const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
         if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
@@ -1420,6 +1519,7 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
       if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
       reconcileAddTransaction(paths, tier, root);
     }
+    reconcilePreparedDeletes(paths, tier, root);
     const current = read();
     if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
       throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "prune candidates changed since preview; run the prune preview again");

@@ -12,6 +12,7 @@ import {
   MemoryStoreError,
   addMemoryFact,
   deleteMemoryFact,
+  deleteMemoryFactDetailed,
   loadMemoryState,
   memoryPaths,
   previewMemoryDelete,
@@ -661,7 +662,7 @@ test("pin, delete and prune settle pending add transactions under the tier lock 
   }
 });
 
-test("delete journal keeps unresolved deletions and refuses new deletes when it cannot retain them", () => {
+test("delete journal reconciles unresolved deletions under the lock and rotates only completed tombstones", () => {
   const f = fixture();
   try {
     const paths = memoryPaths(f.workspace, f.home);
@@ -680,16 +681,65 @@ test("delete journal keeps unresolved deletions and refuses new deletes when it 
     assert.equal(removed.id, second.fact.id);
     const after = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ id: string; stage: string }> };
     assert.equal(after.entries.length, 256);
-    assert.ok(after.entries.some((entry) => entry.id === first.fact.id && entry.stage === "prepared"), "unresolved prepared entry is never rotated out");
+    assert.ok(after.entries.every((entry) => entry.stage === "complete"), "prepared deletion is recovered before the new mutation");
     assert.ok(!after.entries.some((entry) => entry.id === "complete-0"), "oldest completed tombstones rotate first");
 
     const fullPrepared = Array.from({ length: 256 }, (_, i) => ({
       id: i === 0 ? first.fact.id : `prepared-${i}`, tier: "project", revision: "c".repeat(64), archiveMatches: 0, stage: "prepared",
     }));
     fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: fullPrepared }) + "\n", { mode: 0o600 });
-    assert.throws(() => deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: third.fact.id }), /MEMORY_DELETE_JOURNAL_FULL/);
-    assert.ok(decodeMemory("project", fs.readFileSync(paths.projectFacts)).some((fact) => fact.id === third.fact.id), "refused delete leaves the active fact untouched");
+    const removedThird = deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: third.fact.id });
+    assert.equal(removedThird.id, third.fact.id, "a full prepared journal is reconciled before accepting the next delete");
+    const fullAfter = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ stage: string }> };
+    assert.ok(fullAfter.entries.length <= 256 && fullAfter.entries.every((entry) => entry.stage === "complete"));
   } finally {
+    f.cleanup();
+  }
+});
+
+test("delete interrupted between active removal and completion recovers from preview and confirmation", () => {
+  const f = fixture();
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const originalRename = fs.renameSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const fact = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Interrupted delete recovery fact", pinned: true, now: NOW });
+    const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id });
+    let stateRenames = 0;
+    (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === paths.projectDeleteState) {
+        stateRenames++;
+        if (stateRenames === 2) throw new Error("injected complete-state failure");
+      }
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => deleteMemoryFactDetailed({
+      workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, expectedRevision: preview.revision,
+    }), /MEMORY_DELETE_STATE_FAILED/);
+    assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)), [], "active record was removed before interruption");
+    const pending = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ id: string; stage: string; revision: string; fact?: unknown }> };
+    assert.equal(pending.entries.at(-1)?.stage, "prepared");
+    assert.ok(pending.entries.at(-1)?.fact, "prepared delete retained the target fact privately");
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+
+    const recoveredPreview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id });
+    assert.equal(recoveredPreview.fact.id, fact.fact.id, "preview recovers from the pending delete journal when active is absent");
+    assert.equal(recoveredPreview.revision, pending.entries.at(-1)?.revision);
+    const recovered = deleteMemoryFactDetailed({
+      workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, expectedRevision: recoveredPreview.revision,
+    });
+    assert.equal(recovered.fact.id, fact.fact.id);
+    const settled = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ id: string; stage: string; fact?: unknown }> };
+    assert.ok(settled.entries.every((entry) => entry.stage === "complete"), "prepared deletion is settled");
+    assert.equal(settled.entries.find((entry) => entry.id === fact.fact.id)?.fact, undefined, "completed tombstone drops private fact copy");
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 0);
+  } finally {
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
   }
 });

@@ -792,11 +792,11 @@ test("memory list and show surface slot admission and estimate/omission indicato
     assert.ok(report.facts.some((fact: { admission?: { slot: string | null; reason?: string } }) => fact.admission?.slot === null && typeof fact.admission?.reason === "string"), "excluded facts carry their rejection reason");
     assert.ok(report.facts.some((fact: { admission?: { slot: string | null } }) => fact.admission?.slot === "prefix"), "admitted facts carry their slot");
     const text = executeMemoryCommand("list", options).output;
-    assert.match(text, /Memory admission: estimated=true/);
+    assert.match(text, /Memory admission preview \(untargeted; live request also applies targets, branch, frozen prefix and shedding\): estimated=true/);
     assert.match(text, /omitted fact .*slot_budget|omitted fact .*total_budget/);
     const excludedId = report.facts.find((fact: { admission?: { slot: string | null } }) => fact.admission?.slot === null).id;
     const shown = executeMemoryCommand(`show ${excludedId}`, options);
-    assert.match(shown.output, /Admission: excluded \(/);
+    assert.match(shown.output, /Admission preview \(untargeted\): excluded \(/);
     assert.match(executeMemoryCommand(`show ${excludedId} --json`, options).output, /"estimated": true/);
   } finally {
     f.cleanup();
@@ -895,6 +895,53 @@ test("estimate-only admission rejects an over-budget bound projection by sheddin
     const budget = calculateContextBudget(bound.messages, agent.getEffectiveTools(), 8000).totalActiveTokens;
     assert.ok(budget <= 6000, `bound estimate ${budget} must fit the 8000 window after reserves`);
     assert.equal(Boolean((agent as any).memoryShedding.recall || (agent as any).memoryShedding.working !== "full" || (agent as any).memoryShedding.prefix), true, "overflow is resolved by ordered memory shedding");
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("length-guarded recovery retry rechecks and counts the amended payload before sending", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "auto", fullAccess: true, strictTokenCount: true });
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    (agent as any).capabilities = {
+      model: "m", observedAt: new Date().toISOString(), discovery: "supported",
+      advertised: { via: "aihost_gateway", contextLength: 100000, tokenize: true },
+      tokenCounting: "supported", contextLimit: 100000, contextSource: "advertised",
+      outputAllowance: 1000, outputSource: "advertised",
+    };
+    const seen: ChatMessage[][] = [];
+    const fakeClient = {
+      endpoint: config.endpoint,
+      getModel: () => "m",
+      setOutputAllowance: () => {},
+      countRequestTokens: async (messages: ChatMessage[]) => {
+        seen.push(messages);
+        return { promptTokens: 300, source: "exact_sampled_worker" as const };
+      },
+    };
+    const base: ChatMessage[] = [
+      { role: "system", content: "stable" },
+      { role: "user", content: "original request" },
+    ];
+    agent.restoreSession(base, false);
+    const amended = [...base, { role: "user" as const, content: "[Nexus: recovery notice]" }];
+    const rechecked = await (agent as any).recheckAmendedRecoveryRequest(fakeClient, amended, 1, "retry-request", undefined);
+    assert.equal(rechecked.length, 3);
+    assert.equal(seen.length, 1, "strict counting measures the amended retry rather than trusting prior admission");
+    assert.match(String(seen[0]?.[2]?.content), /recovery notice/);
+    assert.equal(JSON.stringify(rechecked), JSON.stringify(amended));
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

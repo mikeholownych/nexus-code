@@ -885,8 +885,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       try {
         assistantMessage = await recovery.run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-              this.submitGuardingLength(lengthGuard, admittedMessages, (request: ChatMessage[]) =>
-                activeClient.chatCompletionStream(
+              this.submitGuardingLength(
+                lengthGuard,
+                admittedMessages,
+                (request: ChatMessage[]) => activeClient.chatCompletionStream(
                   request,
                   admittedTools,
                   (token: string) => {
@@ -901,7 +903,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                   },
                   s.requestId,
                   signal,
-                )),
+                ),
+                (amended: ChatMessage[]) => this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal),
+              ),
             ),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"

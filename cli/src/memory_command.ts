@@ -145,6 +145,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
           ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factReport(fact, "project", admissionOf(fact))) : []),
         ],
         admission: {
+          preview: true,
+          untargeted: true,
           estimated: projection.estimated,
           tokens: projection.tokens,
           bytes: projection.bytes,
@@ -186,7 +188,7 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
     for (const digest of loaded.digests) lines.push(`session  digest  ${digest.session_id}  ${safeText(digest.summary)}`);
   }
   if (!lines.length) lines.push("No memory records.");
-  lines.push("", `Memory admission: estimated=${projection.estimated} tokens=${projection.tokens}/${projection.limits.totalTokens} bytes=${projection.bytes}/${projection.limits.totalBytes} omissions=${projection.omissions.length}`);
+  lines.push("", `Memory admission preview (untargeted; live request also applies targets, branch, frozen prefix and shedding): estimated=${projection.estimated} tokens=${projection.tokens}/${projection.limits.totalTokens} bytes=${projection.bytes}/${projection.limits.totalBytes} omissions=${projection.omissions.length}`);
   for (const item of projection.omissions) lines.push(`! omitted ${item.kind} ${safeText(item.id)}: ${item.reason}`);
   if (loaded.diagnostics.length) {
     lines.push("", "Diagnostics:");
@@ -221,7 +223,7 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
       `Tokens: ${fact.tokens} (estimate) · created ${fact.created_at} · last used ${fact.last_used_at}`,
       `Supersedes: ${fact.supersedes ?? "none"}`,
       `Statement: ${safeText(fact.statement)}`,
-      `Admission: ${admission.slot ? `slot=${admission.slot}` : `excluded${admission.reason ? ` (${admission.reason})` : ""}`} · estimated=${projection.estimated}`,
+      `Admission preview (untargeted): ${admission.slot ? `slot=${admission.slot}` : `excluded${admission.reason ? ` (${admission.reason})` : ""}`} · estimated=${projection.estimated}`,
     ];
     return { success: true, output: lines.join("\n") };
   }
