@@ -572,7 +572,7 @@ test("restored sessions regenerate the Prefix before the first resumed request f
   const agents: AutonomousAgent[] = [];
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), "# Rules\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- RULE-LIST-ITEM-ONE\n- RULE-LIST-ITEM-TWO\n");
+    fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), "# Rules\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- RULE-LIST-ITEM-ONE\n- RULE-LIST-ITEM-TWO\n### Specialized Agent Skills Available:\nYou have access to specialized skills.\n- RULE-KEEP-SKILLS-LIST\n### Persistent Project Knowledge & Conventions [source: /rule/path] [trust: unverified memory; not evidence]:\n- RULE-KEEP-KNOWLEDGE-LIST\n");
     addConfirmed(options, 'add invariant "RESTORE-GLOBAL-VALID" --global');
     const project = addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
@@ -594,10 +594,30 @@ test("restored sessions regenerate the Prefix before the first resumed request f
     assert.ok(!restoredPrompt.includes("RESTORE-PROJECT-DELETED"), "resume removes a pinned fact deleted in another session");
     assert.match(restoredPrompt, /RULE-LIST-ITEM-ONE/, "rule content with a heading-like example is preserved");
     assert.match(restoredPrompt, /RULE-LIST-ITEM-TWO/);
+    assert.match(restoredPrompt, /RULE-KEEP-SKILLS-LIST/);
+    assert.match(restoredPrompt, /RULE-KEEP-KNOWLEDGE-LIST/);
+    assert.equal((restoredPrompt.match(/RESTORE-PROJECT-DELETED/g) ?? []).length, 0);
     const requestMessages = (resumed as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
     const shaped = requestMessages.call(resumed, resumed.getMessages());
     assert.equal(shaped.some((message) => String(message.content).includes("RESTORE-PROJECT-DELETED")), false, "deleted Prefix text never reaches a resumed request");
     assert.match(String(shaped[0]?.content ?? ""), /RULE-LIST-ITEM-ONE/, "outgoing request retains rule content");
+
+    // No-op restore must preserve the prompt byte-for-byte (including section separators) with exactly one Prefix copy.
+    const stable = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(stable);
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "RESTORE-NOOP-PINNED-FACT", pinned: true, now: NOW,
+    });
+    const stableSource = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(stableSource);
+    const stableSaved = stableSource.getMessages().map((message) => ({ ...message }));
+    const savedContent = String(stableSaved[0]?.content ?? "");
+    assert.equal((savedContent.match(/RESTORE-NOOP-PINNED-FACT/g) ?? []).length, 1);
+    stable.restoreSession(stableSaved, false);
+    const noopRestored = String(stable.getMessages()[0]?.content ?? "");
+    assert.equal(noopRestored, savedContent, "unchanged restore preserves prompt bytes including separators");
+    assert.equal((noopRestored.match(/RESTORE-NOOP-PINNED-FACT/g) ?? []).length, 1, "no-op restore does not duplicate the Prefix");
 
     addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,

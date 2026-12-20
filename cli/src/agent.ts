@@ -3532,52 +3532,89 @@ export class AutonomousAgent {
   private restoreMemoryPrefix(): void {
     this.admittedRequest = undefined;
     this.resetMemoryShedding();
-    this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
-    this.memoryPrefixDigest = "";
     const first = this.messages?.[0];
-    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) {
+      this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      return;
+    }
     if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
-        !first.content.includes("### Operating Rules:")) return;
+        !first.content.includes("### Operating Rules:")) {
+      this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      return;
+    }
     const fresh = this.currentMemoryPrefix();
+    const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
+    let projectRules: string | null = null;
+    if (!this.config.rulesConfigError) {
+      try {
+        const rulesStartup = resolveTrustedProjectRules(this.config.workspace, undefined, {
+          ...(this.config.rules ? { rules: this.config.rules } : {}),
+          readOnly: Boolean(this.config.readOnly),
+          availableInputTokens,
+        });
+        if (!rulesStartup.contextLimitReached) projectRules = rulesStartup.prompt;
+      } catch {
+        projectRules = null;
+      }
+    }
+    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
+    const skillsSection = this.skillManager ? `\n${catalog}` : "";
+    const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
+    const generatedTail = `${skillsSection}${knowledgeSection}\n\n${NEXUS_RUNTIME_IDENTITY}`;
+    let tailStart = -1;
+    if (rulesSection) {
+      const rulesAt = first.content.indexOf(rulesSection);
+      if (rulesAt >= 0) tailStart = rulesAt + rulesSection.length;
+    }
+    if (tailStart < 0 && generatedTail && first.content.endsWith(generatedTail)) {
+      tailStart = first.content.length - generatedTail.length;
+    }
+    if (tailStart < 0) {
+      throw new Error("Unable to locate the generated memory section boundary in the restored prompt; refusing to rewrite it");
+    }
+    const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+    const marker = `\n${header}\n`;
+    let oldText: string | null = null;
+    let memoryEnd = tailStart;
+    if (first.content.startsWith(marker, tailStart)) {
+      let cursor = tailStart + marker.length;
+      const lines: string[] = [];
+      for (;;) {
+        const newline = first.content.indexOf("\n", cursor);
+        if (newline < 0) break;
+        const line = first.content.slice(cursor, newline);
+        if (!line.startsWith("- [global:") && !line.startsWith("- [project:")) break;
+        lines.push(line);
+        cursor = newline + 1;
+      }
+      if (!lines.length) throw new Error("Malformed generated memory section in restored prompt; refusing to rewrite it");
+      memoryEnd = cursor;
+      oldText = first.content.slice(tailStart + 1, memoryEnd - 1);
+    }
+    let content = first.content;
+    if (fresh && oldText === fresh.text) {
+      // No-op: preserve every byte, including separators between generated sections.
+    } else if (fresh) {
+      content = first.content.slice(0, tailStart) + `\n${fresh.text}\n` + first.content.slice(memoryEnd);
+    } else if (oldText !== null) {
+      content = first.content.slice(0, tailStart) + first.content.slice(memoryEnd);
+    }
+    if (fresh) {
+      const expected = `\n${fresh.text}\n`;
+      if (content.slice(tailStart, tailStart + expected.length) !== expected) {
+        throw new Error("Generated memory section verification failed in restored prompt");
+      }
+    }
+    if (content !== first.content) this.messages[0] = { ...first, content };
     this.memoryPrefixEpoch = fresh
       ? { factIds: fresh.factIds, tokens: fresh.tokens, bytes: fresh.bytes }
       : { factIds: [], tokens: 0, bytes: 0 };
     this.memoryPrefixDigest = fresh?.digest ?? "";
-    const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
-    let content = first.content;
-    // Locate the generated section boundary outside the (untrusted) rule block. Skills are identified by their
-    // heading+intro pair (rules may quote the heading), knowledge by its full generated header plus entry shape,
-    // and the runtime identity is always the appended tail.
-    const skillMarker = "\n### Specialized Agent Skills Available:\nYou have access to specialized skills.";
-    const knowledgePattern = /\n### Persistent Project Knowledge & Conventions \[source: [^\n]+\] \[trust: unverified memory; not evidence\]:\n- \[/g;
-    const boundaries: number[] = [];
-    const skillAt = content.lastIndexOf(skillMarker);
-    if (skillAt >= 0) boundaries.push(skillAt);
-    let knowledgeAt = -1;
-    for (const match of content.matchAll(knowledgePattern)) knowledgeAt = match.index ?? knowledgeAt;
-    if (knowledgeAt >= 0) boundaries.push(knowledgeAt);
-    const runtimeAt = content.lastIndexOf(`\n\n${NEXUS_RUNTIME_IDENTITY}`);
-    if (runtimeAt >= 0) boundaries.push(runtimeAt);
-    const boundary = boundaries.length ? Math.min(...boundaries) : content.length;
-    // The generated memory section, when present, is the header + fact lines immediately preceding this boundary
-    // (only newlines between its final line and the next generated section).
-    const beforeBoundary = content.slice(0, boundary);
-    const trimmed = beforeBoundary.replace(/\n+$/u, "");
-    const candidateStart = trimmed.lastIndexOf(`\n${header}\n`);
-    let generatedStart = -1;
-    if (candidateStart >= 0) {
-      const lines = trimmed.slice(candidateStart + 1 + header.length + 1).split("\n");
-      if (lines.length > 0 && lines.every((line) => line.startsWith("- [global:") || line.startsWith("- [project:"))) {
-        generatedStart = candidateStart;
-      }
-    }
-    if (generatedStart >= 0) {
-      const replacement = fresh ? `\n${fresh.text}\n` : "";
-      content = content.slice(0, generatedStart) + replacement + content.slice(boundary);
-    } else if (fresh) {
-      content = `${content.slice(0, boundary)}\n${fresh.text}\n${content.slice(boundary)}`;
-    }
-    if (content !== first.content) this.messages[0] = { ...first, content };
   }
 
   /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */
