@@ -333,7 +333,8 @@ export function buildGoalProgressCandidate(
     tree: snapshot.tree,
     indexDigest,
     materialHash: snapshot.materialHash,
-    candidateId: `cand-${candidateDigest.slice(0, 16)}`,
+    // Keep derived ids below the 20-character high-entropy token threshold used by persistence redaction.
+    candidateId: `cand-${candidateDigest.slice(0, 12)}`,
     candidateDigest,
     scopeRevision: snapshot.scopeRevision,
     ledgerRevision,
