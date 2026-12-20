@@ -101,8 +101,8 @@ function integrationCheckoutProblem(plan: OperationGitPlan): string | undefined 
       return "the integration branch no longer contains the operation's base commit; restore the branch";
     }
     return undefined;
-  } catch (error: any) {
-    return `the integration worktree cannot be used: ${error?.message ?? error}`;
+  } catch (error) {
+    return `the integration worktree cannot be used: ${error instanceof Error ? error.message : String(error)}`;
   }
 }
 
