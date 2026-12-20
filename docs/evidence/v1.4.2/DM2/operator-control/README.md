@@ -262,6 +262,21 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   left, the original preview match count is reported as purged and no `MEMORY_DELETE_INCOMPLETE` warning is emitted;
   partial-delete command test asserts the resumed confirmation reports full purge progress.
 
+`74b0eea18` addresses the eighteenth and nineteenth independent reviews of `939b68a7f`:
+
+- Recovery amended-request counting now revalidates memory and tool state after every asynchronous count attempt,
+  including counter rejection and estimate fallback, refreshing/re-admitting on change; test covers a failing counter
+  that deletes a fact and changes tools.
+- Resume preserves all non-memory system-prompt sections (including acceptance requirements) and swaps only the
+  memory section while binding the Prefix epoch/digest; `request_shape` resume test passes.
+- Compaction candidates that only rewrite generated system records without removing conversation messages are no
+  longer accepted as fitting while being discarded by commit; generated record refreshes publish cleanly, restoring
+  the `context_convergence` findings recovery test on request 19.
+- Prepared delete entries persist expected pre/post active and archive digests; recovery verifies exact old/new states
+  and refuses `MEMORY_DELETE_CONFLICT` on intervening edits instead of removing a newer fact. Test covers conflict.
+- Stack-frame rejection inspects raw multiline structure before whitespace normalization, catching short JS traces;
+  digest retention reports `incomplete` when a stale unlink fails and keeps unresolved state visible; tests added.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -305,3 +320,5 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `1abf0681c`: same gates exit 0; focused suites 123 passed on Node 24 and 123 on Node 22.
 - Follow-up `c66c2303e`: same gates exit 0; focused suites 126 passed on Node 24 and 126 on Node 22.
 - Follow-up `6528e3b19`: same gates exit 0; focused suites 127 passed on Node 24 and 127 on Node 22.
+- Follow-up `74b0eea18`: same gates exit 0; focused suites 130 passed on Node 24 and 130 on Node 22; isolated
+  `context_convergence` findings-recovery and `request_shape` resume tests pass.
