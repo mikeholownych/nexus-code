@@ -291,6 +291,18 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   success; Git-backed Recall test initializes Git only on Linux. New test code removes `as any` casts via typed
   adapters and narrowed filesystem mocks.
 
+`3ee269bcd` addresses the twenty-first independent review of `c3dc49b3d`:
+
+- Invalid/unreadable deletion journals now withhold the affected memory tier from full and prefix-only admission instead
+  of treating the journal as empty; diagnostics/warnings report `MEMORY_DELETE_STATE_INVALID`. Tests cover partial
+  digest journals withholding active project facts until repaired.
+- Resume memory-section insertion and replacement are bound to generated section boundaries after the rule block using
+  the skills heading+intro marker, full knowledge header+entry shape, and terminal runtime identity; heading-like rule
+  content no longer misplaces the Prefix or loses rule list items. Test covers no-original-Prefix insertion with quoted
+  skills/knowledge headings and byte-preserved rule content.
+- Legacy/partial delete journal mismatch guidance points to removing or repairing the prepared `delete_state.json` entry
+  instead of advising a repeated confirmation that cannot succeed.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -337,4 +349,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `74b0eea18`: same gates exit 0; focused suites 130 passed on Node 24 and 130 on Node 22; isolated
   `context_convergence` findings-recovery and `request_shape` resume tests pass.
 - Follow-up `58a3dc0bf`: same gates exit 0; focused suites 132 passed on Node 24 and 132 on Node 22; isolated
+  `request_shape` and `context_convergence` tests pass.
+- Follow-up `3ee269bcd`: same gates exit 0; focused suites 133 passed on Node 24 and 133 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
