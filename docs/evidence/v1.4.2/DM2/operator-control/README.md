@@ -1,0 +1,94 @@
+# Durable memory operator control (DM2 / DX1 core)
+
+Base `30ce1e6c6bb85d5ea7f7ad5f6a5987e0c0938ba9` (release/v1.4.2 after #1558). Implementation `f803f65f203ecea4628d5700ba7e7c9d5aaa407d`.
+
+This slice implements the operator/project fact stores, deterministic prompt slots, redaction/budgets and
+`/memory` command described in `docs/DURABLE_MEMORY_V1_4_2.md` ("Deterministic writes and retention",
+"Prompt admission and operator control", "Commands and Ratatui"). It builds on the landed DM1 memory_v1 codec,
+ignore policy and initialization modules without changing the wire format.
+
+## Implemented
+
+- `cli/src/core/memory_store.ts`
+  - Strict bounded reads and canonical writes (`memory_schema.encodeMemory`/`decodeMemory`) for
+    `~/.nexus/memory/user_facts.jsonl` (4 KiB), `.nexus/memory/facts.jsonl` (16 KiB),
+    `.nexus/memory/working_state.json` (4 KiB), and `.nexus/memory/sessions/*.json` (1.5 KiB each).
+  - Logical quarantine for malformed, oversized, linked or secret-bearing records; source files are left unchanged.
+  - Add pipeline: NFKC/whitespace normalization, 400-scalar limit, secret rejection via `redactForPersistence`,
+    stack/tool-dump rejection, concrete-path/symbol/command check for `architecture`/`build_env`, scope validation and
+    byte-order sorting, exact/shingle deduplication with conflict review for changed literals/negations/commands,
+    same-tier supersession with pin preservation and archive append, pin caps (2 KiB global / 8 KiB project),
+    project score-based eviction to the 13,926-byte target, and user-store overflow refusal.
+  - Owner locks under `~/.nexus/memory/locks/`, atomic temp+fsync+rename writes, delete archive purge, and
+    trust-gated project reads/writes. Project writes attempt DM1 ignore initialization when the workspace is a Git
+    repository and surface `MEMORY_IGNORE_UNSAFE` when it is unavailable.
+- `cli/src/core/memory_admission.ts`
+  - Independent Prefix (2,000 tokens), Recall (2,500) and Working (1,500) slots with combined 6,000-token and
+    24,576-byte ceilings including labels and separators. Conservative byte-sized token fallback is visibly flagged;
+    a route tokenizer may be supplied by callers. Whole items only; omissions carry typed reasons.
+  - Prefix selects global facts then pinned project facts in stable ID order; Recall selects unpinned scoped project
+    facts ranked by matched targets, score and ID plus up to two relevant session digests; Working projects the
+    matching session state and compacts with a visible truncation marker under pressure. Stale `build_env` records
+    and secret-bearing records are excluded. Archive contents are never read for admission.
+- `cli/src/agent.ts`
+  - Startup system prompt inserts the bounded memory Prefix after the Markdown rules block and before skills/project
+    knowledge with a `operator_memory_prefix` section reference; memory budgets never relax RULES2 budgets.
+  - Per-request ephemeral messages insert Recall after stable content and Working immediately before the latest
+    user message; they are never stored in conversation/archive/replay history. Subagents and isolated reviewers do
+    not receive ambient memory. `refreshMemoryPromptSection` rebuilds the prefix epoch after explicit edits.
+- `cli/src/memory_command.ts`, `cli/src/slash/memory_commands.ts`, catalogue/router/REPL/sidecar
+  - `/memory [list [global|project|session] [--json] | show <id> [--json] | add <category> "<statement>" [--global]
+    [--path <glob>]... [--supersedes <id>] [--pinned] [--dry-run] [--json] | pin <id> | unpin <id> | delete <id> |
+    prune [global|project] [--dry-run] [--json]]`.
+  - Read-only inspection never initializes stores; mutations refuse read-only mode; output is redacted and
+    control-character safe; no absolute home/workspace paths are printed.
+- Tests
+  - `cli/test/memory_store.test.ts`, `cli/test/memory_admission.test.ts`, `cli/test/memory_command.test.ts` cover
+    precedence/ordering, bounds, malformed/oversized/secret input, pin/eviction/supersede/delete/prune, working state
+    and digests, slash routing, agent prompt ordering/rules coexistence, reset/compaction persistence and refresh.
+  - Registered in `cli/scripts/test_tiers.mjs` `UNIT_FILES`.
+
+## Scope notes / remaining durable-memory work
+
+This slice covers the core operator control path (M2 facts stores/pipeline, bounded admission slots, DX1 CLI/sidecar
+command, redaction and budgets). The following proposed pieces remain follow-up work under the DM phases:
+M1 full `workingSet` durable-task integration and automatic settled-batch/compaction updates; M2 usage-delta
+folding/source-witness expiry and legacy `/knowledge` promotion preview; DX1 optional `memory_v1` `session.state`
+protocol payload and Ratatui inspector row; M3 parallel child finding distillation; Q1 operator memory profile config
+and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection workflow.
+
+## Release/v1.4.2 operator-priority status snapshot
+
+Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
+independent acceptance evidence remains required per PLAN/ACCEPTANCE):
+
+| Item | Status on release/v1.4.2 | Notes |
+|---|---|---|
+| C1 Proactive tool compaction | Partially landed | Tool output masking, findings distillation, archive/compaction provenance, duplicate-read guard and runner stream accounting exist (`core/tool_output_mask.ts`, `core/findings.ts`, `core/compaction_record.ts`, `core/duplicate_reads.ts`, runner commits); no single dedicated C1 acceptance record. |
+| C2 Child cleanup and worktree recovery | Largely landed / partial | Worktree merge/discard recovery DR85–96 and runner stream/process ownership DR143–155 are merged; full remote/SSH and installed qualification remains open. |
+| C3 Stable prompt prefix | Not landed | Fixed policy/few-shot ordering exists, but the cross-turn byte-stability/serialization contract and route invalidation tests are not implemented. |
+| M1 Pinned working state | Partial (DM1 foundation) | memory_v1 codec (TS/Rust), ignore policy/initialization, message journal and parity tests merged (PRs #1399, #1422, #1428, #1429, #1430); full durable working-set admission/recovery remains. |
+| M2 Scoped project and global facts | Core landed in this slice / partial | Legacy knowledge graph remains; this slice adds bounded user/project fact stores, validation/dedup/supersede/evict pipeline and admission. Usage-delta folding and suggestion promotion integration remain. |
+| M3 Child finding distillation | Partial / not landed | Findings/index/archive primitives exist; parallel child finding barrier, idempotent review and parent-owned promotion are not implemented. |
+| DX1 Memory inspection and control | Core landed in this slice / partial | `/memory` shown above works in CLI/slash/sidecar; protocol summary and Ratatui inspector row remain. |
+| DX2 Rule and goal scaffolding | Not landed | `/init` still creates only the static root template; preview/`--rules` module scaffolding and goal-check preview are absent. |
+| DX3 Live delegate drill-down | Not landed | Delegate events/cards exist; bounded live child stream, inherited-rule/gate drill-down and focus/scroll behavior are not implemented. |
+| DX4 Role-based model routing | Partial | Planner/coder model/provider/endpoint routing and tests exist in config/agent; full role-route config validation, surface/inspector reporting and fallback qualification remain. |
+| Q1 Scoped child inheritance | Partial | Delegation preflight/specialist input scaffolding exists; memory profile/category/path intersections and isolated reviewer zero-ambient-memory enforcement remain. |
+| Q2 Composite receipt and CI parity | Partial | Signed worktree receipts and `nexus verify` exist; one composite rule/goal/memory proof manifest and proposed `nexus verify --ci` parity are not complete. |
+| Q3 Hunk feedback and rejection | Partial / not landed | Session diff review, hunk payload preservation and file revert exist; interactive per-hunk reject/undo with reciprocal proof invalidation is not implemented. |
+
+## Validation
+
+Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `TMPDIR=$(mktemp -d)`:
+
+- `npx --prefix cli tsc --noEmit -p cli/tsconfig.json`: exit 0
+- `npm --prefix cli run build`: exit 0
+- `node cli/scripts/check_no_new_any.mjs --base origin/release/v1.4.2`: exit 0
+- `node cli/scripts/check_sdk_first.mjs --base origin/release/v1.4.2`: exit 0 (no protocol/schema/ledger change)
+- `cli/node_modules/.bin/tsx cli/scripts/check_critical_complexity.ts`: exit 0
+- `make lint`: exit 0 (Rust sources unchanged)
+- Node 24.21.0: `cd cli && node --import tsx --test test/memory_store.test.ts test/memory_admission.test.ts test/memory_command.test.ts test/knowledge_command.test.ts test/knowledge_memory_controls.test.ts test/context_inventory.test.ts test/startup_trust_prompt.test.ts test/rules_resolution.test.ts test/sidecar_initialize.test.ts test/experimental_and_readonly.test.ts test/config.test.ts test/eval_cli.test.ts test/leak_guard.test.ts`: 135 passed, 0 failed
+- Node 22.22.2: same suites without `test/leak_guard.test.ts`: 111 passed, 0 failed
+- Rust `cargo test --locked --manifest-path core/Cargo.toml --lib memory`: 2 passed, 0 failed (memory_v1 codec boundaries)
+- Tests run with throwaway `HOME`/`TMPDIR`, no GitHub/git-config injection (`GIT_CONFIG_*` unset) and built `cli/dist`.
