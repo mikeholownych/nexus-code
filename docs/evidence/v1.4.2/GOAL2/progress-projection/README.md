@@ -1,6 +1,6 @@
 # GOAL2 progress fingerprints, stall pauses and bounded prompt projection
 
-Base `0bed06f88a3f90026b2abcd71b70c3a9c32951a1` (after #1531). Implementation `179ac259a53546f4bd9a0d3e72c656d0c41c5b60`, hardening `d512abe88`.
+Base `0bed06f88a3f90026b2abcd71b70c3a9c32951a1` (after #1531). Implementation `179ac259a53546f4bd9a0d3e72c656d0c41c5b60`, hardening `d512abe88`, follow-ups `3b41fa2f3` and `299a79a49`.
 
 This slice implements the GOAL2 stages 2–3 behavior between deterministic goal attempts:
 
@@ -10,6 +10,7 @@ This slice implements the GOAL2 stages 2–3 behavior between deterministic goal
 - Before retrying, obsolete attempt evidence is archived through the existing protected task archive (`goal-attempt-<attemptId>`), preserved verbatim when the child history is available and with a redacted attempt-evidence payload on restore. The archive entry is read back and verified before a projection is committed. A failed archive write leaves the previous projection intact, pauses `ARCHIVE_FAILED` and blocks the next dispatch. Repeated preparation or restore keyed by attempt ID reuses the existing archive entry without appending a duplicate or orphaning evidence.
 - Projection rebuilds pin the immutable objective, verifier plan, requirements, limits, candidate identity and archive references, include the latest failure first within the smaller of 4096 tokens or 15% of available input capacity, summarize older distinct causes and omit superseded compiler dumps from the model prompt while retaining them in the archive. Unsettled tool calls pause `EVIDENCE_INCOMPLETE`. A smaller resumed model recomputes the projection under its tighter bound; mandatory content that cannot fit pauses `CONTEXT_LIMIT` without dispatching.
 - `goalProgress` is an additive, validated field in the existing task-state envelope (`OperationStore.save`/`saveGoalProgress`), so legacy records stay readable and schema versions are unchanged. Persistence protection masks and restores only candidate worktree roots and branches bound to the selected workspace, preserving unrelated redaction.
+- Follow-up fixes: generic `/tmp` roots are normalized as complete paths before root substitution (so CI runs with `TMPDIR=/tmp` produce the same failure signature), and a same-process auto-retry records a non-active status until `driveOperation`'s prepare restores `RUNNING` after stale-driver reconciliation, so hosts without `/proc` start/boot proof (macOS) continue the retry instead of failing closed as an unknown driver. A regression test strips the proof from saved operations and drives the retry to COMPLETE.
 
 ## G05/G06 coverage
 
@@ -18,12 +19,13 @@ This slice implements the GOAL2 stages 2–3 behavior between deterministic goal
 
 ## Validation
 
-Run at `d512abe88` with throwaway `HOME` and `TMPDIR`:
+Run at `299a79a49` with throwaway `HOME` and `TMPDIR`:
 
-- Node 24.21.0, `cd cli && node --import tsx --test test/goal_command_wiring.test.ts`: 42 passed, 0 failed.
-- Node 22.22.2, `cd cli && node --import tsx --test test/goal_command_wiring.test.ts`: 42 passed, 0 failed.
+- Node 24.21.0, `cd cli && node --import tsx --test test/goal_command_wiring.test.ts`: 43 passed, 0 failed.
+- Node 22.22.2, `cd cli && node --import tsx --test test/goal_command_wiring.test.ts`: 43 passed, 0 failed.
 - Node 24.21.0, `cd cli && node --import tsx --test test/persistence_protection.test.ts test/goal_lifecycle.test.ts test/goal_driver_identity.test.ts`: 59 passed, 0 failed.
 - `npx --prefix cli tsc --noEmit -p cli/tsconfig.json`, `npm --prefix cli run build`, `cli/scripts/check_critical_complexity.ts`, `node cli/scripts/check_no_new_any.mjs --base origin/release/v1.4.2` and `node cli/scripts/check_sdk_first.mjs --base origin/release/v1.4.2`: exit 0.
 - `make lint` (Rust Clippy and fmt-check; Rust unchanged by this slice): exit 0.
+- PR CI on `299a79a49`: `macos-arm64`, `diff coverage`, `test-gates (22)`, `test-gates (24)`, `build`, `javascript-typescript`, `security-review-gate`, `lane-check` passed.
 
 Scope note: this slice adds the goal-owned deterministic comparison, pause/resume authorization, archive and projection path. Generic agent compaction and duplicate-read modules are unchanged; retry resets the implementation child task so stale duplicate-read reservations cannot carry into the next attempt. Shared agent/compaction replay integration remains with the C1 queue item, and GOAL3 authenticated sealing/session migration remains a later phase.
