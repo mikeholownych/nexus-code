@@ -303,6 +303,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Legacy/partial delete journal mismatch guidance points to removing or repairing the prepared `delete_state.json` entry
   instead of advising a repeated confirmation that cannot succeed.
 
+`2f1cb00b4` addresses the twenty-second independent review of `08a8a8760`:
+
+- Resume now reconstructs the generated section boundary from verified current state: the exact current project-rules
+  block supplies the post-rules boundary, or the exact generated skills/knowledge/runtime tail anchors the end; the
+  memory span is parsed only at that boundary and the new Prefix digest is bound after verifying resulting bytes. Rules
+  quoting full skills heading+intro or knowledge header+list remain untouched, deleted facts are removed (zero copies),
+  unchanged facts remain exactly one copy, and no-op restore preserves all separator bytes (test asserts exact equality).
+- Error containment reports invalid/unreadable deletion journals with diagnostics/warnings and withholds the tier from
+  both full and prefix-only admission; partial/legacy journal guidance points to repair/removal.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -351,4 +361,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `58a3dc0bf`: same gates exit 0; focused suites 132 passed on Node 24 and 132 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
 - Follow-up `3ee269bcd`: same gates exit 0; focused suites 133 passed on Node 24 and 133 on Node 22; isolated
+  `request_shape` and `context_convergence` tests pass.
+- Follow-up `2f1cb00b4`: same gates exit 0; focused suites 133 passed on Node 24 and 133 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
