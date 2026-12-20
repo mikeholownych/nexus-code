@@ -484,7 +484,6 @@ export class GoalOrchestrator {
       return { ok: true, projection: prepared.projection };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
-      console.error("[GOAL2 debug] prepareGoalProjectionForRetry failed", detail);
       const paused: GoalProgressState = {
         ...progress,
         status: "PAUSED",
@@ -524,7 +523,10 @@ export class GoalOrchestrator {
       delete operation.blocked;
       delete operation.wait;
       delete operation.pauseReason;
-      operation.status = "RUNNING";
+      // A same-process retry is a recorded transition, not an interrupted driver: keep a non-active status until
+      // driveOperation's prepare restores RUNNING after its stale-driver reconciliation (hosts without /proc cannot
+      // prove a live driver identity for a RUNNING record).
+      operation.status = "PAUSED";
       operation.updatedAt = nowIso;
       this.store.save(operation);
       const progress = this.store.loadGoalProgress(goalId);
@@ -532,8 +534,7 @@ export class GoalOrchestrator {
         this.store.saveGoalProgress(goalId, { ...progress, retryAuthorized: false, retryDecision: null, updatedAt: nowIso });
       }
       return this.store.load(goalId);
-    } catch (error) {
-      console.error("[GOAL2 debug] resetOperationForRetry failed", error instanceof Error ? error.message : String(error));
+    } catch {
       return undefined;
     } finally {
       release();
@@ -554,7 +555,13 @@ export class GoalOrchestrator {
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
       entry: "existing",
-      ...(extras.prepare ? { prepare: extras.prepare } : {}),
+      prepare: (state) => {
+        extras.prepare?.(state);
+        if (state.status === "PAUSED" && !state.pauseReason) {
+          state.status = state.wait ? "WAITING" : "RUNNING";
+          delete state.pauseReason;
+        }
+      },
       ...(extras.resumeAfterDecision ? { resumeAfterDecision: true } : {}),
     });
     let current = operation;
@@ -659,19 +666,6 @@ export class GoalOrchestrator {
       const result = await this.driveGoalLoop(operation, executor, runtime, {});
       const progress = runtime ? this.loadProgress(id) : undefined;
       const sealFailure = runtime && (!progress || progress.status === "ACTIVE") ? this.finalizeRuntime(id, runtime) : undefined;
-      if (sealFailure) {
-        console.error("[GOAL2 debug] start sealFailure", JSON.stringify({
-          sealFailure,
-          progressStatus: progress?.status,
-          progressReason: progress?.reason,
-          progressDetail: progress?.detail,
-          progressAttempts: progress?.attempts.length,
-          progressProjection: Boolean(progress?.projection),
-          operationStatus: result.status,
-          units: result.units.map((unit) => ({ id: unit.id, status: unit.status, summary: unit.result?.summary, blocked: unit.blocked })),
-          journal: runtime ? { status: runtime.record.status, phase: runtime.record.phase, lastCheck: runtime.record.lastCheck?.outcome, turnsUsed: runtime.record.turnsUsed } : null,
-        }));
-      }
       return this.withReason(this.result(result), sealFailure);
     } finally {
       await runner?.shutdown();

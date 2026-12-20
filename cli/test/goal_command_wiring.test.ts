@@ -996,6 +996,35 @@ test("GOAL2 live: a failed check retries with a bounded projection, archives the
   }
 });
 
+test("GOAL2 live: auto-retry continues in the same process when the host cannot prove a driver start time", async () => {
+  const f = wiringFixture();
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), `unproven-host-${attempt}\n`);
+  });
+  let verifyCalls = 0;
+  const originalSave = f.store.save.bind(f.store);
+  f.store.save = (operation, objective, journal, progress) => {
+    delete operation.activeBootId;
+    delete operation.activeStartTicks;
+    return originalSave(operation, objective, journal, progress);
+  };
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      return verifyCalls === 1 ? commandResult(`not ok 1 - first failure\n${nodeReport(0, 1)}`, 1) : commandResult(nodeReport(1), 0);
+    }));
+    const result = await orchestrator.start("Retry on a host without process start proof", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    assert.equal(attempts(), 2);
+    assert.equal(verifyCalls, 2);
+  } finally {
+    f.store.save = originalSave;
+    f.cleanup();
+  }
+});
+
 test("GOAL2 live: the second identical nonprogress attempt pauses with no further dispatch and resume honours explicit authorization", async () => {
   const f = wiringFixture();
   const prompts: string[] = [];
