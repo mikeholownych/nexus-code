@@ -764,7 +764,18 @@ export class AutonomousAgent {
     if (this.durable) {
       this.initTaskState();
     }
-    this.resetConversation();
+    try {
+      this.resetConversation();
+    } catch (error) {
+      // Constructor failures (for example RULES_CONTEXT_LIMIT while building the system prompt) must release the
+      // native bridge and extension clients before propagating.
+      this.integrator.close();
+      this.pluginManager.shutdown();
+      this.bridge.shutdown();
+      this.skillManager.stopWatcher();
+      this.mcpManager.shutdownAll();
+      throw error;
+    }
   }
 
   /** The current in-memory verifier baseline, if one is captured. */

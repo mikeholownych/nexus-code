@@ -1205,7 +1205,8 @@ test("GOAL2 live: fewer failures at equal coverage is progress and permits the n
 test("GOAL2 live: a changed HEAD blocks INPUT_CHANGED and only a reviewed rebaseline authorizes another attempt", async () => {
   const f = wiringFixture();
   const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
-    fs.writeFileSync(path.join(f.workspace, "base.txt"), `input-change-${attempt}\n`);
+    // Keep each attempt a different byte length: a same-size rewrite within one timestamp tick can match Git's stat cache.
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), attempt === 1 ? "input-change-first\n" : "input-change-second-longer\n");
     if (attempt === 1) {
       execFileSync("git", ["add", "-A"], { cwd: f.workspace });
       execFileSync("git", ["commit", "-qm", "implementation commit during attempt"], { cwd: f.workspace });

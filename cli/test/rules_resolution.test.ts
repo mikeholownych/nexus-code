@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import "./helpers/leak_guard.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -390,15 +391,17 @@ test("agent startup enforces the 20% context-relative rules ceiling and fails cl
   process.env.NEXUS_TRUST_WORKSPACE = "1";
   const base = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
   const rules = rulesConfig(f, { maxBytes: 32768, maxTokens: 4096 });
+  let agent: AutonomousAgent | undefined;
   try {
     const tinyContext = { ...base, contextLimit: 2000, completionReserveTokens: 100, toolResponseReserveTokens: 100, rules };
     assert.throws(() => new AutonomousAgent(tinyContext, 0, { durable: false }),
       (error: unknown) => error instanceof RulesContextLimitError && /RULES_CONTEXT_LIMIT/.test(error.message),
       "context-relative 20% ceiling rejects mandatory rules that exceed available input share");
     const normalContext = { ...base, contextLimit: 65536, completionReserveTokens: 100, toolResponseReserveTokens: 100, rules };
-    const agent = new AutonomousAgent(normalContext, 0, { durable: false });
+    agent = new AutonomousAgent(normalContext, 0, { durable: false });
     assert.match(String(agent.getMessages()[0]?.content ?? ""), /MANDATORY-RULE/);
   } finally {
+    agent?.shutdown();
     if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
     else process.env.NEXUS_TRUST_WORKSPACE = saved;
     f.cleanup();
