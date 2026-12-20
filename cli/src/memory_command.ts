@@ -10,6 +10,7 @@ import {
   deleteMemoryFactDetailed,
   loadMemoryState,
   previewMemoryDelete,
+  previewMemoryPin,
   pruneMemoryFacts,
   setMemoryPin,
   type MemoryCategory,
@@ -34,7 +35,7 @@ export interface MemoryCommandResult {
   readonly mutated?: boolean;
 }
 
-const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--dry-run] | unpin <id> [--dry-run] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]";
+const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--confirm <digest>] [--dry-run] [--json] | unpin <id> [--confirm <digest>] [--dry-run] [--json] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]";
 
 function safeText(value: string): string {
   return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -414,24 +415,55 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
     if (command === "pin" || command === "unpin") {
       let id = "";
       let dryRun = options.dryRun === true;
-      for (const token of tokens.slice(1)) {
+      let json = false;
+      let confirm: string | undefined;
+      for (let i = 0; i < tokens.slice(1).length; i++) {
+        const token = tokens.slice(1)[i]!;
         const arg = token.value;
         if (!token.quoted && arg === "--dry-run") { dryRun = true; continue; }
-        if ((!token.quoted && arg.startsWith("--")) || id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
+        if (!token.quoted && arg === "--json") { json = true; continue; }
+        if (!token.quoted && arg === "--confirm") {
+          const value = tokens.slice(1)[++i]?.value;
+          if (!value) return { success: false, output: "--confirm requires the fresh preview digest" };
+          confirm = value;
+          continue;
+        }
+        if ((!token.quoted && arg.startsWith("--")) || id) return { success: false, output: `Usage: /memory ${command} <id> [--confirm <digest>] [--dry-run] [--json]` };
         id = arg;
       }
-      if (!id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
-      if (dryRun) {
-        const target = findPinTarget(options, id);
-        if (!target) throw new MemoryStoreError("MEMORY_NOT_FOUND", options.trusted === true ? "fact was not found" : "fact was not found (project memory requires a trusted workspace)");
+      if (!id) return { success: false, output: `Usage: /memory ${command} <id> [--confirm <digest>] [--dry-run] [--json]` };
+      const blocked = mutationAllowed(options, dryRun);
+      if (blocked) return { success: false, output: blocked };
+      const preview = previewMemoryPin({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id, pinned: command === "pin" });
+      const previewOnly = dryRun || confirm === undefined;
+      if (previewOnly) {
+        const report = {
+          schemaVersion: 1, preview: true, confirmed: false, dry_run: dryRun, action: command,
+          id: preview.fact.id, tier: preview.tier, current_pinned: preview.fact.pinned, requested_pinned: preview.pinned,
+          fact: factReport(preview.fact, preview.tier), revision: preview.revision,
+        };
+        if (json) return { success: true, mutated: false, output: JSON.stringify(report, null, 2) };
+        const label = command === "pin" ? "pin" : "unpin";
+        const lines = [
+          dryRun
+            ? `Would ${label} memory ${preview.fact.id} (${preview.tier}, ${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})${options.dryRun === true ? " [launch dry-run]" : ""}`
+            : `${command === "pin" ? "Pin" : "Unpin"} preview: memory ${preview.fact.id} (${preview.tier}, ${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`,
+          ...(dryRun ? [] : [`Current pin: ${preview.fact.pinned ? "yes" : "no"} -> requested: ${preview.pinned ? "yes" : "no"}`]),
+          `Digest: ${preview.revision}`,
+          ...(dryRun ? [] : [`Confirmation required: rerun with --confirm ${preview.revision}`]),
+        ];
+        return { success: true, mutated: false, output: lines.join("\n") };
+      }
+      if (confirm !== preview.revision) {
+        throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory fact or pin state changed since preview; run the command again for a fresh digest");
+      }
+      const fact = setMemoryPin({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id, pinned: command === "pin", expectedRevision: confirm });
+      if (json) {
         return {
-          success: true, mutated: false,
-          output: `Would ${command} memory ${target.fact.id} (${target.tier}, ${target.fact.category}${target.fact.pinned ? ", pinned" : ""})${options.dryRun === true ? " [launch dry-run]" : ""}`,
+          success: true, mutated: true,
+          output: JSON.stringify({ schemaVersion: 1, preview: false, confirmed: true, action: command, fact: factReport(fact, preview.tier), revision: preview.revision }, null, 2),
         };
       }
-      const blocked = mutationAllowed(options, false);
-      if (blocked) return { success: false, output: blocked };
-      const fact = setMemoryPin({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id, pinned: command === "pin" });
       return { success: true, mutated: true, output: `${command === "pin" ? "Pinned" : "Unpinned"} memory ${fact.id}` };
     }
     if (command === "delete") {

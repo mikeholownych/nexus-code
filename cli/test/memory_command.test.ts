@@ -8,7 +8,7 @@ import { test } from "node:test";
 import { executeMemoryCommand } from "../src/memory_command.js";
 import { findSlash, type SlashHost, type SlashReply } from "../src/slash/catalog.js";
 import { routeSlash } from "../src/slash/router.js";
-import { addMemoryFact, loadMemoryState, memoryPaths, saveWorkingState } from "../src/core/memory_store.js";
+import { addMemoryFact, loadMemoryState, memoryPaths, saveWorkingState, setMemoryPin } from "../src/core/memory_store.js";
 import { decodeMemory } from "../src/core/memory_schema.js";
 import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
@@ -35,6 +35,13 @@ function addConfirmed(options: MemoryOptions, args: string) {
   const report = JSON.parse(preview.output);
   if (typeof report.revision !== "string") return preview;
   return executeMemoryCommand(`${args} --confirm ${report.revision}`, options);
+}
+
+function pinConfirmed(options: MemoryOptions, command: "pin" | "unpin", id: string) {
+  const preview = executeMemoryCommand(`${command} ${id} --json`, options);
+  if (!preview.success) return preview;
+  const report = JSON.parse(preview.output);
+  return executeMemoryCommand(`${command} ${id} --confirm ${report.revision}`, options);
 }
 
 function pruneConfirmed(options: MemoryOptions, args: string) {
@@ -79,10 +86,10 @@ test("/memory exposes list/show/add/pin/unpin/delete/prune with JSON, dry-run an
     assert.match(shown.output, /core\/src\/lib\.rs/);
     assert.equal(executeMemoryCommand("show missing", options).success, false);
 
-    const unpinned = executeMemoryCommand(`unpin ${id}`, options);
-    assert.equal(unpinned.success, true);
+    const unpinned = pinConfirmed(options, "unpin", id);
+    assert.equal(unpinned.success, true, unpinned.output);
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts[0]?.pinned, false);
-    assert.equal(executeMemoryCommand(`pin ${id}`, options).success, true);
+    assert.equal(pinConfirmed(options, "pin", id).success, true);
 
     const dry = executeMemoryCommand('add invariant "Dry run only" --global --dry-run', options);
     assert.equal(dry.success, true);
@@ -1061,7 +1068,10 @@ test("partial delete after archive purge resumes consistently from the prepared 
     assert.equal(resumed.archive_matches, preview.archive_matches);
     const completed = executeMemoryCommand(`delete ${added.fact.id} --json --confirm ${resumed.revision}`, options);
     assert.equal(completed.success, true, completed.output);
-    assert.equal(JSON.parse(completed.output).deleted, true);
+    const completedReport = JSON.parse(completed.output);
+    assert.equal(completedReport.deleted, true);
+    assert.equal(completedReport.archive_purged, preview.archive_matches, "resumed purge reports total verified progress");
+    assert.deepEqual(completedReport.warnings, [], "resumed completed purge is not reported incomplete");
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 0);
     assert.ok(JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")).entries.every((entry: { stage: string }) => entry.stage === "complete"));
   } finally {
@@ -1105,6 +1115,39 @@ test("provider recovery refresh rebinds admitted tools together with messages", 
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("pin and unpin require a fresh revision-bound confirmation and reject stale state", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "PIN-CONFIRM-FACT", now: NOW });
+    const previewRun = executeMemoryCommand(`pin ${added.fact.id} --json`, options);
+    assert.equal(previewRun.success, true, previewRun.output);
+    assert.equal(previewRun.mutated, false);
+    const preview = JSON.parse(previewRun.output);
+    assert.equal(preview.preview, true);
+    assert.equal(preview.confirmed, false);
+    assert.equal(preview.current_pinned, false);
+    assert.equal(preview.requested_pinned, true);
+    assert.match(preview.revision, /^[a-f0-9]{64}$/);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts[0]?.pinned, false, "preview does not mutate the pin");
+    assert.equal(executeMemoryCommand(`pin ${added.fact.id} --confirm ${"0".repeat(64)}`, options).success, false);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts[0]?.pinned, false);
+    // Another session changes the fact before confirmation.
+    setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, pinned: true });
+    const stale = executeMemoryCommand(`pin ${added.fact.id} --confirm ${preview.revision}`, options);
+    assert.equal(stale.success, false);
+    assert.match(stale.output, /MEMORY_REVISION_CONFLICT/);
+    const fresh = JSON.parse(executeMemoryCommand(`unpin ${added.fact.id} --json`, options).output);
+    const confirmed = executeMemoryCommand(`unpin ${added.fact.id} --confirm ${fresh.revision} --json`, options);
+    assert.equal(confirmed.success, true, confirmed.output);
+    assert.equal(confirmed.mutated, true);
+    assert.equal(JSON.parse(confirmed.output).fact.pinned, false);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts[0]?.pinned, false);
+  } finally {
     f.cleanup();
   }
 });

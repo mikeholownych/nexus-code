@@ -1447,10 +1447,12 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       if (recovering) {
         const fact = reconciled.recovered.get(input.id) ?? recovering.fact;
         if (fact) {
+          const remaining = readArchiveSnapshot(root, archive, input.id).matches;
+          const retryPurged = reconciled.archivePurgedByFact.get(input.id) ?? 0;
           return {
             fact, tier, archiveMatches: recovering.archiveMatches,
-            archivePurged: reconciled.archivePurgedByFact.get(input.id) ?? 0,
-            warnings: [],
+            archivePurged: remaining === 0 ? Math.max(recovering.archiveMatches, retryPurged) : retryPurged,
+            warnings: remaining === 0 ? [] : ["MEMORY_DELETE_INCOMPLETE: matching archive records remain after recovery"],
           };
         }
         throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
@@ -1502,7 +1504,38 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
   throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
 }
 
-export function setMemoryPin(input: FactMutationInput & { readonly pinned: boolean }): MemoryFact {
+function pinRevision(tier: MemoryTier, fact: MemoryFact, requestedPinned: boolean): string {
+  return createHash("sha256").update(JSON.stringify({
+    schemaVersion: 1, tier, fact, currentPinned: fact.pinned, requestedPinned,
+  })).digest("hex");
+}
+
+export interface MemoryPinPreview {
+  readonly tier: MemoryTier;
+  readonly fact: MemoryFact;
+  readonly pinned: boolean;
+  readonly revision: string;
+}
+
+export function previewMemoryPin(input: FactMutationInput & { readonly pinned: boolean }): MemoryPinPreview {
+  const paths = memoryPaths(input.workspace, input.homeDir);
+  for (const tier of ["global", "project"] as const) {
+    if (tier === "project" && input.trusted !== true) continue;
+    const kind: MemoryFactKind = tier === "global" ? "user" : "project";
+    const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+    const root = tier === "global" ? paths.home : paths.workspace;
+    const limit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+    const diagnostics: MemoryDiagnostic[] = [];
+    const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
+    if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
+    const fact = loaded.facts.find((item) => item.id === input.id);
+    if (fact) return Object.freeze({ tier, fact, pinned: input.pinned, revision: pinRevision(tier, fact, input.pinned) });
+  }
+  if (input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
+  throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
+}
+
+export function setMemoryPin(input: FactMutationInput & { readonly pinned: boolean; readonly expectedRevision?: string }): MemoryFact {
   const attempt = (tier: MemoryTier): { result: MemoryFact | "not_found" | "untrusted" } => {
     if (tier === "project" && input.trusted !== true) return { result: "untrusted" };
     const paths = memoryPaths(input.workspace, input.homeDir);
@@ -1522,6 +1555,10 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
         if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
         const index = loaded.facts.findIndex((fact) => fact.id === input.id);
         if (index < 0) return "not_found" as const;
+        const revision = pinRevision(tier, loaded.facts[index]!, input.pinned);
+        if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+          throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory fact or pin state changed since preview; run the command again for a fresh digest");
+        }
         const next = loaded.facts.map((fact, i) => i === index ? { ...fact, pinned: input.pinned } : fact);
         checkPinCap(next, tier);
         if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
