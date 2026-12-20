@@ -578,6 +578,18 @@ describe("qualifyCheck: non-evidence and bad expectation", () => {
     mk((e) => { e.verdict.passed = 10; e.verdict.skipped = 1; });
     mk((e, x) => { x.maxSkipped = 0; e.verdict.passed = 9; e.verdict.skipped = 1; });
     mk((e) => { e.streams.stdout.captureTruncated = true; });
+    mk((_e, x) => { x.branch = "other"; });
+    mk((_e, x) => { x.checkId = "other"; });
+    mk((_e, x) => { x.cwd = "/work/tree/sub"; });
+    mk((_e, x) => { x.display = "other"; });
+    mk((_e, x) => { x.sessionId = "sess-2"; });
+    mk((_e, x) => { x.turn = 2; });
+    mk((_e, x) => {
+      x.definition = {
+        id: "unit", kind: "test", command: "npm test", cwd: ".", requirement: "required",
+        requirementIds: ["R1"], timeoutMs: 300000, authority: "operator", profileDigest: null,
+      };
+    });
     assert.deepEqual([...seen].sort(), [...QUALIFICATION_REASONS].sort());
   });
 });

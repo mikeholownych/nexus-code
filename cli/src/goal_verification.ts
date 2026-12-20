@@ -35,7 +35,8 @@ const MAX_REQUIREMENT_IDS = 64;
 const EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 const ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const SHA256_RE = /^[0-9a-f]{64}$/;
-const CONTROL_RE = /[\u0000-\u001f\u007f]/;
+const COMMAND_CONTROL_RE = /[\u0000-\u0008\u000a-\u001f\u007f-\u009f\u2028\u2029]/;
+const PATH_CONTROL_RE = /[\u0000-\u001f\u007f-\u009f\u2028\u2029]/;
 const STREAM_ENDS = new Set(["eof", "read_error", "drain_timeout"]);
 
 export interface GoalCheckDefinition {
@@ -47,6 +48,9 @@ export interface GoalCheckDefinition {
   readonly timeoutMs: number;
   readonly requirementIds: readonly string[];
   readonly definitionDigest: string;
+  /** Optional trusted definition binding used to replay the canonical digest during qualification. */
+  readonly authority?: "operator" | "approved-profile";
+  readonly profileDigest?: string | null;
 }
 
 export interface GoalVerificationSnapshot {
@@ -206,7 +210,7 @@ function plainObject(value: unknown): value is Record<string, unknown> {
 
 const isCount = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && !Object.is(value, -0);
-const isText = (value: unknown): value is string => typeof value === "string" && !CONTROL_RE.test(value);
+const isText = (value: unknown): value is string => typeof value === "string" && !COMMAND_CONTROL_RE.test(value);
 
 function validCapture(raw: unknown): RawStreamCapture | null {
   if (!plainObject(raw)) return null;
@@ -649,7 +653,7 @@ function utcTimestamp(ms: number): string | undefined {
 }
 
 function normalizedAbsolute(pathText: string): boolean {
-  if (pathText.length > 4096 || !pathText.startsWith("/") || pathText.includes("\\") || CONTROL_RE.test(pathText)) return false;
+  if (pathText.length > 4096 || !pathText.startsWith("/") || pathText.includes("\\") || PATH_CONTROL_RE.test(pathText)) return false;
   return pathText === "/" || pathText.slice(1).split("/").every((part) => part !== "" && part !== "." && part !== "..");
 }
 
@@ -659,8 +663,8 @@ function insideWorktree(cwd: string, root: string): boolean {
 
 function relativeCheckPath(value: unknown): value is string {
   if (value === ".") return true;
-  if (typeof value !== "string" || value.length > 512 || /[\\:\u0000-\u001f\u007f]/.test(value)) return false;
-  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== ".." && part !== ".git");
+  if (typeof value !== "string" || value.length > 512 || /[\\:]/.test(value) || PATH_CONTROL_RE.test(value)) return false;
+  return value.split("/").every((part) => part.length > 0 && part !== "." && part !== ".." && part !== ".git" && part !== ".nexus");
 }
 
 function validateChecks(checks: readonly GoalCheckDefinition[], requireRequired = true): void {
@@ -685,9 +689,20 @@ function validateChecks(checks: readonly GoalCheckDefinition[], requireRequired 
       typeof check.command !== "string"
       || !check.command.trim()
       || Buffer.byteLength(check.command, "utf8") > 4096
-      || CONTROL_RE.test(check.command)
+      || COMMAND_CONTROL_RE.test(check.command)
     ) {
       throw new Error(`goal verification check ${check.id} needs a bounded single-line command`);
+    }
+    if (check.authority !== undefined) {
+      if (check.authority !== "operator" && check.authority !== "approved-profile") {
+        throw new Error(`goal verification check ${check.id} has an invalid authority`);
+      }
+      if (check.authority === "approved-profile" && (typeof check.profileDigest !== "string" || !SHA256_RE.test(check.profileDigest))) {
+        throw new Error(`goal verification check ${check.id} needs a profileDigest`);
+      }
+      if (check.authority === "operator" && check.profileDigest !== undefined && check.profileDigest !== null) {
+        throw new Error(`goal verification check ${check.id} cannot carry a profileDigest`);
+      }
     }
     if (!relativeCheckPath(check.cwd)) throw new Error(`goal verification check ${check.id} has an unsafe or invalid cwd`);
     if (!isCount(check.timeoutMs) || check.timeoutMs < 1 || check.timeoutMs > 3_600_000) {
@@ -720,6 +735,21 @@ function resolveCwd(check: GoalCheckDefinition, target: GoalCheckTarget): string
 
 function expectationFor(check: GoalCheckDefinition, target: GoalCheckTarget): CheckExpectation {
   const expected = target.expected;
+  const cwd = resolveCwd(check, target);
+  const display = utf8Head(redactSecrets(check.command), 4096);
+  const definition = check.authority === undefined
+    ? undefined
+    : {
+        id: check.id,
+        kind: check.kind,
+        command: check.command,
+        cwd: check.cwd,
+        requirement: check.requirement,
+        requirementIds: [...check.requirementIds],
+        timeoutMs: check.timeoutMs,
+        authority: check.authority,
+        profileDigest: check.profileDigest ?? null,
+      };
   return {
     kind: check.kind,
     definitionDigest: check.definitionDigest,
@@ -736,6 +766,13 @@ function expectationFor(check: GoalCheckDefinition, target: GoalCheckTarget): Ch
     head: expected.head,
     worktreeRoot: expected.worktreeRoot,
     maxSkipped: target.maxSkipped ?? 0,
+    checkId: check.id,
+    cwd,
+    display,
+    branch: expected.branch,
+    sessionId: target.sessionId,
+    turn: target.turn,
+    ...(definition ? { definition } : {}),
   };
 }
 
