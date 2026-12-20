@@ -6,7 +6,12 @@
  */
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { escapeTableCell } from "../src/session_export.js";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { SessionManager, type SessionData } from "../src/session.js";
+import { buildSessionExport, escapeTableCell } from "../src/session_export.js";
+import type { ChatMessage } from "../src/types.js";
 
 describe("escapeTableCell", () => {
   test("escapes pipes so they cannot split a table row", () => {
@@ -30,5 +35,86 @@ describe("escapeTableCell", () => {
   test("escapes pipe and backslash in requirement id and status cells too", () => {
     assert.equal(escapeTableCell("req-1 | injected"), "req-1 \\| injected");
     assert.equal(escapeTableCell("pass\\fail"), "pass\\\\fail");
+  });
+});
+
+describe("session export history reconciliation (DR238)", () => {
+  const msg = (content: string): ChatMessage => ({ role: "user", content });
+  function fixture(history: Record<string, unknown> | undefined, archive?: (sessions: SessionManager, file: string) => void) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-session-export-history-"));
+    const sessions = new SessionManager(path.join(root, "sessions"));
+    if (archive) archive(sessions, sessions.archivedHistoryPath("s1"));
+    const session = { id: "s1", workspace: root, model: "m", createdAt: "2026-12-19T00:00:00.000Z", status: "completed", messages: [], ...(history ? { history } : {}) } as unknown as SessionData;
+    const exported = buildSessionExport(sessions, session);
+    const report = (exported.json.export as { history: Record<string, any> }).history;
+    return { exported, report, archived: exported.json.archivedHistory as ChatMessage[], cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  }
+
+  test("one orphan message does not stand in for the sole missing committed group", () => {
+    const f = fixture(
+      { complete: false, compactions: 1, archivedMessages: 1, committedCompactions: ["c1-committed"] },
+      (sessions) => sessions.appendArchivedHistory("s1", [msg("orphan from an abandoned compaction")], "c9-abandoned"),
+    );
+    try {
+      assert.deepEqual(f.archived, [], "the abandoned message is not exported as committed history");
+      assert.equal(f.report.complete, false);
+      assert.deepEqual(f.report.missingCompactions, ["c1-committed"]);
+      assert.equal(f.report.excludedArchiveLines, 1);
+      assert.match(f.report.note, /NOT the full history/);
+      assert.match(f.report.note, /1 committed compaction\(s\) have no archived lines/);
+      assert.match(f.exported.markdown, /NOT the full history/);
+    } finally { f.cleanup(); }
+  });
+
+  test("a mix of committed and abandoned groups exports only the committed one and reports the excluded rows", () => {
+    const f = fixture(
+      { complete: false, compactions: 1, archivedMessages: 2, committedCompactions: ["c1-committed"] },
+      (sessions) => {
+        sessions.appendArchivedHistory("s1", [msg("committed one"), msg("committed two")], "c1-committed");
+        sessions.appendArchivedHistory("s1", [msg("abandoned")], "c2-abandoned");
+      },
+    );
+    try {
+      assert.deepEqual(f.archived.map((m) => m.content), ["committed one", "committed two"]);
+      assert.equal(f.report.excludedArchiveLines, 1);
+      assert.deepEqual(f.report.missingCompactions, []);
+      assert.match(f.report.note, /together they are the full history/);
+      assert.match(f.report.note, /1 archived line\(s\) of compactions no record committed were left out/);
+    } finally { f.cleanup(); }
+  });
+
+  test("legacy untagged archive lines are preserved when the record lists no committed ids", () => {
+    const f = fixture({ complete: false, compactions: 1, archivedMessages: 1 }, (_sessions, file) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, `${JSON.stringify({ archivedAt: "t", message: msg("legacy untagged") })}\n`);
+    });
+    try {
+      assert.deepEqual(f.archived.map((m) => m.content), ["legacy untagged"]);
+      assert.equal(f.report.excludedArchiveLines, 0);
+      assert.deepEqual(f.report.missingCompactions, []);
+    } finally { f.cleanup(); }
+  });
+
+  test("a torn archive is reported even when no compaction is recorded, and a legacy record with no archive keeps its ordinary note", () => {
+    const torn = (sessions: SessionManager, file: string) => {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, '{"archivedAt":"t","compactionId":"c1","mess');
+      void sessions;
+    };
+    for (const history of [undefined, { complete: true, compactions: 0, archivedMessages: 0 }]) {
+      const f = fixture(history, torn);
+      try {
+        assert.equal(f.report.unreadableArchiveLines, 1);
+        assert.equal(f.report.complete, false, "damage the reader cannot attribute means completeness is not established");
+        assert.match(f.report.note, /1 unreadable line\(s\)/);
+        assert.match(f.exported.markdown, /1 unreadable line\(s\)/);
+      } finally { f.cleanup(); }
+    }
+    const legacy = fixture(undefined);
+    try {
+      assert.equal(legacy.report.complete, "unknown");
+      assert.match(legacy.report.note, /predates history tracking/);
+      assert.doesNotMatch(legacy.report.note, /unreadable/);
+    } finally { legacy.cleanup(); }
   });
 });
