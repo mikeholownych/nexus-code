@@ -111,6 +111,19 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Prefix admission excludes scoped global and pinned project facts unless target eligibility is established; tests
   cover both tiers with no targets and with matching targets.
 
+`061a104b5` addresses the fifth independent review of `d55d0f655`:
+
+- Startup Prefix construction now passes operator-declared `trustedDeliverableFiles` as targets, and records the frozen
+  Prefix fact IDs, tokens and bytes in `memoryPrefixEpoch`.
+- Request-time projection receives the frozen Prefix epoch: `memory_admission` excludes already-rendered IDs, returns
+  only newly eligible scoped global/pinned project facts, reserves stored Prefix tokens/bytes in combined 6,000-token
+  and 24,576-byte accounting, and preserves stable insertion order before Recall/Working.
+- `agent.requestMessagesUnmasked` inserts the scoped Prefix additions ephemerally after the stable system prompt before
+  volatile messages; stored `messages[0]` remains byte-identical across turns and requests.
+- Tests cover matching/nonmatching request targets, frozen-period byte stability and budget accounting, plus an
+  end-to-end OpenAI-compatible provider payload proving scoped global and pinned project facts reach inference for a
+  read_file target, out-of-scope facts are absent, and the stored system prompt remains the provider prefix.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
