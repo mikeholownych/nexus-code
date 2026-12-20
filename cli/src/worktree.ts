@@ -52,6 +52,10 @@ export interface WorktreeMergeResult {
   currentDestinationHead?: string;
   expectedDestinationRef?: string;
   currentDestinationRef?: string;
+  /** Set when the merge is complete but removing the task checkout or branch failed: the merge must not be repeated. */
+  cleanup?: { complete: false; error: string };
+  /** The commit the destination received; pass it back as `alreadyMergedTip` to finish a cleanup that failed. */
+  mergedTip?: string;
   patchSummary?: string;
   error?: string;
 }
@@ -510,6 +514,8 @@ export class WorktreeManager {
       /** The ref (`refs/heads/<name>` or `HEAD`) and checkout the destination was on when the task was created. */
       expectedDestinationRef?: string;
       expectedDestinationCheckout?: string;
+      /** The `mergedTip` of an earlier merge whose cleanup failed: when the destination still contains it, only cleanup is retried. */
+      alreadyMergedTip?: string;
       /** Set true only when explicitly opting to merge onto a moved destination (still aborts cleanly on conflict). */
       allowDestinationAdvance?: boolean;
       locksDir?: string;
@@ -614,6 +620,18 @@ export class WorktreeManager {
             commitsMerged: 0,
             code: "OPERATION_IN_PROGRESS",
             error: `OPERATION_IN_PROGRESS: The destination checkout has a Git operation in progress (${inProgress}). Finish or abort it yourself, then merge again; nothing was changed.`,
+          };
+        }
+        // A merge that already landed and only failed to clean up is finished, never repeated.
+        if (options?.alreadyMergedTip && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(options.alreadyMergedTip) &&
+            pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", options.alreadyMergedTip, "HEAD"], { allowFailure: true }).status === 0) {
+          const cleanup = this.discardWorktree(taskId);
+          return {
+            success: true,
+            taskId,
+            branch,
+            commitsMerged: 0,
+            ...(cleanup.success ? {} : { mergedTip: options.alreadyMergedTip, cleanup: { complete: false as const, error: cleanup.error || "cleanup failed" } }),
           };
         }
         // 1. Re-check destination HEAD movement before mutating destination refs (V132-12)
@@ -750,13 +768,15 @@ export class WorktreeManager {
             error: `MERGE_NOT_INCLUDED: The task commit ${tip.slice(0, 12)} is not part of the destination after the merge; worktree '${worktreePath}' and branch '${branch}' were preserved.`,
           };
         }
-        this.discardWorktree(taskId);
+        // The merge is done whatever happens next: a failed cleanup is reported next to it, never as its failure.
+        const cleanup = this.discardWorktree(taskId);
 
         return {
           success: true,
           taskId,
           branch,
           commitsMerged: commitCount,
+          ...(cleanup.success ? {} : { mergedTip: tip, cleanup: { complete: false as const, error: cleanup.error || "cleanup failed" } }),
           ...(patchSummary ? { patchSummary } : {}),
         };
       }, { locksDir: options?.locksDir });

@@ -153,3 +153,9 @@ export function readWorktreeDestination(binding: object | null | undefined): Wor
   if (typeof destinationCheckout !== "string" || destinationCheckout.length === 0 || destinationCheckout.includes("\0")) return undefined;
   return { destinationHead, destinationRef, destinationCheckout };
 }
+
+/** The commit a completed task merge left in the destination while its checkout could not be removed yet. */
+export function readWorktreeMergedTip(binding: object | null | undefined): string | undefined {
+  const tip = (binding as { mergedTip?: unknown } | null | undefined)?.mergedTip;
+  return typeof tip === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip) ? tip : undefined;
+}
