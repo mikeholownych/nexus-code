@@ -11,7 +11,7 @@ import {
 } from "./core/candidate.js";
 import { ensureGitExclude } from "./core/git_exclude.js";
 import { isLinkedWorktreeDir, isNamedWorktreePath } from "./core/persistence_protection.js";
-import { WORKTREE_BINDING_VERSION } from "./core/state_schema.js";
+import { WORKTREE_BINDING_VERSION, type WorktreeDestination } from "./core/state_schema.js";
 import { WorkspacePath } from "./core/workspace_path.js";
 import { ensureWorktree } from "./worktrunk/core.js";
 import { openRepo } from "./worktrunk/repo.js";
@@ -29,13 +29,15 @@ export interface WorktreeInfo {
   isDetached?: boolean;
 }
 
-export interface WorktreeCreateResult {
+export interface WorktreeCreateResult extends Partial<WorktreeDestination> {
   taskId: string;
   worktreePath: string;
   branch: string;
   created: boolean;
-  /** Destination HEAD SHA captured when the worktree branched (for destination-drift detection at merge). */
+  /** HEAD SHA of the start point the worktree branched from. */
   baseHead?: string;
+  // destinationHead, destinationRef and destinationCheckout: where the task will be merged, captured at creation and
+  // rechecked at every merge. For a fork they are the source task's destination, not the source checkout.
 }
 
 export interface WorktreeMergeResult {
@@ -48,6 +50,8 @@ export interface WorktreeMergeResult {
   conflictingFiles?: string[];
   expectedDestinationHead?: string;
   currentDestinationHead?: string;
+  expectedDestinationRef?: string;
+  currentDestinationRef?: string;
   patchSummary?: string;
   error?: string;
 }
@@ -136,6 +140,25 @@ export class WorktreeManager {
     return this.gitRoot;
   }
 
+  /** The ref the originating checkout is on: `refs/heads/<name>`, or `HEAD` when it is detached. */
+  private currentDestinationRef(): string {
+    const ref = pinnedGit(this.checkoutRoot, ["symbolic-ref", "--quiet", "HEAD"], { allowFailure: true });
+    return ref.status === 0 ? ref.stdout.trim() : "HEAD";
+  }
+
+  /** The head, ref and path of the checkout task work merges back into, or undefined when it has no commit yet. */
+  public captureDestination(): WorktreeDestination | undefined {
+    try {
+      return {
+        destinationHead: pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim(),
+        destinationRef: this.currentDestinationRef(),
+        destinationCheckout: fs.realpathSync(this.checkoutRoot),
+      };
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Spawns an isolated ephemeral worktree with a dedicated speculative branch.
    */
@@ -161,6 +184,7 @@ export class WorktreeManager {
     }
 
     try {
+      const destination = this.captureDestination();
       let baseHead: string | undefined;
       try {
         baseHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", startPoint || "HEAD"]).stdout.trim() || undefined;
@@ -178,6 +202,7 @@ export class WorktreeManager {
         branch,
         created: true,
         ...(baseHead ? { baseHead } : {}),
+        ...(destination ?? {}),
       };
     } catch (err: any) {
       throw new Error(`Failed to create git worktree: ${err.stderr || err.message}`);
@@ -188,7 +213,7 @@ export class WorktreeManager {
    * Creates an independent session-fork checkout from the source worktree's branch and working state.
    * Tracked staged/unstaged edits and non-ignored untracked files are copied; ignored output is left behind.
    */
-  public createSessionForkWorktree(source: { worktreePath: string; branch: string }, forkId: string): WorktreeCreateResult {
+  public createSessionForkWorktree(source: { worktreePath: string; branch: string }, forkId: string, destination?: WorktreeDestination): WorktreeCreateResult {
     const branchProblem = validateBranchName(source.branch);
     if (branchProblem) throw new Error(`Cannot fork worktree: the saved source branch is invalid (${branchProblem}).`);
     if (!this.isLinkedWorktree(source.worktreePath)) {
@@ -278,7 +303,9 @@ export class WorktreeManager {
         }
       }
       copyForkUntrackedFiles(source.worktreePath, created.worktreePath, untracked, trackedBytes);
-      return created;
+      // The fork merges where its source merges. The checkout it was copied from is not a destination.
+      const { destinationHead: _head, destinationRef: _ref, destinationCheckout: _checkout, ...fork } = created;
+      return { ...fork, ...(destination ?? {}) };
     } catch (err) {
       const cleanup = this.discardWorktree(forkTaskId);
       const detail = err instanceof Error ? err.message : String(err);
@@ -444,6 +471,9 @@ export class WorktreeManager {
       requireValidation?: boolean;
       /** Destination HEAD SHA captured when worktree/patch was created; detects destination movement (V132-12). */
       expectedDestinationHead?: string;
+      /** The ref (`refs/heads/<name>` or `HEAD`) and checkout the destination was on when the task was created. */
+      expectedDestinationRef?: string;
+      expectedDestinationCheckout?: string;
       /** Set true only when explicitly opting to merge onto a moved destination (still aborts cleanly on conflict). */
       allowDestinationAdvance?: boolean;
       locksDir?: string;
@@ -540,6 +570,26 @@ export class WorktreeManager {
       return withGitMutationGuard(this.gitRoot, () => {
         // 1. Re-check destination HEAD movement before mutating destination refs (V132-12)
         const currentDestinationHead = pinnedGit(this.checkoutRoot, ["rev-parse", "--verify", "HEAD"]).stdout.trim();
+        // The same commit on another branch, a detached head or another checkout is another destination. Moving to a
+        // new destination is never an advance the operator can accept: restore the recorded one.
+        const currentDestinationRef = this.currentDestinationRef();
+        const currentDestinationCheckout = fs.realpathSync(this.checkoutRoot);
+        if ((options?.expectedDestinationRef && options.expectedDestinationRef !== currentDestinationRef) ||
+            (options?.expectedDestinationCheckout && options.expectedDestinationCheckout !== currentDestinationCheckout)) {
+          return {
+            success: false,
+            conflict: true,
+            code: "DESTINATION_REF_CHANGED",
+            taskId,
+            branch,
+            commitsMerged: 0,
+            ...(options.expectedDestinationHead ? { expectedDestinationHead: options.expectedDestinationHead } : {}),
+            currentDestinationHead,
+            ...(options.expectedDestinationRef ? { expectedDestinationRef: options.expectedDestinationRef } : {}),
+            currentDestinationRef,
+            error: `DESTINATION_REF_CHANGED: Worktree '${taskId}' was created to merge into ${printable(options.expectedDestinationRef ?? "its recorded checkout")}${options.expectedDestinationCheckout && options.expectedDestinationCheckout !== currentDestinationCheckout ? ` in ${printable(options.expectedDestinationCheckout)}` : ""}, but the destination is now ${printable(currentDestinationRef)} in ${printable(currentDestinationCheckout)}. Restore the recorded destination before merging; nothing was changed.`,
+          };
+        }
         if (options?.expectedDestinationHead && currentDestinationHead !== options.expectedDestinationHead && !options.allowDestinationAdvance) {
           // A preview must include untracked files without publishing objects or
           // disturbing the original index. Movement remains decisive if preview fails.
@@ -557,7 +607,7 @@ export class WorktreeManager {
             expectedDestinationHead: options.expectedDestinationHead,
             currentDestinationHead,
             ...(patchSummary ? { patchSummary } : {}),
-            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging.`,
+            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging, or accept the new head with \`/worktree merge --advance\`.`,
           };
         }
 
@@ -596,7 +646,18 @@ export class WorktreeManager {
           }
         }
 
-        // 3. Remove worktree and delete branch only after clean merge
+        // 3. Remove worktree and delete branch only once the prepared task commit is part of the destination.
+        const included = pinnedGit(this.checkoutRoot, ["merge-base", "--is-ancestor", tip, "HEAD"], { allowFailure: true });
+        if (included.status !== 0) {
+          return {
+            success: false,
+            code: "MERGE_NOT_INCLUDED",
+            taskId,
+            branch,
+            commitsMerged: 0,
+            error: `MERGE_NOT_INCLUDED: The task commit ${tip.slice(0, 12)} is not part of the destination after the merge; worktree '${worktreePath}' and branch '${branch}' were preserved.`,
+          };
+        }
         this.discardWorktree(taskId);
 
         return {

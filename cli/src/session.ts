@@ -14,6 +14,7 @@ import {
   TaskStateReadError,
   UnsupportedSchemaVersionError,
 } from "./core/state.js";
+import { readWorktreeDestination, type WorktreeDestination } from "./core/state_schema.js";
 import { withStateStoreGuard } from "./core/state_store_guard.js";
 import { isValidSessionPersistenceId, readDeniedApprovalRecords, type DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { WorkspacePath } from "./core/workspace_path.js";
@@ -473,7 +474,7 @@ export class SessionManager {
       if (!/^[A-Za-z0-9._-]{1,160}$/.test(id) || id === "." || id === "..") throw new Error("The new session id is not a safe persistence name.");
       if (this.stateManager.hasTaskState(id) || fs.existsSync(this.archivedHistoryPath(id))) throw new Error(`Session ${id} already exists.`);
 
-      let forkWorktree: { manager: WorktreeManager; taskId: string; worktreePath: string; branch: string; createdAt: string } | undefined;
+      let forkWorktree: { manager: WorktreeManager; taskId: string; worktreePath: string; branch: string; createdAt: string; destination?: WorktreeDestination } | undefined;
       const committed = forkCompactionIds(source.history);
       const read = this.readArchivedHistory(source.id, new Set(committed));
       const kept = retainedCompactions(committed, read, messages, whole);
@@ -504,8 +505,11 @@ export class SessionManager {
       try {
         if (source.worktreeBinding) {
           const manager = new WorktreeManager(source.worktreeBinding.worktreePath);
-          const created = manager.createSessionForkWorktree(source.worktreeBinding, id);
-          forkWorktree = { manager, taskId: created.taskId, worktreePath: created.worktreePath, branch: created.branch, createdAt: new Date().toISOString() };
+          // The fork merges where its source merges: the destination recorded in the source binding, which a source
+          // written before destinations were recorded does not have.
+          const destination = readWorktreeDestination(source.worktreeBinding);
+          const created = manager.createSessionForkWorktree(source.worktreeBinding, id, destination);
+          forkWorktree = { manager, taskId: created.taskId, worktreePath: created.worktreePath, branch: created.branch, createdAt: new Date().toISOString(), ...(destination ? { destination } : {}) };
         }
         if (lines.length) appendLinesDurably(archivePath, lines);
         this.saveSessionLocked({
@@ -522,6 +526,7 @@ export class SessionManager {
             createdAt: forkWorktree.createdAt,
             kind: "task" as const,
             bindingVersion: WORKTREE_BINDING_VERSION,
+            ...forkWorktree.destination,
           } } : {}),
           history,
           ...(source.findings !== undefined ? { findings: source.findings } : {}),
