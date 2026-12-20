@@ -104,13 +104,26 @@ export interface GcState {
 }
 
 /**
- * A workspace that only a test run creates: `/tmp/nexus-test-*` and `/tmp/nexus-app-test-*`, plus the legacy permission
- * suite directories `/tmp/perm-ws-<6 random characters>` and `/tmp/perm-home-<6 random characters>` (what `mkdtemp`
- * makes). A bare `/tmp/perm-` prefix also matched ordinary projects such as `/tmp/perm-project`.
+ * The shapes test helpers give their throwaway directories: `fs.mkdtemp(<temp root>/<prefix>-)` appends exactly six
+ * random `[A-Za-z0-9]` characters. `nexus-app-test-` (app tests) and `nexus-test-<kind>-` (home, shards, pkg) are the
+ * current prefixes; `perm-ws-` and `perm-home-` are the legacy permission-suite ones. None can be told apart from a
+ * real project without the random tail, so a bare prefix selects nothing.
+ */
+const TEST_DIRECTORY_SHAPE = /^(?:nexus-app-test|nexus-test-[a-z]{2,12}|perm-(?:ws|home))-[A-Za-z0-9]{6}$/;
+
+/**
+ * A workspace that only a test run creates: exactly one generated directory (see above) directly under the temp root
+ * (`/tmp` or this process's `os.tmpdir()`). The match is on the literal, already-normal absolute path: a trailing slash,
+ * a nested path, `.`/`..` segments, a different case or a relative path is not a test record. Selection is opt-in
+ * (`gc --only-test-pollution`) and still skips pinned and current records.
  */
 export function isTestPollutionPath(wsPath?: string): boolean {
-  if (!wsPath) return false;
-  return /^\/tmp\/nexus-(app-)?test-/.test(wsPath) || /^\/tmp\/perm-(ws|home)-[A-Za-z0-9]{6}(\/|$)/.test(wsPath);
+  if (typeof wsPath !== "string" || !path.posix.isAbsolute(wsPath)) return false;
+  const base = path.posix.basename(wsPath);
+  const parent = path.posix.dirname(wsPath);
+  if (wsPath !== `${parent === "/" ? "" : parent}/${base}`) return false;
+  const roots = new Set(["/tmp", os.tmpdir().replace(/\/+$/, "")]);
+  return roots.has(parent) && TEST_DIRECTORY_SHAPE.test(base);
 }
 
 function safeStat(p: string): fs.Stats | null {
