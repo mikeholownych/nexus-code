@@ -34,6 +34,12 @@ import type { OperationStore } from "./core/operation_runner_persistence.js";
 import type { ResourceDescriptor } from "./core/resources.js";
 import type { ExecutionResult, HarnessConfig } from "./types.js";
 import { RustCoreBridge } from "./tools.js";
+import {
+  buildGoalAttemptFingerprint,
+  buildGoalFailureSignature,
+  evaluateGoalProgress,
+  type GoalProgressState,
+} from "./core/goal_progress.js";
 
 function sha256(text: string): string {
   return createHash("sha256").update(Buffer.from(text, "utf8")).digest("hex");
@@ -471,6 +477,24 @@ export interface GoalWiringOptions {
   now?: () => number;
 }
 
+function progressBudget(record: GoalRecord): {
+  turnsUsed: number;
+  maxTurns: number | null;
+  activeMs: number;
+  timeoutMs: number | null;
+  tokensUsed: number;
+  maxTokens: number | null;
+} {
+  return {
+    turnsUsed: record.turnsUsed,
+    maxTurns: record.limits.maxTurns,
+    activeMs: record.activeMs,
+    timeoutMs: record.limits.timeoutMs,
+    tokensUsed: record.usage.reportedTokens + record.usage.estimatedTokens,
+    maxTokens: record.limits.maxTokens,
+  };
+}
+
 class GoalWiringExecutor implements WorkUnitExecutor {
   constructor(private readonly base: WorkUnitExecutor, private readonly runtime: GoalRuntime, private readonly options: GoalWiringOptions) {}
 
@@ -541,6 +565,88 @@ class GoalWiringExecutor implements WorkUnitExecutor {
     return result;
   }
 
+  /** Persist GOAL2 fingerprints and the stall/progress decision for a failed deterministic check. */
+  private recordFailureProgress(plan: Awaited<ReturnType<typeof runGoalVerificationPlan>>, failureKind: string): void {
+    const record = this.runtime.record;
+    const contract = record.contract;
+    const nowIso = new Date((this.options.now ?? Date.now)()).toISOString();
+    let progress: GoalProgressState | undefined;
+    try {
+      progress = this.options.store.loadGoalProgress(this.runtime.goalId);
+      if (!progress) return;
+      const previousAttempt = record.attempts[record.attempts.length - 1];
+      const failedEntry = plan.entries.find((entry) => entry.outcome !== "PASSED" && entry.result);
+      const evidence = failedEntry?.result?.evidence ?? null;
+      const check = contract.checks.find((candidateCheck) => candidateCheck.id === failedEntry?.checkId) ?? contract.checks[0];
+      if (!check) return;
+      const failure = buildGoalFailureSignature({
+        checkId: check.id,
+        checkKind: check.kind,
+        exitCode: evidence?.process.exitCode ?? null,
+        signal: evidence?.process.signal ?? null,
+        timedOut: evidence?.process.timedOut ?? false,
+        cancelled: evidence?.process.cancelled ?? false,
+        spawnError: evidence?.process.spawnError ?? null,
+        failureKind,
+        evidence,
+        ...(failedEntry?.result?.adapterFailure ? { stderrExcerpt: failedEntry.result.adapterFailure } : {}),
+        ...(failedEntry?.result?.qualification.reasons.length ? { stdoutExcerpt: failedEntry.result.qualification.reasons.join("\n") } : {}),
+        workspaceRoot: this.options.workspace,
+      });
+      const snapshot = record.candidate;
+      if (!snapshot) return;
+      const checkOutcome = record.lastCheck?.outcome ?? "INCOMPLETE";
+      const repairable = checkOutcome === "FAILED" && failureKind === "PRODUCT_FAILURE" && failure.confidence !== "incomplete";
+      const required = new Set(contract.checks.filter((candidateCheck) => candidateCheck.requirement === "required").map((candidateCheck) => candidateCheck.id));
+      const passingRequiredChecks = plan.entries.filter((entry) => entry.outcome === "PASSED" && required.has(entry.checkId)).map((entry) => entry.checkId);
+      const failedRequiredChecks = plan.entries.filter((entry) => entry.outcome !== "PASSED" && required.has(entry.checkId)).map((entry) => entry.checkId);
+      const attempt = buildGoalAttemptFingerprint({
+        attemptId: previousAttempt?.attemptId ?? `turn-${record.turnsUsed}`,
+        turn: record.turnsUsed,
+        settledAtRevision: previousAttempt?.settledAtRevision ?? null,
+        workspace: this.options.workspace,
+        contract,
+        candidateSnapshot: snapshot,
+        ledgerRevision: record.revision,
+        baseline: progress.baseline?.candidate ?? { tree: snapshot.tree, worktreeRoot: snapshot.worktreeRoot },
+        failure,
+        passingRequiredChecks,
+        failedRequiredChecks,
+        executed: evidence?.verdict.executed ?? null,
+        passed: evidence?.verdict.passed ?? null,
+        failed: evidence?.verdict.failed ?? null,
+        skipped: evidence?.verdict.skipped ?? null,
+        evidenceDigests: plan.entries.flatMap((entry) => entry.result?.evidence ? [sha256(JSON.stringify(entry.result.evidence))] : []),
+        summary: `attempt ${record.turnsUsed}: check ${check.id} ${checkOutcome} (${failureKind}); failed ${evidence?.verdict.failed ?? "unknown"}/${evidence?.verdict.executed ?? "unknown"}`,
+        repairable,
+        recordedAt: nowIso,
+      });
+      const evaluated = evaluateGoalProgress({ state: progress, attempt, budget: progressBudget(record), recordedAt: nowIso });
+      this.options.store.saveGoalProgress(this.runtime.goalId, evaluated.state);
+    } catch (error) {
+      if (!progress) return;
+      try {
+        const detail = error instanceof Error ? error.message : String(error);
+        const baselineChanged = /identity no longer matches|baseline|branch checkout|detached HEAD/i.test(detail);
+        const reason = baselineChanged ? "INPUT_CHANGED" : "EVIDENCE_INCOMPLETE";
+        const paused: GoalProgressState = {
+          ...progress,
+          status: baselineChanged ? "BLOCKED" : "PAUSED",
+          reason,
+          reasons: [reason],
+          detail: `progress fingerprint failed: ${detail}`.slice(0, 500),
+          nextChoice: "Inspect the workspace and Git evidence, then apply a corrective instruction or retry.",
+          retryAuthorized: false,
+          retryDecision: null,
+          updatedAt: nowIso,
+        };
+        this.options.store.saveGoalProgress(this.runtime.goalId, paused);
+      } catch {
+        // The operation result still blocks; no retry is authorized.
+      }
+    }
+  }
+
   private async runVerify(unit: Parameters<WorkUnitExecutor["run"]>[0]): Promise<UnitRunResult> {
     const started = (this.options.now ?? Date.now)();
     const record = this.runtime.record;
@@ -600,6 +706,7 @@ class GoalWiringExecutor implements WorkUnitExecutor {
     this.runtime.recordActiveTime((this.options.now ?? Date.now)() - started);
     if (!recorded.accepted) return failedResult(unit.title, `GOAL1 journal refused check evidence: ${recorded.reason ?? "unknown"}`);
     if (outcome !== "PASSED") {
+      this.recordFailureProgress(plan, failureKind ?? "EVIDENCE_INCOMPLETE");
       const detail = failedEntry?.result?.qualification.reasons.join(", ") || failedEntry?.result?.adapterFailure || plan.plan.verdict;
       return failedResult(unit.title, `GOAL1 deterministic verification ${plan.plan.verdict}: ${detail}`);
     }

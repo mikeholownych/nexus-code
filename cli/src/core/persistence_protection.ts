@@ -261,6 +261,107 @@ function isValidatedGoalBranch(state: UnknownRecord, selectedWorkspace: Workspac
 type GoalJournalMask = { masked: unknown; restore: (redacted: unknown) => unknown };
 
 /**
+ * Mask and restore validated GOAL2 candidate worktree identities in the additive goalProgress record. Only
+ * candidates bound to the selected workspace's admitted Git root are preserved; unrelated entropy stays redacted.
+ */
+function maskGoalProgressField(
+  progressValue: unknown,
+  state: UnknownRecord,
+  selectedWorkspace: WorkspacePath,
+  boundary: InformationFlowBoundary,
+): GoalJournalMask | undefined {
+  const progress = recordOf(progressValue);
+  if (!progress) return undefined;
+  const baseline = recordOf(progress.baseline);
+  const baselineCandidate = recordOf(baseline?.candidate);
+  const attempts = Array.isArray(progress.attempts) ? progress.attempts : [];
+  const attemptCandidates = attempts.map((attempt) => recordOf(recordOf(attempt)?.candidate));
+  const firstCandidate = baselineCandidate ?? attemptCandidates.find((candidate) => candidate !== undefined);
+  if (!firstCandidate) return undefined;
+  const root = firstCandidate.worktreeRoot;
+  if (typeof root !== "string") return undefined;
+  const rootFindings = classifyPathComponents(root);
+  if (rootFindings.some((finding) => finding.classificationType !== "UNCERTAIN")) {
+    throw new Error("Goal progress worktree path contains positively classified sensitive material");
+  }
+  if (!isSelectedGoalWorktreeRoot(selectedWorkspace, root)) {
+    if (rootFindings.length > 0) throw new Error("Goal progress worktree path has no selected workspace identity");
+    return undefined;
+  }
+  const branch = typeof firstCandidate.branch === "string" ? firstCandidate.branch : undefined;
+  const branchFindings = branch === undefined ? [] : boundary.classifyText(branch);
+  if (branchFindings.some((finding) => finding.classificationType !== "UNCERTAIN")) {
+    throw new Error("Goal progress branch contains positively classified sensitive material");
+  }
+  if (branch !== undefined && branchFindings.length > 0 && !isValidatedGoalBranch(state, selectedWorkspace, root, branch)) {
+    throw new Error("Goal progress branch has no validated identity");
+  }
+  const maskRoot = rootFindings.length > 0;
+  const maskBranch = branch !== undefined && branchFindings.length > 0;
+  if (!maskRoot && !maskBranch) return undefined;
+
+  const maskCandidate = (value: unknown): { masked: unknown; restore: (redacted: unknown) => unknown } => {
+    const candidate = recordOf(value);
+    if (!candidate) return { masked: value, restore: (redacted) => redacted };
+    const maskedRoot = maskRoot && candidate.worktreeRoot === root;
+    const maskedBranch = maskBranch && candidate.branch === branch;
+    if (!maskedRoot && !maskedBranch) return { masked: value, restore: (redacted) => redacted };
+    const masked: UnknownRecord = { ...candidate };
+    if (maskedRoot) masked.worktreeRoot = GOAL_JOURNAL_PATH_PLACEHOLDER;
+    if (maskedBranch) masked.branch = GOAL_JOURNAL_BRANCH_PLACEHOLDER;
+    return {
+      masked,
+      restore: (redacted) => {
+        const record = recordOf(redacted);
+        if (!record) return redacted;
+        const restored: UnknownRecord = { ...record };
+        if (maskedRoot) restored.worktreeRoot = candidate.worktreeRoot;
+        if (maskedBranch) restored.branch = candidate.branch;
+        return restored;
+      },
+    };
+  };
+
+  const baselineMask = maskCandidate(baselineCandidate);
+  const attemptMasks = attempts.map((attemptValue, index) => {
+    const attempt = recordOf(attemptValue);
+    const candidate = attemptCandidates[index];
+    if (!attempt || !candidate) return { changed: false, masked: attemptValue, restore: (redacted: unknown) => redacted };
+    const nested = maskCandidate(candidate);
+    if (nested.masked === candidate) return { changed: false, masked: attemptValue, restore: (redacted: unknown) => redacted };
+    return {
+      changed: true,
+      masked: { ...attempt, candidate: nested.masked },
+      restore: (redacted: unknown) => {
+        const record = recordOf(redacted);
+        return record ? { ...record, candidate: nested.restore(record.candidate) } : redacted;
+      },
+    };
+  });
+
+  const maskedProgress: UnknownRecord = { ...progress };
+  if (baseline && baselineMask.masked !== baselineCandidate) {
+    maskedProgress.baseline = { ...baseline, candidate: baselineMask.masked };
+  }
+  if (attemptMasks.some((mask) => mask.changed)) maskedProgress.attempts = attemptMasks.map((mask) => mask.masked);
+
+  const restore = (redactedValue: unknown): unknown => {
+    const redacted = recordOf(redactedValue);
+    if (!redacted) return redactedValue;
+    const restored: UnknownRecord = { ...redacted };
+    if (baseline && baselineMask.masked !== baselineCandidate && "baseline" in progress) {
+      const redactedBaseline = recordOf(redacted.baseline);
+      if (redactedBaseline) restored.baseline = { ...redactedBaseline, candidate: baselineMask.restore(redactedBaseline.candidate) };
+    }
+    if (attemptMasks.some((mask) => mask.changed) && Array.isArray(redacted.attempts)) {
+      restored.attempts = redacted.attempts.map((attempt, index) => attemptMasks[index]?.restore(attempt) ?? attempt);
+    }
+    return restored;
+  };
+  return { masked: maskedProgress, restore };
+}
+
+/**
  * Mask and restore a validated goal journal's worktree identities before classification. The journal lives inside the
  * task-state envelope, so temporary paths under high-entropy parents (macOS /var/folders) must survive verbatim, while
  * arbitrary high-entropy journal content remains redacted.
@@ -533,6 +634,7 @@ export function redactTaskStateForPersistence<T extends {
 
   const stateRecord = value as unknown as UnknownRecord;
   const goalJournalMask = maskGoalJournalField(stateRecord.goalJournal, stateRecord, selectedWorkspace, boundary);
+  const goalProgressMask = maskGoalProgressField(stateRecord.goalProgress, stateRecord, selectedWorkspace, boundary);
   const preserveOperationGitPaths = hasValidatedOperationGitPaths(value as any, selectedWorkspace);
   const operation = (value as any).operation;
   const operationGit = operation?.git;
@@ -581,6 +683,7 @@ export function redactTaskStateForPersistence<T extends {
       },
     } : {}),
     ...(goalJournalMask ? { goalJournal: goalJournalMask.masked } : {}),
+    ...(goalProgressMask ? { goalProgress: goalProgressMask.masked } : {}),
   };
   const protectedValue = redactForPersistence(masked);
   if (preserveOperationGitPaths &&
@@ -621,6 +724,7 @@ export function redactTaskStateForPersistence<T extends {
       },
     } : {}),
     ...(goalJournalMask ? { goalJournal: goalJournalMask.restore((protectedValue as unknown as UnknownRecord).goalJournal) } : {}),
+    ...(goalProgressMask ? { goalProgress: goalProgressMask.restore((protectedValue as unknown as UnknownRecord).goalProgress) } : {}),
   };
 }
 

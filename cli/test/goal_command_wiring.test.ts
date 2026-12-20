@@ -10,12 +10,28 @@ import { GOAL_USAGE, type GoalStartOptions } from "../src/goal_options.js";
 import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
-import { projectGoal, type GoalRecord } from "../src/goal_reducer.js";
+import { projectGoal, type GoalContract, type GoalRecord } from "../src/goal_reducer.js";
 import { processStartTicks } from "../src/core/process_identity.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { staleDriver } from "../src/core/driver_identity.js";
 import { verificationMaterialDigest } from "../src/core/operation_verification_material.js";
 import { TeamOrchestrator } from "../src/team.js";
+import { createLedger } from "../src/core/objective.js";
+import { admitVerifiedGoal, captureGoalSnapshot } from "../src/goal_runtime.js";
+import {
+  buildGoalFailureSignature,
+  buildGoalProgressCandidate,
+  captureGoalProgressBaseline,
+  computeGoalProgressDelta,
+  createGoalProgressState,
+  evaluateGoalProgress,
+  prepareGoalPromptProjection,
+  type GoalFailureSignature,
+  type GoalProgressAttempt,
+  type GoalProgressCandidate,
+  type GoalProgressDelta,
+  type GoalProgressState,
+} from "../src/core/goal_progress.js";
 import type { GoalRunCommandRequest } from "../src/goal_verification.js";
 import type { ExecutionResult, HarnessConfig } from "../src/types.js";
 
@@ -676,6 +692,569 @@ test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromot
     assert.equal(persistedJournal?.seal, null);
   } finally {
     f.store.saveGoalSeal = original;
+    f.cleanup();
+  }
+});
+
+// ---------------------------------------------------------------- GOAL2 progress, stalls and projection
+
+function progressContract(workspace: string): GoalContract {
+  const objective = "GOAL2 progress fixture";
+  const ledger = createLedger(objective, new Date(0).toISOString());
+  const admitted = admitVerifiedGoal({
+    goalId: "goal-progress-fixture",
+    sessionId: "session-progress-fixture",
+    objective,
+    workspace,
+    ledger,
+    verify: ["npm test"],
+    bounds: { maxTurns: 10, maxTokens: null, timeoutMs: null, checkTimeoutMs: 120_000 },
+    maxAllowedTokens: 100_000,
+  });
+  if (!admitted.ok) throw new Error(admitted.errors.map((error) => `${error.code}: ${error.message}`).join("; "));
+  return admitted.contract;
+}
+
+function programmableGoalExecutor(
+  workspace: string,
+  onImplement: (attempt: number, unit: Parameters<WorkUnitExecutor["run"]>[0]) => void,
+  prompts: string[] = [],
+): { executor: WorkUnitExecutor; attempts: () => number } {
+  let implementAttempts = 0;
+  const executor: WorkUnitExecutor = {
+    async run(unit) {
+      if (unit.id === "implement") {
+        implementAttempts++;
+        prompts.push(unit.prompt);
+        onImplement(implementAttempts, unit);
+        return { kind: "completed", summary: `implementation attempt ${implementAttempts}`, outcome: "COMPLETED" };
+      }
+      if (unit.id === "verify") throw new Error("model verifier must not run for a verified goal");
+      if (unit.id === "review") return { kind: "completed", summary: "ACCEPT: verified candidate", outcome: "VERIFIED" };
+      return { kind: "completed", summary: `${unit.id} complete`, outcome: "COMPLETED" };
+    },
+  };
+  return { executor, attempts: () => implementAttempts };
+}
+
+function syntheticAttempt(
+  state: GoalProgressState,
+  baseline: GoalProgressState["baseline"],
+  attemptId: string,
+  turn: number,
+  deltaDigest: string,
+  failure: GoalFailureSignature,
+  overrides: Partial<Pick<GoalProgressAttempt, "executed" | "passed" | "failed" | "skipped" | "finishLineDigest" | "passingRequiredChecks" | "failedRequiredChecks" | "repairable" | "changedPaths">> = {},
+): GoalProgressAttempt {
+  if (!baseline) throw new Error("synthetic attempt requires baseline");
+  const delta: GoalProgressDelta = {
+    schemaVersion: 1,
+    baseTree: baseline.candidate.tree,
+    candidateTree: baseline.candidate.tree,
+    indexDigest: baseline.candidate.indexDigest,
+    entries: [],
+    changedPaths: overrides.changedPaths ?? [],
+    digest: deltaDigest,
+  };
+  return {
+    schemaVersion: 1,
+    attemptId,
+    turn,
+    settledAtRevision: turn,
+    candidate: baseline.candidate,
+    delta,
+    deltaDigest,
+    failure,
+    failureDigest: failure.digest,
+    passingRequiredChecks: overrides.passingRequiredChecks ?? [],
+    failedRequiredChecks: overrides.failedRequiredChecks ?? ["check-1"],
+    executed: overrides.executed ?? 1,
+    passed: overrides.passed ?? 0,
+    failed: overrides.failed ?? 1,
+    skipped: overrides.skipped ?? 0,
+    checkDefinitionsDigest: state.checkDefinitionsDigest,
+    finishLineDigest: overrides.finishLineDigest ?? state.finishLineDigest!,
+    evidenceDigests: [],
+    changedPaths: overrides.changedPaths ?? [],
+    summary: `synthetic failure ${attemptId}`,
+    repairable: overrides.repairable ?? true,
+    progress: false,
+    recordedAt: new Date(0).toISOString(),
+  };
+}
+
+test("GOAL2 fingerprints: delta is exact, binary/mode/symlink aware, and staging drift changes identity", () => {
+  const f = wiringFixture();
+  try {
+    const contract = progressContract(f.workspace);
+    const baselineSnapshot = captureGoalSnapshot(f.workspace, contract);
+    const baseline = captureGoalProgressBaseline(f.workspace, contract, baselineSnapshot, 0);
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), "changed one\n");
+    fs.mkdirSync(path.join(f.workspace, "src"));
+    fs.writeFileSync(path.join(f.workspace, "src", "a.ts"), "export const value = 42;\n");
+    fs.writeFileSync(path.join(f.workspace, "bin.dat"), Buffer.from([0, 1, 2, 255]));
+    fs.symlinkSync("base.txt", path.join(f.workspace, "link.txt"));
+    const snapshot1 = captureGoalSnapshot(f.workspace, contract);
+    const candidate1 = buildGoalProgressCandidate(f.workspace, contract, snapshot1, 1);
+    const delta1 = computeGoalProgressDelta(f.workspace, baseline.candidate, candidate1);
+    assert.deepEqual([...delta1.changedPaths].sort(), ["base.txt", "bin.dat", "link.txt", "src/a.ts"]);
+    assert.equal(delta1.entries.some((entry) => entry.path === "bin.dat" && entry.newBlob.length >= 40), true, "binary blob is part of the delta");
+    assert.equal(delta1.entries.some((entry) => entry.path === "link.txt" && entry.newMode === "120000"), true, "symlink mode and target blob are recorded");
+    assert.equal(delta1.entries.every((entry) => entry.status.length >= 1), true);
+    assert.notEqual(computeGoalProgressDelta(f.workspace, baseline.candidate, baseline.candidate).digest, delta1.digest);
+    const sameTreeAgain = buildGoalProgressCandidate(f.workspace, contract, captureGoalSnapshot(f.workspace, contract), 2);
+    assert.notEqual(sameTreeAgain.candidateDigest, candidate1.candidateDigest, "ledger/plan revision is part of the candidate identity");
+    execFileSync("git", ["add", "base.txt"], { cwd: f.workspace });
+    const snapshot2 = captureGoalSnapshot(f.workspace, contract);
+    const candidate2 = buildGoalProgressCandidate(f.workspace, contract, snapshot2, 1);
+    assert.equal(candidate2.tree, candidate1.tree, "staging the same working content does not change the working tree");
+    assert.notEqual(candidate2.indexDigest, candidate1.indexDigest, "index identity detects staging drift");
+    assert.notEqual(candidate2.candidateDigest, candidate1.candidateDigest, "staging drift changes the candidate identity");
+    const delta2 = computeGoalProgressDelta(f.workspace, baseline.candidate, candidate2);
+    assert.notEqual(delta2.indexDigest, delta1.indexDigest, "delta carries the separate index identity");
+    assert.equal(delta2.digest, delta1.digest, "staging the same content leaves the tested tree delta unchanged");
+    const contract2 = { ...contract, checks: contract.checks.map((check) => ({ ...check, command: "npm test -- --changed" })) };
+    assert.notEqual(buildGoalProgressCandidate(f.workspace, contract2, snapshot2, 1).verifierPlanDigest, candidate2.verifierPlanDigest);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 fingerprints: a hidden modification makes the candidate uncertifiable", () => {
+  const f = wiringFixture();
+  try {
+    const contract = progressContract(f.workspace);
+    execFileSync("git", ["update-index", "--assume-unchanged", "base.txt"], { cwd: f.workspace });
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), "hidden change\n");
+    const snapshot = captureGoalSnapshot(f.workspace, contract);
+    assert.throws(() => captureGoalProgressBaseline(f.workspace, contract, snapshot, 0), /cannot be certified|hidden/i);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 fingerprints: failure normalization ignores noise, preserves assertions and fails closed on empty evidence", () => {
+  const common = "not ok 1 - parser handles 42 cases\nsrc/parser.ts:12:5 error TS2322: expected 42 got 41\nat 2026-12-20T04:00:00.000Z pid 1234 duration 12.3ms\n";
+  const a = buildGoalFailureSignature({
+    checkId: "check-1", checkKind: "test", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE",
+    stdoutExcerpt: `\x1b[31m${common}noise /tmp/build-one/cache/file.o:9\x1b[0m`, workspaceRoot: "/tmp/build-one",
+  });
+  const b = buildGoalFailureSignature({
+    checkId: "check-1", checkKind: "test", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE",
+    stdoutExcerpt: `\x1b[0m${common}noise /tmp/build-two/cache/file.o:9\x1b[0m`, workspaceRoot: "/tmp/build-two",
+  });
+  const different = buildGoalFailureSignature({
+    checkId: "check-1", checkKind: "test", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE",
+    stdoutExcerpt: common.replace("expected 42 got 41", "expected 43 got 41"), workspaceRoot: "/tmp/build-one",
+  });
+  assert.equal(a.digest, b.digest, "timestamps, pids, durations and temporary roots do not change the signature");
+  assert.notEqual(a.digest, different.digest, "meaningful assertion numbers are preserved");
+  assert.deepEqual(a.failingTests, ["parser handles 42 cases"]);
+  assert.equal(a.diagnosticCodes.includes("TS2322"), true);
+  assert.equal(a.paths.includes("src/parser.ts"), true);
+  assert.notEqual(a.confidence, "incomplete");
+  const empty = buildGoalFailureSignature({
+    checkId: "check-1", checkKind: "test", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "\x1b[0m\n", workspaceRoot: "/tmp/build-one",
+  });
+  assert.equal(empty.confidence, "incomplete", "two empty signatures are never equated as a repeat");
+});
+
+test("GOAL2 stall rules: repeat, A/B/A, progress and input changes produce deterministic decisions", () => {
+  const f = wiringFixture();
+  try {
+    const contract = progressContract(f.workspace);
+    const baseline = captureGoalProgressBaseline(f.workspace, contract, captureGoalSnapshot(f.workspace, contract), 0);
+    const state0 = createGoalProgressState("goal-progress-fixture", contract, baseline, new Date(0).toISOString());
+    const failA = buildGoalFailureSignature({ checkId: "check-1", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "not ok 1 - fail A\n" });
+    const failB = buildGoalFailureSignature({ checkId: "check-1", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "not ok 1 - fail B\n" });
+    const first = evaluateGoalProgress({ state: state0, attempt: syntheticAttempt(state0, baseline, "att-1", 1, H("1"), failA), recordedAt: "2026-12-20T00:00:00.000Z" });
+    assert.equal(first.decision.action, "retry");
+    assert.equal(first.state.retryAuthorized, true);
+    const repeat = evaluateGoalProgress({ state: first.state, attempt: syntheticAttempt(first.state, baseline, "att-2", 2, H("1"), failA), recordedAt: "2026-12-20T00:00:01.000Z" });
+    assert.equal(repeat.decision.action, "pause");
+    assert.equal(repeat.state.status, "PAUSED");
+    assert.equal(repeat.state.reason, "STALLED_ERROR");
+    assert.deepEqual([...(repeat.decision.reasons)].sort(), ["STALLED_DIFF", "STALLED_ERROR"]);
+    assert.equal(repeat.state.retryAuthorized, false);
+    const sameDeltaDifferentError = evaluateGoalProgress({ state: first.state, attempt: syntheticAttempt(first.state, baseline, "att-2", 2, H("1"), failB), recordedAt: "2026-12-20T00:00:01.000Z" });
+    assert.deepEqual(sameDeltaDifferentError.decision.reasons, ["STALLED_DIFF"]);
+    const changedDeltaSameError = evaluateGoalProgress({ state: first.state, attempt: syntheticAttempt(first.state, baseline, "att-2", 2, H("2"), failA), recordedAt: "2026-12-20T00:00:01.000Z" });
+    assert.deepEqual(changedDeltaSameError.decision.reasons, ["STALLED_ERROR"]);
+    const a = evaluateGoalProgress({ state: state0, attempt: syntheticAttempt(state0, baseline, "att-1", 1, H("a"), failA), recordedAt: "2026-12-20T00:00:00.000Z" });
+    const b = evaluateGoalProgress({ state: a.state, attempt: syntheticAttempt(a.state, baseline, "att-2", 2, H("b"), failB), recordedAt: "2026-12-20T00:00:01.000Z" });
+    assert.equal(b.decision.action, "retry", "distinct A/B failures are not a repeat yet");
+    const aba = evaluateGoalProgress({ state: b.state, attempt: syntheticAttempt(b.state, baseline, "att-3", 3, H("a"), failA), recordedAt: "2026-12-20T00:00:02.000Z" });
+    assert.equal(aba.decision.action, "pause");
+    assert.equal(aba.decision.primary, "THRASH");
+    assert.equal(aba.state.reason, "THRASH");
+    const fail3 = buildGoalFailureSignature({ checkId: "check-1", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "✖ testA\n✖ testB\n✖ testC\n" });
+    const fail2 = buildGoalFailureSignature({ checkId: "check-1", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "✖ testA\n✖ testB\n" });
+    const fewer1 = evaluateGoalProgress({
+      state: state0,
+      attempt: syntheticAttempt(state0, baseline, "att-1", 1, H("1"), fail3, { executed: 4, passed: 1, failed: 3, skipped: 0 }),
+      recordedAt: "2026-12-20T00:00:00.000Z",
+    });
+    const fewer2 = evaluateGoalProgress({
+      state: fewer1.state,
+      attempt: syntheticAttempt(fewer1.state, baseline, "att-2", 2, H("2"), fail2, { executed: 4, passed: 2, failed: 2, skipped: 0 }),
+      recordedAt: "2026-12-20T00:00:01.000Z",
+    });
+    assert.equal(fewer2.decision.action, "retry");
+    assert.equal(fewer2.decision.progress, true);
+    assert.equal(fewer2.state.attempts.at(-1)?.progress, true);
+    const incomplete = buildGoalFailureSignature({ checkId: "check-1", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "" });
+    const pauseEvidence = evaluateGoalProgress({ state: state0, attempt: syntheticAttempt(state0, baseline, "att-1", 1, H("1"), incomplete, { repairable: false }), recordedAt: "2026-12-20T00:00:00.000Z" });
+    assert.equal(pauseEvidence.decision.action, "pause");
+    assert.equal(pauseEvidence.state.reason, "EVIDENCE_INCOMPLETE");
+    assert.equal(pauseEvidence.state.retryAuthorized, false);
+    const changed = evaluateGoalProgress({ state: state0, attempt: syntheticAttempt(state0, baseline, "att-1", 1, H("1"), failA, { finishLineDigest: H("f") }), recordedAt: "2026-12-20T00:00:00.000Z" });
+    assert.equal(changed.decision.action, "block");
+    assert.equal(changed.state.reason, "INPUT_CHANGED");
+    let rolling = state0;
+    for (let index = 1; index <= 10; index++) {
+      rolling = evaluateGoalProgress({
+        state: rolling,
+        attempt: syntheticAttempt(rolling, baseline, `att-${index}`, index, H(String(index + 10)), failA, { failedRequiredChecks: [String(index)] }),
+        recordedAt: `2026-12-20T00:00:${String(index).padStart(2, "0")}.000Z`,
+      }).state;
+    }
+    assert.equal(rolling.attempts.length, 8, "cycle history keeps the last eight comparable attempts");
+    assert.deepEqual(rolling.attempts.map((attempt) => attempt.attemptId), ["att-3", "att-4", "att-5", "att-6", "att-7", "att-8", "att-9", "att-10"]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: a failed check retries with a bounded projection, archives the original attempt and seals COMPLETE", async () => {
+  const f = wiringFixture();
+  const prompts: string[] = [];
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), `attempt-${attempt}\n`);
+  }, prompts);
+  const hugeFailure = `✖ compiler keeps 42 assertions\n${"error TS2322: expected 42 got 41 in src/parser.ts:12\n".repeat(1500)}${nodeReport(0, 1)}`;
+  let verifyCalls = 0;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      return verifyCalls === 1 ? commandResult(hugeFailure, 1) : commandResult(nodeReport(1), 0);
+    }));
+    const result = await orchestrator.start("Retry a failing deterministic check with bounded diagnostics", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    assert.equal(verifyCalls, 2);
+    assert.equal(attempts(), 2);
+    assert.equal(prompts.length, 2);
+    assert.equal(prompts[0], "Retry a failing deterministic check with bounded diagnostics");
+    assert.match(prompts[1], /\[Nexus goal projection v1\]/);
+    assert.match(prompts[1], /Latest failure attempt/);
+    assert.match(prompts[1], /TS2322/);
+    assert.match(prompts[1], /compiler keeps 42 assertions/);
+    assert.ok(prompts[1].length < hugeFailure.length, "superseded compiler output is omitted from the next prompt");
+    const progress = result.progress;
+    assert.ok(progress?.projection, "projection committed after the duplicate-free archive");
+    assert.ok(progress.projection.afterTokens <= progress.projection.tokenBound);
+    assert.equal(progress.projection.sourceAttemptIds.length, 1);
+    assert.equal(progress.projection.archiveReferences.length, 1);
+    const ref = progress.projection.archiveReferences[0]!;
+    const archived = f.store.manager.readArchive(result.id, new Set([ref.archiveId]));
+    assert.equal(archived.missingCompactions.length, 0);
+    assert.equal(archived.unreadableLines, 0);
+    assert.equal(archived.byCompaction?.get(ref.archiveId)?.messages.length, 2, "the original attempt evidence is recoverable from the protected archive");
+    assert.match(JSON.stringify(archived.messages), /TS2322/);
+    const repeated = prepareGoalPromptProjection({
+      state: progress,
+      contract: result.journal!.contract,
+      requirements: [{ id: "R1", text: "keep the parser contract" }],
+      limits: { maxTurns: 10, maxTokens: null, timeoutMs: null, checkTimeoutMs: 120_000, turnsUsed: 1, activeMs: 0 },
+      contextCapacityTokens: 65536,
+      completionReserveTokens: 8192,
+      toolResponseReserveTokens: 4096,
+      archiveReferences: [],
+      recordedAt: "2026-12-20T00:00:01.000Z",
+      manager: f.store.manager,
+      goalId: result.id,
+    });
+    assert.equal(repeated.ok, true);
+    if (repeated.ok) {
+      assert.equal(repeated.projection.id, progress.projection.id, "repeated projection is keyed by attempt id");
+      const reread = f.store.manager.readArchive(result.id);
+      assert.equal(reread.byCompaction?.size, 1, "repeated preparation does not append duplicate archive entries or summaries");
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: the second identical nonprogress attempt pauses with no further dispatch and resume honours explicit authorization", async () => {
+  const f = wiringFixture();
+  const prompts: string[] = [];
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), attempt <= 2 ? "same\n" : "fixed\n");
+  }, prompts);
+  let pass = false;
+  let verifyCalls = 0;
+  const failing = `not ok 1 - same failure\n${nodeReport(0, 1)}`;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      return pass ? commandResult(nodeReport(1), 0) : commandResult(failing, 1);
+    }));
+    const result = await orchestrator.start("Pause an identical repeated failure", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "PAUSED", result.reason);
+    assert.match(result.reason ?? "", /STALLED_ERROR/);
+    assert.match(result.reason ?? "", /STALLED_DIFF/);
+    assert.equal(attempts(), 2, "no third implementation dispatch after the stall");
+    assert.equal(verifyCalls, 2);
+    assert.equal(result.progress?.attempts.length, 2);
+    assert.equal(result.progress?.pairedAttemptIds.length, 2);
+    assert.equal(result.operation.status, "PAUSED", "nested operation status matches the projected progress pause");
+    const archiveBefore = f.store.manager.readArchive(result.id).byCompaction?.size ?? 0;
+    const unchanged = await orchestrator.resume(result.id);
+    assert.equal(unchanged.status, "PAUSED");
+    assert.match(unchanged.reason ?? "", /STALLED_ERROR/);
+    assert.equal(attempts(), 2, "ordinary resume of an unchanged stall returns the same pause without dispatch");
+    const noAuthorization = await orchestrator.resume(result.id, { retry: false });
+    assert.equal(noAuthorization.status, "PAUSED");
+    assert.equal(attempts(), 2);
+    pass = true;
+    const resumed = await orchestrator.resume(result.id, { correctiveInstruction: "use the fixed implementation path" });
+    assert.equal(resumed.status, "COMPLETE", resumed.reason);
+    assert.equal(attempts(), 3);
+    assert.equal(verifyCalls, 3);
+    assert.match(resumed.progress?.correctiveInstruction ?? "", /fixed implementation path/);
+    assert.equal(resumed.progress?.projection?.sourceAttemptIds.length, 2);
+    assert.equal(new Set(resumed.progress?.projection?.sourceAttemptIds ?? []).size, 2, "no duplicate source attempt summaries");
+    const archiveAfter = f.store.manager.readArchive(result.id);
+    assert.equal(archiveAfter.byCompaction?.size, 2);
+    assert.ok((archiveAfter.byCompaction?.size ?? 0) >= archiveBefore);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: an A/B/A pair pauses as THRASH before a fourth attempt", async () => {
+  const f = wiringFixture();
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), attempt === 2 ? "variant-b\n" : "variant-a\n");
+  });
+  let verifyCalls = 0;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      const label = verifyCalls === 2 ? "fail B" : "fail A";
+      return commandResult(`not ok 1 - ${label}\n${nodeReport(0, 1)}`, 1);
+    }));
+    const result = await orchestrator.start("Detect an A/B/A failure cycle", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "PAUSED", result.reason);
+    assert.match(result.reason ?? "", /THRASH/);
+    assert.equal(attempts(), 3);
+    assert.equal(verifyCalls, 3);
+    assert.equal(result.progress?.reason, "THRASH");
+    const ids = result.progress?.attempts.map((attempt) => attempt.attemptId) ?? [];
+    assert.equal(ids.length, 3);
+    assert.deepEqual(result.progress?.pairedAttemptIds, [ids[0], ids[2]], "the repeated A attempts are paired");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: an archive failure pauses with the prior projection intact and no next dispatch", async () => {
+  const f = wiringFixture();
+  const prompts: string[] = [];
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), `attempt-${attempt}\n`);
+  }, prompts);
+  let verifyCalls = 0;
+  const originalAppend = f.store.manager.appendArchive.bind(f.store.manager);
+  let archiveCalls = 0;
+  try {
+    f.store.manager.appendArchive = (taskId, compactionId, messages, record) => {
+      archiveCalls++;
+      if (archiveCalls === 2) throw new Error("simulated archive disk full");
+      originalAppend(taskId, compactionId, messages, record);
+    };
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      return commandResult(`not ok 1 - failure ${verifyCalls}\n${nodeReport(0, 1)}`, 1);
+    }));
+    const result = await orchestrator.start("Pause when archiving an attempt fails", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "PAUSED", result.reason);
+    assert.match(result.reason ?? "", /ARCHIVE_FAILED/);
+    assert.equal(attempts(), 2, "the failed archive blocks the third attempt");
+    assert.equal(verifyCalls, 2);
+    assert.equal(archiveCalls, 2);
+    assert.equal(result.progress?.reason, "ARCHIVE_FAILED");
+    assert.equal(result.progress?.attempts.length, 2);
+    assert.deepEqual(result.progress?.projection?.sourceAttemptIds.length, 1, "the prior projection remains intact");
+  } finally {
+    f.store.manager.appendArchive = originalAppend;
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: incomplete or non-repairable evidence pauses immediately without another dispatch", async () => {
+  const f = wiringFixture();
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, () => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), "changed\n");
+  });
+  let verifyCalls = 0;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      return commandResult("partial output without a report\n", 1, true);
+    }));
+    const result = await orchestrator.start("Pause on incomplete failure evidence", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "PAUSED", result.reason);
+    assert.match(result.reason ?? "", /EVIDENCE_INCOMPLETE/);
+    assert.equal(attempts(), 1);
+    assert.equal(verifyCalls, 1);
+    assert.equal(result.progress?.retryAuthorized, false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: fewer failures at equal coverage is progress and permits the next retry", async () => {
+  const f = wiringFixture();
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, (attempt) => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), `progress-${attempt}\n`);
+  });
+  let verifyCalls = 0;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      if (verifyCalls === 1) return commandResult(`✖ testA\n✖ testB\n✖ testC\n${nodeReport(1, 3)}`, 1);
+      if (verifyCalls === 2) return commandResult(`✖ testA\n✖ testB\n${nodeReport(2, 2)}`, 1);
+      return commandResult(nodeReport(4), 0);
+    }));
+    const result = await orchestrator.start("Continue when the failing set shrinks at equal coverage", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true, maxTurns: 4,
+    });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    assert.equal(attempts(), 3);
+    assert.equal(verifyCalls, 3);
+    assert.deepEqual(result.progress?.attempts.map((attempt) => attempt.progress), [false, true]);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 projection: smaller resumed model recomputes under a tighter bound while archive pairing stays idempotent", () => {
+  const f = wiringFixture();
+  try {
+    const contract = progressContract(f.workspace);
+    const baseline = captureGoalProgressBaseline(f.workspace, contract, captureGoalSnapshot(f.workspace, contract), 0);
+    const state0 = createGoalProgressState("goal-progress-fixture", contract, baseline, new Date(0).toISOString());
+    const largeDiagnostic = `✖ long compiler failure\n${Array.from({ length: 80 }, (_, index) => `src/module${index}.ts:${index + 1}:5 error TS2322: expected ${index} got ${index + 1}`).join("\n")}\n`;
+    const failure = buildGoalFailureSignature({
+      checkId: "check-1", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: largeDiagnostic, workspaceRoot: f.workspace,
+    });
+    const evaluated = evaluateGoalProgress({
+      state: state0,
+      attempt: syntheticAttempt(state0, baseline, "att-1", 1, H("1"), failure),
+      recordedAt: "2026-12-20T00:00:00.000Z",
+    });
+    const originalMessages = [
+      { role: "assistant" as const, content: "", tool_calls: [{ id: "call-1", type: "function" as const, function: { name: "read_file", arguments: "{\"path\":\"src/module0.ts\"}" } }] },
+      { role: "tool" as const, tool_call_id: "call-1", name: "read_file", content: "observed source line 1\nobserved source line 2\n" },
+    ];
+    const originalMessagesByAttempt = new Map<string, readonly typeof originalMessages[number][]>([["att-1", originalMessages]]);
+    const large = prepareGoalPromptProjection({
+      state: evaluated.state,
+      contract,
+      requirements: [{ id: "R1", text: "preserve parser behavior" }],
+      limits: { maxTurns: 10, maxTokens: null, timeoutMs: null, checkTimeoutMs: 120_000, turnsUsed: 1, activeMs: 0 },
+      contextCapacityTokens: 65536,
+      completionReserveTokens: 8192,
+      toolResponseReserveTokens: 4096,
+      model: "large-model",
+      archiveReferences: [],
+      recordedAt: "2026-12-20T00:00:01.000Z",
+      manager: f.store.manager,
+      goalId: "goal-projection-model-size",
+      originalMessagesByAttempt,
+    });
+    assert.equal(large.ok, true);
+    if (!large.ok) return;
+    assert.equal(large.projection.recomputedForModel, "large-model");
+    assert.equal(large.projection.olderCauses.length, 0);
+    const archived = f.store.manager.readArchive("goal-projection-model-size", new Set([large.archiveReferences[0]!.archiveId]));
+    assert.deepEqual(archived.byCompaction?.get(large.archiveReferences[0]!.archiveId)?.messages, originalMessages, "the original paired tool request/result group is recoverable verbatim");
+    const smaller = prepareGoalPromptProjection({
+      state: { ...evaluated.state, projection: large.projection },
+      contract,
+      requirements: [{ id: "R1", text: "preserve parser behavior" }],
+      limits: { maxTurns: 10, maxTokens: null, timeoutMs: null, checkTimeoutMs: 120_000, turnsUsed: 1, activeMs: 0 },
+      contextCapacityTokens: 32_000,
+      completionReserveTokens: 8192,
+      toolResponseReserveTokens: 4096,
+      model: "small-model",
+      archiveReferences: [],
+      recordedAt: "2026-12-20T00:00:02.000Z",
+      manager: f.store.manager,
+      goalId: "goal-projection-model-size",
+      originalMessagesByAttempt,
+    });
+    assert.equal(smaller.ok, true);
+    if (!smaller.ok) return;
+    assert.equal(smaller.projection.recomputedForModel, "small-model");
+    assert.equal(smaller.projection.id, large.projection.id, "projection identity stays keyed by source attempts");
+    assert.ok(smaller.projection.tokenBound < large.projection.tokenBound);
+    assert.ok(smaller.projection.afterTokens <= smaller.projection.tokenBound);
+    assert.ok(smaller.projection.diagnosticsAllowanceTokens < large.projection.diagnosticsAllowanceTokens);
+    assert.equal(f.store.manager.readArchive("goal-projection-model-size").byCompaction?.size, 1, "recomputation never duplicates archive entries");
+    const tooSmall = prepareGoalPromptProjection({
+      state: { ...evaluated.state, projection: large.projection },
+      contract,
+      requirements: [{ id: "R1", text: "preserve parser behavior" }],
+      limits: { maxTurns: 10, maxTokens: null, timeoutMs: null, checkTimeoutMs: 120_000, turnsUsed: 1, activeMs: 0 },
+      contextCapacityTokens: 1_000,
+      completionReserveTokens: 8192,
+      toolResponseReserveTokens: 4096,
+      model: "tiny-model",
+      archiveReferences: [],
+      recordedAt: "2026-12-20T00:00:03.000Z",
+      manager: f.store.manager,
+      goalId: "goal-projection-model-size",
+      originalMessagesByAttempt,
+    });
+    assert.equal(tooSmall.ok, false);
+    if (!tooSmall.ok) assert.equal(tooSmall.reason, "CONTEXT_LIMIT");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL2 live: mandatory projection content that cannot fit the context capacity pauses CONTEXT_LIMIT before retrying", async () => {
+  const f = wiringFixture();
+  const { executor, attempts } = programmableGoalExecutor(f.workspace, () => {
+    fs.writeFileSync(path.join(f.workspace, "base.txt"), "changed\n");
+  });
+  f.config.contextLimit = 1_000;
+  let verifyCalls = 0;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => {
+      verifyCalls++;
+      return commandResult(`not ok 1 - over budget\n${nodeReport(0, 1)}`, 1);
+    }));
+    const result = await orchestrator.start("Pause when mandatory context cannot fit", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "PAUSED", result.reason);
+    assert.match(result.reason ?? "", /CONTEXT_LIMIT/);
+    assert.equal(attempts(), 1, "no second attempt when the mandatory projection cannot fit");
+    assert.equal(verifyCalls, 1);
+    assert.equal(result.progress?.projection, null);
+  } finally {
     f.cleanup();
   }
 });
