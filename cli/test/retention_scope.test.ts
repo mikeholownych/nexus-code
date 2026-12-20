@@ -11,7 +11,8 @@ import { isTestPollutionPath, planRetention } from "../src/core/retention.js";
 const cliRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
 const DAY = 24 * 60 * 60 * 1000;
 
-function tmp(prefix: string): string { return fs.mkdtempSync(path.join(os.tmpdir(), prefix)); }
+// Real paths: the CLI refuses a state root reached through a symlink (macOS /var is one), and the expected paths below are compared as strings.
+function tmp(prefix: string): string { return fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), prefix))); }
 
 function record(dir: string, id: string, ageDays: number, extra: Record<string, unknown> = {}): string {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
