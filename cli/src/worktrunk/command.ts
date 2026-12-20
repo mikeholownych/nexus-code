@@ -70,7 +70,8 @@ export function isLegacyWorktreeArgs(args: string): boolean {
   const first = firstWord(args);
   // A bare `merge` resolves the speculative worktree. `merge <target>` or `merge <flags>` is the named-worktree merge
   // (`/worktree merge ^` merges into the default branch), so both stay reachable from the slash commands.
-  if (first === "merge") return args.trim().split(/\s+/).length === 1;
+  // `merge --advance` is the operator's decision to merge a task onto a destination that moved (or was never recorded).
+  if (first === "merge") return args.trim().split(/\s+/).length === 1 || args.trim().split(/\s+/).join(" ") === "merge --advance";
   return LEGACY.has(first);
 }
 
