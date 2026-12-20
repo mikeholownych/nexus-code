@@ -241,3 +241,71 @@ test("pin and unpin update stored facts and unknown IDs report MEMORY_NOT_FOUND"
     f.cleanup();
   }
 });
+
+test("session directory containment is checked before enumeration and unresolved ancestors are refused on write", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const outside = path.join(f.root, "outside-sessions");
+    fs.mkdirSync(outside, { recursive: true });
+    const digest: SessionDigest = {
+      session_id: "outside-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main",
+      summary: "OUTSIDE-SESSION-SECRET", touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 12,
+    };
+    fs.writeFileSync(path.join(outside, "outside.json"), encodeMemory("digest", digest), { mode: 0o600 });
+    fs.mkdirSync(path.dirname(paths.sessionsDir), { recursive: true });
+    fs.symlinkSync(outside, paths.sessionsDir);
+    const linked = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(linked.digests.length, 0);
+    assert.ok(linked.diagnostics.some((item) => item.code === "MEMORY_PATH_ESCAPE"));
+    assert.ok(!JSON.stringify(linked).includes("OUTSIDE-SESSION-SECRET"));
+
+    const escapedWorkspace = path.join(f.root, "workspace-escape");
+    const escapedHome = path.join(f.root, "home-escape");
+    const escapedTarget = path.join(f.root, "outside-root");
+    fs.mkdirSync(escapedWorkspace, { recursive: true });
+    fs.mkdirSync(escapedHome, { recursive: true });
+    fs.mkdirSync(escapedTarget, { recursive: true });
+    fs.symlinkSync(escapedTarget, path.join(escapedWorkspace, ".nexus"));
+    assert.throws(() => addMemoryFact({ workspace: escapedWorkspace, homeDir: escapedHome, tier: "project", trusted: true, category: "invariant", statement: "Must not escape", now: NOW }), /MEMORY_PATH_ESCAPE/);
+    assert.equal(fs.existsSync(path.join(escapedTarget, "memory", "facts.jsonl")), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("session digest retention prioritizes timestamps rather than filenames and prunes on write", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+    const makeDigest = (sessionId: string, timestamp: string): SessionDigest => ({
+      session_id: sessionId, timestamp, branch: "main", summary: `summary-${sessionId}`,
+      touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    const names: string[] = [];
+    for (let i = 0; i < 11; i++) {
+      const sessionId = `${String(i).padStart(2, "0")}-session`;
+      const name = i === 0 ? "zzz-old.json" : `${String(i).padStart(2, "0")}-session.json`;
+      const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString();
+      const digest = { ...makeDigest(sessionId, timestamp), session_id: i === 0 ? "old-session" : sessionId };
+      fs.writeFileSync(path.join(paths.sessionsDir, name), encodeMemory("digest", digest), { mode: 0o600 });
+      names.push(name);
+    }
+    // Filename order puts the newest digest last, so filename slicing would drop it.
+    const newestName = "10-session.json";
+    fs.renameSync(path.join(paths.sessionsDir, newestName), path.join(paths.sessionsDir, "zzz-new.json"));
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(loaded.digests.length, 10);
+    assert.ok(loaded.digests.some((item) => item.session_id === "10-session"), "newest timestamp survives filename mismatch");
+    assert.ok(!loaded.digests.some((item) => item.session_id === "old-session"), "oldest timestamp is excluded beyond retention");
+    assert.equal(loaded.digests[0]?.session_id, "10-session");
+    saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: makeDigest("newest-session", "2026-12-20T12:00:00.000Z") });
+    const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 10);
+    assert.ok(files.includes("newest-session.json"));
+    assert.ok(!files.includes("zzz-old.json"));
+  } finally {
+    f.cleanup();
+  }
+});

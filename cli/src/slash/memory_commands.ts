@@ -6,11 +6,12 @@ import { reply, type SlashContext, type SlashOutcome } from "./catalog.js";
 /** `/memory`: bounded durable-memory inspection and explicit operator edits. Never exposed as a model tool. */
 export function memory({ host, args }: SlashContext): SlashOutcome {
   const config = host.app.getConfig();
+  const readOnly = Boolean(config.readOnly) || host.mode() === "read-only" || config.approvalMode === "read-only";
   const result = executeMemoryCommand(args, {
     workspace: config.workspace,
     homeDir: operatorConfigHome(),
-    trusted: isWorkspaceTrusted(config.workspace),
-    readOnly: Boolean(config.readOnly) || host.mode() === "read-only" || config.approvalMode === "read-only",
+    trusted: isWorkspaceTrusted(config.workspace, readOnly),
+    readOnly,
     sessionId: host.sessionId(),
     ...(config.dryRun ? { dryRun: true } : {}),
   });

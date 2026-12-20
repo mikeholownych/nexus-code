@@ -7,7 +7,7 @@ import { createHash, randomBytes, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { flockSync } from "fs-ext-extra-prebuilt";
-import { ensurePrivateDir, fsyncDirectoryDurably, writeFully } from "./durable_file.js";
+import { fsyncDirectoryDurably, writeFully } from "./durable_file.js";
 import {
   decodeMemory,
   encodeMemory,
@@ -124,9 +124,71 @@ function contained(root: string, target: string): boolean {
     try {
       return inside(base, fs.realpathSync(path.dirname(resolved)));
     } catch {
-      return inside(path.resolve(root), resolved);
+      return false;
     }
   }
+}
+
+type DirectoryState = "ok" | "absent" | "escape" | "invalid";
+
+/** Validate every existing component under the canonical root before reading or creating beneath it. */
+function inspectContainedDirectory(root: string, dir: string): DirectoryState {
+  const resolvedRoot = path.resolve(root);
+  const resolvedDir = path.resolve(dir);
+  if (!inside(resolvedRoot, resolvedDir)) return "escape";
+  let cursor = resolvedRoot;
+  try {
+    const rootStat = fs.lstatSync(cursor);
+    if (rootStat.isSymbolicLink() || !rootStat.isDirectory()) return "invalid";
+  } catch {
+    return "invalid";
+  }
+  const relative = path.relative(resolvedRoot, resolvedDir);
+  for (const part of relative ? relative.split(path.sep).filter(Boolean) : []) {
+    cursor = path.join(cursor, part);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(cursor);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return "absent";
+      return "invalid";
+    }
+    if (stat.isSymbolicLink() || !stat.isDirectory()) return "escape";
+    try {
+      if (!inside(realRoot(root), fs.realpathSync(cursor))) return "escape";
+    } catch {
+      return "invalid";
+    }
+  }
+  return "ok";
+}
+
+/** Create only missing components beneath verified, non-link ancestors inside the authorized root. */
+function ensureContainedDirectory(root: string, dir: string): void {
+  const resolvedRoot = path.resolve(root);
+  const resolvedDir = path.resolve(dir);
+  if (!inside(resolvedRoot, resolvedDir)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory directory escapes its authorized root");
+  const relative = path.relative(resolvedRoot, resolvedDir);
+  let cursor = resolvedRoot;
+  for (const part of relative ? relative.split(path.sep).filter(Boolean) : []) {
+    cursor = path.join(cursor, part);
+    try {
+      const stat = fs.lstatSync(cursor);
+      if (stat.isSymbolicLink() || !stat.isDirectory() || !contained(root, cursor)) {
+        throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory directory escapes its authorized root");
+      }
+    } catch (error) {
+      if (error instanceof MemoryStoreError) throw error;
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new MemoryStoreError("MEMORY_WRITE_FAILED", "memory directory is not accessible");
+      try {
+        fs.mkdirSync(cursor, { mode: 0o700 });
+      } catch {
+        throw new MemoryStoreError("MEMORY_WRITE_FAILED", "memory directory could not be created");
+      }
+      if (!contained(root, cursor)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory directory escapes its authorized root");
+    }
+  }
+  if (!contained(root, dir)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory directory escapes its authorized root");
 }
 
 const UTF8 = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
@@ -255,14 +317,21 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
   if (trusted) {
     project = decodeFacts("project", paths.projectFacts, paths.workspace, MEMORY_LIMITS.projectBytes, diagnostics, "project");
     working = decodeSingle("working", paths.working, paths.workspace, MEMORY_LIMITS.workingBytes, "session", ".nexus/memory/working_state.json", diagnostics);
-    try {
-      const names = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-      for (const name of names.slice(0, MEMORY_LIMITS.sessionDigests)) {
-        const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-        if (digest) digests.push(digest);
-      }
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+    const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
+    if (sessionsState === "invalid" || sessionsState === "escape") {
+      diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_PATH_ESCAPE", message: "session digest directory is outside the workspace or unsafe" });
+    } else if (sessionsState === "ok") {
+      try {
+        const names = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"))
+          .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+        const decoded: SessionDigest[] = [];
+        for (const name of names.slice(0, 256)) {
+          const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
+          if (digest) decoded.push(digest);
+        }
+        decoded.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.session_id.localeCompare(b.session_id));
+        digests.push(...decoded.slice(0, MEMORY_LIMITS.sessionDigests));
+      } catch {
         diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_UNREADABLE", message: "session digests unavailable" });
       }
     }
@@ -408,7 +477,7 @@ function scoreOf(fact: MemoryFact, nowMs: number): number {
 
 function lockPath(paths: MemoryPaths, tier: MemoryTier): string {
   const key = tier === "global" ? "global" : createHash("sha256").update(realRoot(paths.workspace)).digest("hex");
-  ensurePrivateDir(paths.locksDir);
+  ensureContainedDirectory(paths.home, paths.locksDir);
   return path.join(paths.locksDir, `${key}.lock`);
 }
 
@@ -425,9 +494,9 @@ function withMemoryLock<T>(paths: MemoryPaths, tier: MemoryTier, fn: () => T): T
 
 function writeCanonical<T extends MemoryKind>(paths: MemoryPaths, root: string, target: string, kind: T, value: Parameters<typeof encodeMemory<T>>[1]): Buffer {
   const bytes = encodeMemory(kind, value);
-  if (!contained(root, target)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory target escapes its authorized root");
   const dir = path.dirname(target);
-  ensurePrivateDir(dir);
+  ensureContainedDirectory(root, dir);
+  if (!contained(root, target)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory target escapes its authorized root");
   const temp = path.join(dir, `.${path.basename(target)}.${randomUUID()}.tmp`);
   let fd: number | undefined;
   try {
@@ -451,7 +520,7 @@ function writeCanonical<T extends MemoryKind>(paths: MemoryPaths, root: string, 
 function appendArchive(paths: MemoryPaths, root: string, archive: string, facts: readonly MemoryFact[]): void {
   if (!facts.length) return;
   const dir = path.dirname(archive);
-  ensurePrivateDir(dir);
+  ensureContainedDirectory(root, dir);
   if (!contained(root, archive)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "archive escapes its authorized root");
   const lines = facts.map((fact) => JSON.stringify(redactForPersistence(fact))).join("\n") + "\n";
   const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
@@ -830,12 +899,37 @@ export function saveWorkingState(input: { workspace: string; homeDir: string; tr
   writeCanonical(paths, paths.workspace, paths.working, "working", input.state);
 }
 
+function sessionDigestFileName(sessionId: string): string {
+  const safe = /^[A-Za-z0-9_-]{1,128}$/.test(sessionId) &&
+    !/^(CON|NUL|AUX|PRN|COM[1-9]|LPT[1-9])$/i.test(sessionId);
+  return safe ? `${sessionId}.json` : `sha256-${createHash("sha256").update(sessionId).digest("hex")}.json`;
+}
+
+function pruneSessionDigests(paths: MemoryPaths): void {
+  if (inspectContainedDirectory(paths.workspace, paths.sessionsDir) !== "ok") return;
+  const names = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+  const decoded: Array<{ name: string; digest: SessionDigest }> = [];
+  for (const name of names.slice(0, 256)) {
+    const diagnostics: MemoryDiagnostic[] = [];
+    const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
+    if (digest && path.basename(name) === name) decoded.push({ name, digest });
+  }
+  decoded.sort((a, b) => b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
+  for (const stale of decoded.slice(MEMORY_LIMITS.sessionDigests)) {
+    const file = path.join(paths.sessionsDir, stale.name);
+    try {
+      if (contained(paths.workspace, file)) fs.unlinkSync(file);
+    } catch {}
+  }
+}
+
 export function saveSessionDigest(input: { workspace: string; homeDir: string; trusted?: boolean; digest: SessionDigest }): void {
   if (input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "session digests require a trusted workspace");
   if (!secretFree(JSON.stringify(input.digest))) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored in session digest");
   const paths = memoryPaths(input.workspace, input.homeDir);
-  const safe = /^[A-Za-z0-9_-]{1,128}$/.test(input.digest.session_id) &&
-    !/^(CON|NUL|AUX|PRN|COM[1-9]|LPT[1-9])$/i.test(input.digest.session_id);
-  const name = safe ? `${input.digest.session_id}.json` : `sha256-${createHash("sha256").update(input.digest.session_id).digest("hex")}.json`;
-  writeCanonical(paths, paths.workspace, path.join(paths.sessionsDir, name), "digest", input.digest);
+  const name = sessionDigestFileName(input.digest.session_id);
+  withMemoryLock(paths, "project", () => {
+    writeCanonical(paths, paths.workspace, path.join(paths.sessionsDir, name), "digest", input.digest);
+    pruneSessionDigests(paths);
+  });
 }

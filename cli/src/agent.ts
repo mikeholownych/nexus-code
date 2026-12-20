@@ -41,6 +41,7 @@ import { WorktreeManager } from "./worktree.js";
 import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
+import { git as hardenedGit } from "./worktrunk/git.js";
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core/workspace_git_safety.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
@@ -3306,9 +3307,10 @@ export class AutonomousAgent {
       const projection = projectMemory({
         workspace: this.config.workspace,
         homeDir: operatorConfigHome(),
-        trusted: isWorkspaceTrusted(this.config.workspace),
+        trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
         sessionId: this.currentTaskId,
-        targets: [],
+        targets: this.memoryTargetsFromMessages(messages),
+        branch: this.memoryBranchContext(),
       });
       if (projection.recall) {
         messages = [messages[0], { role: "system", content: projection.recall.text }, ...messages.slice(1)];
@@ -3325,6 +3327,68 @@ export class AutonomousAgent {
       // A malformed or unavailable memory store never blocks an ordinary request; diagnostics remain in /memory.
     }
     return messages;
+  }
+
+  /** Workspace-relative paths from operator deliverables and executed file tool calls, bounded and sorted. */
+  private memoryTargetsFromMessages(messages: readonly ChatMessage[]): string[] {
+    const workspace = path.resolve(this.config.workspace);
+    const targets = new Set<string>();
+    const addTarget = (raw: unknown): void => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspace, raw);
+      const rel = path.relative(workspace, resolved);
+      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+      const normalized = rel.split(path.sep).join("/");
+      if (normalized.split("/").some((part) => part === "" || part === "." || part === "..") || /[\u0000-\u001f\u007f]/.test(normalized)) return;
+      targets.add(normalized);
+    };
+    for (const target of this.config.trustedDeliverableFiles ?? []) addTarget(target);
+    const results = new Map<string, string>();
+    for (const message of messages) {
+      if (message.role === "tool" && typeof message.tool_call_id === "string" && typeof message.content === "string") {
+        results.set(message.tool_call_id, message.content);
+      }
+    }
+    const fileTools = new Set(["read_file", "write_file", "edit_file", "patch_file", "delete_file", "file_info", "outline_file", "batch_read"]);
+    for (const message of messages) {
+      if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) {
+        const name = call.function?.name;
+        if (!name || !fileTools.has(name)) continue;
+        if (typeof call.id === "string") {
+          const result = results.get(call.id);
+          if (result === undefined || /^(?:Tool Error|Error:|DENIED|Not executed|Cancelled)/i.test(result)) continue;
+        }
+        let args: Record<string, unknown>;
+        try {
+          const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+          args = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        if (name === "batch_read" && Array.isArray(args.paths)) {
+          for (const item of args.paths) addTarget(item);
+        } else {
+          addTarget(args.path ?? args.file_path ?? args.file);
+        }
+      }
+    }
+    return [...targets].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 64);
+  }
+
+  /** Current branch for scoped digest recall; detached/unavailable is null and never guessed from task state. */
+  private memoryBranchContext(): string | null {
+    try {
+      const branch = hardenedGit(this.config.workspace, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+      const name = branch.status === 0 ? branch.stdout.trim() : "";
+      if (name && name !== "HEAD") return name;
+      const symbolic = hardenedGit(this.config.workspace, ["symbolic-ref", "--short", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+      const short = symbolic.status === 0 ? symbolic.stdout.trim() : "";
+      return short && short !== "HEAD" ? short : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */
@@ -5142,7 +5206,7 @@ export class AutonomousAgent {
         const projection = projectMemory({
           workspace: this.config.workspace,
           homeDir: operatorConfigHome(),
-          trusted: isWorkspaceTrusted(this.config.workspace),
+          trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
           sessionId: this.currentTaskId,
           targets: [],
         });

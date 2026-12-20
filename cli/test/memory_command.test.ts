@@ -171,3 +171,82 @@ test("agent prompt orders memory after Markdown rules, survives reset/compaction
     f.cleanup();
   }
 });
+
+test("read-only authority excludes project memory from prompt and slash inspection for a previously trusted workspace", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    executeMemoryCommand('add invariant "GLOBAL-READONLY-VISIBLE" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    executeMemoryCommand('add invariant "PROJECT-READONLY-HIDDEN" --pinned', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    const config = buildConfig({ workspace: f.workspace, readOnly: true, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const prompt = String(agent.getMessages()[0]?.content ?? "");
+    assert.match(prompt, /GLOBAL-READONLY-VISIBLE/);
+    assert.ok(!prompt.includes("PROJECT-READONLY-HIDDEN"), "read-only prompt never receives project memory");
+    const host = {
+      app: { getConfig: () => ({ ...config, readOnly: true, approvalMode: "read-only" }), getAgent: () => agent },
+      mode: () => "read-only",
+      sessionId: () => agent!.getTaskId(),
+    } as unknown as SlashHost;
+    const listed = await routeSlash(host, "memory", "list --json", new AbortController().signal);
+    const reply = listed as SlashReply;
+    assert.equal(reply.success, true, reply.output);
+    const report = JSON.parse(reply.output);
+    assert.equal(report.trusted, false);
+    assert.ok(report.facts.some((fact: { statement: string }) => fact.statement === "GLOBAL-READONLY-VISIBLE"));
+    assert.ok(!reply.output.includes("PROJECT-READONLY-HIDDEN"));
+    const denied = await routeSlash(host, "memory", 'add invariant "READONLY-ADD-DENIED" --global', new AbortController().signal);
+    assert.equal((denied as SlashReply).success, false);
+    assert.match((denied as SlashReply).output, /Read-only/);
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("request-time Recall receives active file targets and the current branch", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const { execFileSync } = await import("node:child_process");
+  let agent: AutonomousAgent | undefined;
+  try {
+    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: f.workspace });
+    executeMemoryCommand('add invariant "SCOPED-RECALL-FACT" --path "src/**"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    const { saveSessionDigest } = await import("../src/core/memory_store.js");
+    saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: {
+        session_id: "prior-session", timestamp: "2026-12-19T12:00:00.000Z", branch: "main",
+        summary: "PRIOR-BRANCH-DIGEST", touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 12,
+      },
+    });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const requestMessages = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
+    const source: ChatMessage[] = [
+      { role: "system", content: String(agent.getMessages()[0]?.content ?? "") },
+      { role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/a.ts" }) } }] },
+      { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fixture content" },
+      { role: "user", content: "continue" },
+    ];
+    const shaped = requestMessages.call(agent, source);
+    const recall = shaped.find((message) => message.role === "system" && String(message.content).includes("Memory Recall"));
+    assert.ok(recall, "request-level projection includes a Recall slot");
+    assert.match(String(recall?.content), /SCOPED-RECALL-FACT/);
+    assert.match(String(recall?.content), /PRIOR-BRANCH-DIGEST/);
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
