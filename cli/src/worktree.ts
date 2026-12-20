@@ -673,7 +673,7 @@ export class WorktreeManager {
             expectedDestinationHead: options.expectedDestinationHead,
             currentDestinationHead,
             ...(patchSummary ? { patchSummary } : {}),
-            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging.`,
+            error: `DESTINATION_MOVED: Destination branch HEAD moved from ${options.expectedDestinationHead.slice(0, 12)} to ${currentDestinationHead.slice(0, 12)} since worktree '${taskId}' was created. Review the patch and rebase or re-verify before merging, or accept the new head with \`/worktree merge --advance\`.`,
           };
         }
 
@@ -700,8 +700,21 @@ export class WorktreeManager {
           try {
             pinnedGit(this.checkoutRoot, ["merge", "--no-ff", "-m", commitMessage, "--end-of-options", tip]);
           } catch (mergeErr: any) {
-            // The destination had no operation in progress, so a MERGE_HEAD now belongs to this attempt.
-            const started = fs.existsSync(pinnedGit(this.checkoutRoot, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"]).stdout.trim());
+            // A MERGE_HEAD is ours only when it names the commit this attempt merged. Anything else is an operation the
+            // operator started in the meantime: leave it exactly as it is.
+            const mergeHeadFile = pinnedGit(this.checkoutRoot, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"]).stdout.trim();
+            const mergeHead = fs.existsSync(mergeHeadFile) ? fs.readFileSync(mergeHeadFile, "utf8").trim() : undefined;
+            if (mergeHead !== undefined && mergeHead !== tip) {
+              return {
+                success: false,
+                code: "OPERATION_IN_PROGRESS",
+                taskId,
+                branch,
+                commitsMerged: 0,
+                error: `OPERATION_IN_PROGRESS: A merge you started appeared in the destination checkout while '${branch}' was being merged. It was left as it is; finish or abort it yourself, then merge again. Worktree '${worktreePath}' was preserved.`,
+              };
+            }
+            const started = mergeHead !== undefined;
             if (!started) {
               return {
                 success: false,
@@ -854,11 +867,13 @@ function prepareTaskMerge(dir: string, branch: string, destination: string, mess
       env.GIT_ALTERNATE_OBJECT_DIRECTORIES = JSON.stringify(objects);
     }
     const index = pinnedGit(dir, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).stdout.trimEnd();
+    // Stat before the copy: the timestamp must describe the bytes copied, never a later rewrite of the index.
+    const indexStat = fs.statSync(index);
     fs.copyFileSync(index, env.GIT_INDEX_FILE, fs.constants.COPYFILE_EXCL);
     // Git trusts a file's recorded stat data only when the file is older than the index. A copy stamped "now" would
     // make an edit that shares the recorded timestamp (same size, same clock tick) look unchanged and drop it from the
     // commit. Keep the original timestamp, rounded down so ties still count as ties.
-    const indexTime = (fs.statSync(index).mtimeMs - 2) / 1000;
+    const indexTime = (indexStat.mtimeMs - 2) / 1000;
     fs.utimesSync(env.GIT_INDEX_FILE, indexTime, indexTime);
     const run = (args: string[]) => pinnedGit(dir, args, { env }).stdout.trim();
     const dirty = run(["status", "--porcelain"]).length > 0;
