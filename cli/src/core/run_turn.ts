@@ -881,11 +881,13 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         } catch {}
       };
       let admittedMessages = this.admittedSubmissionMessages();
-      const admittedTools = this.admittedSubmissionTools();
+      let admittedTools = this.admittedSubmissionTools();
       try {
         assistantMessage = await recovery.run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
-            admittedMessages = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            admittedMessages = refreshed.messages;
+            admittedTools = refreshed.tools;
             return this.submitGuardingLength(
               lengthGuard,
               admittedMessages,
@@ -908,6 +910,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               async (amended: ChatMessage[]) => {
                 const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
                 admittedMessages = this.admittedSubmissionMessages();
+                admittedTools = this.admittedSubmissionTools();
                 return rechecked;
               },
             );

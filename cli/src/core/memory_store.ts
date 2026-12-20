@@ -502,6 +502,8 @@ export interface MemoryLoadInput {
   readonly homeDir: string;
   readonly trusted?: boolean;
   readonly sessionId?: string;
+  /** Prefix revalidation only reads fact stores; skip working state and session digest directory I/O. */
+  readonly prefixOnly?: boolean;
 }
 
 export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
@@ -519,25 +521,27 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
     project = decodeFacts("project", paths.projectFacts, paths.workspace, MEMORY_LIMITS.projectBytes, diagnostics, "project");
     const projectDeleted = deletedIds(paths.projectDeleteState, paths.workspace);
     if (projectDeleted.size > 0) project.facts = project.facts.filter((fact) => !projectDeleted.has(fact.id));
-    working = decodeSingle("working", paths.working, paths.workspace, MEMORY_LIMITS.workingBytes, "session", ".nexus/memory/working_state.json", diagnostics);
-    const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
-    if (sessionsState === "invalid" || sessionsState === "escape") {
-      diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_PATH_ESCAPE", message: "session digest directory is outside the workspace or unsafe" });
-    } else if (sessionsState === "ok") {
-      try {
-        const scan = sessionDigestScan(paths.sessionsDir);
-        if (scan.truncated) {
-          diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_SCAN_TRUNCATED", message: `session digest scan stopped at ${SESSION_SCAN_LIMIT} entries; newest records beyond the bound may be absent` });
+    if (input.prefixOnly !== true) {
+      working = decodeSingle("working", paths.working, paths.workspace, MEMORY_LIMITS.workingBytes, "session", ".nexus/memory/working_state.json", diagnostics);
+      const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
+      if (sessionsState === "invalid" || sessionsState === "escape") {
+        diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_PATH_ESCAPE", message: "session digest directory is outside the workspace or unsafe" });
+      } else if (sessionsState === "ok") {
+        try {
+          const scan = sessionDigestScan(paths.sessionsDir);
+          if (scan.truncated) {
+            diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_SCAN_TRUNCATED", message: `session digest scan stopped at ${SESSION_SCAN_LIMIT} entries; newest records beyond the bound may be absent` });
+          }
+          const decoded: SessionDigest[] = [];
+          for (const name of scan.names) {
+            const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
+            if (digest) decoded.push(digest);
+          }
+          decoded.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.session_id.localeCompare(b.session_id));
+          digests.push(...decoded.slice(0, MEMORY_LIMITS.sessionDigests));
+        } catch {
+          diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_UNREADABLE", message: "session digests unavailable" });
         }
-        const decoded: SessionDigest[] = [];
-        for (const name of scan.names) {
-          const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-          if (digest) decoded.push(digest);
-        }
-        decoded.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.session_id.localeCompare(b.session_id));
-        digests.push(...decoded.slice(0, MEMORY_LIMITS.sessionDigests));
-      } catch {
-        diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_UNREADABLE", message: "session digests unavailable" });
       }
     }
     if (diagnostics.some((item) => item.tier === "project" || item.tier === "session") && project.facts.length === 0) {
@@ -1351,20 +1355,8 @@ function locateDeleteTarget(input: FactMutationInput): { tier: MemoryTier; fact:
 
 /** Read-only preview of an explicit deletion: exact tier, fact, pin, archive matches and fresh target digest. */
 export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePreview {
-  const located = locateDeleteTarget(input);
-  if (located) {
-    return Object.freeze({
-      id: located.fact.id,
-      tier: located.tier,
-      fact: located.fact,
-      pinned: located.fact.pinned,
-      archiveMatches: located.snapshot.matches,
-      revision: located.revision,
-    });
-  }
-  // An interrupted deletion whose active record is already gone can still be previewed/confirmed from its
-  // private journal fact and original revision; confirmation settles it under the tier lock.
   const paths = memoryPaths(input.workspace, input.homeDir);
+  // A prepared deletion is authoritative for preview and confirmation, even if archive/active stages partially moved.
   for (const tier of ["global", "project"] as const) {
     if (tier === "project" && input.trusted !== true) continue;
     const root = tier === "global" ? paths.home : paths.workspace;
@@ -1384,6 +1376,17 @@ export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePrevi
     } catch {
       // Invalid private metadata cannot authorize a preview.
     }
+  }
+  const located = locateDeleteTarget(input);
+  if (located) {
+    return Object.freeze({
+      id: located.fact.id,
+      tier: located.tier,
+      fact: located.fact,
+      pinned: located.fact.pinned,
+      archiveMatches: located.snapshot.matches,
+      revision: located.revision,
+    });
   }
   for (const tier of ["global", "project"] as const) {
     if (tier === "project" && input.trusted !== true) continue;

@@ -796,3 +796,19 @@ test("private memory reads enforce owner-only permissions while project facts re
     f.cleanup();
   }
 });
+
+test("prefixOnly loads skip working state and session digest reads", () => {
+  const f = fixture();
+  try {
+    addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Prefix only project fact", pinned: true, now: NOW });
+    saveWorkingState({ workspace: f.workspace, homeDir: f.home, trusted: true, state: { session_id: "s1", active_goal: "goal", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: null, tokens: 1 } });
+    saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: { session_id: "s1", timestamp: NOW.toISOString(), branch: "main", summary: "digest", touched_paths: [], promoted_fact_ids: [], tokens: 1 } });
+    const prefix = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true, prefixOnly: true });
+    assert.equal(prefix.projectFacts.length, 1);
+    assert.equal(prefix.working, null);
+    assert.deepEqual(prefix.digests, []);
+    assert.equal(prefix.diagnostics.length, 0);
+  } finally {
+    f.cleanup();
+  }
+});

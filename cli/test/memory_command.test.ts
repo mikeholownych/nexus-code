@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import "./helpers/leak_guard.js";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
@@ -1015,6 +1016,91 @@ test("provider recovery refresh re-admits when live memory loses a fact", async 
     const refreshed = await (agent as any).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry", undefined);
     assert.doesNotMatch(JSON.stringify(refreshed), /RECOVERY-DELETED-FACT/, "recovery retry cannot resend a fact deleted while waiting");
     assert.notEqual((agent as any).admittedRequest.memoryDigest, initialDigest, "live memory change invalidates the bound projection");
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("partial delete after archive purge resumes consistently from the prepared entry", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const originalRename = fs.renameSync;
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const added = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "PARTIAL-DELETE-PREPARED-FACT", pinned: true, now: NOW,
+    });
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(path.dirname(paths.projectArchive), { recursive: true });
+    fs.writeFileSync(paths.projectArchive, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
+    const preview = JSON.parse(executeMemoryCommand(`delete ${added.fact.id} --json`, options).output);
+    assert.equal(preview.archive_matches, 1);
+    (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === paths.projectFacts) throw new Error("injected active replacement failure");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    const failed = executeMemoryCommand(`delete ${added.fact.id} --confirm ${preview.revision}`, options);
+    assert.equal(failed.success, false);
+    assert.match(failed.output, /MEMORY_WRITE_FAILED/);
+    assert.match(fs.readFileSync(paths.projectDeleteState, "utf8"), /"stage":"prepared"/);
+    assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(added.fact.id), "archive purge completed before active failure");
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    const resumedPreview = executeMemoryCommand(`delete ${added.fact.id} --json`, options);
+    assert.equal(resumedPreview.success, true, resumedPreview.output);
+    const resumed = JSON.parse(resumedPreview.output);
+    assert.equal(resumed.revision, preview.revision, "preview uses the prepared entry revision consistently");
+    assert.equal(resumed.archive_matches, preview.archive_matches);
+    const completed = executeMemoryCommand(`delete ${added.fact.id} --json --confirm ${resumed.revision}`, options);
+    assert.equal(completed.success, true, completed.output);
+    assert.equal(JSON.parse(completed.output).deleted, true);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 0);
+    assert.ok(JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")).entries.every((entry: { stage: string }) => entry.stage === "complete"));
+  } finally {
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("provider recovery refresh rebinds admitted tools together with messages", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "auto", fullAccess: true });
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    (agent as any).capabilities = {
+      model: "m", observedAt: new Date().toISOString(), discovery: "supported",
+      advertised: { via: "catalog", contextLength: 100000, tokenize: false },
+      tokenCounting: "unsupported", contextLimit: 100000, contextSource: "operator",
+      outputAllowance: 1000, outputSource: "operator",
+    };
+    const noCountClient = { endpoint: config.endpoint, getModel: () => "m", setOutputAllowance: () => {} };
+    await (agent as any).measureAdmission(noCountClient, 1, "initial-tools", undefined);
+    const initialTools = (agent as any).admittedRequest.tools;
+    const replacementTools = [...initialTools, { type: "function", function: { name: "recovery_added_tool", description: "changed while waiting", parameters: { type: "object", properties: {} } } }];
+    (agent as any).getEffectiveTools = () => replacementTools;
+    const refreshed = await (agent as any).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry-tools", undefined);
+    assert.equal(refreshed.tools.length, replacementTools.length, "recovery refresh returns the newly measured tool list");
+    assert.equal(refreshed.tools.at(-1).function.name, "recovery_added_tool");
+    assert.equal((agent as any).admittedRequest.tools.length, replacementTools.length, "bound admission carries messages and tools together");
+    assert.deepEqual((agent as any).admittedRequest.tools, refreshed.tools);
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

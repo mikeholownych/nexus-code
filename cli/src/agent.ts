@@ -3443,6 +3443,7 @@ export class AutonomousAgent {
         trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
         sessionId: this.currentTaskId,
         targets: this.memoryTargetsFromMessages([]),
+        prefixOnly: true,
       });
       const prefix = projection.prefix;
       if (!prefix) return null;
@@ -4717,16 +4718,19 @@ export class AutonomousAgent {
     step: number,
     requestId: string,
     signal?: AbortSignal,
-  ): Promise<ChatMessage[]> {
+  ): Promise<{ messages: ChatMessage[]; tools: ToolDefinition[] }> {
     const bound = this.admittedRequest;
     if (bound) {
       this.requestMessages(this.messages);
-      if (this.lastRequestMemoryDigest === bound.memoryDigest) return bound.messages;
+      const tools = this.getEffectiveTools();
+      if (this.lastRequestMemoryDigest === bound.memoryDigest && JSON.stringify(tools) === JSON.stringify(bound.tools)) {
+        return { messages: bound.messages, tools: bound.tools };
+      }
     }
     this.admittedRequest = undefined;
     await this.admitWithFindings(client, step, requestId, signal);
     await this.measureAdmission(client, step, requestId, signal);
-    return this.admittedSubmissionMessages();
+    return { messages: this.admittedSubmissionMessages(), tools: this.admittedSubmissionTools() };
   }
 
   /**
@@ -4750,6 +4754,8 @@ export class AutonomousAgent {
       const limit = this.contextLimit();
       const reserves = this.getContextReserves();
       const tools = this.getEffectiveTools();
+      const toolsDigest = JSON.stringify(tools);
+      const boundMemoryDigest = this.admittedRequest?.memoryDigest;
       const estimate = calculateContextBudget(current, tools, limit).totalActiveTokens;
       const scaled = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
       const caps = this.capabilities;
@@ -4779,9 +4785,11 @@ export class AutonomousAgent {
       }
       if (count) {
         this.requestMessages(this.messages);
-        if (this.admittedRequest && this.lastRequestMemoryDigest !== this.admittedRequest.memoryDigest) {
-          const freshBase = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
-          current = [...freshBase, notice];
+        const memoryChanged = boundMemoryDigest !== undefined && this.lastRequestMemoryDigest !== boundMemoryDigest;
+        const toolsChanged = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+        if (memoryChanged || toolsChanged) {
+          const fresh = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
+          current = [...fresh.messages, notice];
           continue;
         }
       }
@@ -6376,13 +6384,15 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         const policy = this.recoveryPolicy ?? recoveryPolicyFromEnv();
         const lengthGuard = { step: currentStep, cutAfterMs: 0 };
         let admittedMessages = this.admittedSubmissionMessages(this.messages);
-        const admittedTools = this.admittedSubmissionTools();
+        let admittedTools = this.admittedSubmissionTools();
         assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
-            admittedMessages = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            admittedMessages = refreshed.messages;
+            admittedTools = refreshed.tools;
             return this.submitGuardingLength(
               lengthGuard,
               admittedMessages,
@@ -6390,6 +6400,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
               async (amended: ChatMessage[]) => {
                 const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
                 admittedMessages = this.admittedSubmissionMessages(this.messages);
+                admittedTools = this.admittedSubmissionTools();
                 return rechecked;
               },
             );

@@ -79,6 +79,8 @@ export interface MemoryAdmissionInput {
   readonly frozenPrefix?: FrozenMemoryPrefix;
   /** Ordered full-request overflow shedding for optional memory slots. */
   readonly memoryPolicy?: MemorySheddingPolicy;
+  /** Prefix-only loads omit working state and session digest I/O. */
+  readonly prefixOnly?: boolean;
   /** Test/integration seam: preloaded records avoid re-reading the stores. */
   readonly facts?: { readonly user: readonly MemoryFact[]; readonly project: readonly MemoryFact[]; readonly working: WorkingState | null; readonly digests: readonly SessionDigest[] };
 }
@@ -329,7 +331,11 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
         digests: input.facts.digests, diagnostics: [], warnings: [], trusted: input.trusted === true,
         blocked: { user: false, project: false },
       }
-    : loadMemoryState({ workspace: input.workspace, homeDir: input.homeDir, trusted: input.trusted === true, ...(input.sessionId ? { sessionId: input.sessionId } : {}) });
+    : loadMemoryState({
+        workspace: input.workspace, homeDir: input.homeDir, trusted: input.trusted === true,
+        ...(input.sessionId ? { sessionId: input.sessionId } : {}),
+        ...(input.prefixOnly ? { prefixOnly: true } : {}),
+      });
   const nowMs = (input.now ?? new Date()).getTime();
   const targets = normalizedTargets(input.targets);
   const omissions: MemoryOmission[] = [];
