@@ -1,12 +1,23 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
 import { executeGoalCommand, type GoalCommandDeps } from "../src/goal_command.js";
-import { GOAL_USAGE } from "../src/goal_options.js";
-import type { HarnessConfig } from "../src/types.js";
+import { GOAL_USAGE, type GoalStartOptions } from "../src/goal_options.js";
+import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
+import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
+import type { ResourceDescriptor } from "../src/core/resources.js";
+import { projectGoal, type GoalRecord } from "../src/goal_reducer.js";
+import type { GoalRunCommandRequest } from "../src/goal_verification.js";
+import type { ExecutionResult, HarnessConfig } from "../src/types.js";
 
 interface Probe {
   constructed: HarnessConfig[];
   started: string[];
+  startOptions: Array<GoalStartOptions | undefined>;
   calls: Array<{ method: string; args: unknown[] }>;
   deps: GoalCommandDeps;
 }
@@ -16,13 +27,13 @@ function goalResult(objective: string) {
 }
 
 function probe(): Probe {
-  const p: Probe = { constructed: [], started: [], calls: [], deps: {} as GoalCommandDeps };
+  const p: Probe = { constructed: [], started: [], startOptions: [], calls: [], deps: {} as GoalCommandDeps };
   p.deps = {
     createOrchestrator: (config) => {
       p.constructed.push(config);
       const record = (method: string) => (...args: unknown[]) => { p.calls.push({ method, args }); return goalResult(method); };
       return {
-        start: async (objective: string) => { p.started.push(objective); return goalResult(objective); },
+        start: async (objective: string, options?: GoalStartOptions) => { p.started.push(objective); p.startOptions.push(options); return goalResult(objective); },
         list: () => { p.calls.push({ method: "list", args: [] }); return []; },
         results: record("results"),
         pause: async (...a: unknown[]) => record("pause")(...a),
@@ -97,12 +108,23 @@ test("--timeout maps to maxTotalActiveMs and never loosens a stricter operator c
   assert.equal(p.constructed[0].continuation?.maxTurnMinutes, 5);
 });
 
-test("--verify and --check-timeout are rejected honestly and never start a goal", async () => {
-  for (const line of ['--verify "npm test" -- go', "--check-timeout 3m -- go", '--verify x --max-turns 2 -- go']) {
+test("--verify and --check-timeout are forwarded to the goal orchestrator", async () => {
+  const p = probe();
+  const out = await executeGoalCommand('--verify "npm test" --verify "npm run build" --check-timeout 2m --max-turns 2 -- fix it', baseConfig(), undefined, undefined, p.deps);
+  assert.equal(out.success, true);
+  assert.deepEqual(p.started, ["fix it"]);
+  assert.deepEqual(p.startOptions[0], {
+    verify: ["npm test", "npm run build"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true, maxTurns: 2,
+  });
+  assert.equal(p.constructed[0].operationPolicy?.maxAgentRuns, 2);
+});
+
+test("--check-timeout without --verify is still refused honestly and never starts a goal", async () => {
+  for (const line of ["--check-timeout 3m -- go", "--check-timeout 5m -- go"]) {
     const p = probe();
     const out = await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
     assert.equal(out.success, false, line);
-    assert.match(out.output, /--verify and --check-timeout are not yet supported/, line);
+    assert.match(out.output, /--check-timeout requires at least one --verify/, line);
     assert.equal(p.constructed.length, 0, line);
     assert.equal(p.started.length, 0, line);
   }
@@ -174,12 +196,12 @@ test("parser errors surface as failures and never start a goal", async () => {
   }
 });
 
-test("review: an explicit --check-timeout equal to the default is still refused", async () => {
+test("review: an explicit --check-timeout equal to the default is still refused without --verify", async () => {
   for (const line of ["--check-timeout 5m -- go", "--check-timeout 300s -- go", "--check-timeout=5m --max-turns 2 go"]) {
     const p = probe();
     const out = await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
     assert.equal(out.success, false, line);
-    assert.match(out.output, /not yet supported/, line);
+    assert.match(out.output, /--check-timeout requires at least one --verify/, line);
     assert.equal(p.constructed.length, 0, line);
   }
 });
@@ -205,6 +227,318 @@ test("review: --timeout never leaves a per-turn cap looser than the total cap", 
   assert.equal(q.constructed[0].continuation?.maxTurnMinutes, 1.5);
 });
 
-test("review: usage marks the options that are parsed but not yet runnable", () => {
-  assert.match(GOAL_USAGE, /--verify[^\n]*not yet supported|not yet supported[^\n]*--verify/i);
+test("review: usage documents verified goals and the check-timeout prerequisite", () => {
+  assert.match(GOAL_USAGE, /--verify <command>/);
+  assert.match(GOAL_USAGE, /--check-timeout requires at least one --verify/);
+  assert.doesNotMatch(GOAL_USAGE, /not yet supported/i);
+});
+
+// ---------------------------------------------------------------- GOAL1 live wiring
+
+const H = (c: string) => c.repeat(64);
+const EMPTY_SHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const nodeReport = (passed: number, failed = 0) =>
+  `ℹ tests ${passed + failed}\nℹ suites 0\nℹ pass ${passed}\nℹ fail ${failed}\nℹ cancelled 0\nℹ skipped 0\nℹ todo 0\n`;
+
+function makeGoalRepo(): string {
+  const repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-wiring-repo-"));
+  fs.writeFileSync(path.join(repo, "base.txt"), "base\n");
+  execFileSync("git", ["init", "-q"], { cwd: repo });
+  execFileSync("git", ["config", "user.name", "fixture"], { cwd: repo });
+  execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: repo });
+  execFileSync("git", ["add", "."], { cwd: repo });
+  execFileSync("git", ["commit", "-qm", "base"], { cwd: repo });
+  return repo;
+}
+
+function capture(text: string) {
+  const bytes = Buffer.from(text, "utf8");
+  return {
+    byte_count: bytes.length,
+    sha256: bytes.length ? createHash("sha256").update(bytes).digest("hex") : EMPTY_SHA,
+    end: "eof",
+    capture_truncated: false,
+    omitted_bytes: 0,
+    marker_offset: null,
+    decode_error: false,
+  };
+}
+
+function commandResult(stdout: string, exitCode: number, timedOut = false): ExecutionResult {
+  return {
+    success: true,
+    output: JSON.stringify({
+      command: "npm test",
+      shell: "bash",
+      exit_code: timedOut ? null : exitCode,
+      stdout,
+      stderr: "",
+      duration_ms: 5,
+      timed_out: timedOut,
+      cancelled: false,
+      streams: { stdout: capture(stdout), stderr: capture("") },
+    }),
+  };
+}
+
+const resource = (id: string, model: string, rank: number): ResourceDescriptor => ({
+  id,
+  provider: "fixture",
+  endpoint: `http://127.0.0.1:${id === "a" ? 1 : 2}/v1`,
+  model,
+  capabilities: ["tools"],
+  qualifications: ["research", "architecture", "implementation", "verification", "review"],
+  maxConcurrentUnits: 1,
+  rank,
+});
+
+function wiringFixture() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-wiring-"));
+  const workspace = makeGoalRepo();
+  const stateDir = path.join(root, "tasks");
+  const config: HarnessConfig = {
+    endpoint: "http://127.0.0.1:1/v1", model: "model-a", maxSteps: 4, temperature: 0,
+    workspace, shell: "bash", sandbox: "bwrap",
+  };
+  const store = new OperationStore(workspace, stateDir);
+  const resources = [resource("a", "model-a", 0), resource("b", "model-b", 1)];
+  return {
+    workspace, store, config, resources,
+    cleanup: () => {
+      fs.rmSync(root, { recursive: true, force: true });
+      fs.rmSync(workspace, { recursive: true, force: true });
+    },
+  };
+}
+
+function wiringExecutor(
+  workspace: string,
+  onImplement: (ctx: { operationId: string }) => Promise<void> | void = () => {},
+  options: { reviewModels?: (implementModel: string) => string[]; failReview?: boolean; throwImplement?: string } = {},
+) {
+  const calls: string[] = [];
+  const implementModels: string[] = [];
+  const executor: WorkUnitExecutor = {
+    async run(unit, resource, ctx) {
+      calls.push(unit.id);
+      if (unit.id === "implement") {
+        implementModels.push(resource.model);
+        await onImplement(ctx);
+        if (options.throwImplement) throw new Error(options.throwImplement);
+        fs.writeFileSync(path.join(workspace, "base.txt"), `changed-${calls.length}\n`);
+        return { kind: "completed", summary: "implemented the change", outcome: "COMPLETED" };
+      }
+      if (unit.id === "verify") throw new Error("model verifier must not run for a verified goal");
+      if (unit.id === "review") {
+        if (options.reviewModels) unit.modelsUsed = options.reviewModels(implementModels[implementModels.length - 1] ?? "model-a");
+        if (options.failReview) return { kind: "failed", cause: "EXECUTION_FAILED", reason: "review rejected", question: "retry?", options: [{ label: "retry", action: { kind: "retry" } }] };
+        return { kind: "completed", summary: "ACCEPT: verified candidate", outcome: "VERIFIED" };
+      }
+      return { kind: "completed", summary: `${unit.id} complete`, outcome: "COMPLETED" };
+    },
+  };
+  return { calls, implementModels, executor };
+}
+
+function orchestratorOptions(f: ReturnType<typeof wiringFixture>, executor: WorkUnitExecutor, runCommand: (request: GoalRunCommandRequest) => Promise<ExecutionResult>, extra: Partial<GoalRunnerOptions> = {}): GoalRunnerOptions {
+  return { store: f.store, executor, resources: f.resources, maxInProcessWaitMs: 10_000, runCommand, ...extra };
+}
+
+test("GOAL1 live wiring: --verify runs the deterministic plan, journals before dispatch, gates independent review and seals COMPLETE", async () => {
+  const f = wiringFixture();
+  const requests: GoalRunCommandRequest[] = [];
+  const runCommand = async (request: GoalRunCommandRequest) => {
+    requests.push(request);
+    return commandResult(nodeReport(1), 0);
+  };
+  const journalSeen: Array<{ phase: string; status: string; dispatchIntent: boolean | undefined }> = [];
+  const { calls, executor } = wiringExecutor(f.workspace, (ctx) => {
+    const saved = f.store.loadGoalJournal(ctx.operationId);
+    assert.ok(saved, "journal is durable before implementation dispatch");
+    assert.equal(saved.phase, "IMPLEMENT");
+    assert.equal(saved.status, "ACTIVE");
+    assert.equal(saved.turnsUsed, 1);
+    assert.equal(saved.activeAttempt?.status, "DISPATCHED");
+    assert.equal(saved.activeAttempt?.dispatchIntent, true);
+    journalSeen.push({ phase: saved.phase, status: saved.status, dispatchIntent: saved.activeAttempt?.dispatchIntent });
+  });
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, runCommand));
+    const result = await orchestrator.start("Implement the verified feature", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    assert.equal(result.journal?.phase, "SETTLED");
+    assert.equal(result.journal?.status, "SETTLED");
+    assert.equal(projectGoal(result.journal!).goalStatus, "COMPLETE");
+    assert.equal(result.ledger?.requirements.every((requirement) => requirement.status === "verified"), true);
+    assert.deepEqual(journalSeen, [{ phase: "IMPLEMENT", status: "ACTIVE", dispatchIntent: true }]);
+    assert.equal(calls.includes("verify"), false, "model verify unit is never evaluated");
+    assert.equal(calls.includes("review"), true, "independent review ran after deterministic checks");
+    assert.equal(requests.length, 1);
+    assert.equal(requests[0]!.command, "npm test");
+    assert.equal(requests[0]!.timeout_secs, 120, "check timeout flag bounds each deterministic command");
+    assert.equal(requests[0]!.capture_streams, true);
+    const persisted = f.store.loadGoalJournal(result.id)!;
+    assert.equal(persisted.lastCheck?.outcome, "PASSED");
+    assert.equal(persisted.review.state, "PASSED");
+    assert.equal(persisted.seal?.receiptDigest?.length, 64);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: failed deterministic checks stop before review and never seal", async () => {
+  const f = wiringFixture();
+  const { calls, executor } = wiringExecutor(f.workspace);
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(0, 1), 1)));
+    const result = await orchestrator.start("Reject a failed deterministic check", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.notEqual(result.status, "COMPLETE");
+    assert.equal(result.journal?.lastCheck?.outcome, "FAILED");
+    assert.equal(result.journal?.review.state, "NOT_STARTED");
+    assert.equal(result.journal?.seal, null);
+    assert.equal(calls.includes("verify"), false, "model verify is never evaluated");
+    assert.equal(calls.includes("review"), false, "review has zero evaluator calls after a failed check");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: checks that time out with --check-timeout block review and seal", async () => {
+  const f = wiringFixture();
+  const requests: GoalRunCommandRequest[] = [];
+  const { calls, executor } = wiringExecutor(f.workspace);
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async (request) => {
+      requests.push(request);
+      return commandResult("partial output\n", 1, true);
+    }));
+    const result = await orchestrator.start("Reject a timed out deterministic check", {
+      verify: ["npm test"], checkTimeoutMs: 90_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(requests[0]!.timeout_secs, 90);
+    assert.notEqual(result.status, "COMPLETE");
+    assert.equal(result.journal?.lastCheck?.outcome, "INCOMPLETE");
+    assert.equal(result.journal?.lastCheck?.failureKind, "TIMEOUT");
+    assert.equal(result.journal?.seal, null);
+    assert.equal(calls.includes("review"), false);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: a non-independent reviewer blocks the journal before seal", async () => {
+  const f = wiringFixture();
+  const { calls, executor } = wiringExecutor(f.workspace, () => {}, { reviewModels: (implementModel) => [implementModel] });
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    const result = await orchestrator.start("Require an independent reviewer", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "BLOCKED");
+    assert.match(result.reason ?? "", /GOAL1 journal: .*independent|GOAL1 journal: REVIEW_INSUFFICIENT/i);
+    assert.equal(result.journal?.status, "BLOCKED");
+    assert.equal(result.journal?.review.state, "BLOCKED");
+    assert.equal(result.journal?.pendingDecision?.reason, "REVIEW_INSUFFICIENT");
+    assert.equal(result.journal?.seal, null);
+    assert.equal(result.journal?.lastCheck?.outcome, "PASSED");
+    assert.equal(calls.includes("review"), true);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: coverage and authority admission reject hard requirements before dispatch", async () => {
+  const f = wiringFixture();
+  const { calls, executor } = wiringExecutor(f.workspace);
+  try {
+    const objective = "1. Invariant: Keep API stable [verify: npm test]\n2. Add the feature";
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    await assert.rejects(
+      orchestrator.start(objective, { verify: ["npm run build"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true }),
+      /HARD_REQUIREMENT_UNBOUND|CHECK_COVERS_NO_REQUIREMENT/,
+    );
+    assert.deepEqual(calls, []);
+    assert.equal(f.store.list().some((operation) => operation.id.startsWith("goal-")), false);
+
+    const profileOrchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0), {
+      verificationAuthority: "approved-profile", verificationProfileDigest: H("8"),
+    }));
+    await assert.rejects(
+      profileOrchestrator.start(objective, { verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true }),
+      /HARD_REQUIREMENT_UNBOUND/,
+    );
+    assert.deepEqual(calls, []);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: no inner dispatch occurs when the dispatch journal write fails, and the reserved attempt survives", async () => {
+  const f = wiringFixture();
+  const { calls, executor } = wiringExecutor(f.workspace);
+  const original = f.store.saveGoalJournal.bind(f.store);
+  let intercepted = false;
+  let operationId = "";
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    f.store.saveGoalJournal = (id, journal) => {
+      if (journal.activeAttempt?.status === "DISPATCHED") {
+        intercepted = true;
+        operationId = id;
+        throw new Error("simulated journal failure before dispatch");
+      }
+      return original(id, journal);
+    };
+    const result = await orchestrator.start("Protect dispatch with a durable journal", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(intercepted, true);
+    assert.equal(calls.includes("implement"), false, "implementation must not run before dispatch intent is durable");
+    assert.notEqual(result.status, "COMPLETE");
+    const saved = f.store.loadGoalJournal(operationId);
+    assert.equal(saved?.turnsUsed, 1, "reserved attempt record is not lost");
+    assert.equal(saved?.activeAttempt?.status, "RESERVED");
+    assert.equal(saved?.activeAttempt?.dispatchIntent, false);
+  } finally {
+    f.store.saveGoalJournal = original;
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: a dispatched attempt without a durable outcome is reconciled on resume, never redispatched", async () => {
+  const f = wiringFixture();
+  const seen: GoalRecord[] = [];
+  const { calls, executor } = wiringExecutor(f.workspace, (ctx) => {
+    const saved = f.store.loadGoalJournal(ctx.operationId);
+    assert.equal(saved?.activeAttempt?.status, "DISPATCHED");
+    seen.push(saved!);
+  }, { throwImplement: "simulated process death after dispatch" });
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    const result = await orchestrator.start("Recover a dispatched attempt without an outcome", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(seen.length, 1);
+    assert.equal(result.journal?.activeAttempt?.status, "DISPATCHED", "dispatched attempt stays in the durable journal");
+    assert.notEqual(result.status, "COMPLETE");
+
+    const resumedCalls: string[] = [];
+    const resumedExecutor: WorkUnitExecutor = {
+      async run(unit) { resumedCalls.push(unit.id); return { kind: "completed", summary: "should not run", outcome: "COMPLETED" }; },
+    };
+    const resumedOrchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, resumedExecutor, async () => commandResult(nodeReport(1), 0)));
+    const resumed = await resumedOrchestrator.resume(result.id);
+    assert.equal(resumed.status, "BLOCKED");
+    assert.match(resumed.reason ?? "", /GOAL1 journal: .*dispatched without a durable outcome/i);
+    assert.equal(resumed.journal?.status, "BLOCKED");
+    assert.equal(resumed.journal?.pendingDecision?.reason.includes("dispatched without a durable outcome"), true);
+    assert.equal(resumed.journal?.activeAttempt?.status, "DISPATCHED");
+    assert.deepEqual(resumedCalls, [], "an uncertain dispatched attempt is not blindly repeated");
+  } finally {
+    f.cleanup();
+  }
 });
