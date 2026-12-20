@@ -217,6 +217,18 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Session digest directory enumeration now uses a bounded `opendir` loop (at most the scan bound of `.json` entries)
   instead of reading and sorting the entire directory before capping; overflow remains visibly diagnostic.
 
+`14ca21337` addresses the fourteenth independent review of `2d2c4354a`:
+
+- Delete preview and confirmation now support archive-only targets (superseded/evicted records): preview resolves tier,
+  archived fact/pin, archive matches and revision digest; confirmation journals and purges the matching archive records
+  and tombstones the ID without touching active facts. Command/store tests cover archive-only preview and purge.
+- Private operator/runtime reads enforce owner-only metadata and mode (no group/other permissions, current uid) on the
+  file and immediate memory directory; operator facts and working/digest records with unsafe permissions are
+  quarantined with `MEMORY_PERMISSIONS_INVALID`. Git-shared `facts.jsonl` intentionally remains readable at normal
+  permissions. Tests cover unsafe file, unsafe directory, shared project facts and runtime files.
+- Session digest scan stops at the bounded entry/scan limit instead of draining the directory, with overflow still
+  reported as `MEMORY_SCAN_TRUNCATED`.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -256,3 +268,4 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Tests run with throwaway `HOME`/`TMPDIR`, no GitHub/git-config injection (`GIT_CONFIG_*` unset) and built `cli/dist`.
 - Latest follow-up `350264d07`: tsc/build/lint/check_no_new_any (CI base)/check_sdk_first/complexity exit 0; focused
   memory/context/rules/compaction suites 120 passed on Node 24 and 120 on Node 22.
+- Follow-up `14ca21337`: same gates exit 0; focused suites 122 passed on Node 24 and 122 on Node 22.
