@@ -371,3 +371,182 @@ describe("session forks", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("DR86 destination files and operations", () => {
+  /** A destination whose ignored `local.txt`, `cache/` and `dist/` hold the operator's own bytes. */
+  function ignoredFixture(root: string) {
+    const repo = makeRepo(root);
+    fs.writeFileSync(path.join(repo, ".gitignore"), "local.txt\ncache/\ndist/\nthing\nout/\n.nexus/\n");
+    git(repo, "add", ".gitignore");
+    git(repo, "commit", "-qm", "ignore");
+    return repo;
+  }
+  const snapshot = (repo: string, files: string[]) => ({
+    head: git(repo, "rev-parse", "HEAD"),
+    status: git(repo, "status", "--porcelain", "--ignored=matching"),
+    bytes: files.map((f) => (fs.existsSync(path.join(repo, f)) && fs.statSync(path.join(repo, f)).isFile() ? fs.readFileSync(path.join(repo, f), "utf8") : null)),
+  });
+
+  for (const scenario of ["same path", "nested file", "ignored file where a directory is added", "ignored directory where a file is added"] as const) {
+    test(`D171 an ignored destination collision is refused untouched: ${scenario}`, () => {
+      const root = tmp();
+      try {
+        const repo = ignoredFixture(root);
+        const manager = new WorktreeManager(repo);
+        const created = manager.createWorktree("task-a");
+        const taskFile = { "same path": "local.txt", "nested file": "cache/x.txt", "ignored file where a directory is added": "thing/inner.txt", "ignored directory where a file is added": "out" }[scenario];
+        // The operator's local bytes at (or in the way of) the path the task tracks.
+        if (scenario === "ignored file where a directory is added") fs.writeFileSync(path.join(repo, "thing"), "local\n");
+        else if (scenario === "ignored directory where a file is added") {
+          fs.mkdirSync(path.join(repo, "out"));
+          fs.writeFileSync(path.join(repo, "out", "keep.txt"), "local\n");
+        } else {
+          fs.mkdirSync(path.dirname(path.join(repo, taskFile)), { recursive: true });
+          fs.writeFileSync(path.join(repo, taskFile), "local\n");
+        }
+        fs.mkdirSync(path.dirname(path.join(created.worktreePath, taskFile)), { recursive: true });
+        fs.writeFileSync(path.join(created.worktreePath, taskFile), "verified\n");
+        git(created.worktreePath, "add", "-f", taskFile);
+        const watched = ["local.txt", "cache/x.txt", "thing", "out/keep.txt"];
+        const before = snapshot(repo, watched);
+        const refused = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+        assert.equal(refused.success, false);
+        assert.equal(refused.code, "IGNORED_COLLISION");
+        assert.deepEqual(snapshot(repo, watched), before, "the destination is exactly as the operator left it");
+        assert.equal(fs.readFileSync(path.join(created.worktreePath, taskFile), "utf8"), "verified\n", "the task copy is untouched");
+        assert.ok(branchExists(repo, "nexus/task-a"));
+      } finally { fs.rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  test("D171 positive control: unrelated ignored build output does not block a merge and survives it", () => {
+    const root = tmp();
+    try {
+      const repo = ignoredFixture(root);
+      fs.mkdirSync(path.join(repo, "dist"));
+      fs.writeFileSync(path.join(repo, "dist", "bundle.js"), "built\n");
+      fs.writeFileSync(path.join(repo, "local.txt"), "local\n");
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+      const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+      assert.equal(merged.success, true, merged.error);
+      assert.equal(fs.readFileSync(path.join(repo, "task.txt"), "utf8"), "task\n");
+      assert.equal(fs.readFileSync(path.join(repo, "dist", "bundle.js"), "utf8"), "built\n");
+      assert.equal(fs.readFileSync(path.join(repo, "local.txt"), "utf8"), "local\n");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("D172 an operation already in progress is refused and left exactly as it is", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      git(repo, "switch", "-q", "-c", "side");
+      git(repo, "commit", "-q", "--allow-empty", "-m", "empty side commit");
+      git(repo, "switch", "-q", "main");
+      git(repo, "merge", "--no-commit", "--no-ff", "side");
+      const mergeHead = path.join(repo, ".git", "MERGE_HEAD");
+      assert.ok(fs.existsSync(mergeHead));
+      assert.equal(git(repo, "status", "--porcelain"), "", "the operator's merge is clean");
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+      const mergeHeadBefore = fs.readFileSync(mergeHead, "utf8");
+      const refused = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+      assert.equal(refused.success, false);
+      assert.equal(refused.code, "OPERATION_IN_PROGRESS");
+      assert.match(refused.error ?? "", /MERGE_HEAD/);
+      assert.ok(fs.existsSync(mergeHead), "the operator's merge was not aborted");
+      assert.equal(fs.readFileSync(mergeHead, "utf8"), mergeHeadBefore);
+      assert.ok(fs.existsSync(created.worktreePath));
+      // Control: once the operator concludes it, the same merge ships.
+      git(repo, "commit", "-q", "--no-edit");
+      const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation({ ...created, destinationHead: git(repo, "rev-parse", "HEAD") }));
+      assert.equal(merged.success, true, merged.error);
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  /** Puts a `git` ahead of the real one that fails the chosen subcommand and records every call. */
+  function withFailingGit(root: string, failing: (args: string[]) => boolean, run: (calls: () => string[]) => void) {
+    const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    const bin = path.join(root, "bin");
+    const log = path.join(root, "git-calls.log");
+    fs.mkdirSync(bin);
+    const patterns = [
+      ["merge", "--abort"], ["merge", "--no-ff"],
+    ].map((p) => p.join(" "));
+    fs.writeFileSync(path.join(bin, "git"), [
+      "#!/bin/sh",
+      `echo "$*" >> '${log}'`,
+      `case " $* " in`,
+      ...patterns.filter((p) => failing(p.split(" "))).map((p) => `  *" ${p} "*) echo "simulated failure" >&2; exit 1 ;;`),
+      "esac",
+      `exec '${real}' "$@"`,
+      "",
+    ].join("\n"), { mode: 0o755 });
+    const previous = { PATH: process.env.PATH, parameters: process.env.GIT_CONFIG_PARAMETERS };
+    process.env.PATH = `${bin}${path.delimiter}${previous.PATH}`;
+    // The pinned Git environment is cached per GIT_CONFIG_PARAMETERS value; changing it makes the new PATH take effect.
+    process.env.GIT_CONFIG_PARAMETERS = "'nexus.test.wrapper'='1'";
+    try { run(() => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").filter(Boolean) : [])); }
+    finally {
+      process.env.PATH = previous.PATH;
+      if (previous.parameters === undefined) delete process.env.GIT_CONFIG_PARAMETERS; else process.env.GIT_CONFIG_PARAMETERS = previous.parameters;
+    }
+  }
+
+  test("D172 a real conflict is aborted and reported as a conflict", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      commitFile(created.worktreePath, "base.txt", "task\n");
+      commitFile(repo, "base.txt", "destination\n");
+      const result = manager.mergeWorktree("task-a", "merge", undefined, undefined, { ...expectation(created), allowDestinationAdvance: true });
+      assert.equal(result.code, "MERGE_CONFLICT");
+      assert.deepEqual(result.conflictingFiles, ["base.txt"]);
+      assert.equal(fs.existsSync(path.join(repo, ".git", "MERGE_HEAD")), false);
+      assert.equal(fs.readFileSync(path.join(repo, "base.txt"), "utf8"), "destination\n");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("D172 a failed abort is reported, not claimed as untouched", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      commitFile(created.worktreePath, "base.txt", "task\n");
+      commitFile(repo, "base.txt", "destination\n");
+      withFailingGit(root, ([, flag]) => flag === "--abort", () => {
+        const result = manager.mergeWorktree("task-a", "merge", undefined, undefined, { ...expectation(created), allowDestinationAdvance: true });
+        assert.equal(result.success, false);
+        assert.equal(result.code, "MERGE_ABORT_FAILED");
+        assert.deepEqual(result.conflictingFiles, ["base.txt"]);
+        assert.doesNotMatch(result.error ?? "", /untouched|cleanly/i);
+        assert.match(result.error ?? "", /git merge --abort/);
+      });
+      assert.ok(fs.existsSync(created.worktreePath), "the task checkout is kept");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
+  test("D172 a merge that fails without starting is not a conflict and aborts nothing", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+      withFailingGit(root, ([, flag]) => flag === "--no-ff", (calls) => {
+        const result = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+        assert.equal(result.success, false);
+        assert.equal(result.code, "MERGE_FAILED");
+        assert.equal(result.conflict, undefined);
+        assert.match(result.error ?? "", /simulated failure/);
+        assert.equal(calls().some((call) => call.includes("merge --abort") || call.includes("--abort")), false, "nothing was aborted");
+      });
+      assert.ok(fs.existsSync(created.worktreePath));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});
