@@ -1961,18 +1961,9 @@ function loadPromptHistory(file: string): string[] {
   }
 }
 
-/**
- * Process entry point. Stdout is reserved for protocol lines: the real writer is captured first, then every
- * other stdout write (agent banners, spinners, console.log) is dropped, or sent to stderr with NEXUS_DEBUG=1.
- */
-async function main(argv: string[]): Promise<void> {
-  const protocolWrite = process.stdout.write.bind(process.stdout);
-  const debug = process.env.NEXUS_DEBUG === "1";
-  const toStderr = (...args: unknown[]): void => {
-    if (debug) process.stderr.write(`${formatSafeSidecarDiagnostic(args)}\n`);
-  };
-
-  const program = new Command()
+/** Options shared by the packaged sidecar entry point; exported so option parsing is testable without spawning. */
+export function createSidecarProgram(): Command {
+  return new Command()
     .allowExcessArguments(true) // as the nexus CLI: commander 13+ would otherwise reject extra arguments the sidecar always ignored
     .name("nexus-sidecar")
     .option("-e, --endpoint <url>", "Local LLM endpoint")
@@ -2013,8 +2004,21 @@ async function main(argv: string[]): Promise<void> {
     .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
     .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
     .option("-r, --resume [id]", "Resume a saved session (the latest when no id is given)")
-    .option("--listen", "Also accept clients on a private unix socket; the socket path is printed as one stdout line and the token is in a 0600 descriptor file. Stdio stays the owner. Refused under auto approval")
-    .parse(argv);
+    .option("--listen", "Also accept clients on a private unix socket; the socket path is printed as one stdout line and the token is in a 0600 descriptor file. Stdio stays the owner. Refused under auto approval");
+}
+
+/**
+ * Process entry point. Stdout is reserved for protocol lines: the real writer is captured first, then every
+ * other stdout write (agent banners, spinners, console.log) is dropped, or sent to stderr with NEXUS_DEBUG=1.
+ */
+async function main(argv: string[]): Promise<void> {
+  const protocolWrite = process.stdout.write.bind(process.stdout);
+  const debug = process.env.NEXUS_DEBUG === "1";
+  const toStderr = (...args: unknown[]): void => {
+    if (debug) process.stderr.write(`${formatSafeSidecarDiagnostic(args)}\n`);
+  };
+
+  const program = createSidecarProgram().parse(argv);
 
   // Commander help is ordinary CLI output, before protocol-only stdout
   // handling begins. Parsing help and metadata invocations is read-only: do

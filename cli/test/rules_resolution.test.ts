@@ -3,8 +3,7 @@ import "./helpers/leak_guard.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { execFileSync, spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { loadRulesConfig } from "../src/rules/config.js";
 import { resolveRules } from "../src/rules/projection.js";
@@ -15,6 +14,7 @@ import { AutonomousAgent } from "../src/agent.js";
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash, type SlashHost, type SlashReply } from "../src/slash/catalog.js";
 import { FENCE_BEGIN } from "../src/core/injection_scanner.js";
+import { createSidecarProgram } from "../src/sidecar.js";
 
 function workspaceFixture(files: Record<string, string>): { root: string; home: string; workspace: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-rules-resolve-"));
@@ -582,17 +582,8 @@ test("project rule text cannot imitate global-rule headings and /rules output re
 });
 
 test("sidecar accepts the rules budget flags", () => {
-  const f = workspaceFixture({});
-  try {
-    const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-    const { NODE_TEST_CONTEXT: _context, ...env } = process.env;
-    const result = spawnSync(path.join(cliDir, "node_modules/.bin/tsx"), [
-      path.join(cliDir, "src/sidecar.ts"), "--rules-max-bytes", "1000", "--rules-max-tokens", "512", "--help",
-    ], { cwd: cliDir, encoding: "utf8", env: { ...env, HOME: f.home, TMPDIR: f.root }, timeout: 20_000 });
-    assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /--rules-max-bytes/);
-    assert.match(result.stdout, /--rules-max-tokens/);
-  } finally {
-    f.cleanup();
-  }
+  const program = createSidecarProgram().exitOverride();
+  program.parse(["node", "nexus-sidecar", "--rules-max-bytes", "1000", "--rules-max-tokens", "512"]);
+  assert.equal(program.opts().rulesMaxBytes, "1000");
+  assert.equal(program.opts().rulesMaxTokens, "512");
 });
