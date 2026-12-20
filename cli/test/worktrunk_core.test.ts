@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { withFileWriteFault } from "./helpers/write_fault.js";
 import { sanitizeBranch, validateBranchName, renderTemplate, resolveWorktreePath, WorktreePathError } from "../src/worktrunk/paths.js";
 import { readRegistry, writeRegistry, registryFile } from "../src/worktrunk/registry.js";
 import { runWorktreeCommand, isReadOnlyWorktreeArgs } from "../src/worktrunk/command.js";
@@ -98,6 +99,40 @@ test("registry: strict shape, atomic write, symlinks refused, size capped", () =
     fs.rmSync(registryFile(common));
     const big = Array.from({ length: 700 }, (_, i) => ({ branch: `b${i}`, path: `/x/${"p".repeat(60)}${i}`, base: "main", createdAt: "2026-01-01T00:00:00.000Z" }));
     assert.throws(() => writeRegistry(common, { version: 1, worktrees: big }), /64 KiB|too large/i);
+  } finally { f.cleanup(); }
+});
+
+test("registry write completes a recoverable short write and keeps the original on a permanent failure (D474)", () => {
+  const f = fixture();
+  try {
+    const common = path.join(f.repo, ".git");
+    const entry = (branch: string) => ({ branch, path: `/x/${branch}`, base: "main", createdAt: "2026-01-01T00:00:00.000Z" });
+    writeRegistry(common, { version: 1, worktrees: [entry("original")] });
+    const file = registryFile(common);
+    const original = fs.readFileSync(file);
+    const isTemp = (candidate: string) => candidate.startsWith(`${file}.`) && candidate.endsWith(".tmp");
+    const left = () => fs.readdirSync(path.dirname(file)).filter((name) => name.endsWith(".tmp"));
+
+    // Two of the bytes at a time: success requires the whole document.
+    withFileWriteFault(isTemp, (_call, requested) => Math.min(2, requested), () => writeRegistry(common, { version: 1, worktrees: [entry("replacement")] }));
+    const replaced = JSON.parse(fs.readFileSync(file, "utf8"));
+    assert.deepEqual(replaced.worktrees.map((w: { branch: string }) => w.branch), ["replacement"]);
+    assert.deepEqual(left(), []);
+
+    // A prefix is written, then the device fails: the previous registry is untouched and no partial file is left.
+    const before = fs.readFileSync(file);
+    const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+    assert.throws(
+      () => withFileWriteFault(isTemp, (call, requested) => (call === 0 ? Math.min(2, requested) : eio), () => writeRegistry(common, { version: 1, worktrees: [entry("lost")] })),
+      /EIO/,
+    );
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.deepEqual(left(), [], "the temporary file this write created is removed by identity");
+
+    // Zero progress is a failure too.
+    assert.throws(() => withFileWriteFault(isTemp, () => 0, () => writeRegistry(common, { version: 1, worktrees: [entry("lost")] })), /complete/i);
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.notDeepEqual(before, original);
   } finally { f.cleanup(); }
 });
 

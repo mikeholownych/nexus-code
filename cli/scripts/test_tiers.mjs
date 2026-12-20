@@ -51,6 +51,7 @@ export const UNIT_FILES = [
   "test/session_diff_hunk_payload.test.ts",
   "test/durable_private_writers.test.ts",
   "test/session_export_escaping.test.ts",
+  "test/worktrunk_core.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
