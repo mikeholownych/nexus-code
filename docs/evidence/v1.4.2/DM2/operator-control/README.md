@@ -157,6 +157,21 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   separators), not summed fragment counts, so individual Prefix/Recall ceilings cannot be exceeded; test uses a
   boundary-sensitive tokenizer and verifies whole-item omission.
 
+`73232b2b1` addresses the ninth independent review of `1ae11ac16`:
+
+- Request shaping records a projection digest; asynchronous request counting revalidates live memory and repeats
+  admission/recount when it changed. Counting and dispatch (including provider recovery retries) reuse one bound
+  message/tool projection so later live edits cannot grow an already-admitted payload; tests cover an edit during
+  counting.
+- Active+archive publication now journals old/new digests and prepared content, prepares both temp files before
+  publishing, rolls back the active file if archive publish fails, and reconciles matching interrupted intents on the
+  next writable open. Tests cover active-publish failure, archive-publish rollback, and clean retry.
+- `/memory add` and `/memory prune` are preview-first with fresh revision digests; mutation requires
+  `--confirm <digest>` validated under the owner lock, with stale-confirm rejection and launch dry-run behavior
+  covered by command tests.
+- `/memory list` and `show` now surface the memory projection estimate flag, slot admissions, and omission reasons per
+  fact so operators can see whether a record was admitted or excluded by slot budget.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
