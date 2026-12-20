@@ -124,6 +124,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   end-to-end OpenAI-compatible provider payload proving scoped global and pinned project facts reach inference for a
   read_file target, out-of-scope facts are absent, and the stored system prompt remains the provider prefix.
 
+`a80a58289` addresses the sixth independent review of `d983ea76f`:
+
+- Durable recovery and interactive restore now regenerate Nexus-generated system prompts from current memory
+  stores/authority before the first resumed request and rebind `memoryPrefixEpoch` to the regenerated Prefix bytes.
+  A pinned project fact deleted in another session, or resuming under read-only authority, cannot carry stale Prefix
+  text into inference; tests cover both deletion and read-only resume plus request shaping.
+- The `/memory add` tokenizer preserves quote provenance; quoted operands beginning with `--` (for example
+  `"--pinned means literal text"` or `"--global"`) are stored as literal statement text rather than parsed as flags;
+  regression test covers both.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
