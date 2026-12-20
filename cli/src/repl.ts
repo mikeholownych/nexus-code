@@ -1258,13 +1258,16 @@ export class InteractiveRepl {
           } else if (cmd === "worktree") {
             const mgr = this.agent.getWorktreeManager();
             const active = this.agent.getActiveWorktree();
-            if (arg === "merge") {
+            if (arg === "merge" || arg === "merge --advance") {
               if (!active) {
                 console.log(pc.yellow("No active speculative worktree to merge.\n"));
               } else {
-                const res = this.agent.mergeActiveWorktree();
+                // `--advance` is the operator's decision to merge onto a destination that moved or was never recorded.
+                const res = arg === "merge --advance" ? this.agent.mergeActiveWorktree(undefined, undefined, { allowDestinationAdvance: true }) : this.agent.mergeActiveWorktree();
                 if (res.success) {
-                  console.log(pc.green(`✔ Merged ${res.commitsMerged} speculative commit(s) from branch ${res.branch}.\n`));
+                  console.log(pc.green(res.commitsMerged === 0 && !res.cleanup
+                    ? `✔ Already merged: finished removing the worktree for branch ${res.branch}.\n`
+                    : `✔ Merged ${res.commitsMerged} speculative commit(s) from branch ${res.branch}.${res.cleanup && res.error ? ` ${res.error}` : ""}\n`));
                 } else {
                   console.log(pc.red(`Failed to merge worktree: ${formatDiagnosticForOutput(res.error)}\n`));
                 }

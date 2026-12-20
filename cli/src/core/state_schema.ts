@@ -131,3 +131,31 @@ export function normalizeWorktreeBinding(binding: WorktreeBindingShape): Worktre
   }
   return undefined;
 }
+
+/**
+ * Where a task checkout's work will be merged: the destination checkout's head, ref and path when the task checkout was
+ * created. `destinationRef` is `refs/heads/<name>`, or `HEAD` for a detached destination. A binding written before these
+ * were recorded has none of them.
+ */
+export interface WorktreeDestination {
+  destinationHead: string;
+  destinationRef: string;
+  destinationCheckout: string;
+}
+
+/** The recorded destination of a binding, or undefined when it has none or the fields are not all well formed. */
+export function readWorktreeDestination(binding: object | null | undefined): WorktreeDestination | undefined {
+  const value = binding as Partial<Record<keyof WorktreeDestination, unknown>> | null | undefined;
+  if (!value) return undefined;
+  const { destinationHead, destinationRef, destinationCheckout } = value;
+  if (typeof destinationHead !== "string" || !/^[0-9a-f]{40}([0-9a-f]{24})?$/.test(destinationHead)) return undefined;
+  if (typeof destinationRef !== "string" || (destinationRef !== "HEAD" && !destinationRef.startsWith("refs/heads/"))) return undefined;
+  if (typeof destinationCheckout !== "string" || destinationCheckout.length === 0 || destinationCheckout.includes("\0")) return undefined;
+  return { destinationHead, destinationRef, destinationCheckout };
+}
+
+/** The commit a completed task merge left in the destination while its checkout could not be removed yet. */
+export function readWorktreeMergedTip(binding: object | null | undefined): string | undefined {
+  const tip = (binding as { mergedTip?: unknown } | null | undefined)?.mergedTip;
+  return typeof tip === "string" && /^[0-9a-f]{40}([0-9a-f]{24})?$/.test(tip) ? tip : undefined;
+}
