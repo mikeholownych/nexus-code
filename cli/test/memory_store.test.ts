@@ -22,6 +22,12 @@ import {
   setMemoryPin,
 } from "../src/core/memory_store.js";
 
+type MutableFs = { renameSync: typeof fs.renameSync; unlinkSync: typeof fs.unlinkSync };
+const mutableFs = fs as unknown as MutableFs;
+function digestOf(bytes: Buffer | null): string {
+  return bytes === null ? "absent" : createHash("sha256").update(bytes).digest("hex");
+}
+
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-store-"));
   const home = path.join(root, "home");
@@ -505,11 +511,19 @@ test("project runtime files require a verified ignore policy before publication"
   process.env.NEXUS_TRUST_WORKSPACE = "1";
   try {
     execFileSync("git", ["init", "-q"], { cwd: f.workspace });
+    const paths = memoryPaths(f.workspace, f.home);
+    if (process.platform !== "linux") {
+      assert.throws(() => addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+        category: "invariant", statement: "Unsupported platform must fail closed before runtime files", now: NOW,
+      }), /MEMORY_IGNORE_UNSAFE/);
+      assert.equal(fs.existsSync(paths.projectFacts), false, "unsupported platform publishes no project runtime files");
+      return;
+    }
     const fact = addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
       category: "invariant", statement: "Existing project fact before ignore damage", pinned: true, now: NOW,
     });
-    const paths = memoryPaths(f.workspace, f.home);
     fs.writeFileSync(path.join(f.workspace, ".nexus", ".gitignore"), "# BEGIN Nexus memory v1\n", { mode: 0o644 });
     assert.throws(() => deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id }), /MEMORY_IGNORE_UNSAFE/);
     assert.equal(fs.existsSync(paths.projectDeleteState), false, "delete state is not created before ignore verification");
@@ -539,7 +553,7 @@ test("failed active or archive publish rolls back the two-file update and retrie
     const originalRename = fs.renameSync;
     try {
       // Opposite failure ordering: archive is valid but the active-store rename fails first.
-      (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
         if (to === paths.projectFacts) throw new Error("injected active publish failure");
         return originalRename(from, to);
       };
@@ -553,7 +567,7 @@ test("failed active or archive publish rolls back the two-file update and retrie
       assert.equal(fs.existsSync(paths.projectTransaction), false, "failed active publish settles/removes its journal");
 
       // Archive rename fails after active publish: the active file is rolled back to its old bytes.
-      (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
         if (to === paths.projectArchive) throw new Error("injected archive publish failure");
         return originalRename(from, to);
       };
@@ -567,7 +581,7 @@ test("failed active or archive publish rolls back the two-file update and retrie
       assert.equal(fs.existsSync(paths.projectTransaction), false, "rolled-back transaction journal is cleared");
 
       // Journal publication failure cleans both prepared temp files and leaves both stores unchanged.
-      (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
         if (to === paths.projectTransaction) throw new Error("injected journal publish failure");
         return originalRename(from, to);
       };
@@ -677,7 +691,13 @@ test("delete journal reconciles unresolved deletions under the lock and rotates 
     const complete = Array.from({ length: 256 - 1 }, (_, i) => ({
       id: `complete-${i}`, tier: "project", revision: "a".repeat(64), archiveMatches: 0, stage: "complete",
     }));
-    const prepared = { id: first.fact.id, tier: "project", revision: "b".repeat(64), archiveMatches: 0, stage: "prepared" };
+    const activeBefore = encodeMemory("project", [first.fact, second.fact, third.fact]);
+    const activeAfterFirst = encodeMemory("project", [second.fact, third.fact]);
+    const prepared = {
+      id: first.fact.id, tier: "project", revision: "b".repeat(64), archiveMatches: 0, stage: "prepared",
+      oldActiveDigest: digestOf(activeBefore), newActiveDigest: digestOf(activeAfterFirst),
+      oldArchiveDigest: "absent", newArchiveDigest: "absent",
+    };
     fs.mkdirSync(path.dirname(paths.projectDeleteState), { recursive: true });
     fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: [...complete, prepared] }) + "\n", { mode: 0o600 });
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
@@ -689,8 +709,12 @@ test("delete journal reconciles unresolved deletions under the lock and rotates 
     assert.ok(after.entries.every((entry) => entry.stage === "complete"), "prepared deletion is recovered before the new mutation");
     assert.ok(!after.entries.some((entry) => entry.id === "complete-0"), "oldest completed tombstones rotate first");
 
+    const remainingActive = fs.readFileSync(paths.projectFacts);
+    const remainingDigest = digestOf(remainingActive);
     const fullPrepared = Array.from({ length: 256 }, (_, i) => ({
       id: i === 0 ? first.fact.id : `prepared-${i}`, tier: "project", revision: "c".repeat(64), archiveMatches: 0, stage: "prepared",
+      oldActiveDigest: remainingDigest, newActiveDigest: remainingDigest,
+      oldArchiveDigest: "absent", newArchiveDigest: "absent",
     }));
     fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: fullPrepared }) + "\n", { mode: 0o600 });
     const removedThird = deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: third.fact.id });
@@ -712,7 +736,7 @@ test("delete interrupted between active removal and completion recovers from pre
     const fact = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Interrupted delete recovery fact", pinned: true, now: NOW });
     const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id });
     let stateRenames = 0;
-    (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
       if (to === paths.projectDeleteState) {
         stateRenames++;
         if (stateRenames === 2) throw new Error("injected complete-state failure");
@@ -825,7 +849,7 @@ test("digest retention reports incomplete when a stale digest cannot be removed"
       const digest: SessionDigest = { session_id: `s-${i}`, timestamp, branch: "main", summary: `summary-${i}`, touched_paths: [], promoted_fact_ids: [], tokens: 1 };
       fs.writeFileSync(path.join(paths.sessionsDir, `s-${i}.json`), encodeMemory("digest", digest), { mode: 0o600 });
     }
-    (fs as any).unlinkSync = (file: fs.PathLike) => {
+    mutableFs.unlinkSync = (file: fs.PathLike) => {
       if (String(file).endsWith("s-0.json")) throw new Error("injected unlink denial");
       return originalUnlink(file);
     };
@@ -852,7 +876,7 @@ test("delete recovery stops on conflicting active revision after interruption", 
     const paths = memoryPaths(f.workspace, f.home);
     const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Conflicting delete original fact", pinned: true, now: NOW });
     const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id });
-    (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
       if (to === paths.projectFacts) throw new Error("injected active failure for conflict test");
       return originalRename(from, to);
     };
@@ -866,6 +890,61 @@ test("delete recovery stops on conflicting active revision after interruption", 
     const pendingRevision = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")).entries.find((entry: { id: string }) => entry.id === added.fact.id).revision;
     assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, expectedRevision: pendingRevision }), /MEMORY_DELETE_CONFLICT/);
     assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts))[0]?.statement, "Changed by another writer after interruption", "conflicting newer fact is preserved");
+  } finally {
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("partial digest journals are rejected and legacy prepared entries fail closed without deleting", () => {
+  const f = fixture();
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const fact = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "LEGACY-JOURNAL-FACT", pinned: true, now: NOW });
+    fs.mkdirSync(path.dirname(paths.projectDeleteState), { recursive: true });
+    const legacy = { id: fact.fact.id, tier: "project", revision: "a".repeat(64), archiveMatches: 0, stage: "prepared", fact: fact.fact };
+    fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: [legacy] }) + "\n", { mode: 0o600 });
+    assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, expectedRevision: "a".repeat(64) }), /MEMORY_DELETE_CONFLICT/);
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1, "legacy prepared entry cannot delete active fact without verified digests");
+    const partial = { ...legacy, oldActiveDigest: "b".repeat(64) };
+    fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: [partial] }) + "\n", { mode: 0o600 });
+    assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, expectedRevision: "a".repeat(64) }), /MEMORY_DELETE_STATE_INVALID/);
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1);
+  } finally {
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("archive-only deletion retries cleanly when the active facts file is absent", () => {
+  const f = fixture();
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const originalRename = fs.renameSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const original = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "ABSENT-ACTIVE-ARCHIVED-FACT", pinned: true, now: NOW });
+    addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "ABSENT-ACTIVE-SUCCESSOR-FACT", supersedes: original.fact.id, now: NOW });
+    fs.rmSync(paths.projectFacts);
+    const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: original.fact.id });
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === paths.projectArchive) throw new Error("injected archive purge failure");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: original.fact.id, expectedRevision: preview.revision }), /MEMORY_ARCHIVE_FAILED/);
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    const resumedPreview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: original.fact.id });
+    assert.equal(resumedPreview.revision, preview.revision);
+    const recovered = deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: original.fact.id, expectedRevision: resumedPreview.revision });
+    assert.equal(recovered.fact.id, original.fact.id, "archive-only retry settles with absent active file");
+    assert.equal(fs.existsSync(paths.projectFacts), false, "archive-only recovery does not create an active store");
+    assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(original.fact.id));
   } finally {
     fs.renameSync = originalRename;
     syncBuiltinESMExports();

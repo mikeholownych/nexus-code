@@ -12,7 +12,7 @@ import { addMemoryFact, loadMemoryState, memoryPaths, saveWorkingState, setMemor
 import { decodeMemory } from "../src/core/memory_schema.js";
 import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
-import type { ChatMessage } from "../src/types.js";
+import type { ChatMessage, ToolDefinition } from "../src/types.js";
 import { startGateway } from "./helpers/provider_fixture.js";
 import { calculateContextBudget } from "../src/tokens.js";
 
@@ -26,6 +26,25 @@ function fixture(): { root: string; home: string; workspace: string; cleanup: ()
 }
 
 const NOW = new Date("2026-12-20T12:00:00.000Z");
+type MutableFs = { renameSync: typeof fs.renameSync };
+const mutableFs = fs as unknown as MutableFs;
+
+interface TestAgentAdapter {
+  capabilities: unknown;
+  admittedRequest?: { messages: ChatMessage[]; tools: ToolDefinition[]; memoryDigest: string };
+  memoryShedding: { recall: boolean; working: "full" | "compact" | "omit"; prefix: boolean };
+  admittedSubmissionMessages(fallback?: ChatMessage[]): ChatMessage[];
+  admittedSubmissionTools(): ToolDefinition[];
+  getEffectiveTools(): ToolDefinition[];
+  measureAdmission(client: unknown, step: number, requestId: string, signal?: AbortSignal): Promise<void>;
+  recheckAmendedRecoveryRequest(client: unknown, request: ChatMessage[], step: number, requestId: string, signal?: AbortSignal): Promise<ChatMessage[]>;
+  refreshAdmittedRequestForRecovery(client: unknown, step: number, requestId: string, signal?: AbortSignal): Promise<{ messages: ChatMessage[]; tools: ToolDefinition[] }>;
+}
+
+function testAgent(agent: AutonomousAgent): TestAgentAdapter {
+  return agent as unknown as TestAgentAdapter;
+}
+
 type MemoryOptions = Parameters<typeof executeMemoryCommand>[1];
 
 /** Explicit preview then confirmation for command tests that intend to persist a fact. */
@@ -267,7 +286,7 @@ test("request-time Recall receives active file targets and the current branch", 
   const { execFileSync } = await import("node:child_process");
   let agent: AutonomousAgent | undefined;
   try {
-    execFileSync("git", ["init", "-q", "-b", "main"], { cwd: f.workspace });
+    if (process.platform === "linux") execFileSync("git", ["init", "-q", "-b", "main"], { cwd: f.workspace });
     addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "SCOPED-RECALL-FACT" --path "src/**"');
     const { saveSessionDigest } = await import("../src/core/memory_store.js");
     saveSessionDigest({
@@ -553,6 +572,7 @@ test("restored sessions regenerate the Prefix before the first resumed request f
   const agents: AutonomousAgent[] = [];
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), "# Rules\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- RULE-LIST-ITEM-ONE\n- RULE-LIST-ITEM-TWO\n");
     addConfirmed(options, 'add invariant "RESTORE-GLOBAL-VALID" --global');
     const project = addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
@@ -572,9 +592,12 @@ test("restored sessions regenerate the Prefix before the first resumed request f
     const restoredPrompt = String(resumed.getMessages()[0]?.content ?? "");
     assert.match(restoredPrompt, /RESTORE-GLOBAL-VALID/);
     assert.ok(!restoredPrompt.includes("RESTORE-PROJECT-DELETED"), "resume removes a pinned fact deleted in another session");
+    assert.match(restoredPrompt, /RULE-LIST-ITEM-ONE/, "rule content with a heading-like example is preserved");
+    assert.match(restoredPrompt, /RULE-LIST-ITEM-TWO/);
     const requestMessages = (resumed as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
     const shaped = requestMessages.call(resumed, resumed.getMessages());
     assert.equal(shaped.some((message) => String(message.content).includes("RESTORE-PROJECT-DELETED")), false, "deleted Prefix text never reaches a resumed request");
+    assert.match(String(shaped[0]?.content ?? ""), /RULE-LIST-ITEM-ONE/, "outgoing request retains rule content");
 
     addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
@@ -823,12 +846,13 @@ test("live memory edits during asynchronous counting repeat admission and bind d
     config.completionReserveTokens = 1000;
     config.toolResponseReserveTokens = 1000;
     agent = new AutonomousAgent(config, 0, { durable: false });
-    (agent as any).capabilities = {
+    testAgent(agent!).capabilities = {
       model: "m", observedAt: new Date().toISOString(), discovery: "supported",
       advertised: { via: "aihost_gateway", contextLength: 100000, tokenize: true },
       tokenCounting: "supported", contextLimit: 100000, contextSource: "advertised",
       outputAllowance: 1000, outputSource: "advertised",
     };
+    const initialTools = testAgent(agent!).getEffectiveTools();
     let countCalls = 0;
     const fakeClient = {
       endpoint: config.endpoint,
@@ -841,14 +865,16 @@ test("live memory edits during asynchronous counting repeat admission and bind d
             workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
             category: "invariant", statement: "ADDED-DURING-COUNTING", now: NOW,
           });
+          testAgent(agent!).getEffectiveTools = () => initialTools.slice(0, -1);
         }
         return { promptTokens: 200, source: "exact_sampled_worker" as const };
       },
     };
-    await (agent as any).measureAdmission(fakeClient, 1, "request-count-live-change", undefined);
-    assert.equal(countCalls, 2, "live memory change during count invalidates the first measurement and repeats admission");
-    const bound = (agent as any).admittedRequest;
+    await testAgent(agent!).measureAdmission(fakeClient, 1, "request-count-live-change", undefined);
+    assert.equal(countCalls, 2, "live memory/tool change during count invalidates the first measurement and repeats admission");
+    const bound = testAgent(agent!).admittedRequest;
     assert.ok(bound, "admission binds the counted request for dispatch");
+    assert.equal(bound.tools.length, initialTools.length - 1, "measured tool list is rebound with the request");
     const boundText = JSON.stringify(bound.messages);
     assert.match(boundText, /ADDED-DURING-COUNTING/);
     // A later edit after admission does not change the bound dispatch payload or its recovery retries.
@@ -856,8 +882,8 @@ test("live memory edits during asynchronous counting repeat admission and bind d
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
       category: "invariant", statement: "ADDED-AFTER-ADMISSION", now: NOW,
     });
-    assert.equal(JSON.stringify((agent as any).admittedRequest.messages), boundText);
-    assert.equal((agent as any).admittedRequest.memoryDigest, bound.memoryDigest);
+    assert.equal(JSON.stringify(testAgent(agent!).admittedRequest.messages), boundText);
+    assert.equal(testAgent(agent!).admittedRequest.memoryDigest, bound.memoryDigest);
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
@@ -890,19 +916,19 @@ test("estimate-only admission rejects an over-budget bound projection by sheddin
         verified_invariants: ["v"], failed_attempts: [`f${"a".repeat(200)}`], next_step: `next ${"n".repeat(200)}`, tokens: 50,
       },
     });
-    (agent as any).capabilities = {
+    testAgent(agent!).capabilities = {
       model: "m", observedAt: new Date().toISOString(), discovery: "supported",
       advertised: { via: "catalog", contextLength: 8000, tokenize: false },
       tokenCounting: "unsupported", contextLimit: 8000, contextSource: "operator",
       outputAllowance: 1000, outputSource: "operator",
     };
     const noCountClient = { endpoint: config.endpoint, getModel: () => "m", setOutputAllowance: () => {} };
-    await (agent as any).measureAdmission(noCountClient, 1, "estimate-only-overflow", undefined);
-    const bound = (agent as any).admittedRequest;
+    await testAgent(agent!).measureAdmission(noCountClient, 1, "estimate-only-overflow", undefined);
+    const bound = testAgent(agent!).admittedRequest;
     assert.ok(bound, "measurement binds a fitting projection even without worker counting");
     const budget = calculateContextBudget(bound.messages, agent.getEffectiveTools(), 8000).totalActiveTokens;
     assert.ok(budget <= 6000, `bound estimate ${budget} must fit the 8000 window after reserves`);
-    assert.equal(Boolean((agent as any).memoryShedding.recall || (agent as any).memoryShedding.working !== "full" || (agent as any).memoryShedding.prefix), true, "overflow is resolved by ordered memory shedding");
+    assert.equal(Boolean(testAgent(agent!).memoryShedding.recall || testAgent(agent!).memoryShedding.working !== "full" || testAgent(agent!).memoryShedding.prefix), true, "overflow is resolved by ordered memory shedding");
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
@@ -923,7 +949,7 @@ test("length-guarded recovery retry rechecks and counts the amended payload befo
     config.completionReserveTokens = 1000;
     config.toolResponseReserveTokens = 1000;
     agent = new AutonomousAgent(config, 0, { durable: false });
-    (agent as any).capabilities = {
+    testAgent(agent!).capabilities = {
       model: "m", observedAt: new Date().toISOString(), discovery: "supported",
       advertised: { via: "aihost_gateway", contextLength: 100000, tokenize: true },
       tokenCounting: "supported", contextLimit: 100000, contextSource: "advertised",
@@ -945,7 +971,7 @@ test("length-guarded recovery retry rechecks and counts the amended payload befo
     ];
     agent.restoreSession(base, false);
     const amended = [...base, { role: "user" as const, content: "[Nexus: recovery notice]" }];
-    const rechecked = await (agent as any).recheckAmendedRecoveryRequest(fakeClient, amended, 1, "retry-request", undefined);
+    const rechecked = await testAgent(agent!).recheckAmendedRecoveryRequest(fakeClient, amended, 1, "retry-request", undefined);
     assert.equal(rechecked.length, 3);
     assert.ok(seen.length >= 1, "strict counting measures the amended retry rather than trusting prior admission");
     assert.ok(seen.some((messages) => String(messages[2]?.content ?? "").includes("recovery notice")), "amended notice is present in counted payload");
@@ -1008,21 +1034,21 @@ test("provider recovery refresh re-admits when live memory loses a fact", async 
     config.completionReserveTokens = 1000;
     config.toolResponseReserveTokens = 1000;
     agent = new AutonomousAgent(config, 0, { durable: false });
-    (agent as any).capabilities = {
+    testAgent(agent!).capabilities = {
       model: "m", observedAt: new Date().toISOString(), discovery: "supported",
       advertised: { via: "catalog", contextLength: 100000, tokenize: false },
       tokenCounting: "unsupported", contextLimit: 100000, contextSource: "operator",
       outputAllowance: 1000, outputSource: "operator",
     };
     const noCountClient = { endpoint: config.endpoint, getModel: () => "m", setOutputAllowance: () => {} };
-    await (agent as any).measureAdmission(noCountClient, 1, "initial", undefined);
-    const initialDigest = (agent as any).admittedRequest.memoryDigest;
-    assert.match(JSON.stringify((agent as any).admittedRequest.messages), /RECOVERY-DELETED-FACT/);
+    await testAgent(agent!).measureAdmission(noCountClient, 1, "initial", undefined);
+    const initialDigest = testAgent(agent!).admittedRequest.memoryDigest;
+    assert.match(JSON.stringify(testAgent(agent!).admittedRequest.messages), /RECOVERY-DELETED-FACT/);
     const preview = JSON.parse(executeMemoryCommand(`delete ${added.fact.id} --json`, options).output);
     assert.equal(executeMemoryCommand(`delete ${added.fact.id} --confirm ${preview.revision}`, options).success, true);
-    const refreshed = await (agent as any).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry", undefined);
+    const refreshed = await testAgent(agent!).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry", undefined);
     assert.doesNotMatch(JSON.stringify(refreshed), /RECOVERY-DELETED-FACT/, "recovery retry cannot resend a fact deleted while waiting");
-    assert.notEqual((agent as any).admittedRequest.memoryDigest, initialDigest, "live memory change invalidates the bound projection");
+    assert.notEqual(testAgent(agent!).admittedRequest.memoryDigest, initialDigest, "live memory change invalidates the bound projection");
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
@@ -1049,7 +1075,7 @@ test("partial delete after archive purge resumes consistently from the prepared 
     fs.writeFileSync(paths.projectArchive, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
     const preview = JSON.parse(executeMemoryCommand(`delete ${added.fact.id} --json`, options).output);
     assert.equal(preview.archive_matches, 1);
-    (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
       if (to === paths.projectFacts) throw new Error("injected active replacement failure");
       return originalRename(from, to);
     };
@@ -1095,22 +1121,22 @@ test("provider recovery refresh rebinds admitted tools together with messages", 
     config.completionReserveTokens = 1000;
     config.toolResponseReserveTokens = 1000;
     agent = new AutonomousAgent(config, 0, { durable: false });
-    (agent as any).capabilities = {
+    testAgent(agent!).capabilities = {
       model: "m", observedAt: new Date().toISOString(), discovery: "supported",
       advertised: { via: "catalog", contextLength: 100000, tokenize: false },
       tokenCounting: "unsupported", contextLimit: 100000, contextSource: "operator",
       outputAllowance: 1000, outputSource: "operator",
     };
     const noCountClient = { endpoint: config.endpoint, getModel: () => "m", setOutputAllowance: () => {} };
-    await (agent as any).measureAdmission(noCountClient, 1, "initial-tools", undefined);
-    const initialTools = (agent as any).admittedRequest.tools;
+    await testAgent(agent!).measureAdmission(noCountClient, 1, "initial-tools", undefined);
+    const initialTools = testAgent(agent!).admittedRequest.tools;
     const replacementTools = [...initialTools, { type: "function", function: { name: "recovery_added_tool", description: "changed while waiting", parameters: { type: "object", properties: {} } } }];
-    (agent as any).getEffectiveTools = () => replacementTools;
-    const refreshed = await (agent as any).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry-tools", undefined);
+    testAgent(agent!).getEffectiveTools = () => replacementTools;
+    const refreshed = await testAgent(agent!).refreshAdmittedRequestForRecovery(noCountClient, 1, "retry-tools", undefined);
     assert.equal(refreshed.tools.length, replacementTools.length, "recovery refresh returns the newly measured tool list");
     assert.equal(refreshed.tools.at(-1).function.name, "recovery_added_tool");
-    assert.equal((agent as any).admittedRequest.tools.length, replacementTools.length, "bound admission carries messages and tools together");
-    assert.deepEqual((agent as any).admittedRequest.tools, refreshed.tools);
+    assert.equal(testAgent(agent!).admittedRequest.tools.length, replacementTools.length, "bound admission carries messages and tools together");
+    assert.deepEqual(testAgent(agent!).admittedRequest.tools, refreshed.tools);
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
@@ -1166,7 +1192,7 @@ test("recovery revalidation also refreshes when a counter attempt rejects and ch
     config.completionReserveTokens = 1000;
     config.toolResponseReserveTokens = 1000;
     agent = new AutonomousAgent(config, 0, { durable: false });
-    (agent as any).capabilities = {
+    testAgent(agent!).capabilities = {
       model: "m", observedAt: new Date().toISOString(), discovery: "supported",
       advertised: { via: "aihost_gateway", contextLength: 100000, tokenize: true },
       tokenCounting: "supported", contextLimit: 100000, contextSource: "advertised",
@@ -1178,9 +1204,9 @@ test("recovery revalidation also refreshes when a counter attempt rejects and ch
       setOutputAllowance: () => {},
       countRequestTokens: async () => ({ promptTokens: 300, source: "exact_sampled_worker" as const }),
     };
-    await (agent as any).measureAdmission(fakeClient, 1, "initial-failing-count", undefined);
-    const initialTools = (agent as any).admittedRequest.tools;
-    const amended = [...(agent as any).admittedSubmissionMessages(), { role: "user" as const, content: "[Nexus: retry notice]" }];
+    await testAgent(agent!).measureAdmission(fakeClient, 1, "initial-failing-count", undefined);
+    const initialTools = testAgent(agent!).admittedRequest.tools;
+    const amended = [...testAgent(agent!).admittedSubmissionMessages(), { role: "user" as const, content: "[Nexus: retry notice]" }];
     assert.match(JSON.stringify(amended), /FAILED-COUNT-DELETED-FACT/);
     let first = true;
     const failingClient = {
@@ -1189,15 +1215,15 @@ test("recovery revalidation also refreshes when a counter attempt rejects and ch
         if (first) {
           first = false;
           executeMemoryCommand(`delete ${added.fact.id} --confirm ${JSON.parse(executeMemoryCommand(`delete ${added.fact.id} --json`, options).output).revision}`, options);
-          (agent as any).getEffectiveTools = () => initialTools.slice(0, -1);
+          testAgent(agent!).getEffectiveTools = () => initialTools.slice(0, -1);
           throw new Error("counter unavailable");
         }
-        return { promptTokens: 300, source: "exact_sampled_worker" as const, messages } as any;
+        return { promptTokens: 300, source: "exact_sampled_worker" as const };
       },
     };
-    const rechecked = await (agent as any).recheckAmendedRecoveryRequest(failingClient, amended, 1, "retry-failed-counter", undefined);
+    const rechecked = await testAgent(agent!).recheckAmendedRecoveryRequest(failingClient, amended, 1, "retry-failed-counter", undefined);
     assert.doesNotMatch(JSON.stringify(rechecked), /FAILED-COUNT-DELETED-FACT/, "failed counter fallback still revalidates and drops deleted memory");
-    assert.equal((agent as any).admittedRequest.tools.length, initialTools.length - 1, "tool change during failed counting is rebound");
+    assert.equal(testAgent(agent!).admittedRequest.tools.length, initialTools.length - 1, "tool change during failed counting is rebound");
     assert.match(JSON.stringify(rechecked), /retry notice/);
   } finally {
     agent?.shutdown();

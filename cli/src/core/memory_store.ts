@@ -385,12 +385,15 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
       }
     }
     const digests: { oldActiveDigest?: string; newActiveDigest?: string; oldArchiveDigest?: string; newArchiveDigest?: string } = {};
+    let digestFields = 0;
     for (const key of ["oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest"] as const) {
       const value = entry[key];
       if (value === undefined) continue;
+      digestFields++;
       if (typeof value !== "string" || !/^(?:absent|[a-f0-9]{64})$/.test(value)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest is invalid");
       digests[key] = value;
     }
+    if (digestFields > 0 && digestFields < 4) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest set is incomplete");
     entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(fact ? { fact } : {}), ...digests });
   }
   return entries;
@@ -456,6 +459,12 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
   if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before recovering deletions");
   const active = new Map(loaded.facts.map((fact) => [fact.id, fact]));
+  for (const entry of prepared) {
+    if (entry.oldActiveDigest === undefined || entry.newActiveDigest === undefined
+        || entry.oldArchiveDigest === undefined || entry.newArchiveDigest === undefined) {
+      throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "prepared deletion lacks verified pre/post digests; confirm the deletion again before recovery");
+    }
+  }
   const recovered = new Map<string, MemoryFact>();
   const archivePurgedByFact = new Map<string, number>();
   let kept = [...loaded.facts];
@@ -463,18 +472,6 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   let activeDigest = bytesDigest(readOptionalRegular(target, limit, root));
   let archiveDigest = bytesDigest(readOptionalRegular(archive, MEMORY_LIMITS.archiveBytes, root));
   for (const entry of prepared) {
-    const hasDigests = entry.oldActiveDigest !== undefined && entry.newActiveDigest !== undefined
-      && entry.oldArchiveDigest !== undefined && entry.newArchiveDigest !== undefined;
-    if (!hasDigests) {
-      archivePurgedByFact.set(entry.id, purgeArchiveId(paths, root, archive, entry.id));
-      const next = kept.filter((fact) => fact.id !== entry.id);
-      if (next.length !== kept.length) { kept = next; activeDirty = true; }
-      const fact = active.get(entry.id) ?? entry.fact;
-      if (fact) recovered.set(entry.id, fact);
-      archiveDigest = bytesDigest(readOptionalRegular(archive, MEMORY_LIMITS.archiveBytes, root));
-      activeDigest = bytesDigest(encodeMemory(kind, kept));
-      continue;
-    }
     if (activeDigest !== entry.oldActiveDigest && activeDigest !== entry.newActiveDigest) {
       throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "active memory changed after deletion was prepared; refusing to recover over a conflicting revision");
     }
@@ -1545,8 +1542,11 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         if (ignoreWarning) warnings.push(ignoreWarning);
       }
       const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
-      const oldActiveDigest = bytesDigest(encodeMemory(kind, loaded.facts));
-      const newActiveDigest = bytesDigest(encodeMemory(kind, loaded.facts.filter((fact) => fact.id !== input.id)));
+      const activeBefore = readOptionalRegular(target, limit, root);
+      const oldActiveDigest = bytesDigest(activeBefore);
+      const newActiveDigest = index >= 0
+        ? bytesDigest(encodeMemory(kind, loaded.facts.filter((fact) => fact.id !== input.id)))
+        : oldActiveDigest;
       const oldArchiveDigest = snapshot.digest;
       const newArchiveDigest = archiveDigestAfterPurge(root, archive, input.id);
       const prepared: DeleteStateEntry = {

@@ -3545,17 +3545,36 @@ export class AutonomousAgent {
     this.memoryPrefixDigest = fresh?.digest ?? "";
     const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
     const marker = `\n${header}\n`;
-    const start = first.content.indexOf(marker);
     let content = first.content;
-    if (start >= 0) {
+    const candidates: Array<{ start: number; end: number }> = [];
+    let searchFrom = 0;
+    for (;;) {
+      const start = content.indexOf(marker, searchFrom);
+      if (start < 0) break;
       let cursor = start + marker.length;
-      while (cursor < content.length && content.startsWith("- [", cursor)) {
-        const next = content.indexOf("\n", cursor);
-        if (next < 0) { cursor = content.length; break; }
-        cursor = next + 1;
+      for (;;) {
+        const newline = content.indexOf("\n", cursor);
+        const line = newline < 0 ? content.slice(cursor) : content.slice(cursor, newline);
+        if (!line.startsWith("- [global:") && !line.startsWith("- [project:")) break;
+        if (newline < 0) { cursor = content.length; break; }
+        cursor = newline + 1;
       }
+      let anchorAt = cursor;
+      while (content[anchorAt] === "\n") anchorAt++;
+      const remainder = content.slice(anchorAt);
+      const anchored = remainder.startsWith("### Specialized Agent Skills Available:")
+        || remainder.startsWith("### Persistent Project Knowledge & Conventions")
+        || remainder.startsWith(NEXUS_RUNTIME_IDENTITY);
+      if (anchored) candidates.push({ start, end: cursor });
+      searchFrom = start + 1;
+    }
+    if (candidates.length > 1) {
+      throw new Error("Ambiguous generated memory prefix section in restored prompt; refusing to rewrite it");
+    }
+    if (candidates.length === 1) {
+      const { start, end } = candidates[0]!;
       const replacement = fresh ? `\n${fresh.text}\n` : "";
-      content = content.slice(0, start) + replacement + content.slice(cursor);
+      content = content.slice(0, start) + replacement + content.slice(end);
     } else if (fresh) {
       const anchors = [
         "\n### Specialized Agent Skills Available:",
@@ -3923,6 +3942,7 @@ export class AutonomousAgent {
       const messages = this.requestMessages(this.messages);
       const memoryDigest = this.lastRequestMemoryDigest;
       const tools = this.getEffectiveTools();
+      const toolsDigest = JSON.stringify(tools);
       const estimate = calculateContextBudget(messages, tools, limit).totalActiveTokens;
       const caps = this.capabilities;
       let count: RequestCount | undefined;
@@ -3961,12 +3981,14 @@ export class AutonomousAgent {
             : `request counting ${this.tokenCountingDetail}`;
         }
       }
-      // A live memory edit after admission (or during asynchronous counting) invalidates the shaped projection:
-      // re-admit and re-measure the fresh projection instead of binding an unchecked payload.
+      // A live memory or tool change after admission (or during asynchronous counting) invalidates the counted
+      // pair: re-admit and re-measure the fresh projection instead of binding an unchecked payload.
       this.requestMessages(this.messages);
-      if (this.lastRequestMemoryDigest !== memoryDigest) {
+      const memoryChangedAfterCount = this.lastRequestMemoryDigest !== memoryDigest;
+      const toolsChangedAfterCount = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+      if (memoryChangedAfterCount || toolsChangedAfterCount) {
         if (memoryRetries++ >= 3) {
-          throw new ContextBudgetError(estimate, reserves.completion, reserves.toolResponse, limit, { source: "client_estimate", unmeasured: "memory changed repeatedly during admission" });
+          throw new ContextBudgetError(estimate, reserves.completion, reserves.toolResponse, limit, { source: "client_estimate", unmeasured: "memory or tools changed repeatedly during admission" });
         }
         this.admittedRequest = undefined;
         await this.admitWithFindings(client, step, requestId, signal);
