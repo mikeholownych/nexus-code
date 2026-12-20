@@ -707,7 +707,9 @@ export function evaluateGoalProgress(input: EvaluateGoalProgressInput): { state:
     };
   }
   const baseline = state.baseline.candidate;
-  const candidateDrift = attempt.candidate.head !== baseline.head
+  const candidateDrift = attempt.candidate.repoId !== baseline.repoId
+    || attempt.candidate.worktreeRoot !== baseline.worktreeRoot
+    || attempt.candidate.head !== baseline.head
     || attempt.candidate.branch !== baseline.branch
     || attempt.candidate.planDigest !== baseline.planDigest
     || attempt.candidate.verifierPlanDigest !== baseline.verifierPlanDigest
@@ -822,14 +824,16 @@ export type GoalProjectionBuildResult =
 function trimToTokens(text: string, maxTokens: number): string {
   if (maxTokens <= 0 || !text) return "";
   if (countTokens(text) <= maxTokens) return text;
+  const suffix = "…";
+  if (countTokens(suffix) > maxTokens) return "";
   let low = 0;
   let high = text.length;
   while (low < high) {
     const mid = Math.ceil((low + high) / 2);
-    if (countTokens(text.slice(0, mid)) <= maxTokens) low = mid;
+    if (countTokens(`${text.slice(0, mid)}${suffix}`) <= maxTokens) low = mid;
     else high = mid - 1;
   }
-  return low > 0 ? `${text.slice(0, low)}…` : "";
+  return low > 0 ? `${text.slice(0, low)}${suffix}` : "";
 }
 
 function mandatoryProjectionText(
@@ -842,9 +846,13 @@ function mandatoryProjectionText(
   const checkLines = contract.checks.map((check) => `- ${check.id} [${check.kind}/${check.requirement}/${check.authority}${check.profileDigest ? `:${check.profileDigest.slice(0, 8)}` : ""}] ${check.cwd === "." ? "" : `${check.cwd}: `}${check.command} (${check.timeoutMs}ms, ${check.requirementIds.join(",")})`);
   const latestCandidate = state.attempts[state.attempts.length - 1]?.candidate ?? state.baseline?.candidate;
   const refs = archiveRefs.map((ref) => `${ref.attemptId}:${ref.archiveId}`).join(", ") || "none";
+  const activeCorrective = state.retryDecision?.startsWith("corrective:") && state.correctiveInstruction
+    ? [`Operator corrective instruction: ${state.correctiveInstruction}`]
+    : [];
   return [
     `[Nexus goal projection v${GOAL_PROJECTION_VERSION}]`,
     `Objective (immutable): ${contract.objective}`,
+    ...activeCorrective,
     `Worktree: ${latestCandidate ? `${latestCandidate.repoId}@${latestCandidate.branch} head ${latestCandidate.head} tree ${latestCandidate.tree}` : "unknown"} candidate ${latestCandidate?.candidateDigest ?? "unknown"}`,
     `Effective verifier plan (${contract.planDigest}):`,
     ...checkLines,
@@ -1031,8 +1039,23 @@ export function archiveGoalAttemptEvidence(
   if (existing.unreadableLines > 0) throw new Error(`goal archive has ${existing.unreadableLines} unreadable line(s); refusing to append over a torn archive`);
   const already = existing.byCompaction?.get(archiveId);
   if (already) {
-    if (already.messages.length !== messages.length) throw new Error(`goal archive entry ${archiveId} has ${already.messages.length} message(s), expected ${messages.length}`);
-    return { attemptId: attempt.attemptId, archiveId, messageCount: already.messages.length, digest };
+    const existingRecord = isRecord(already.record) ? already.record : undefined;
+    if (!existingRecord || existingRecord.kind !== "goal-attempt-archive" || existingRecord.attemptId !== attempt.attemptId) {
+      throw new Error(`goal archive record for ${archiveId} is missing or belongs to another attempt`);
+    }
+    const storedDigest = goalProgressDigest("goal-attempt-archive-v1", {
+      attemptId: attempt.attemptId,
+      failureDigest: attempt.failureDigest,
+      deltaDigest: attempt.deltaDigest,
+      messages: already.messages,
+    });
+    if (already.messages.length !== messages.length && !(originalMessages === undefined && already.messages.length > 0)) {
+      throw new Error(`goal archive entry ${archiveId} has ${already.messages.length} message(s), expected ${messages.length}`);
+    }
+    if (existingRecord.failureDigest !== attempt.failureDigest || existingRecord.deltaDigest !== attempt.deltaDigest || storedDigest !== existingRecord.digest) {
+      throw new Error(`goal archive entry ${archiveId} does not match its recorded digest`);
+    }
+    return { attemptId: attempt.attemptId, archiveId, messageCount: already.messages.length, digest: existingRecord.digest };
   }
   const record: GoalAttemptArchiveRecord = {
     kind: "goal-attempt-archive",

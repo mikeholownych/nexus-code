@@ -670,11 +670,10 @@ export class GoalOrchestrator {
     const corrective = options.correctiveInstruction?.trim();
     const explicitRetry = options.retry === true;
     const rebaseline = options.rebaseline === true;
-    const requiresAuthorization = existingProgress
-      && (["STALLED_DIFF", "STALLED_ERROR", "THRASH", "INPUT_CHANGED"].includes(existingProgress.reason ?? "")
-        || (existingProgress.status === "PAUSED" && existingProgress.reason === null));
-    if (existingProgress && existingProgress.status !== "ACTIVE" && requiresAuthorization && !corrective && !explicitRetry && !rebaseline) {
-      return this.result(selected);
+    const needsRebaselineOnly = existingProgress?.status !== "ACTIVE" && existingProgress?.reason === "INPUT_CHANGED";
+    if (existingProgress && existingProgress.status !== "ACTIVE") {
+      const authorized = needsRebaselineOnly ? rebaseline : Boolean(corrective || explicitRetry || rebaseline);
+      if (!authorized) return this.result(selected);
     }
     let release: (() => void) | undefined;
     try { release = this.store.acquire(selected.id); }
@@ -691,9 +690,9 @@ export class GoalOrchestrator {
       runtime = GoalRuntime.load(this.store, fresh.id);
       const progress = this.loadProgress(fresh.id);
       if (progress && progress.status !== "ACTIVE") {
-        const stallReason = ["STALLED_DIFF", "STALLED_ERROR", "THRASH", "INPUT_CHANGED"].includes(progress.reason ?? "")
-          || (progress.status === "PAUSED" && progress.reason === null);
-        if (!stallReason || corrective || explicitRetry || rebaseline) {
+        const inputChanged = progress.reason === "INPUT_CHANGED";
+        const authorized = inputChanged ? rebaseline : Boolean(corrective || explicitRetry || rebaseline);
+        if (authorized) {
           const nowIso = new Date((this.options.now ?? Date.now)()).toISOString();
           let updated: GoalProgressState = {
             ...progress,
