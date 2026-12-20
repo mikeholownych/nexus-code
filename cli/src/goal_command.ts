@@ -41,8 +41,6 @@ function listGoals(orchestrator: GoalOrchestrator): GoalCommandResult {
   };
 }
 
-const UNSUPPORTED_CHECKS = "--verify and --check-timeout are not yet supported: no goal check would run, so the option is refused instead of ignored.";
-
 /** Test seam: how the command obtains its orchestrator. Production uses the real GoalOrchestrator. */
 export interface GoalCommandDeps {
   createOrchestrator?: (config: HarnessConfig, options: ConstructorParameters<typeof GoalOrchestrator>[1]) => GoalOrchestrator;
@@ -82,10 +80,15 @@ async function startGoal(
   config: HarnessConfig,
   make: (config: HarnessConfig) => GoalOrchestrator,
 ): Promise<GoalCommandResult> {
-  if (options.verify !== undefined || options.checkTimeoutExplicit === true) return { success: false, output: UNSUPPORTED_CHECKS };
+  if (options.verify === undefined && options.checkTimeoutExplicit === true) {
+    return { success: false, output: "--check-timeout requires at least one --verify command; no goal check would run." };
+  }
+  if (options.verify !== undefined && options.verify.length === 0) {
+    return { success: false, output: "--verify requires at least one non-empty check command." };
+  }
   const applied = applyStartOptions(config, options);
   if (isResult(applied)) return applied;
-  const result = await make(applied).start(objective);
+  const result = await make(applied).start(objective, options);
   return { success: result.status === "COMPLETE", output: renderGoal(result) };
 }
 
