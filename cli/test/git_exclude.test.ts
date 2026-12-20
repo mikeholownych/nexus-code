@@ -14,7 +14,8 @@ import { initializeMemoryIgnore } from "../src/core/memory_initialize.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { flockSync } from "fs-ext-extra-prebuilt";
 import { previewMemoryIgnore, previewMemoryRoot, verifyMemoryIgnore } from "../src/core/memory_ignore.js";
-import { ensureGitExclude } from "../src/core/git_exclude.js";
+import { ensureGitExclude, ensureSelfIgnore } from "../src/core/git_exclude.js";
+import { withFileWriteFault } from "./helpers/write_fault.js";
 
 // Worktree helpers also spawn Git. Isolate the whole fixture process so
 // neither setup nor the code under test can update a caller-owned index.
@@ -498,5 +499,55 @@ test("DM1 publication preserves concurrent edits and retries failed directory du
     assert.equal(fs.readFileSync(file, "utf8"), expected);
     assert.equal(run(), "ready");
     assert.equal(fs.readFileSync(file, "utf8"), previewMemoryIgnore(expected));
+  }
+});
+
+test("a self-ignore file without a final newline gets its whole separator and wildcard, or the call fails (D475)", () => {
+  const { root } = makeRepo(null);
+  try {
+    const selfIgnore = path.join(root, ".nexus", ".gitignore");
+    const isSelfIgnore = (file: string) => file === selfIgnore;
+    fs.mkdirSync(path.dirname(selfIgnore));
+    fs.writeFileSync(selfIgnore, "# local note");
+    // One byte per write: the separator alone must never be reported as the finished append.
+    withFileWriteFault(isSelfIgnore, (_call, requested) => Math.min(1, requested), () => ensureSelfIgnore(root));
+    assert.equal(fs.readFileSync(selfIgnore, "utf8"), "# local note\n*\n");
+    assert.equal(isIgnored(root, ".nexus/tasks/task.json"), true, "Git's effective rule covers Nexus state");
+    // Repeating changes nothing.
+    ensureSelfIgnore(root);
+    ensureSelfIgnore(root);
+    assert.equal(fs.readFileSync(selfIgnore, "utf8"), "# local note\n*\n");
+
+    fs.writeFileSync(selfIgnore, "# local note");
+    assert.throws(() => withFileWriteFault(isSelfIgnore, () => 0, () => ensureSelfIgnore(root)), /complete/i);
+    const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+    assert.throws(() => withFileWriteFault(isSelfIgnore, (call, requested) => (call === 0 ? Math.min(1, requested) : eio), () => ensureSelfIgnore(root)), /EIO/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the companion exclude writer completes short writes, stays idempotent and remains best effort (D475)", () => {
+  const { root, excludePath } = makeRepo("# keep");
+  try {
+    const isExclude = (file: string) => file.endsWith(path.join(".git", "info", "exclude"));
+    withFileWriteFault(isExclude, (_call, requested) => Math.min(1, requested), () => ensureGitExclude(root));
+    const written = fs.readFileSync(excludePath, "utf8");
+    assert.equal(written, "# keep\n.nexus/\n.nexus/worktrees/\n.nexus/flights/\n");
+    ensureGitExclude(root);
+    assert.equal(fs.readFileSync(excludePath, "utf8"), written, "a second run adds nothing");
+    assert.equal(isIgnored(root, ".nexus/worktrees/x"), true);
+
+    // A permanent failure of this convenience file is tolerated: the self-ignore file still protects the state.
+    const failing = makeRepo("# keep");
+    try {
+      const eio = Object.assign(new Error("EIO: i/o error, write"), { code: "EIO" });
+      withFileWriteFault((file) => file.endsWith(path.join(".git", "info", "exclude")), () => eio, () => ensureGitExclude(failing.root));
+      assert.equal(isIgnored(failing.root, ".nexus/tasks/task.json"), true);
+    } finally {
+      fs.rmSync(failing.root, { recursive: true, force: true });
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
   }
 });

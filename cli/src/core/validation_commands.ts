@@ -90,6 +90,9 @@ export interface ValidationCommandExitReceipt {
   durationMs: number;
   outputSha256: string;
   truncatedBytes?: number;
+  /** The retained log could not be written in full: `lostBytes` fit under the cap but are not in the log. The digest still covers the whole stream. */
+  logCaptureFailed?: true;
+  lostBytes?: number;
 }
 
 export interface StartValidationCommandOptions {
@@ -159,7 +162,7 @@ interface SupervisorStartInfo {
  * streams output to `output.log` with bounded size, and writes `exit.json` atomically.
  * Zero external dependencies; works identically on Node 22 and Node 24.
  */
-const SUPERVISOR_SCRIPT = `
+export const SUPERVISOR_SCRIPT = `
 const fs = require("node:fs");
 const path = require("node:path");
 const crypto = require("node:crypto");
@@ -170,6 +173,8 @@ const startMs = Date.now();
 const hash = crypto.createHash("sha256");
 let writtenBytes = 0;
 let truncatedBytes = 0;
+let lostBytes = 0;
+let logCaptureFailed = false;
 let timedOut = false;
 let cancelled = false;
 let settled = false;
@@ -178,15 +183,28 @@ const logFd = fs.openSync(cfg.logPath, fs.constants.O_WRONLY | fs.constants.O_CR
 
 function appendLog(buf) {
   hash.update(buf);
-  const remain = cfg.maxLogBytes - writtenBytes;
+  // Every byte of the stream is one of: stored, lost (it fit under the cap but could not be written), or above the cap.
+  const remain = cfg.maxLogBytes - writtenBytes - lostBytes;
   if (remain <= 0) {
     truncatedBytes += buf.length;
     return;
   }
   const slice = buf.length <= remain ? buf : buf.subarray(0, remain);
   if (buf.length > remain) truncatedBytes += buf.length - remain;
-  fs.writeSync(logFd, slice);
-  writtenBytes += slice.length;
+  let offset = 0;
+  if (!logCaptureFailed) {
+    try {
+      while (offset < slice.length) {
+        const written = fs.writeSync(logFd, slice, offset, slice.length - offset);
+        if (written <= 0) throw new Error("the log write made no progress");
+        offset += written;
+        writtenBytes += written;
+      }
+    } catch {
+      logCaptureFailed = true;
+    }
+  }
+  lostBytes += slice.length - offset;
 }
 
 function writeAtomicJson(targetPath, obj) {
@@ -264,6 +282,7 @@ function finalize(exitCode, signal) {
     durationMs: Math.max(0, Date.now() - startMs),
     outputSha256: hash.digest("hex"),
     ...(truncatedBytes > 0 ? { truncatedBytes } : {}),
+    ...(logCaptureFailed ? { logCaptureFailed: true, lostBytes } : {}),
   });
   if (cfg.sandboxCleanupPath) {
     try { fs.rmSync(cfg.sandboxCleanupPath, { recursive: true, force: true }); } catch {}
