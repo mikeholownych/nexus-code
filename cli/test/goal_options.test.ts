@@ -9,6 +9,13 @@ import {
   parseGoalCommandLine,
   type GoalCommandLine,
 } from "../src/goal_options.js";
+import {
+  admitGoalContract,
+  createGoalRecord,
+  projectGoal,
+  reduceGoalEvent,
+  type GoalEvent,
+} from "../src/goal_reducer.js";
 
 const LIMITS = { maxTotalTokens: 1_000_000 };
 const parse = (args: string, limits = LIMITS): GoalCommandLine => parseGoalCommandLine(args, limits);
@@ -442,4 +449,71 @@ test("review: an explicit --check-timeout is recorded even when it equals the de
     assert.equal(start(line).options.checkTimeoutExplicit, true, line);
   }
   assert.equal(start("go").options.checkTimeoutExplicit, undefined);
+});
+
+const REDUCER_HEAD = "a".repeat(40);
+const REDUCER_TREE = "b".repeat(40);
+const REDUCER_CAND = "c".repeat(40);
+const REDUCER_H = (c: string) => c.repeat(64);
+
+function reducerRecord(patch: { maxTurns?: number; maxTokens?: number; timeoutMs?: number } = {}) {
+  const parsed = start('--verify "npm test" --check-timeout 2m -- Fix parser');
+  const admitted = admitGoalContract({
+    goalId: "goal-1",
+    sessionId: "sess-1",
+    objective: parsed.objective,
+    worktree: { worktreeRoot: "/work/tree", repoId: "repo-1", branch: "feature/goal", head: REDUCER_HEAD, tree: REDUCER_TREE },
+    bounds: { ...patch, checkTimeoutMs: parsed.options.checkTimeoutMs },
+    maxAllowedTokens: 1_000_000,
+    checks: parsed.options.verify!.map((command) => ({
+      id: "tests", kind: "test" as const, command, cwd: ".", requirement: "required" as const,
+      requirementIds: ["R1"], authority: "operator" as const,
+    })),
+    requirements: [{ id: "R1" }],
+    review: { independentRequired: true },
+  });
+  assert.equal(admitted.ok, true, JSON.stringify(admitted));
+  if (!admitted.ok) throw new Error("admission failed");
+  return createGoalRecord(admitted.contract, { driverGeneration: 1 });
+}
+
+test("GOAL1 integration: parsed options admit a goal contract that seals through deterministic verification and review", () => {
+  let record = reducerRecord();
+  const send = (body: Record<string, unknown>) => {
+    const result = reduceGoalEvent(record, { driverGeneration: 1, ...body } as unknown as GoalEvent);
+    assert.equal(result.accepted, true, `${String(body["type"])}: ${result.reason}`);
+    record = result.record;
+  };
+  send({ type: "start_planning" });
+  send({ type: "reserve_attempt", attemptId: "att-1" });
+  send({ type: "dispatch_attempt" });
+  send({
+    type: "settle_attempt", outcome: "candidate",
+    candidate: { repoId: "repo-1", branch: "feature/goal", head: REDUCER_HEAD, tree: REDUCER_CAND, materialHash: REDUCER_H("4"), candidateId: "cand-1", scopeRevision: 1, worktreeRoot: "/work/tree" },
+  });
+  send({ type: "record_check_result", planDigest: record.contract.planDigest, candidateId: "cand-1", outcome: "PASSED", evidenceDigests: [REDUCER_H("e")] });
+  send({ type: "record_review", candidateId: "cand-1", verdict: "PASS", digest: REDUCER_H("d") });
+  send({ type: "prepare_seal", intentId: "seal-1", manifestDigest: REDUCER_H("f") });
+  send({ type: "commit_seal", intentId: "seal-1", receiptDigest: REDUCER_H("9") });
+  assert.equal(projectGoal(record).goalStatus, "COMPLETE");
+});
+
+test("GOAL1 integration: parsed option caps pause reservations and need an audited amendment", () => {
+  let record = reducerRecord({ maxTurns: 1, maxTokens: 100, timeoutMs: 1_000 });
+  const send = (body: Record<string, unknown>) => {
+    const result = reduceGoalEvent(record, { driverGeneration: 1, ...body } as unknown as GoalEvent);
+    assert.equal(result.accepted, true, `${String(body["type"])}: ${result.reason}`);
+    record = result.record;
+  };
+  send({ type: "start_planning" });
+  send({ type: "record_active_time", deltaMs: 999 });
+  assert.equal(record.activeMs, 999);
+  send({ type: "reserve_inference", requestId: "req-1", tokens: 100 });
+  send({ type: "reconcile_inference", requestId: "req-1", usage: { kind: "reported", tokens: 100 } });
+  const overToken = reduceGoalEvent(record, { driverGeneration: 1, type: "reserve_inference", requestId: "req-2", tokens: 1 } as unknown as GoalEvent);
+  assert.deepEqual([overToken.accepted, overToken.reason, overToken.record.pause?.reason], [false, "TOKEN_LIMIT", "TOKEN_LIMIT"]);
+  record = overToken.record;
+  send({ type: "amend_budget", authorizedBy: "release-owner", maxTokens: 150, maxTurns: 2, timeoutMs: 2_000 });
+  assert.equal(record.status, "ACTIVE");
+  assert.equal(record.budgetAmendments.length, 1);
 });
