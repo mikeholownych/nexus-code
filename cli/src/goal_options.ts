@@ -24,7 +24,7 @@ export const GOAL_MAX_ARGS_CHARS = GOAL_MAX_OBJECTIVE_CHARS + GOAL_OPTION_ALLOWA
 
 export const GOAL_USAGE = [
   "Usage: /goal [--verify <command>]... [--max-turns N] [--max-tokens N] [--timeout 30m] [--check-timeout 5m] [--time-limit minutes] [--] <objective>",
-  "       (--verify and --check-timeout are not yet supported in this build and are refused)",
+  "       --check-timeout requires at least one --verify command; verified goals need a branch checkout in Git",
   "       /goal status [id] | list | show <id>",
   "       /goal pause [id] | resume [id] | cancel [id]",
   "       /goal requirements [goal-id [unit-id]] | evidence [id]",
