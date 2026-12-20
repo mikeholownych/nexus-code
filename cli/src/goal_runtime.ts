@@ -266,7 +266,8 @@ export class GoalRuntime {
       if (this.recordValue.status === "ACTIVE") {
         this.apply({
           type: "block",
-          decisionId: `reconcile-${active.attemptId}`,
+          // Keep the decision id below the persistence high-entropy token threshold; the attempt id stays in the reason.
+          decisionId: `reconcile-turn-${active.turn}`,
           reason: `Attempt ${active.attemptId} (turn ${active.turn}) was dispatched without a durable outcome; reconcile before retrying.`,
         });
       }

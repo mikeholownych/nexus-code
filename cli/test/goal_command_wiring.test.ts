@@ -588,6 +588,7 @@ test("GOAL1 live wiring: a dispatched attempt without a durable outcome is recon
     assert.match(resumed.reason ?? "", /GOAL1 journal: .*dispatched without a durable outcome/i);
     assert.equal(resumed.journal?.status, "BLOCKED");
     assert.equal(resumed.journal?.pendingDecision?.reason.includes("dispatched without a durable outcome"), true);
+    assert.equal(resumed.journal?.pendingDecision?.decisionId, "reconcile-turn-1", "decision id stays stable and below the persistence entropy threshold");
     assert.equal(resumed.journal?.activeAttempt?.status, "DISPATCHED");
     assert.deepEqual(resumedCalls, [], "an uncertain dispatched attempt is not blindly repeated");
   } finally {
