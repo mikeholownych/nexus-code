@@ -74,6 +74,21 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   before keeping ten, and writable saves prune older valid records under the project lock; test covers filename-order
   mismatch and write-time pruning.
 
+`61af31463` addresses the second independent review of `5e18dbf33`:
+
+- Git workspaces now require a verified DM1 ignore policy before project fact publication; unsafe or malformed
+  `.nexus/.gitignore` state throws `MEMORY_IGNORE_UNSAFE` before any fact file is created. Non-Git workspaces retain the
+  private-folder warning path.
+- Entering or leaving read-only authority (mode change or checkpoint fallback) rebuilds the stored system prompt, so a
+  previously admitted project Prefix cannot survive into read-only requests; tests cover both transition directions
+  and the checkpoint fallback.
+- Displaced records are published to the archive idempotently before the active store replacement; archive failure
+  leaves the active store unchanged, and retry does not duplicate archived records. Test covers a failed archive
+  symlink and repair/retry.
+- Slash supersession leaves `pinned` unset when `--pinned` is omitted so inherited pins survive; test verifies.
+- Project overflow eviction continues to the 13,926-byte retention target once triggered; test checks the target after
+  each eviction and the hard cap on storage.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
