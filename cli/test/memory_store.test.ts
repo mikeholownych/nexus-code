@@ -369,3 +369,24 @@ test("archive publication precedes active replacement and retries are idempotent
     f.cleanup();
   }
 });
+
+test("a failed Git worktree probe fails closed instead of publishing as a non-Git workspace", () => {
+  const f = fixture();
+  const savedPath = process.env.PATH;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: f.workspace });
+    process.env.PATH = path.join(f.root, "empty-path");
+    fs.mkdirSync(process.env.PATH, { recursive: true });
+    assert.throws(() => addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Blocked while Git probe is unavailable", now: NOW,
+    }), /MEMORY_IGNORE_UNSAFE/);
+    assert.equal(fs.existsSync(memoryPaths(f.workspace, f.home).projectFacts), false);
+  } finally {
+    if (savedPath === undefined) delete process.env.PATH; else process.env.PATH = savedPath;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});

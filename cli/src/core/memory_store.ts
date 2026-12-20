@@ -558,19 +558,28 @@ function appendArchive(paths: MemoryPaths, root: string, archive: string, facts:
   }
 }
 
-function isInsideGitWorktree(workspace: string): boolean {
+type GitProbe = "inside" | "outside" | "indeterminate";
+
+function gitWorktreeProbe(workspace: string): GitProbe {
   try {
     const result = hardenedGit(workspace, ["rev-parse", "--is-inside-work-tree"], { allowFailure: true, timeoutMs: 2000 });
-    return result.status === 0 && result.stdout.trim() === "true";
+    if (result.timedOut) return "indeterminate";
+    if (result.status === 0) return result.stdout.trim() === "true" ? "inside" : "indeterminate";
+    if (result.status === 128 && /not a git repository/i.test(result.stderr)) return "outside";
+    return "indeterminate";
   } catch {
-    return false;
+    return "indeterminate";
   }
 }
 
 /** Require the DM1 verified ignore policy before publishing project facts in a Git workspace. */
 function requireProjectIgnorePolicy(workspace: string, trusted: boolean): string | undefined {
   if (!trusted) return undefined;
-  if (!isInsideGitWorktree(workspace)) {
+  const probe = gitWorktreeProbe(workspace);
+  if (probe === "indeterminate") {
+    throw new MemoryStoreError("MEMORY_IGNORE_UNSAFE", "Git worktree probe failed; no project fact was published");
+  }
+  if (probe === "outside") {
     return "MEMORY_IGNORE_UNSAFE: non-Git workspace; facts stay in the private memory directory";
   }
   const result = initializeMemoryIgnore(workspace, "writable");
