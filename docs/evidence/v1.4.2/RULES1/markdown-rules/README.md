@@ -1,6 +1,6 @@
 # Markdown rules resolution, prompt projection and /rules inspection
 
-Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`; review follow-up `c10e5ebc56808e72d5e9f70a4ed5542d285e2885`; startup follow-up `a2fd6668d01695da8ace0d8bdaba2a5922326f5d`.
+Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`; review follow-up `c10e5ebc56808e72d5e9f70a4ed5542d285e2885`; startup follow-up `a2fd6668d01695da8ace0d8bdaba2a5922326f5d`; CI follow-up `b55ad1ea0346f76d5de0d551e4024c3f84834c92`.
 
 This slice completes the bounded Markdown-rules path over the already-landed RULES1a/b/c discovery, import and scope modules:
 
@@ -24,6 +24,8 @@ This slice completes the bounded Markdown-rules path over the already-landed RUL
 - Startup resolution returns a typed decision (`resolveTrustedProjectRules`) carrying `contextLimitReached`/warnings; `agent.ts` throws `RulesContextLimitError` (`RULES_CONTEXT_LIMIT`) before inference when mandatory rules cannot fit, even when the warning itself is larger than the tiny rules budget.
 - `agent.ts` computes available input capacity from the active context limit minus completion and tool-response reserves and passes it to the resolver, so the 20% context-relative rules ceiling applies at startup.
 - Projection generation includes effective import digests and the expanded body digest, so editing only an `@import` file advances the generation/content identity. Regression tests cover tiny-budget startup overflow, small-context 20% enforcement, and import-only generation changes.
+
+`b55ad1ea0` addresses CI integration found on that push: `--rules-max-bytes`/`--rules-max-tokens` are registered in `GLOBAL_VALUE_OPTIONS` for the evaluator CLI parser, the new rules test imports the leak guard and the agent constructor releases its native bridge/clients when system-prompt construction throws (including `RULES_CONTEXT_LIMIT`), and the GOAL2 changed-HEAD fixture uses distinct byte lengths across attempts to avoid the Git stat-cache race. Validation on the final head: `npx --prefix cli tsc --noEmit -p cli/tsconfig.json`, `npm --prefix cli run build`, `make lint`, `check_no_new_any.mjs`, `check_sdk_first.mjs` and `check_critical_complexity.ts` exit 0; rules + startup + eval/leak suites pass 373/373 on Node 24 and 367/367 on Node 22 (leak_guard is run on Node 24).
 
 ## Validation
 
