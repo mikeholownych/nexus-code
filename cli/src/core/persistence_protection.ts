@@ -280,8 +280,10 @@ function maskGoalProgressField(
   const prepare = (candidateValue: UnknownRecord | undefined): {
     root?: string;
     branch?: string;
+    candidateId?: string;
     maskRoot: boolean;
     maskBranch: boolean;
+    maskCandidateId: boolean;
     masked: unknown;
   } | undefined => {
     if (!candidateValue) return undefined;
@@ -303,15 +305,18 @@ function maskGoalProgressField(
     if (branch !== undefined && branchFindings.length > 0 && !isValidatedGoalBranch(state, selectedWorkspace, root, branch)) {
       throw new Error("Goal progress branch has no validated identity");
     }
+    const candidateId = typeof candidateValue.candidateId === "string" && /^cand-[0-9a-f]{12,16}$/.test(candidateValue.candidateId)
+      ? candidateValue.candidateId : undefined;
     // A selected worktree root is an admitted identity the next load needs verbatim. Mask it even when the
     // standalone classifier finds no entropy, because the serialized-context pass can still classify the path.
     const maskRoot = true;
     const maskBranch = branch !== undefined && branchFindings.length > 0;
-    if (!maskRoot && !maskBranch) return undefined;
+    const maskCandidateId = candidateId !== undefined;
     const masked: UnknownRecord = { ...candidateValue };
     if (maskRoot) masked.worktreeRoot = GOAL_JOURNAL_PATH_PLACEHOLDER;
     if (maskBranch) masked.branch = GOAL_JOURNAL_BRANCH_PLACEHOLDER;
-    return { root, branch, maskRoot, maskBranch, masked };
+    if (maskCandidateId) masked.candidateId = "[NEXUS_VALIDATED_GOAL_CANDIDATE_ID]";
+    return { root, branch, candidateId, maskRoot, maskBranch, maskCandidateId, masked };
   };
   const restoreCandidate = (mask: NonNullable<ReturnType<typeof prepare>>, redacted: unknown): unknown => {
     const record = recordOf(redacted);
@@ -319,6 +324,7 @@ function maskGoalProgressField(
     const restored: UnknownRecord = { ...record };
     if (mask.maskRoot) restored.worktreeRoot = mask.root;
     if (mask.maskBranch) restored.branch = mask.branch;
+    if (mask.maskCandidateId) restored.candidateId = mask.candidateId;
     return restored;
   };
 

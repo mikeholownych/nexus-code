@@ -797,6 +797,7 @@ test("GOAL2 fingerprints: delta is exact, binary/mode/symlink aware, and staging
     fs.symlinkSync("base.txt", path.join(f.workspace, "link.txt"));
     const snapshot1 = captureGoalSnapshot(f.workspace, contract);
     const candidate1 = buildGoalProgressCandidate(f.workspace, contract, snapshot1, 1);
+    assert.match(candidate1.candidateId, /^cand-[0-9a-f]{12}$/, "derived candidate ids stay below the redaction entropy token length");
     const delta1 = computeGoalProgressDelta(f.workspace, baseline.candidate, candidate1);
     assert.deepEqual([...delta1.changedPaths].sort(), ["base.txt", "bin.dat", "link.txt", "src/a.ts"]);
     assert.equal(delta1.entries.some((entry) => entry.path === "bin.dat" && entry.newBlob.length >= 40), true, "binary blob is part of the delta");
