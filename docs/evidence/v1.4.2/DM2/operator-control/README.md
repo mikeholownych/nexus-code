@@ -172,6 +172,15 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - `/memory list` and `show` now surface the memory projection estimate flag, slot admissions, and omission reasons per
   fact so operators can see whether a record was admitted or excluded by slot budget.
 
+`082507d02` addresses the tenth independent review of `dd351a506`:
+
+- Delete, pin/unpin and prune now reconcile pending add transaction journals under the same tier lock (with project
+  ignore verification) before reading or rewriting active/archive state, so a crash between active and archive
+  publication cannot strand displaced facts or poison later confirmation revisions; tests cover pin, delete and prune
+  settling a pending transaction before applying.
+- Journal publication failure now cleans both prepared temp files and leaves active/archive unchanged; test injects a
+  transaction journal publish failure and verifies no `.tmp` copies remain.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
