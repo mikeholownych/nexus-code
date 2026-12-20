@@ -1,6 +1,6 @@
 # Markdown rules resolution, prompt projection and /rules inspection
 
-Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`.
+Base `99473804681a899c2646213e5bb4fd6a972385d1` (release/v1.4.2 after GOAL2). Implementation `6bdddc34773a6f969fbc0cce6cbf55c1633fba01`; review follow-up `c10e5ebc56808e72d5e9f70a4ed5542d285e2885`.
 
 This slice completes the bounded Markdown-rules path over the already-landed RULES1a/b/c discovery, import and scope modules:
 
@@ -10,16 +10,25 @@ This slice completes the bounded Markdown-rules path over the already-landed RUL
 - `cli/src/rules/command.ts` and `cli/src/slash/rules_commands.ts` add read-only `/rules`, `/rules list [--json]`, `/rules show <id>` and `/rules explain <relative-path> [--stage dev|test|release] [--json]` through the shared slash router (REPL and sidecar/TUI catalogue). Output is content-free and sanitized (no rule bodies, commands in JSON, home paths or absolute workspace paths), reports warnings and check obligations without evaluating approval or executing any command, and is allowed in read-only contexts without blocking a running turn.
 - Existing `getProjectRules` remains the legacy facade for callers that have not moved; module frontmatter and scoped selection apply to the new resolver path.
 
+## Independent review follow-up
+
+`c10e5ebc5` addresses Antigravity's findings on `45b5af5be`:
+
+- `readBoundedToml` opens with `O_NOFOLLOW` when symlinks are not allowed and always with `O_NONBLOCK`, then verifies the opened descriptor's `isFile()` plus `(dev, ino)` matches the lstat/stat identity before reading. A FIFO or swapped path fails closed without blocking.
+- `HarnessConfig.rules` and `readOnly` now reach `trustedProjectRules` from `agent.ts`, so `--rules-max-bytes`/`--rules-max-tokens` bound the system prompt; `/rules` forwards `config.rules` and computes trust with the same `readOnly` flag as `buildConfig`.
+- Projection allocation accounts for the 2-byte `\n\n` separator between blocks in both byte and token budgets; the final overflow fallback checks actual `blocksBytes`/`blocksTokens` and a multi-block exact-boundary regression test covers the one-byte-under case.
+- Minor findings: new test files are registered in `UNIT_FILES` for T0 diff coverage and the `/rules explain` target is redacted in display output.
+
 ## Validation
 
-Run at `6bdddc347` with throwaway `HOME` and `TMPDIR`:
+Run at `c10e5ebc5` with throwaway `HOME` and `TMPDIR`:
 
-- Node 24.21.0, `cd cli && node --import tsx --test test/rules_config.test.ts test/rules_resolution.test.ts test/rules_discovery.test.ts test/rules_imports.test.ts test/rules_scope.test.ts test/project_rules_imports.test.ts test/startup_trust_prompt.test.ts`: 348 passed, 0 failed.
-- Node 22.22.2, same command: 348 passed, 0 failed.
+- Node 24.21.0, `cd cli && node --import tsx --test test/rules_config.test.ts test/rules_resolution.test.ts test/rules_discovery.test.ts test/rules_imports.test.ts test/rules_scope.test.ts test/project_rules_imports.test.ts test/startup_trust_prompt.test.ts`: 350 passed, 0 failed.
+- Node 22.22.2, same command: 350 passed, 0 failed.
 - `test/config.test.ts`, `test/operator_config_startup.test.ts` and `test/context_discovery.test.ts`: 33 passed after a transient startup-spawn timeout was rerun alone (8/8 passed in isolation).
 - `npx --prefix cli tsc --noEmit -p cli/tsconfig.json`, `npm --prefix cli run build`: exit 0.
 - `node cli/scripts/check_no_new_any.mjs --base origin/release/v1.4.2`, `node cli/scripts/check_sdk_first.mjs --base origin/release/v1.4.2` and `cli/scripts/check_critical_complexity.ts`: exit 0.
-- `make lint`: see final PR validation; Rust sources are unchanged.
+- `make lint`: exit 0 (Rust sources unchanged).
 
 ## Scope notes
 
