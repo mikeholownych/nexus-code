@@ -4,6 +4,7 @@ import path from "node:path";
 import { MATERIAL_DEPENDENCY_CONFIG_FILES } from "../material_deps.js";
 import { isPathWithin } from "../path_within.js";
 import { openCandidateDirectory, openCandidatePathParent, resolveFileCandidateDetails } from "./candidate.js";
+import { openVerified } from "../safe_fs.js";
 import type { OperationVerificationCheck } from "./operation_verification.js";
 
 const DEPENDENCY_DIRECTORIES = ["node_modules", ".venv", "venv", "vendor"];
@@ -50,17 +51,119 @@ function isMissing(error: unknown): boolean {
   return (error as NodeJS.ErrnoException).code === "ENOENT";
 }
 
+export interface VerificationMaterialDigestOptions {
+  /** Force path-based traversal (used to exercise hosts without Linux descriptor traversal). */
+  forcePathTraversal?: boolean;
+}
+
+function linkedMaterialParentProblem(physicalRoot: string, target: string): string | undefined {
+  const relative = path.relative(physicalRoot, target);
+  if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return "verification material path escapes the worktree";
+  const components = relative.split(path.sep).filter(Boolean);
+  let current = physicalRoot;
+  for (let index = 0; index < components.length - 1; index++) {
+    current = path.join(current, components[index]);
+    let stat: fs.Stats;
+    try {
+      stat = fs.lstatSync(current);
+    } catch (error) {
+      if (isMissing(error)) return undefined;
+      return `verification material parent cannot be inspected: ${(error as Error).message}`;
+    }
+    if (stat.isSymbolicLink()) return "verification material cannot traverse a symbolic-link directory";
+    if (!stat.isDirectory()) return "verification material parent is not a directory";
+  }
+  return undefined;
+}
+
+/** Path-based fallback for macOS/Windows where Node exposes no descriptor-relative directory traversal. */
+function walkMaterialRootByPath(
+  physicalRoot: string,
+  relative: string,
+  target: string,
+  targets: readonly string[],
+  rows: Array<[string, ...Array<string | number>]>,
+  counts: { entries: number; bytes: number },
+): void {
+  const parentProblem = linkedMaterialParentProblem(physicalRoot, target);
+  if (parentProblem) throw new Error(parentProblem);
+  let rootBefore: fs.BigIntStats;
+  try {
+    rootBefore = fs.lstatSync(target, { bigint: true });
+  } catch (error) {
+    if (isMissing(error)) {
+      rows.push([relative, "absent"]);
+      return;
+    }
+    throw error;
+  }
+
+  function visit(entryRelative: string, located: string, before: fs.BigIntStats, depth: number): void {
+    if (++counts.entries > MAX_ENTRIES || depth > MAX_DEPTH) throw new Error("verification material inputs exceed traversal limits");
+    if (before.isDirectory()) {
+      const fd = openVerified(physicalRoot, located, "dir");
+      try {
+        const openedStat = fs.fstatSync(fd, { bigint: true });
+        if (!sameEntry(before, openedStat)) throw new Error("a verification material directory changed while opening");
+        rows.push([entryRelative, "directory", Number(openedStat.mode & 0o777n)]);
+        for (const name of fs.readdirSync(located)) {
+          if (PRIVATE_COMPONENTS.has(name)) throw new Error("verification material cannot include private repository state");
+          const child = path.join(located, name);
+          let childBefore: fs.BigIntStats;
+          try {
+            childBefore = fs.lstatSync(child, { bigint: true });
+          } catch (error) {
+            if (isMissing(error)) throw new Error("a verification material entry disappeared during capture");
+            throw error;
+          }
+          visit(`${entryRelative}/${name}`, child, childBefore, depth + 1);
+        }
+        if (!sameEntry(openedStat, fs.fstatSync(fd, { bigint: true }))
+          || !sameEntry(openedStat, fs.lstatSync(located, { bigint: true }))) {
+          throw new Error("a verification material directory changed during capture");
+        }
+      } finally {
+        fs.closeSync(fd);
+      }
+      return;
+    }
+
+    const file = resolveFileCandidateDetails(located, fs, MAX_BYTES - counts.bytes);
+    if (file.isDeleted) throw new Error("a verification material input disappeared during capture");
+    let resolved: string | undefined;
+    if (file.isSymlink) {
+      const destination = fs.realpathSync(located);
+      if (!targets.some((targetRoot) => isPathWithin(destination, targetRoot))) {
+        throw new Error("a verification material link points outside the bound input scope");
+      }
+      resolved = path.relative(physicalRoot, destination);
+    }
+    const after = fs.lstatSync(located, { bigint: true });
+    if (!sameEntry(before, after) || before.size !== after.size) {
+      throw new Error("a verification material entry changed during capture");
+    }
+    counts.bytes += file.size;
+    rows.push([entryRelative, file.mode, file.contentHash, file.size, ...(resolved ? [resolved] : [])]);
+  }
+
+  visit(relative, target, rootBefore, 0);
+}
+
 /** Bind explicit and conventional check inputs even when Git ignores them. Raw contents stay in the worktree. */
-export function verificationMaterialDigest(worktree: string, checks: readonly OperationVerificationCheck[]): string {
+export function verificationMaterialDigest(
+  worktree: string,
+  checks: readonly OperationVerificationCheck[],
+  options: VerificationMaterialDigestOptions = {},
+): string {
   const roots = materialRoots(worktree, checks);
   const physicalRoot = fs.realpathSync(worktree);
   const targets = roots.map((root) => path.resolve(physicalRoot, root));
   const rows: Array<[string, ...Array<string | number>]> = [];
-  let entries = 0;
-  let bytes = 0;
+  const counts = { entries: 0, bytes: 0 };
+  const descriptorTraversal = !options.forcePathTraversal && process.platform === "linux" && fs.existsSync("/proc/self/fd");
 
   function walk(relative: string, anchoredPath: string, before: fs.BigIntStats, parentFd: number, name: string, depth: number): void {
-    if (++entries > MAX_ENTRIES || depth > MAX_DEPTH) throw new Error("verification material inputs exceed traversal limits");
+    if (++counts.entries > MAX_ENTRIES || depth > MAX_DEPTH) throw new Error("verification material inputs exceed traversal limits");
     if (before.isDirectory()) {
       const opened = openCandidateDirectory(anchoredPath, parentFd, name);
       try {
@@ -83,7 +186,7 @@ export function verificationMaterialDigest(worktree: string, checks: readonly Op
       return;
     }
 
-    const file = resolveFileCandidateDetails(anchoredPath, fs, MAX_BYTES - bytes);
+    const file = resolveFileCandidateDetails(anchoredPath, fs, MAX_BYTES - counts.bytes);
     if (file.isDeleted) throw new Error("a verification material input disappeared during capture");
     let resolved: string | undefined;
     if (file.isSymlink) {
@@ -97,11 +200,15 @@ export function verificationMaterialDigest(worktree: string, checks: readonly Op
     if (!sameEntry(before, after) || before.size !== after.size) {
       throw new Error("a verification material entry changed during capture");
     }
-    bytes += file.size;
+    counts.bytes += file.size;
     rows.push([relative, file.mode, file.contentHash, file.size, ...(resolved ? [resolved] : [])]);
   }
 
   for (const relative of roots) {
+    if (!descriptorTraversal) {
+      walkMaterialRootByPath(physicalRoot, relative, path.resolve(physicalRoot, relative), targets, rows, counts);
+      continue;
+    }
     let located: ReturnType<typeof openCandidatePathParent>;
     try {
       located = openCandidatePathParent(worktree, relative);

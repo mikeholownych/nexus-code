@@ -194,6 +194,298 @@ function withStableToolCallIds<T>(value: T): T {
 }
 
 const OPERATION_GIT_PATH_PLACEHOLDER = "[NEXUS_VALIDATED_OPERATION_GIT_PATH]";
+const GOAL_JOURNAL_PATH_PLACEHOLDER = "[NEXUS_VALIDATED_GOAL_WORKTREE_PATH]";
+const GOAL_JOURNAL_BRANCH_PLACEHOLDER = "[NEXUS_VALIDATED_GOAL_WORKTREE_BRANCH]";
+
+type UnknownRecord = Record<string, unknown>;
+
+function recordOf(value: unknown): UnknownRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value) ? value as UnknownRecord : undefined;
+}
+
+/** The goal journal's admitted worktree root must be the selected workspace's real Git top level. */
+function isSelectedGoalWorktreeRoot(selectedWorkspace: WorkspacePath, root: string): boolean {
+  if (!root.startsWith("/") || root.includes("\\")) return false;
+  try {
+    if (path.resolve(root) !== root || fs.realpathSync(root) !== root) return false;
+    const actualRoot = execFileSync("git", ["-C", selectedWorkspace.value, "rev-parse", "--show-toplevel"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return fs.realpathSync(path.resolve(actualRoot)) === root;
+  } catch {
+    return false;
+  }
+}
+
+/** Preserve a goal branch name only when a validated state identity or the checked-out branch confirms it. */
+function isValidatedGoalBranch(state: UnknownRecord, selectedWorkspace: WorkspacePath, root: string, branch: string): boolean {
+  if (validateBranchName(branch) !== undefined) return false;
+  const taskId = typeof state.taskId === "string" ? state.taskId : "";
+  const binding = recordOf(state.worktreeBinding);
+  if (binding && binding.branch === branch && typeof binding.worktreePath === "string") {
+    const bindingTaskId = typeof binding.taskId === "string" ? binding.taskId : undefined;
+    if (isManagedWorktreePath(selectedWorkspace, binding.worktreePath, taskId, { ...(bindingTaskId ? { taskId: bindingTaskId } : {}), branch })) return true;
+    if (binding.kind === "named" && isNamedWorktreePath(selectedWorkspace, binding.worktreePath, {
+      kind: "named",
+      ...(typeof binding.bindingVersion === "number" ? { bindingVersion: binding.bindingVersion } : {}),
+      branch,
+    })) return true;
+  }
+  const operation = recordOf(state.operation);
+  const git = recordOf(operation?.git);
+  if (git && hasValidatedOperationGitPaths(state, selectedWorkspace)) {
+    const units = recordOf(git.units);
+    if (units && Object.values(units).some((unit) => recordOf(unit)?.branch === branch && hasValidatedOperationUnitBranch(git, unit))) return true;
+    if (operation?.id === state.taskId
+        && typeof git.repoRoot === "string" && typeof git.baseDir === "string"
+        && typeof git.integrationWorktree === "string" && typeof git.integrationBranch === "string"
+        && resolveOperationIntegrationBranch(taskId, {
+          repoRoot: git.repoRoot,
+          baseDir: git.baseDir,
+          integrationWorktree: git.integrationWorktree,
+          integrationBranch: git.integrationBranch,
+        }) === branch) return true;
+  }
+  try {
+    const current = execFileSync("git", ["-C", root, "symbolic-ref", "--short", "HEAD"], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+    return current === branch;
+  } catch {
+    return false;
+  }
+}
+
+type GoalJournalMask = { masked: unknown; restore: (redacted: unknown) => unknown };
+
+/**
+ * Mask and restore validated GOAL2 candidate worktree identities in the additive goalProgress record. Only
+ * candidates bound to the selected workspace's admitted Git root are preserved; unrelated entropy stays redacted.
+ */
+function maskGoalProgressField(
+  progressValue: unknown,
+  state: UnknownRecord,
+  selectedWorkspace: WorkspacePath,
+  boundary: InformationFlowBoundary,
+): GoalJournalMask | undefined {
+  const progress = recordOf(progressValue);
+  if (!progress) return undefined;
+  const baseline = recordOf(progress.baseline);
+  const baselineCandidate = recordOf(baseline?.candidate);
+  const attempts = Array.isArray(progress.attempts) ? progress.attempts : [];
+  const attemptCandidates = attempts.map((attempt) => recordOf(recordOf(attempt)?.candidate));
+
+  const prepare = (candidateValue: UnknownRecord | undefined): {
+    root?: string;
+    branch?: string;
+    maskRoot: boolean;
+    maskBranch: boolean;
+    masked: unknown;
+  } | undefined => {
+    if (!candidateValue) return undefined;
+    const root = candidateValue.worktreeRoot;
+    if (typeof root !== "string") return undefined;
+    const rootFindings = classifyPathComponents(root);
+    if (rootFindings.some((finding) => finding.classificationType !== "UNCERTAIN")) {
+      throw new Error("Goal progress worktree path contains positively classified sensitive material");
+    }
+    if (!isSelectedGoalWorktreeRoot(selectedWorkspace, root)) {
+      if (rootFindings.length > 0) throw new Error("Goal progress worktree path has no selected workspace identity");
+      return undefined;
+    }
+    const branch = typeof candidateValue.branch === "string" ? candidateValue.branch : undefined;
+    const branchFindings = branch === undefined ? [] : boundary.classifyText(branch);
+    if (branchFindings.some((finding) => finding.classificationType !== "UNCERTAIN")) {
+      throw new Error("Goal progress branch contains positively classified sensitive material");
+    }
+    if (branch !== undefined && branchFindings.length > 0 && !isValidatedGoalBranch(state, selectedWorkspace, root, branch)) {
+      throw new Error("Goal progress branch has no validated identity");
+    }
+    const maskRoot = rootFindings.length > 0;
+    const maskBranch = branch !== undefined && branchFindings.length > 0;
+    if (!maskRoot && !maskBranch) return undefined;
+    const masked: UnknownRecord = { ...candidateValue };
+    if (maskRoot) masked.worktreeRoot = GOAL_JOURNAL_PATH_PLACEHOLDER;
+    if (maskBranch) masked.branch = GOAL_JOURNAL_BRANCH_PLACEHOLDER;
+    return { root, branch, maskRoot, maskBranch, masked };
+  };
+  const restoreCandidate = (mask: NonNullable<ReturnType<typeof prepare>>, redacted: unknown): unknown => {
+    const record = recordOf(redacted);
+    if (!record) return redacted;
+    const restored: UnknownRecord = { ...record };
+    if (mask.maskRoot) restored.worktreeRoot = mask.root;
+    if (mask.maskBranch) restored.branch = mask.branch;
+    return restored;
+  };
+
+  const baselineMask = prepare(baselineCandidate);
+  const attemptMasks = attemptCandidates.map(prepare);
+  if (!baselineMask && !attemptMasks.some((mask) => mask !== undefined)) return undefined;
+
+  const maskedProgress: UnknownRecord = { ...progress };
+  if (baseline && baselineMask) {
+    maskedProgress.baseline = { ...baseline, candidate: baselineMask.masked };
+  }
+  if (attemptMasks.some((mask) => mask !== undefined)) {
+    maskedProgress.attempts = attempts.map((attemptValue, index) => {
+      const attempt = recordOf(attemptValue);
+      const mask = attemptMasks[index];
+      if (!attempt || !mask) return attemptValue;
+      return { ...attempt, candidate: mask.masked };
+    });
+  }
+
+  const restore = (redactedValue: unknown): unknown => {
+    const redacted = recordOf(redactedValue);
+    if (!redacted) return redactedValue;
+    const restored: UnknownRecord = { ...redacted };
+    if (baseline && baselineMask && "baseline" in progress) {
+      const redactedBaseline = recordOf(redacted.baseline);
+      if (redactedBaseline) restored.baseline = { ...redactedBaseline, candidate: restoreCandidate(baselineMask, redactedBaseline.candidate) };
+    }
+    if (attemptMasks.some((mask) => mask !== undefined) && Array.isArray(redacted.attempts)) {
+      restored.attempts = redacted.attempts.map((attempt, index) => {
+        const record = recordOf(attempt);
+        const mask = attemptMasks[index];
+        if (!record || !mask) return attempt;
+        return { ...record, candidate: restoreCandidate(mask, record.candidate) };
+      });
+    }
+    return restored;
+  };
+  return { masked: maskedProgress, restore };
+}
+/**
+ * Mask and restore a validated goal journal's worktree identities before classification. The journal lives inside the
+ * task-state envelope, so temporary paths under high-entropy parents (macOS /var/folders) must survive verbatim, while
+ * arbitrary high-entropy journal content remains redacted.
+ */
+function maskGoalJournalField(
+  journalValue: unknown,
+  state: UnknownRecord,
+  selectedWorkspace: WorkspacePath,
+  boundary: InformationFlowBoundary,
+): GoalJournalMask | undefined {
+  const journal = recordOf(journalValue);
+  const contract = recordOf(journal?.contract);
+  const worktree = recordOf(contract?.worktree);
+  const root = worktree?.worktreeRoot;
+  if (!journal || !contract || !worktree || typeof root !== "string") return undefined;
+  const rootFindings = classifyPathComponents(root);
+  if (rootFindings.some((finding) => finding.classificationType !== "UNCERTAIN")) {
+    throw new Error("Goal journal worktree path contains positively classified sensitive material");
+  }
+  if (!isSelectedGoalWorktreeRoot(selectedWorkspace, root)) {
+    if (rootFindings.length > 0) throw new Error("Goal journal worktree path has no selected workspace identity");
+    return undefined;
+  }
+  const branchValue = worktree.branch;
+  const branch = typeof branchValue === "string" ? branchValue : undefined;
+  const branchFindings = branch === undefined ? [] : boundary.classifyText(branch);
+  if (branchFindings.some((finding) => finding.classificationType !== "UNCERTAIN")) {
+    throw new Error("Goal journal worktree branch contains positively classified sensitive material");
+  }
+  if (branch !== undefined && branchFindings.length > 0 && !isValidatedGoalBranch(state, selectedWorkspace, root, branch)) {
+    throw new Error("Goal journal worktree branch has no validated identity");
+  }
+  const maskRoot = rootFindings.length > 0;
+  const maskBranch = branch !== undefined && branchFindings.length > 0;
+  if (!maskRoot && !maskBranch) return undefined;
+
+  const maskSnapshot = (snapshotValue: unknown): GoalJournalMask => {
+    const snapshot = recordOf(snapshotValue);
+    if (!snapshot) return { masked: snapshotValue, restore: (redacted) => redacted };
+    const maskedRoot = maskRoot && snapshot.worktreeRoot === root;
+    const maskedBranch = maskBranch && snapshot.branch === branch;
+    if (!maskedRoot && !maskedBranch) return { masked: snapshotValue, restore: (redacted) => redacted };
+    const maskedSnapshot: UnknownRecord = { ...snapshot };
+    if (maskedRoot) maskedSnapshot.worktreeRoot = GOAL_JOURNAL_PATH_PLACEHOLDER;
+    if (maskedBranch) maskedSnapshot.branch = GOAL_JOURNAL_BRANCH_PLACEHOLDER;
+    return {
+      masked: maskedSnapshot,
+      restore: (redacted) => {
+        const record = recordOf(redacted);
+        if (!record) return redacted;
+        const restored: UnknownRecord = { ...record };
+        if (maskedRoot) restored.worktreeRoot = snapshot.worktreeRoot;
+        if (maskedBranch) restored.branch = snapshot.branch;
+        return restored;
+      },
+    };
+  };
+
+  const maskedWorktree: UnknownRecord = { ...worktree };
+  if (maskRoot) maskedWorktree.worktreeRoot = GOAL_JOURNAL_PATH_PLACEHOLDER;
+  if (maskBranch) maskedWorktree.branch = GOAL_JOURNAL_BRANCH_PLACEHOLDER;
+  const maskedContract: UnknownRecord = { ...contract, worktree: maskedWorktree };
+
+  const candidateMask = maskSnapshot(journal.candidate);
+  const activeAttempt = recordOf(journal.activeAttempt);
+  let activeAttemptMasked: unknown = journal.activeAttempt;
+  let restoreActiveAttempt: (redacted: unknown) => unknown = (redacted) => redacted;
+  if (activeAttempt && "candidate" in activeAttempt) {
+    const nested = maskSnapshot(activeAttempt.candidate);
+    if (nested.masked !== activeAttempt.candidate) {
+      activeAttemptMasked = { ...activeAttempt, candidate: nested.masked };
+      restoreActiveAttempt = (redacted) => {
+        const record = recordOf(redacted);
+        return record ? { ...record, candidate: nested.restore(record.candidate) } : redacted;
+      };
+    }
+  }
+  const attemptsValue = journal.attempts;
+  let attemptsMasked: unknown = attemptsValue;
+  let restoreAttempts: (redacted: unknown) => unknown = (redacted) => redacted;
+  if (Array.isArray(attemptsValue)) {
+    const attemptMasks = attemptsValue.map((attemptValue) => {
+      const attempt = recordOf(attemptValue);
+      if (!attempt || !("candidate" in attempt)) return { changed: false, masked: attemptValue, restore: (redacted: unknown) => redacted };
+      const nested = maskSnapshot(attempt.candidate);
+      if (nested.masked === attempt.candidate) return { changed: false, masked: attemptValue, restore: (redacted: unknown) => redacted };
+      return {
+        changed: true,
+        masked: { ...attempt, candidate: nested.masked },
+        restore: (redacted: unknown) => {
+          const record = recordOf(redacted);
+          return record ? { ...record, candidate: nested.restore(record.candidate) } : redacted;
+        },
+      };
+    });
+    if (attemptMasks.some((mask) => mask.changed)) {
+      attemptsMasked = attemptMasks.map((mask) => mask.masked);
+      restoreAttempts = (redacted) => Array.isArray(redacted)
+        ? redacted.map((attempt, index) => attemptMasks[index]?.restore(attempt) ?? attempt)
+        : redacted;
+    }
+  }
+
+  const maskedJournal: UnknownRecord = { ...journal, contract: maskedContract };
+  if (candidateMask.masked !== journal.candidate) maskedJournal.candidate = candidateMask.masked;
+  if (activeAttemptMasked !== journal.activeAttempt) maskedJournal.activeAttempt = activeAttemptMasked;
+  if (attemptsMasked !== attemptsValue) maskedJournal.attempts = attemptsMasked;
+
+  const restore = (redactedValue: unknown): unknown => {
+    const redacted = recordOf(redactedValue);
+    if (!redacted) return redactedValue;
+    const redactedContract = recordOf(redacted.contract);
+    const redactedWorktree = recordOf(redactedContract?.worktree);
+    if (!redactedContract || !redactedWorktree) return redactedValue;
+    const restoredWorktree: UnknownRecord = { ...redactedWorktree };
+    if (maskRoot) restoredWorktree.worktreeRoot = root;
+    if (maskBranch && branch !== undefined) restoredWorktree.branch = branch;
+    const restored: UnknownRecord = {
+      ...redacted,
+      contract: { ...redactedContract, worktree: restoredWorktree },
+    };
+    if ("candidate" in journal) restored.candidate = candidateMask.restore(redacted.candidate);
+    if ("activeAttempt" in journal) restored.activeAttempt = restoreActiveAttempt(redacted.activeAttempt);
+    if ("attempts" in journal) restored.attempts = restoreAttempts(redacted.attempts);
+    return restored;
+  };
+  return { masked: maskedJournal, restore };
+}
 
 function hasValidatedOperationGitPaths(value: { operation?: any }, selectedWorkspace: WorkspacePath): boolean {
   const git = value.operation?.git;
@@ -336,6 +628,9 @@ export function redactTaskStateForPersistence<T extends {
     }
   }
 
+  const stateRecord = value as unknown as UnknownRecord;
+  const goalJournalMask = maskGoalJournalField(stateRecord.goalJournal, stateRecord, selectedWorkspace, boundary);
+  const goalProgressMask = maskGoalProgressField(stateRecord.goalProgress, stateRecord, selectedWorkspace, boundary);
   const preserveOperationGitPaths = hasValidatedOperationGitPaths(value as any, selectedWorkspace);
   const operation = (value as any).operation;
   const operationGit = operation?.git;
@@ -383,6 +678,8 @@ export function redactTaskStateForPersistence<T extends {
         },
       },
     } : {}),
+    ...(goalJournalMask ? { goalJournal: goalJournalMask.masked } : {}),
+    ...(goalProgressMask ? { goalProgress: goalProgressMask.masked } : {}),
   };
   const protectedValue = redactForPersistence(masked);
   if (preserveOperationGitPaths &&
@@ -422,6 +719,8 @@ export function redactTaskStateForPersistence<T extends {
         },
       },
     } : {}),
+    ...(goalJournalMask ? { goalJournal: goalJournalMask.restore((protectedValue as unknown as UnknownRecord).goalJournal) } : {}),
+    ...(goalProgressMask ? { goalProgress: goalProgressMask.restore((protectedValue as unknown as UnknownRecord).goalProgress) } : {}),
   };
 }
 

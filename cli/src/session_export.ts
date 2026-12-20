@@ -42,6 +42,12 @@ export interface ArchiveReadSummary {
   missingCompactions?: string[];
 }
 
+/** A compaction id as shown in prose: control characters removed and the length capped. */
+function noteId(id: string): string {
+  const clean = id.replace(/[\u0000-\u001f\u007f-\u009f]/g, "");
+  return clean.length > 40 ? `${clean.slice(0, 40)}…` : clean;
+}
+
 export function historyCompleteness(session: SessionData, archived: ArchiveReadSummary): HistoryCompleteness {
   const summaries = session.messages.filter((m, i) => i > 0 && m.role === "system" && contentText(m).startsWith(SUMMARY_PREFIX)).length;
   const recorded = session.history;
@@ -67,7 +73,7 @@ export function historyCompleteness(session: SessionData, archived: ArchiveReadS
   if (!compacted && damaged) {
     note += ` The session archive has ${archived.unreadableLines} unreadable line(s), so this export cannot show that the history is complete.`;
   }
-  if (missing.length) note += ` ${missing.length} committed compaction(s) have no archived lines: ${missing.slice(0, 5).join(", ")}${missing.length > 5 ? ", ..." : ""}.`;
+  if (missing.length) note += ` ${missing.length} committed compaction(s) have no archived lines: ${missing.slice(0, 5).map(noteId).join(", ")}${missing.length > 5 ? ", ..." : ""}.`;
   if (excluded) note += ` ${excluded} archived line(s) of compactions no record committed were left out.`;
   return {
     complete,
@@ -97,7 +103,8 @@ export function buildSessionExport(manager: SessionManager, session: SessionData
   let archived: ArchiveReadSummary = { messages: [], unreadableLines: 0 };
   // Select by the committed identities the record names; a record that names none (legacy) reads the whole archive.
   const recordedIds = (session.history as { committedCompactions?: unknown } | undefined)?.committedCompactions;
-  const committed = Array.isArray(recordedIds) && recordedIds.every((id) => typeof id === "string" && id.length > 0) ? new Set<string>(recordedIds) : undefined;
+  // The same reading as the agent's: a list names the committed compactions by its string ids; a non-list is a legacy record.
+  const committed = Array.isArray(recordedIds) ? new Set<string>(recordedIds.filter((id): id is string => typeof id === "string")) : undefined;
   try {
     archived = manager.readArchivedHistory(session.id, committed);
   } catch {}
