@@ -107,20 +107,28 @@ function gitWorkspace(): { dir: string; state: string } {
 async function heldCheck(taskId: string) {
   const ws = gitWorkspace();
   const mgr = new ValidationCommandManager({ baseDir: path.join(ws.state, "val-cmds") });
-  const started = await mgr.startCheck({ taskId, workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });
-  assert.equal(started.record.outcome, "running");
-  const supervisorPid = started.record.processIdentity!.pid;
-  process.kill(supervisorPid, "SIGSTOP");
-  const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
-  const childPgid = (JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number }).childPgid;
-  const receipt = (extra: Record<string, unknown>): void => {
-    fs.writeFileSync(started.record.exitReceiptPath!, JSON.stringify({ version: 1, checkId: started.record.checkId, exitCode: 0, signal: null, timedOut: false, cancelled: false, endedAt: new Date().toISOString(), durationMs: 1, outputSha256: "0".repeat(64), ...extra }));
-  };
-  // Own pids only: the stopped supervisor and the command group it recorded.
+  const pids: { supervisor?: number; group?: number } = {};
+  // Own pids only: the supervisor and the command group it recorded. Safe to call at any point, also after a failure.
   const release = (): void => {
-    for (const kill of [() => process.kill(-childPgid, "SIGKILL"), () => process.kill(supervisorPid, "SIGKILL")]) { try { kill(); } catch { /* already gone */ } }
+    for (const kill of [() => pids.group && process.kill(-pids.group, "SIGKILL"), () => pids.supervisor && process.kill(pids.supervisor, "SIGKILL")]) { try { kill(); } catch { /* already gone */ } }
   };
-  return { mgr, ws, checkId: started.record.checkId, receipt, release };
+  try {
+    const started = await mgr.startCheck({ taskId, workspace: ws.dir, command: "echo partial; sleep 30", waitMs: 0, authorize: async () => ({ allowed: true }) });
+    pids.supervisor = started.record.processIdentity?.pid;
+    assert.equal(started.record.outcome, "running");
+    // The supervisor writes ready.json (with the command group) before it can be stopped safely.
+    const readyPath = path.join(path.dirname(started.record.exitReceiptPath!), "ready.json");
+    for (let i = 0; i < 400 && !fs.existsSync(readyPath); i++) await new Promise((resolve) => setTimeout(resolve, 25));
+    pids.group = (JSON.parse(fs.readFileSync(readyPath, "utf8")) as { childPgid: number }).childPgid;
+    process.kill(pids.supervisor!, "SIGSTOP");
+    const receipt = (extra: Record<string, unknown>): void => {
+      fs.writeFileSync(started.record.exitReceiptPath!, JSON.stringify({ version: 1, checkId: started.record.checkId, exitCode: 0, signal: null, timedOut: false, cancelled: false, endedAt: new Date().toISOString(), durationMs: 1, outputSha256: "0".repeat(64), ...extra }));
+    };
+    return { mgr, ws, checkId: started.record.checkId, receipt, release };
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 test("a check whose worker reported a lossy log says so on the record and in the excerpt (D476)", async () => {
