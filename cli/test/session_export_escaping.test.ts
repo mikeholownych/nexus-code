@@ -109,6 +109,19 @@ describe("session export history reconciliation (DR238)", () => {
     } finally { f.cleanup(); }
   });
 
+  test("an empty committed list excludes every tagged line while a missing list reads the whole archive", () => {
+    const archive = (sessions: SessionManager) => {
+      sessions.appendArchivedHistory("s1", [msg("tagged")], "c1-tagged");
+    };
+    const empty = fixture({ complete: false, compactions: 0, archivedMessages: 0, committedCompactions: [] }, archive);
+    const absent = fixture({ complete: false, compactions: 1, archivedMessages: 1 }, archive);
+    try {
+      assert.deepEqual(empty.archived, []);
+      assert.equal(empty.report.excludedArchiveLines, 1);
+      assert.deepEqual(absent.archived.map((m) => m.content), ["tagged"]);
+    } finally { empty.cleanup(); absent.cleanup(); }
+  });
+
   test("missing compaction ids in the note are at most five, length-capped and free of control characters", () => {
     const ids = ["bad\u001b[31m\nid-" + "x".repeat(200), ...Array.from({ length: 7 }, (_, i) => `c${i}-missing`)];
     const f = fixture({ complete: false, compactions: ids.length, archivedMessages: 1, committedCompactions: ids });
