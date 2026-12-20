@@ -291,43 +291,51 @@ export class OperationGit {
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to freeze`);
     const { pin, commit: candidateRevision } = this.commitUnitCandidate(unitId, `${unitId} candidate`);
 
-    const run = (args: string[], raw = false): string => {
-      const output = execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
-        cwd: entry.worktree,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: GIT_TIMEOUT_MS,
-        env: safeGitEnv(undefined),
-        maxBuffer: 256 * 1024 * 1024,
-      });
-      return raw ? output : output.trim();
-    };
+    const run = (args: string[]): string => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+      cwd: entry.worktree,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined),
+      maxBuffer: 256 * 1024 * 1024,
+    }).trim();
     const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
     const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision : parents[1];
     if (!baseRevision || (candidateRevision !== entry.baseCommit && parents.length !== 2)) {
       throw new Error(`unit ${unitId}'s candidate must have exactly one parent`);
     }
     if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
-    const baseTree = run(["rev-parse", "--verify", `${baseRevision}^{tree}`]);
-    const candidateTree = run(["rev-parse", "--verify", `${candidateRevision}^{tree}`]);
-    const pathsRaw = run(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", baseRevision, candidateRevision], true);
-    const changedPaths = pathsRaw.split("\0").filter(Boolean).sort();
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseRevision, candidateRevision], {
-      cwd: entry.worktree,
-      encoding: "buffer",
-      stdio: ["ignore", "pipe", "pipe"],
-      timeout: GIT_TIMEOUT_MS,
-      env: safeGitEnv(undefined),
-      maxBuffer: 256 * 1024 * 1024,
-    });
     // This commit pins the reviewed content identity, but the agent can continue editing its worktree afterwards.
+    return this.candidateRange(unitId, pin, baseRevision, candidateRevision);
+  }
+
+  /**
+   * Everything integration would bring in: the recorded unit base to the frozen commit. `freezeCandidate` identifies the
+   * last snapshot only, which misses what the unit committed before it.
+   */
+  reviewCandidate(frozen: FrozenOperationCandidate): FrozenOperationCandidate {
+    const entry = this.unitState(frozen.unitId);
+    if (!entry) throw new Error(`unit ${frozen.unitId} has no worktree recorded for quality review`);
+    if (entry.baseCommit === frozen.baseRevision) return frozen;
+    return this.candidateRange(frozen.unitId, trustedGitArgs(entry.worktree), entry.baseCommit, frozen.candidateRevision);
+  }
+
+  private candidateRange(unitId: string, pin: string[], baseRevision: string, candidateRevision: string): FrozenOperationCandidate {
+    const cwd = this.unitState(unitId)!.worktree;
+    const run = (args: string[]): Buffer => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+      cwd, encoding: "buffer", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined), maxBuffer: 256 * 1024 * 1024,
+    });
+    const tree = (revision: string) => run(["rev-parse", "--verify", `${revision}^{tree}`]).toString("utf8").trim();
+    const paths = run(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", baseRevision, candidateRevision]);
+    const patch = run(["diff", "--no-ext-diff", "--no-textconv", "--binary", baseRevision, candidateRevision]);
     return {
       unitId,
       baseRevision,
       candidateRevision,
-      baseTree,
-      candidateTree,
-      changedPaths,
+      baseTree: tree(baseRevision),
+      candidateTree: tree(candidateRevision),
+      changedPaths: paths.toString("utf8").split("\0").filter(Boolean).sort(),
       patchSha256: createHash("sha256").update(patch).digest("hex"),
     };
   }
@@ -486,13 +494,15 @@ export class OperationGit {
     text: string; omitted: number; omittedNew: number; omittedNested: number;
   } {
     const actual = this.freezeCandidate(unitId);
-    if (!sameFrozenCandidate(expected, actual)) {
+    // Either the snapshot or the whole unit delta may be reviewed; the diff returned is the one that was named.
+    const reviewed = [actual, this.reviewCandidate(actual)].find((candidate) => sameFrozenCandidate(expected, candidate));
+    if (!reviewed) {
       throw new Error(`unit ${unitId}'s candidate changed after its quality evidence was frozen`);
     }
     const entry = this.unitState(unitId);
     if (!entry) throw new Error(`unit ${unitId} has no worktree recorded for quality review`);
     const pin = trustedGitArgs(entry.worktree);
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", actual.baseRevision, actual.candidateRevision], {
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", reviewed.baseRevision, reviewed.candidateRevision], {
       cwd: entry.worktree,
       encoding: "buffer",
       stdio: ["ignore", "pipe", "pipe"],
@@ -500,7 +510,7 @@ export class OperationGit {
       env: safeGitEnv(undefined),
       maxBuffer: 2 * 1024 * 1024,
     });
-    if (createHash("sha256").update(patch).digest("hex") !== actual.patchSha256) {
+    if (createHash("sha256").update(patch).digest("hex") !== reviewed.patchSha256) {
       throw new Error(`unit ${unitId}'s candidate patch no longer matches its frozen digest`);
     }
     if (patch.length > 256 * 1024) throw new Error(`unit ${unitId}'s complete candidate diff exceeds the 256 KiB reviewer context bound`);
@@ -509,10 +519,10 @@ export class OperationGit {
     const text = redactForPersistence(rawText);
     if (typeof text !== "string" || !text.trim()) throw new Error(`unit ${unitId}'s candidate diff is empty or could not be safely filtered`);
     return {
-      baseRevision: actual.baseRevision,
-      candidateRevision: actual.candidateRevision,
-      patchSha256: actual.patchSha256,
-      changedPaths: [...actual.changedPaths],
+      baseRevision: reviewed.baseRevision,
+      candidateRevision: reviewed.candidateRevision,
+      patchSha256: reviewed.patchSha256,
+      changedPaths: [...reviewed.changedPaths],
       text,
       omitted: 0,
       omittedNew: 0,
