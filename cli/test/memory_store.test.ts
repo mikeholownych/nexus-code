@@ -444,3 +444,49 @@ test("dry-run add preview does not acquire a lock or initialize a fresh operator
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("session digest reads and pruning use the same bounded scan and report overflow", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true });
+    const make = (i: number, timestamp: string): SessionDigest => ({
+      session_id: `session-${String(i).padStart(3, "0")}`, timestamp, branch: "main", summary: `summary-${i}`,
+      touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    // 257 entries exceed the historical 256 cap; the newest timestamp lives in the final filename.
+    for (let i = 0; i < 257; i++) {
+      const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
+      fs.writeFileSync(path.join(paths.sessionsDir, `${String(i).padStart(3, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
+    }
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(loaded.digests.length, 10);
+    assert.equal(loaded.digests[0]?.session_id, "session-256", "newest valid digest survives beyond the old 256-entry bound");
+    assert.equal(loaded.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), false, "scan within the bound is not reported incomplete");
+    saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: make(999, "2026-12-20T00:00:00.000Z") });
+    const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 10, "pruning uses the same complete scan and retains exactly ten");
+    assert.ok(files.includes("session-999.json"));
+    assert.ok(!files.includes("000.json"), "oldest digest is pruned consistently");
+
+    // Above the scan bound, overflow is deterministic and visible on read and in pruning.
+    const overflow = fixture();
+    try {
+      const overflowPaths = memoryPaths(overflow.workspace, overflow.home);
+      fs.mkdirSync(overflowPaths.sessionsDir, { recursive: true });
+      for (let i = 0; i < 1026; i++) {
+        const timestamp = new Date(Date.parse("2026-11-01T00:00:00.000Z") + i * 1000).toISOString();
+        fs.writeFileSync(path.join(overflowPaths.sessionsDir, `${String(i).padStart(4, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
+      }
+      const truncated = loadMemoryState({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true });
+      assert.ok(truncated.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), "incomplete digest scan is visible in diagnostics");
+      saveSessionDigest({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true, digest: make(9999, "2026-12-20T00:00:00.000Z") });
+      const overflowFiles = fs.readdirSync(overflowPaths.sessionsDir).filter((name) => name.endsWith(".json"));
+      assert.equal(overflowFiles.length, 13, "read and prune inspect the same first 1024 filenames; the ten retained records, the unscanned tail and the new digest remain visibly bounded");
+    } finally {
+      overflow.cleanup();
+    }
+  } finally {
+    f.cleanup();
+  }
+});

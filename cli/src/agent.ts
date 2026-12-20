@@ -404,6 +404,9 @@ export class AutonomousAgent {
   private inferenceContextSequence = 0;
   /** Stored Prefix epoch rendered into messages[0]: request additions exclude these IDs and reserve their usage. */
   private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], tokens: 0, bytes: 0 };
+  private memoryPrefixDigest = "";
+  /** Ordered optional-memory shedding applied on full-request overflow for the current turn. */
+  private memoryShedding: { recall: boolean; working: "full" | "compact" | "omit"; prefix: boolean } = { recall: false, working: "full", prefix: false };
   /** Why capabilities must be re-read before the next request (a capacity rejection or a changed admission), if so. */
   private capabilitiesStale?: string;
   /** Measured/estimated ratio of the last counted request: admission estimates are scaled by it (0.5..4). */
@@ -2291,6 +2294,7 @@ export class AutonomousAgent {
     this.committedCompactions = [];
     this.compactionProvenance = undefined;
     this.archiveForReading = [];
+    this.resetMemoryShedding();
     this.messages = [
       {
         role: "system",
@@ -3307,6 +3311,7 @@ export class AutonomousAgent {
 
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
     let messages = labelSummaryBlocks(source);
+    this.revalidateMemoryPrefixForRequest(messages);
     const ledger = this.objective;
     if (ledger && this.durable && messages.length > 0) {
       const inContext = this.objectiveInContext(messages);
@@ -3328,6 +3333,11 @@ export class AutonomousAgent {
         targets: this.memoryTargetsFromMessages(messages),
         branch: this.memoryBranchContext(),
         frozenPrefix: this.memoryPrefixEpoch,
+        memoryPolicy: {
+          omitPrefix: this.memoryShedding.prefix,
+          omitRecall: this.memoryShedding.recall,
+          working: this.memoryShedding.working,
+        },
       });
       // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
       // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
@@ -3411,13 +3421,94 @@ export class AutonomousAgent {
     }
   }
 
+  /** Fresh startup-Prefix snapshot from the current stores/authority; used for build, revalidation and restore. */
+  private currentMemoryPrefix(): { text: string; factIds: string[]; tokens: number; bytes: number; digest: string } | null {
+    if (this.depth > 0 || this.isolatedReviewer || this.memoryShedding.prefix) return null;
+    try {
+      const projection = projectMemory({
+        workspace: this.config.workspace,
+        homeDir: operatorConfigHome(),
+        trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
+        sessionId: this.currentTaskId,
+        targets: this.memoryTargetsFromMessages([]),
+      });
+      const prefix = projection.prefix;
+      if (!prefix) return null;
+      return {
+        text: prefix.text,
+        factIds: [...prefix.factIds],
+        tokens: prefix.tokens,
+        bytes: prefix.bytes,
+        digest: createHash("sha256").update(prefix.text).digest("hex"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /** Revalidate the frozen Prefix epoch before shaping each request; rebuild messages[0] when memory changed. */
+  private revalidateMemoryPrefixForRequest(messages: ChatMessage[]): void {
+    const first = messages[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
+        !first.content.includes("### Operating Rules:")) return;
+    const fresh = this.currentMemoryPrefix();
+    const freshDigest = fresh?.digest ?? "";
+    if (freshDigest === this.memoryPrefixDigest) return;
+    const content = this.buildSystemPrompt();
+    messages[0] = { ...first, content };
+    const stored = this.messages?.[0];
+    if (stored && (stored === first || (stored.role === "system" && stored.content === first.content))) {
+      this.messages[0] = { ...stored, content };
+    }
+  }
+
+  private nextMemoryShedStage(): "recall" | "working_compact" | "working_omit" | "prefix" | null {
+    if (!this.memoryShedding.recall) return "recall";
+    if (this.memoryShedding.working === "full") return "working_compact";
+    if (this.memoryShedding.working === "compact") return "working_omit";
+    if (!this.memoryShedding.prefix) return "prefix";
+    return null;
+  }
+
+  /** Apply the next ordered optional-memory reduction when a full request does not fit the active window. */
+  private shedNextMemoryStage(step: number, requestId: string, reason: string): boolean {
+    const stage = this.nextMemoryShedStage();
+    if (!stage) return false;
+    if (stage === "recall") this.memoryShedding.recall = true;
+    else if (stage === "working_compact") this.memoryShedding.working = "compact";
+    else if (stage === "working_omit") this.memoryShedding.working = "omit";
+    else {
+      this.memoryShedding.prefix = true;
+      const first = this.messages?.[0];
+      if (first && first.role === "system" && typeof first.content === "string" && this.isolatedSystemPrompt === undefined &&
+          first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") &&
+          first.content.includes("### Operating Rules:")) {
+        this.messages[0] = { ...first, content: this.buildSystemPrompt() };
+      } else {
+        this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+        this.memoryPrefixDigest = "";
+      }
+    }
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      console.log(`[context_admission] step=${step} request_id=${requestId} state=memory_shed slot=${stage} reason=${reason}`);
+    }
+    return true;
+  }
+
+  private resetMemoryShedding(): void {
+    this.memoryShedding = { recall: false, working: "full", prefix: false };
+  }
+
   /**
    * A restored prompt can carry memory captured in another session before deletions, trust or read-only changes.
    * Regenerate Nexus system prompts from current stores/authority before the first resumed request and bind the
    * frozen Prefix epoch to the regenerated bytes; arbitrary non-Nexus prompt fixtures carry no memory to invalidate.
    */
   private restoreMemoryPrefix(): void {
+    this.resetMemoryShedding();
     this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = "";
     const first = this.messages?.[0];
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
     if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
@@ -3830,7 +3921,13 @@ export class AutonomousAgent {
       }
       if (estimate > 0) this.estimateScale = Math.min(4, Math.max(0.5, count.promptTokens / estimate));
       if (isContextAdmissible(count.promptTokens, limit, reserves.completion, reserves.toolResponse)) return;
-      if (round >= 2) throw new ContextBudgetError(count.promptTokens, reserves.completion, reserves.toolResponse, limit, { source });
+      if (round >= 2) {
+        if (this.shedNextMemoryStage(step, requestId, "measured_overflow")) {
+          await this.admitWithFindings(client, step, requestId, signal);
+          continue;
+        }
+        throw new ContextBudgetError(count.promptTokens, reserves.completion, reserves.toolResponse, limit, { source });
+      }
       // Measured over budget: admit again with estimates calibrated to the measurement (compacting further).
       await this.admitWithFindings(client, step, requestId, signal);
     }
@@ -4660,6 +4757,9 @@ export class AutonomousAgent {
       && (targetPromptCeiling === undefined || promptTokens <= targetPromptCeiling);
     const original = this.messages;
     let budget = this.scaledBudget(original, contextLimit);
+    while (!fitsTarget(budget.totalActiveTokens) && this.shedNextMemoryStage(step, requestId, "full_request_overflow")) {
+      budget = this.scaledBudget(this.messages, contextLimit);
+    }
     const initialTokens = budget.totalActiveTokens;
     const initiallyAdmissible = fitsTarget(initialTokens);
     let compacted = false;
@@ -5234,30 +5334,12 @@ export class AutonomousAgent {
       projectRules = rulesStartup.prompt;
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
-    let memoryPrefix: string | null = null;
-    this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
-    if (this.depth === 0 && !this.isolatedReviewer) {
-      try {
-        const projection = projectMemory({
-          workspace: this.config.workspace,
-          homeDir: operatorConfigHome(),
-          trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
-          sessionId: this.currentTaskId,
-          targets: this.memoryTargetsFromMessages([]),
-        });
-        memoryPrefix = projection.prefix?.text ?? null;
-        if (projection.prefix) {
-          this.memoryPrefixEpoch = {
-            factIds: [...projection.prefix.factIds],
-            tokens: projection.prefix.tokens,
-            bytes: projection.prefix.bytes,
-          };
-        }
-      } catch {
-        memoryPrefix = null;
-      }
-    }
-    const memorySection = memoryPrefix ? `\n${memoryPrefix}\n` : "";
+    const memoryPrefix = this.currentMemoryPrefix();
+    this.memoryPrefixEpoch = memoryPrefix
+      ? { factIds: memoryPrefix.factIds, tokens: memoryPrefix.tokens, bytes: memoryPrefix.bytes }
+      : { factIds: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = memoryPrefix?.digest ?? "";
+    const memorySection = memoryPrefix ? `\n${memoryPrefix.text}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     this.skillCatalog = { text: catalog, limit, discovered: Boolean(this.capabilities) };
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
@@ -5795,6 +5877,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   private async runTurnImpl(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    this.resetMemoryShedding();
     return runTurnImpl.call(this, taskPrompt, onConfirm, options);
   }
 

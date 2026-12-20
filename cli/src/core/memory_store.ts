@@ -381,6 +381,15 @@ function deletedIds(file: string, root: string): Set<string> {
   }
 }
 
+const SESSION_SCAN_LIMIT = 1024;
+
+/** The same deterministic bounded digest scan is used for reads and pruning; overflow is reported, never silent. */
+function sessionDigestScan(dir: string): { names: string[]; total: number; truncated: boolean } {
+  const names = fs.readdirSync(dir).filter((name) => name.endsWith(".json"))
+    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return { names: names.slice(0, SESSION_SCAN_LIMIT), total: names.length, truncated: names.length > SESSION_SCAN_LIMIT };
+}
+
 export interface MemoryLoadInput {
   readonly workspace: string;
   readonly homeDir: string;
@@ -409,10 +418,12 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
       diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_PATH_ESCAPE", message: "session digest directory is outside the workspace or unsafe" });
     } else if (sessionsState === "ok") {
       try {
-        const names = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"))
-          .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+        const scan = sessionDigestScan(paths.sessionsDir);
+        if (scan.truncated) {
+          diagnostics.push({ tier: "session", location: ".nexus/memory/sessions", code: "MEMORY_SCAN_TRUNCATED", message: `session digest scan stopped at ${SESSION_SCAN_LIMIT} of ${scan.total} entries; newest records beyond the bound may be absent` });
+        }
         const decoded: SessionDigest[] = [];
-        for (const name of names.slice(0, 256)) {
+        for (const name of scan.names) {
           const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
           if (digest) decoded.push(digest);
         }
@@ -1156,9 +1167,9 @@ function sessionDigestFileName(sessionId: string): string {
 
 function pruneSessionDigests(paths: MemoryPaths): void {
   if (inspectContainedDirectory(paths.workspace, paths.sessionsDir) !== "ok") return;
-  const names = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+  const names = sessionDigestScan(paths.sessionsDir).names;
   const decoded: Array<{ name: string; digest: SessionDigest }> = [];
-  for (const name of names.slice(0, 256)) {
+  for (const name of names) {
     const diagnostics: MemoryDiagnostic[] = [];
     const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
     if (digest && path.basename(name) === name) decoded.push({ name, digest });

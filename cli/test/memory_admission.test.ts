@@ -236,3 +236,30 @@ test("frozen Prefix reserves stored bytes/tokens and returns only newly eligible
   assert.equal(withoutTargets.prefix, null, "nonmatching or absent targets add no scoped Prefix slot");
   assert.equal(withoutTargets.tokens, startup.prefix!.tokens);
 });
+
+test("memory pressure policy drops Recall, compacts/omits Working and omits Prefix additively", () => {
+  const working: WorkingState = {
+    session_id: "s1", active_goal: "Goal text", modified_files: ["a.ts"], verified_invariants: ["check-1"],
+    failed_attempts: ["failed attempt"], next_step: "Next step", tokens: 50,
+  };
+  const input = {
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", targets: ["src/a.ts"], now: NOW,
+    facts: { user: [fact("g")], project: [fact("p", { pinned: true, scope_paths: ["src/**"] }), fact("r", { scope_paths: ["src/**"] })], working, digests: [] },
+  };
+  const dropped = projectMemory({ ...input, memoryPolicy: { omitRecall: true } });
+  assert.equal(dropped.recall, null);
+  assert.ok(dropped.prefix);
+  assert.match(dropped.working?.text ?? "", /Modified files:/);
+  const compact = projectMemory({ ...input, memoryPolicy: { omitRecall: true, working: "compact" } });
+  assert.ok(compact.working);
+  assert.match(compact.working!.text, /Active goal: Goal text/);
+  assert.match(compact.working!.text, /Next step: Next step/);
+  assert.doesNotMatch(compact.working!.text, /Modified files:/);
+  const omitted = projectMemory({ ...input, memoryPolicy: { omitRecall: true, working: "omit" } });
+  assert.equal(omitted.working, null);
+  assert.ok(omitted.omissions.some((item) => item.kind === "working" && item.reason === "memory_pressure"));
+  const noPrefix = projectMemory({ ...input, memoryPolicy: { omitRecall: true, working: "omit", omitPrefix: true } });
+  assert.equal(noPrefix.prefix, null);
+  assert.equal(noPrefix.recall, null);
+  assert.equal(noPrefix.working, null);
+});

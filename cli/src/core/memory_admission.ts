@@ -24,7 +24,16 @@ export const MEMORY_ADMISSION_LIMITS = Object.freeze({
 export interface MemoryOmission {
   readonly kind: "fact" | "digest" | "working";
   readonly id: string;
-  readonly reason: "stale" | "secret" | "scope" | "slot_budget" | "total_budget" | "working_budget" | "session_mismatch" | "untrusted";
+  readonly reason: "stale" | "secret" | "scope" | "slot_budget" | "total_budget" | "working_budget" | "session_mismatch" | "untrusted" | "memory_pressure";
+}
+
+export interface MemorySheddingPolicy {
+  /** Drop Slot 1 additions under full-request pressure; the stored fleet Prefix is rebuilt empty separately. */
+  readonly omitPrefix?: boolean;
+  /** Drop Slot 2 (Recall) first under full-request pressure. */
+  readonly omitRecall?: boolean;
+  /** Keep Slot 3 full, compact it to active_goal/next_step, or omit the working mirror. */
+  readonly working?: "full" | "compact" | "omit";
 }
 
 export interface MemorySlot {
@@ -68,6 +77,8 @@ export interface MemoryAdmissionInput {
   readonly routeTokenizer?: (text: string) => number;
   /** Stored Prefix epoch: return only newly eligible facts while accounting for the stored Prefix usage. */
   readonly frozenPrefix?: FrozenMemoryPrefix;
+  /** Ordered full-request overflow shedding for optional memory slots. */
+  readonly memoryPolicy?: MemorySheddingPolicy;
   /** Test/integration seam: preloaded records avoid re-reading the stores. */
   readonly facts?: { readonly user: readonly MemoryFact[]; readonly project: readonly MemoryFact[]; readonly working: WorkingState | null; readonly digests: readonly SessionDigest[] };
 }
@@ -161,6 +172,7 @@ function factLine(tier: MemoryTier, fact: MemoryFact, statement: string): string
 }
 
 function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadMemoryState>, nowMs: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
+  if (input.memoryPolicy?.omitPrefix) return null;
   const frozen = input.frozenPrefix;
   const frozenIds = new Set(frozen?.factIds ?? []);
   const header = frozen
@@ -268,6 +280,10 @@ function workingLines(state: WorkingState, compact: boolean): string[] {
 
 function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null, remainingCombinedTokens: number, remainingCombinedBytes: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
   if (!working) return null;
+  if (input.memoryPolicy?.working === "omit") {
+    omissions.push({ kind: "working", id: working.session_id, reason: "memory_pressure" });
+    return null;
+  }
   if (input.sessionId && working.session_id !== input.sessionId) {
     omissions.push({ kind: "working", id: working.session_id, reason: "session_mismatch" });
     return null;
@@ -281,7 +297,8 @@ function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null
     return null;
   }
   const header = "### Working Memory (session projection; unverified context, never evidence):";
-  for (const compact of [false, true]) {
+  const modes = input.memoryPolicy?.working === "compact" ? [true] : [false, true];
+  for (const compact of modes) {
     let lines = workingLines(working, compact);
     if (!lines.length) {
       omissions.push({ kind: "working", id: working.session_id, reason: "working_budget" });
@@ -360,7 +377,9 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
     tokens: Math.max(0, MEMORY_ADMISSION_LIMITS.totalTokens - tokensUsed - sepForRecall.tokens),
     bytes: Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - bytesUsed - sepForRecall.bytes),
   };
-  let recall = selectRecall(input, load, targets, nowMs, recallLimits.tokens, recallLimits.bytes, omissions, tokenizer);
+  let recall = input.memoryPolicy?.omitRecall
+    ? null
+    : selectRecall(input, load, targets, nowMs, recallLimits.tokens, recallLimits.bytes, omissions, tokenizer);
   if (recall) {
     const sep = separatorCost();
     if (tokensUsed + sep.tokens + recall.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytesUsed + sep.bytes + recall.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {

@@ -582,3 +582,114 @@ test("quoted memory statements beginning with option names are stored literally"
     f.cleanup();
   }
 });
+
+test("request shaping revalidates the frozen Prefix when another live session deletes or supersedes facts", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const agents: AutonomousAgent[] = [];
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    executeMemoryCommand('add invariant "LIVE-GLOBAL-KEEP" --global', options);
+    const firstFact = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "LIVE-DELETED-PREFIX-FACT", pinned: true, now: NOW,
+    });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const liveA = new AutonomousAgent(config, 0, { durable: false });
+    const liveB = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(liveA, liveB);
+    assert.match(String(liveA.getMessages()[0]?.content ?? ""), /LIVE-DELETED-PREFIX-FACT/);
+    assert.match(String(liveB.getMessages()[0]?.content ?? ""), /LIVE-DELETED-PREFIX-FACT/);
+    const preview = JSON.parse(executeMemoryCommand(`delete ${firstFact.fact.id} --json`, options).output);
+    assert.equal(executeMemoryCommand(`delete ${firstFact.fact.id} --confirm ${preview.revision}`, options).success, true);
+    const requestMessages = (liveB as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
+    const shaped = requestMessages.call(liveB, liveB.getMessages());
+    assert.match(String(liveB.getMessages()[0]?.content ?? ""), /LIVE-GLOBAL-KEEP/);
+    assert.ok(!String(liveB.getMessages()[0]?.content ?? "").includes("LIVE-DELETED-PREFIX-FACT"), "unrefreshed live session rebuilds its stored Prefix before shaping");
+    assert.equal(shaped.some((message) => String(message.content).includes("LIVE-DELETED-PREFIX-FACT")), false, "deleted Prefix text never reaches another live session's request");
+
+    const oldPinned = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "LIVE-SUPERSEDED-PREFIX-FACT", pinned: true, now: NOW,
+    });
+    const liveC = new AutonomousAgent(config, 0, { durable: false });
+    const liveD = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(liveC, liveD);
+    assert.match(String(liveC.getMessages()[0]?.content ?? ""), /LIVE-SUPERSEDED-PREFIX-FACT/);
+    assert.match(String(liveD.getMessages()[0]?.content ?? ""), /LIVE-SUPERSEDED-PREFIX-FACT/);
+    const superseded = executeMemoryCommand(`add invariant "LIVE-SUCCESSOR-PREFIX-FACT" --supersedes ${oldPinned.fact.id}`, options);
+    assert.equal(superseded.success, true, superseded.output);
+    const shapedC = (liveC as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(liveC, liveC.getMessages());
+    const promptC = String(liveC.getMessages()[0]?.content ?? "");
+    assert.ok(promptC.includes("LIVE-SUCCESSOR-PREFIX-FACT"), "superseded successor enters the rebuilt Prefix");
+    assert.ok(!promptC.includes("LIVE-SUPERSEDED-PREFIX-FACT"), "superseded original leaves the rebuilt Prefix");
+    assert.equal(shapedC.some((message) => String(message.content).includes("LIVE-SUPERSEDED-PREFIX-FACT")), false);
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("full-request memory pressure sheds Recall then compacts and omits Working before inference", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const gw = await startGateway(() => ({ kind: "tools", calls: [{ name: "task_completed", args: { summary: "Completed under memory pressure." } }] }));
+  let agent: AutonomousAgent | undefined;
+  const originalLog = console.log;
+  const shedLogs: string[] = [];
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    for (let i = 0; i < 8; i++) executeMemoryCommand(`add invariant "GLOBAL-${i} ${"x".repeat(220)}" --global`, options);
+    for (let i = 0; i < 5; i++) executeMemoryCommand(`add invariant "PIN-${i} ${"y".repeat(220)}" --pinned`, options);
+    for (let i = 0; i < 14; i++) executeMemoryCommand(`add invariant "REC-${i} ${"z".repeat(220)}"`, options);
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 2, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    config.contextLimit = 8000;
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: {
+        session_id: agent.getTaskId(), active_goal: `goal ${"g".repeat(200)}`, modified_files: ["a.ts"],
+        verified_invariants: ["v"], failed_attempts: [`f${"a".repeat(200)}`], next_step: `next ${"n".repeat(200)}`, tokens: 50,
+      },
+    });
+    console.log = (...args: any[]) => {
+      const line = String(args[0]);
+      if (line.startsWith("[context_admission]") && line.includes("state=memory_shed")) shedLogs.push(line);
+      if (!line.startsWith("[context_admission]")) originalLog(...args);
+    };
+    const result = await agent.runTurn("Complete the task.");
+    console.log = originalLog;
+    assert.notEqual(result.execution, "BLOCKED", `memory shedding should allow submission, got ${result.reason ?? result.execution}`);
+    assert.ok(gw.requests.length >= 1, "provider receives the admitted request");
+    const payload = JSON.stringify(gw.requests[0]?.body?.messages ?? []);
+    assert.ok(!payload.includes("### Memory Recall"), "Recall is dropped first under full-request pressure");
+    assert.ok(!payload.includes("### Working Memory"), "Working is omitted when compact Working still does not fit");
+    assert.ok(!payload.includes("### Memory Prefix"), "Prefix is rebuilt empty under a new epoch when still oversized");
+    assert.ok(shedLogs.some((line) => line.includes("slot=recall")), "Recall shed is recorded");
+    assert.ok(shedLogs.some((line) => line.includes("slot=working_compact")), "Working compaction shed is recorded");
+    assert.ok(shedLogs.some((line) => line.includes("slot=working_omit")), "Working omission shed is recorded");
+    assert.ok(shedLogs.some((line) => line.includes("slot=prefix")), "Prefix rebuild shed is recorded");
+    const order = shedLogs.map((line) => /slot=([a-z_]+)/.exec(line)?.[1]);
+    assert.deepEqual(order, ["recall", "working_compact", "working_omit", "prefix"], "memory shedding follows the ordered policy");
+  } finally {
+    console.log = originalLog;
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
