@@ -1466,9 +1466,16 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   if (!gcState.acknowledged) {
+    // Every launch would otherwise walk the store (up to the whole budget on a large one) just to repeat the same
+    // notice: estimate and show it once a day. The time lives in its own marker so gc_state.json stays untouched.
+    const noticeMarker = path.join(home, ".nexus", "gc_notice_at");
+    try {
+      if (Date.now() - fs.statSync(noticeMarker).mtimeMs < 24 * 60 * 60 * 1000) return { status: "needs_acknowledgement" };
+    } catch {}
     const dryRunPlan = planRetention({ home, dryRun: true, currentSessionId: options.currentSessionId });
     const mbReclaimable = (dryRunPlan.reclaimableBytes / (1024 * 1024)).toFixed(1);
     const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    try { ensurePrivateDir(path.dirname(noticeMarker)); writePrivateFile(noticeMarker, new Date().toISOString()); } catch {}
     return { status: "needs_acknowledgement", notice };
   }
 
