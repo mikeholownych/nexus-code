@@ -229,6 +229,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Session digest scan stops at the bounded entry/scan limit instead of draining the directory, with overflow still
   reported as `MEMORY_SCAN_TRUNCATED`.
 
+`1abf0681c` addresses the fifteenth independent review of `682bf7fe9`:
+
+- Both streaming and subagent provider-recovery submissions now refresh the admitted projection before every attempt
+  (including retries after waits): if live memory differs, they re-admit and re-count before resending. The
+  length-guarded amended-request recheck also detects live memory changes during async token counting, refreshes and
+  recounts, and carries the reduced admission forward. Test deletes a fact between admission and retry and verifies
+  the resend excludes it with a new epoch digest.
+- Session digest pruning now skips destructive deletion on an incomplete scan and returns
+  `{ pruned, incomplete }` from `saveSessionDigest`; incomplete overflow retains all records and is surfaced to the
+  writer, while complete retention still prunes to ten.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -269,3 +280,4 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Latest follow-up `350264d07`: tsc/build/lint/check_no_new_any (CI base)/check_sdk_first/complexity exit 0; focused
   memory/context/rules/compaction suites 120 passed on Node 24 and 120 on Node 22.
 - Follow-up `14ca21337`: same gates exit 0; focused suites 122 passed on Node 24 and 122 on Node 22.
+- Follow-up `1abf0681c`: same gates exit 0; focused suites 123 passed on Node 24 and 123 on Node 22.
