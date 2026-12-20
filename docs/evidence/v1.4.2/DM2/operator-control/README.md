@@ -147,6 +147,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   `MEMORY_SCAN_TRUNCATED` in diagnostics instead of silently disagreeing, and tests cover both complete 257-entry
   retention and visible overflow above the scan bound.
 
+`60430e247` addresses the eighth independent review of `0afe12305`:
+
+- Project-tier deletion, pin/unpin, pruning, working-state and session-digest writers now require the verified DM1
+  ignore policy before publishing any runtime file (including delete journals/state); tests corrupt
+  `.nexus/.gitignore` and verify delete state, working state, digest directories and fact updates fail closed without
+  creating files.
+- Tokenizer-backed slot admission now checks fit against the complete rendered candidate slot (header, lines and
+  separators), not summed fragment counts, so individual Prefix/Recall ceilings cannot be exceeded; test uses a
+  boundary-sensitive tokenizer and verifies whole-item omission.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
