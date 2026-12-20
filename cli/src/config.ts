@@ -21,6 +21,8 @@ import { managedPolicy } from "./core/policy_runtime.js";
 import { readSmallFile } from "./core/checkout_trust.js";
 import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
+import { isWorkspaceTrusted } from "./workspace_trust.js";
+import { loadRulesConfig } from "./rules/config.js";
 import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
@@ -620,6 +622,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const verifierTimeoutRaw = Number(effectiveSetting("NEXUS_VERIFIER_TIMEOUT_SECS"));
   const verifierTimeoutSecs = Number.isFinite(verifierTimeoutRaw) && verifierTimeoutRaw > 0 ? verifierTimeoutRaw : undefined;
   const retainDeniedDiffs = configuredRetainDeniedDiffs(options);
+  const rules = loadRulesConfig({
+    workspace,
+    homeDir: operatorConfigHome(),
+    trustedWorkspace: isWorkspaceTrusted(workspace, readOnly),
+    flags: { maxBytes: options.rulesMaxBytes, maxTokens: options.rulesMaxTokens },
+  });
   const taskClass = effectiveSetting("NEXUS_TASK_CLASS") || effectiveSetting("LOCAL_LLM_TASK_CLASS") || undefined;
   const plannerTaskClass = effectiveSetting("PLANNER_TASK_CLASS") || undefined;
   return {
@@ -642,6 +650,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     approvalMode,
     yes,
     fullAccess,
+    rules,
     sandbox,
     ...(expanded.profile ? { sandboxProfile: expanded.profile } : {}),
     fallbackEndpoints,

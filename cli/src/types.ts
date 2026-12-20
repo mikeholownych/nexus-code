@@ -1,3 +1,4 @@
+import type { RulesConfig } from "./rules/config.js";
 import type { QualityChangeBinding } from "./core/operation.js";
 
 export interface FunctionCall {
@@ -162,6 +163,8 @@ export interface HarnessConfig {
   surface?: "repl" | "tui" | "headless" | string;
   reasoningEffort?: string;  // OpenAI Responses reasoning effort; enables owner-scoped reasoning replay
   anthropicThinkingBudget?: number; // Anthropic extended-thinking budget tokens; enables signed thinking replay
+  /** Effective Markdown rules settings (`[rules]` in operator/project nexus.toml plus explicit flags). */
+  rules?: RulesConfig;
   /** Operator-owned defaults for durable operation scheduling; the tool-dispatch ceiling is operator-only. */
   operationPolicy?: Partial<{
     maxWaitMs: number;

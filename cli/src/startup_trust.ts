@@ -1,7 +1,8 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { getProjectRules } from "./git.js";
+import { operatorConfigHome } from "./config.js";
+import { resolveRules } from "./rules/projection.js";
 import { isWorkspaceTrusted, setWorkspaceTrusted } from "./workspace_trust.js";
 
 export type WorkspaceTrustDecision = "trusted" | "untrusted" | "exit";
@@ -111,7 +112,10 @@ export function trustedProjectRules(
   workspace: string,
   isTrusted: (workspace: string) => boolean = isWorkspaceTrusted,
 ): string | null {
-  return isTrusted(workspace) ? getProjectRules(workspace, { trusted: true }) : null;
+  const trusted = isTrusted(workspace);
+  const resolution = resolveRules({ workspace, homeDir: operatorConfigHome(), trusted });
+  if (!trusted && resolution.includeSourceIds.length === 0) return null;
+  return resolution.prompt;
 }
 
 /**

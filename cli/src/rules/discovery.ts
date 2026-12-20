@@ -64,6 +64,8 @@ export interface DiscoverInput {
   fs?: RuleFs;
   isIgnoredLocal?: (relPath: string) => boolean | undefined;
   allowLocalOutsideGit?: boolean;
+  /** When false, only operator-global sources are read; project files stay untouched until trusted. */
+  trusted?: boolean;
 }
 
 export const RULE_LIMITS = Object.freeze({
@@ -396,6 +398,7 @@ export function discoverRuleSources(input: DiscoverInput): RuleDiscovery {
     loadPrimary(ctx, "global", ".nexus", ["AGENTS.md"], false);
     loadModules(ctx, "global");
   }
+  if (input.trusted === false) return finalize(ctx, []);
   loadPrimary(ctx, "project", "", ctx.names, ctx.firstOnly);
   loadModules(ctx, "project");
   const targets = loadSubpaths(ctx, input.targets);

@@ -87,7 +87,7 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   const value = args.trim().toLowerCase();
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
-  if (name === "review") return true;
+  if (name === "review" || name === "rules") return true;
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -1798,6 +1798,7 @@ export class SidecarServer {
 /** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
+  if (name === "rules") return true;
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");
   if (name === "diff") {
     const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
