@@ -660,3 +660,36 @@ test("pin, delete and prune settle pending add transactions under the tier lock 
     f.cleanup();
   }
 });
+
+test("delete journal keeps unresolved deletions and refuses new deletes when it cannot retain them", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const first = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Unresolved delete suppressed fact", pinned: true, now: NOW });
+    const second = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Second deletable fact", now: NOW });
+    const third = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Third fact after full journal", now: NOW });
+    const complete = Array.from({ length: 256 - 1 }, (_, i) => ({
+      id: `complete-${i}`, tier: "project", revision: "a".repeat(64), archiveMatches: 0, stage: "complete",
+    }));
+    const prepared = { id: first.fact.id, tier: "project", revision: "b".repeat(64), archiveMatches: 0, stage: "prepared" };
+    fs.mkdirSync(path.dirname(paths.projectDeleteState), { recursive: true });
+    fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: [...complete, prepared] }) + "\n", { mode: 0o600 });
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.ok(!loaded.projectFacts.some((fact) => fact.id === first.fact.id), "unresolved prepared delete suppresses recall/admission");
+    const removed = deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: second.fact.id });
+    assert.equal(removed.id, second.fact.id);
+    const after = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ id: string; stage: string }> };
+    assert.equal(after.entries.length, 256);
+    assert.ok(after.entries.some((entry) => entry.id === first.fact.id && entry.stage === "prepared"), "unresolved prepared entry is never rotated out");
+    assert.ok(!after.entries.some((entry) => entry.id === "complete-0"), "oldest completed tombstones rotate first");
+
+    const fullPrepared = Array.from({ length: 256 }, (_, i) => ({
+      id: i === 0 ? first.fact.id : `prepared-${i}`, tier: "project", revision: "c".repeat(64), archiveMatches: 0, stage: "prepared",
+    }));
+    fs.writeFileSync(paths.projectDeleteState, JSON.stringify({ schemaVersion: 1, entries: fullPrepared }) + "\n", { mode: 0o600 });
+    assert.throws(() => deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: third.fact.id }), /MEMORY_DELETE_JOURNAL_FULL/);
+    assert.ok(decodeMemory("project", fs.readFileSync(paths.projectFacts)).some((fact) => fact.id === third.fact.id), "refused delete leaves the active fact untouched");
+  } finally {
+    f.cleanup();
+  }
+});

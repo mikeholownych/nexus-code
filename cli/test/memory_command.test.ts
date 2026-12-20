@@ -13,6 +13,7 @@ import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
 import type { ChatMessage } from "../src/types.js";
 import { startGateway } from "./helpers/provider_fixture.js";
+import { calculateContextBudget } from "../src/tokens.js";
 
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-command-"));
@@ -732,6 +733,8 @@ test("add and prune previews require a fresh matching confirmation and reject st
     assert.equal(addPreview.preview, true);
     assert.equal(addPreview.confirmed, false);
     assert.match(addPreview.revision, /^[a-f0-9]{64}$/);
+    assert.equal(addPreview.fact.id, undefined, "preview never presents the provisional ID as the committed one");
+    assert.match(addPreview.fact.provisional_id, /^[a-f0-9]{32}$/);
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 0, "add preview does not publish");
     const staleAdd = executeMemoryCommand(`add invariant "CONFIRMED-ADD-PREVIEW" --global --json --confirm ${"0".repeat(64)}`, options);
     assert.equal(staleAdd.success, false);
@@ -739,7 +742,9 @@ test("add and prune previews require a fresh matching confirmation and reject st
     const confirmedAdd = executeMemoryCommand(`add invariant "CONFIRMED-ADD-PREVIEW" --global --json --confirm ${addPreview.revision}`, options);
     assert.equal(confirmedAdd.success, true, confirmedAdd.output);
     assert.equal(confirmedAdd.mutated, true);
-    assert.equal(JSON.parse(confirmedAdd.output).confirmed, true);
+    const confirmedReport = JSON.parse(confirmedAdd.output);
+    assert.equal(confirmedReport.confirmed, true);
+    assert.match(confirmedReport.fact.id, /^[a-f0-9]{32}$/);
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 1);
 
     const staleCandidate = addMemoryFact({
@@ -845,6 +850,51 @@ test("live memory edits during asynchronous counting repeat admission and bind d
     });
     assert.equal(JSON.stringify((agent as any).admittedRequest.messages), boundText);
     assert.equal((agent as any).admittedRequest.memoryDigest, bound.memoryDigest);
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("estimate-only admission rejects an over-budget bound projection by shedding and re-admitting", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    for (let i = 0; i < 8; i++) addConfirmed(options, `add invariant "EST-GLOBAL-${i} ${"x".repeat(220)}" --global`);
+    for (let i = 0; i < 5; i++) addConfirmed(options, `add invariant "EST-PIN-${i} ${"y".repeat(220)}" --pinned`);
+    for (let i = 0; i < 14; i++) addConfirmed(options, `add invariant "EST-REC-${i} ${"z".repeat(220)}"`);
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "auto", fullAccess: true });
+    config.contextLimit = 8000;
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: {
+        session_id: agent.getTaskId(), active_goal: `goal ${"g".repeat(200)}`, modified_files: ["a.ts"],
+        verified_invariants: ["v"], failed_attempts: [`f${"a".repeat(200)}`], next_step: `next ${"n".repeat(200)}`, tokens: 50,
+      },
+    });
+    (agent as any).capabilities = {
+      model: "m", observedAt: new Date().toISOString(), discovery: "supported",
+      advertised: { via: "catalog", contextLength: 8000, tokenize: false },
+      tokenCounting: "unsupported", contextLimit: 8000, contextSource: "operator",
+      outputAllowance: 1000, outputSource: "operator",
+    };
+    const noCountClient = { endpoint: config.endpoint, getModel: () => "m", setOutputAllowance: () => {} };
+    await (agent as any).measureAdmission(noCountClient, 1, "estimate-only-overflow", undefined);
+    const bound = (agent as any).admittedRequest;
+    assert.ok(bound, "measurement binds a fitting projection even without worker counting");
+    const budget = calculateContextBudget(bound.messages, agent.getEffectiveTools(), 8000).totalActiveTokens;
+    assert.ok(budget <= 6000, `bound estimate ${budget} must fit the 8000 window after reserves`);
+    assert.equal(Boolean((agent as any).memoryShedding.recall || (agent as any).memoryShedding.working !== "full" || (agent as any).memoryShedding.prefix), true, "overflow is resolved by ordered memory shedding");
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

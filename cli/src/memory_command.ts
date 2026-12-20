@@ -89,6 +89,11 @@ function factReport(fact: MemoryFact, tier: MemoryTier, admission?: FactAdmissio
   };
 }
 
+function provisionalFactReport(fact: MemoryFact, tier: MemoryTier): Record<string, unknown> {
+  const { id: provisionalId, ...rest } = factReport(fact, tier);
+  return { ...rest, provisional_id: provisionalId };
+}
+
 function admissionStatuses(projection: ReturnType<typeof projectMemory>): Map<string, FactAdmissionStatus> {
   const map = new Map<string, FactAdmissionStatus>();
   const assign = (slot: "prefix" | "recall", ids: readonly string[]): void => {
@@ -345,12 +350,12 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
               success: true, mutated: false,
               output: JSON.stringify({
                 schemaVersion: 1, status: preview.status, dry_run: true, preview: true, confirmed: false,
-                fact: factReport(preview.fact, parsed.tier), superseded: preview.superseded ? factReport(preview.superseded, parsed.tier) : null,
+                fact: provisionalFactReport(preview.fact, parsed.tier), superseded: preview.superseded ? factReport(preview.superseded, parsed.tier) : null,
                 evicted: preview.evicted.map((fact) => fact.id), warnings: preview.warnings.map(safeText), revision: preview.revision,
               }, null, 2),
             };
           }
-          const action = preview.status === "duplicate" ? `Duplicate of ${parsed.tier} memory ${preview.fact.id}` : `Would add ${parsed.tier} memory ${preview.fact.id} (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`;
+          const action = preview.status === "duplicate" ? `Duplicate of ${parsed.tier} memory ${preview.fact.id}` : `Would add ${parsed.tier} memory (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`;
           const extras = [
             preview.superseded ? `supersedes ${preview.superseded.id}` : "",
             preview.evicted.length ? `evicted ${preview.evicted.map((fact) => fact.id).join(", ")}` : "",
@@ -361,12 +366,12 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
         }
         const previewReport = {
           schemaVersion: 1, status: preview.status, preview: true, confirmed: false, dry_run: false,
-          fact: factReport(preview.fact, parsed.tier), superseded: preview.superseded ? factReport(preview.superseded, parsed.tier) : null,
+          fact: provisionalFactReport(preview.fact, parsed.tier), superseded: preview.superseded ? factReport(preview.superseded, parsed.tier) : null,
           evicted: preview.evicted.map((fact) => fact.id), warnings: preview.warnings.map(safeText), revision: preview.revision,
         };
         if (parsed.json) return { success: true, mutated: false, output: JSON.stringify(previewReport, null, 2) };
         const lines = [
-          `${preview.status === "duplicate" ? "Duplicate" : "Add preview"}: ${parsed.tier} memory ${preview.fact.id} (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`,
+          `${preview.status === "duplicate" ? `Duplicate of ${parsed.tier} memory ${preview.fact.id}` : `Add preview: ${parsed.tier} memory (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`}`,
           `Statement: ${safeText(preview.fact.statement)}`,
           ...(preview.superseded ? [`Supersedes: ${preview.superseded.id}`] : []),
           ...(preview.evicted.length ? [`Evicts: ${preview.evicted.map((fact) => fact.id).join(", ")}`] : []),

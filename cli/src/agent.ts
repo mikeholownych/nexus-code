@@ -3928,21 +3928,25 @@ export class AutonomousAgent {
             : `request counting ${this.tokenCountingDetail}`;
         }
       }
-      // A live memory edit during asynchronous counting invalidates the counted projection: re-admit and recount.
-      if (count) {
-        this.requestMessages(this.messages);
-        if (this.lastRequestMemoryDigest !== memoryDigest) {
-          if (memoryRetries++ >= 3) {
-            throw new ContextBudgetError(estimate, reserves.completion, reserves.toolResponse, limit, { source: "client_estimate", unmeasured: "memory changed repeatedly during admission" });
-          }
-          this.admittedRequest = undefined;
-          await this.admitWithFindings(client, step, requestId, signal);
-          round = -1;
-          continue;
+      // A live memory edit after admission (or during asynchronous counting) invalidates the shaped projection:
+      // re-admit and re-measure the fresh projection instead of binding an unchecked payload.
+      this.requestMessages(this.messages);
+      if (this.lastRequestMemoryDigest !== memoryDigest) {
+        if (memoryRetries++ >= 3) {
+          throw new ContextBudgetError(estimate, reserves.completion, reserves.toolResponse, limit, { source: "client_estimate", unmeasured: "memory changed repeatedly during admission" });
         }
+        this.admittedRequest = undefined;
+        await this.admitWithFindings(client, step, requestId, signal);
+        round = -1;
+        continue;
       }
       const source: CountSource = count?.source ?? "client_estimate";
       const tokens = count?.promptTokens ?? estimate;
+      const promptCeiling = this.rejectedFallbackTargetTokens;
+      const promptEstimate = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
+      const fitsAdmission = (promptTokens: number): boolean =>
+        isContextAdmissible(promptTokens, limit, reserves.completion, reserves.toolResponse)
+        && (promptCeiling === undefined || promptTokens <= promptCeiling);
       this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(count?.limitsVersion ? { limitsVersion: count.limitsVersion } : {}), ...(count?.contextLength ? { contextLength: count.contextLength } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
       if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
         console.log(`[token_count] step=${step} request_id=${requestId} source=${source} prompt_tokens=${tokens} client_estimate=${estimate} context_limit=${limit} (${caps?.contextSource ?? "client_default"}) output_allowance=${reserves.completion} (${caps?.outputSource ?? "client_default"}) tool_headroom_policy=${reserves.toolResponse}${count?.workerId ? ` worker=${count.workerId}` : ""}${count?.limitsVersion ? ` limits_version=${count.limitsVersion}` : ""}${unmeasured ? ` unmeasured="${unmeasured}"` : ""}`);
@@ -3951,8 +3955,17 @@ export class AutonomousAgent {
         throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, unmeasured: `strict counting: ${unmeasured ?? `only a ${source} count is available`}` });
       }
       if (!count) {
-        this.admittedRequest = { messages, tools, memoryDigest };
-        return;
+        if (fitsAdmission(promptEstimate)) {
+          this.admittedRequest = { messages, tools, memoryDigest };
+          return;
+        }
+        if (this.shedNextMemoryStage(step, requestId, "estimate_overflow")) {
+          this.admittedRequest = undefined;
+          await this.admitWithFindings(client, step, requestId, signal);
+          round = -1;
+          continue;
+        }
+        throw new ContextBudgetError(promptEstimate, reserves.completion, reserves.toolResponse, limit, { source, ...(unmeasured ? { unmeasured } : {}) });
       }
       // The counted worker reports a different capacity than the provider advertised: refresh before relying on either.
       // (Compared with the advertised capacity, not the limit in effect, which an operator may have set lower.)
@@ -3962,7 +3975,7 @@ export class AutonomousAgent {
         continue;
       }
       if (estimate > 0) this.estimateScale = Math.min(4, Math.max(0.5, count.promptTokens / estimate));
-      if (isContextAdmissible(count.promptTokens, limit, reserves.completion, reserves.toolResponse)) {
+      if (fitsAdmission(count.promptTokens)) {
         this.admittedRequest = { messages, tools, memoryDigest };
         return;
       }

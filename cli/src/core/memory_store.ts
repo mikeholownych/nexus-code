@@ -351,6 +351,25 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
   return entries;
 }
 
+/** Keep every unresolved deletion until recovery; rotate only completed tombstones and refuse when full. */
+function boundDeleteEntries(entries: readonly DeleteStateEntry[]): DeleteStateEntry[] {
+  const unresolved = entries.filter((entry) => entry.stage === "prepared").length;
+  if (unresolved > DELETE_STATE_MAX_ENTRIES) {
+    throw new MemoryStoreError("MEMORY_DELETE_JOURNAL_FULL", "unresolved deletion journal entries fill the journal; recover pending deletions first");
+  }
+  let completesToDrop = entries.filter((entry) => entry.stage === "complete").length - (DELETE_STATE_MAX_ENTRIES - unresolved);
+  if (completesToDrop <= 0) return [...entries];
+  const kept: DeleteStateEntry[] = [];
+  for (const entry of entries) {
+    if (entry.stage === "complete" && completesToDrop > 0) {
+      completesToDrop--;
+      continue;
+    }
+    kept.push(entry);
+  }
+  return kept;
+}
+
 function writeDeleteState(file: string, root: string, entries: readonly DeleteStateEntry[]): void {
   const dir = path.dirname(file);
   ensureContainedDirectory(root, dir);
@@ -1272,7 +1291,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       }
       const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
       const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared" };
-      const preparedEntries = [...entries, prepared].slice(-DELETE_STATE_MAX_ENTRIES);
+      const preparedEntries = boundDeleteEntries([...entries, prepared]);
       writeDeleteState(stateFile, root, preparedEntries);
       // Archive purge is published and verified before the active record is removed. If anything below fails,
       // pausing admission suppresses the ID; a retry can still find the active record and finish the purge.
@@ -1280,7 +1299,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       const kept = loaded.facts.filter((fact) => fact.id !== input.id);
       writeCanonical(paths, root, target, kind, kept);
       const tombstone: DeleteStateEntry = { ...prepared, stage: "complete" };
-      writeDeleteState(stateFile, root, [...entries, tombstone].slice(-DELETE_STATE_MAX_ENTRIES));
+      writeDeleteState(stateFile, root, boundDeleteEntries([...entries, tombstone]));
       return {
         fact: loaded.facts[index]!,
         tier,
