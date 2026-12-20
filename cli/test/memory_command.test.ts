@@ -250,3 +250,51 @@ test("request-time Recall receives active file targets and the current branch", 
     f.cleanup();
   }
 });
+
+test("entering and leaving read-only authority rebuilds the stored prefix for project memory", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    executeMemoryCommand('add invariant "GLOBAL-TRANSITION" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    executeMemoryCommand('add invariant "PROJECT-TRANSITION" --pinned', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /PROJECT-TRANSITION/);
+    agent.setApprovalMode("read-only");
+    const readOnlyPrompt = String(agent.getMessages()[0]?.content ?? "");
+    assert.match(readOnlyPrompt, /GLOBAL-TRANSITION/);
+    assert.ok(!readOnlyPrompt.includes("PROJECT-TRANSITION"), "stored prefix drops project memory on entering read-only");
+    agent.setApprovalMode("review");
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /PROJECT-TRANSITION/, "leaving read-only restores eligible project memory");
+    agent.setCheckpointReadOnlyFallback(true);
+    assert.ok(!String(agent.getMessages()[0]?.content ?? "").includes("PROJECT-TRANSITION"), "checkpoint fallback also rebuilds prefix");
+    agent.setCheckpointReadOnlyFallback(false);
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /PROJECT-TRANSITION/);
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("slash supersession omits omitted --pinned so the inherited pin is preserved", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const first = JSON.parse(executeMemoryCommand('add invariant "Pinned slash fact" --pinned --json', options).output);
+    assert.equal(first.fact.pinned, true);
+    const successor = JSON.parse(executeMemoryCommand(`add invariant "Pinned slash successor" --supersedes ${first.fact.id} --json`, options).output);
+    assert.equal(successor.fact.pinned, true);
+    assert.equal(successor.fact.supersedes, first.fact.id);
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts;
+    assert.equal(loaded.length, 1);
+    assert.equal(loaded[0]?.pinned, true);
+  } finally {
+    f.cleanup();
+  }
+});

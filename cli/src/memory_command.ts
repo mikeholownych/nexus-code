@@ -164,14 +164,14 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
   return { success: false, output: `Memory record not found: ${safeText(id)}${suffix}` };
 }
 
-function parseAdd(args: string[]): { category: MemoryCategory; statement: string; tier: MemoryTier; scopePaths: string[]; supersedes?: string; pinned: boolean; json: boolean; dryRun: boolean } | string {
+function parseAdd(args: string[]): { category: MemoryCategory; statement: string; tier: MemoryTier; scopePaths: string[]; supersedes?: string; pinned?: boolean; json: boolean; dryRun: boolean } | string {
   if (args.length < 2) return USAGE;
   const category = args[0]!.toLowerCase() as MemoryCategory;
   const words: string[] = [];
   const scopePaths: string[] = [];
   let tier: MemoryTier = "project";
   let supersedes: string | undefined;
-  let pinned = false;
+  let pinned: boolean | undefined;
   let json = false;
   let dryRun = false;
   for (let i = 1; i < args.length; i++) {
@@ -197,7 +197,7 @@ function parseAdd(args: string[]): { category: MemoryCategory; statement: string
   }
   const statement = words.join(" ").trim();
   if (!statement) return "Memory statement must not be empty";
-  return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), pinned, json, dryRun };
+  return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), ...(pinned !== undefined ? { pinned } : {}), json, dryRun };
 }
 
 function mutationAllowed(options: MemoryCommandOptions, dryRun: boolean): string | null {
@@ -226,7 +226,7 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
       const result = addMemoryFact({
         workspace: options.workspace, homeDir: options.homeDir, tier: parsed.tier, trusted: options.trusted === true,
         category: parsed.category, statement: parsed.statement, scopePaths: parsed.scopePaths,
-        ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}), pinned: parsed.pinned,
+        ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}), ...(parsed.pinned !== undefined ? { pinned: parsed.pinned } : {}),
         ...(options.now ? { now: options.now } : {}), dryRun: parsed.dryRun || options.dryRun === true,
       });
       if (parsed.json) {

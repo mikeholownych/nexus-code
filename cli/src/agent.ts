@@ -1003,6 +1003,7 @@ export class AutonomousAgent {
     if (this.isolatedReviewer && mode !== "read-only") {
       return;
     }
+    const previousReadOnly = this.isReadOnly();
     // GV-1: a mode that managed policy disables is not entered at runtime (`/mode auto`, an "always" answer). The mode
     // stays as it is and the operator is told which policy decided; the call being approved is not affected.
     const clamp = clampRuntimeApprovalMode(this.bridge?.getSecurityManager().getEffectivePolicy() ?? managedPolicy(), this.config.approvalMode ?? "review", mode, "A request for approval mode 'auto'");
@@ -1023,6 +1024,7 @@ export class AutonomousAgent {
     this.config.readOnly = configuredReadOnly;
     this.config.fullAccess = mode === "auto" ? this.configuredFullAccess : false;
     this.applyReadOnlyAuthority(this.checkpointReadOnlyFallback || configuredReadOnly);
+    this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     this.clearApprovedEgressOrigins();
     this.clearApprovedVerifiers();
   }
@@ -1077,12 +1079,22 @@ export class AutonomousAgent {
 
   /** Restrict this session to read-only authority when its workspace cannot be safely checkpointed. */
   public setCheckpointReadOnlyFallback(enabled: boolean): void {
+    const previousReadOnly = this.isReadOnly();
     this.checkpointReadOnlyFallback = enabled;
     this.applyReadOnlyAuthority(this.readOnlyForMode(this.config.approvalMode ?? "review"));
+    this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     if (enabled) {
       this.clearApprovedEgressOrigins();
       this.clearApprovedVerifiers();
     }
+  }
+
+  /** Effective read-only changes alter memory trust; rebuild the stored prompt so no project prefix survives. */
+  private refreshSystemPromptAfterAuthorityChange(previousReadOnly: boolean): void {
+    if (this.isReadOnly() === previousReadOnly) return;
+    const first = this.messages?.[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    this.messages[0] = { ...first, content: this.buildSystemPrompt() };
   }
 
   public isReadOnly(): boolean {

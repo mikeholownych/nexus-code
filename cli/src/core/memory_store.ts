@@ -18,6 +18,7 @@ import {
 } from "./memory_schema.js";
 import { redactForPersistence } from "./persistence_protection.js";
 import { initializeMemoryIgnore } from "./memory_initialize.js";
+import { git as hardenedGit } from "../worktrunk/git.js";
 
 export type MemoryTier = "global" | "project";
 export type MemoryCategory = MemoryFact["category"];
@@ -522,38 +523,59 @@ function appendArchive(paths: MemoryPaths, root: string, archive: string, facts:
   const dir = path.dirname(archive);
   ensureContainedDirectory(root, dir);
   if (!contained(root, archive)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "archive escapes its authorized root");
-  const lines = facts.map((fact) => JSON.stringify(redactForPersistence(fact))).join("\n") + "\n";
+  const newFacts = facts.map((fact) => redactForPersistence(fact));
+  const newIds = new Set(newFacts.map((fact) => fact.id));
   const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
   if (existing.status === "invalid") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable");
-  const old = existing.status === "ok" ? existing.bytes!.toString("utf8") : "";
-  let combined = old + lines;
-  while (Buffer.byteLength(combined, "utf8") > MEMORY_LIMITS.archiveBytes) {
-    const cut = combined.indexOf("\n");
-    if (cut < 0) break;
-    combined = combined.slice(cut + 1);
+  const oldLines = existing.status === "ok" ? existing.bytes!.toString("utf8").split("\n").filter((line) => line.length > 0) : [];
+  const records: string[] = [];
+  for (const line of oldLines) {
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      if (typeof parsed.id === "string" && newIds.has(parsed.id)) continue;
+    } catch {}
+    records.push(line);
   }
+  for (const fact of newFacts) records.push(JSON.stringify(fact));
+  while (records.length > 0 && Buffer.byteLength(records.join("\n") + "\n", "utf8") > MEMORY_LIMITS.archiveBytes) records.shift();
+  const content = records.length ? records.join("\n") + "\n" : "";
   const temp = path.join(dir, `.evicted.${randomUUID()}.tmp`);
-  const fd = fs.openSync(temp, "wx", 0o600);
+  let renamed = false;
   try {
-    writeFully(fd, Buffer.from(combined, "utf8"), "Could not write memory archive");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
+    const fd = fs.openSync(temp, "wx", 0o600);
+    try {
+      writeFully(fd, Buffer.from(content, "utf8"), "Could not write memory archive");
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(temp, archive);
+    renamed = true;
+    fsyncDirectoryDurably(dir);
+  } catch {
+    if (!renamed) { try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
+    throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be published");
   }
-  fs.renameSync(temp, archive);
-  fsyncDirectoryDurably(dir);
 }
 
-function projectIgnoreWarning(workspace: string, trusted: boolean): string | undefined {
-  if (!trusted) return undefined;
+function isInsideGitWorktree(workspace: string): boolean {
   try {
-    fs.lstatSync(path.join(workspace, ".git"));
+    const result = hardenedGit(workspace, ["rev-parse", "--is-inside-work-tree"], { allowFailure: true, timeoutMs: 2000 });
+    return result.status === 0 && result.stdout.trim() === "true";
   } catch {
+    return false;
+  }
+}
+
+/** Require the DM1 verified ignore policy before publishing project facts in a Git workspace. */
+function requireProjectIgnorePolicy(workspace: string, trusted: boolean): string | undefined {
+  if (!trusted) return undefined;
+  if (!isInsideGitWorktree(workspace)) {
     return "MEMORY_IGNORE_UNSAFE: non-Git workspace; facts stay in the private memory directory";
   }
   const result = initializeMemoryIgnore(workspace, "writable");
   if (result.status === "ready") return undefined;
-  return "MEMORY_IGNORE_UNSAFE: project memory ignore policy is unavailable; facts stay in the private memory directory";
+  throw new MemoryStoreError("MEMORY_IGNORE_UNSAFE", "project memory ignore policy could not be verified; no project fact was published");
 }
 
 export interface AddMemoryFactInput {
@@ -631,8 +653,9 @@ function findDuplicate(facts: readonly MemoryFact[], category: MemoryCategory, s
 
 function evictProjectFacts(proposed: MemoryFact[], newId: string, nowMs: number): { kept: MemoryFact[]; evicted: MemoryFact[] } {
   let kept = [...proposed];
+  if (encodedFactsBytes(kept) <= MEMORY_LIMITS.projectBytes) return { kept, evicted: [] };
   const evicted: MemoryFact[] = [];
-  while (encodedFactsBytes(kept) > MEMORY_LIMITS.projectBytes) {
+  while (encodedFactsBytes(kept) > MEMORY_LIMITS.projectEvictTargetBytes) {
     const unpinned = kept.filter((fact) => !fact.pinned)
       .sort((a, b) => scoreOf(a, nowMs) - scoreOf(b, nowMs) || a.last_used_at.localeCompare(b.last_used_at) || a.id.localeCompare(b.id));
     if (!unpinned.length) throw new MemoryStoreError("MEMORY_FULL", "project memory is full and every fact is pinned");
@@ -640,7 +663,6 @@ function evictProjectFacts(proposed: MemoryFact[], newId: string, nowMs: number)
     if (victim.id === newId) throw new MemoryStoreError("MEMORY_FULL", "the new fact would be evicted; run /memory prune first");
     kept = kept.filter((fact) => fact.id !== victim.id);
     evicted.push(victim);
-    if (encodedFactsBytes(kept) <= MEMORY_LIMITS.projectEvictTargetBytes) break;
   }
   return { kept, evicted };
 }
@@ -715,16 +737,15 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
       return { status: "added", fact, superseded, evicted, warnings };
     }
     if (tier === "project") {
-      const ignoreWarning = projectIgnoreWarning(paths.workspace, true);
+      const ignoreWarning = requireProjectIgnorePolicy(paths.workspace, true);
       if (ignoreWarning) warnings.push(ignoreWarning);
     }
-    writeCanonical(paths, root, target, kind, kept);
     const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
     const displaced = [...evicted, ...(superseded ? [superseded] : [])];
-    if (displaced.length) {
-      try { appendArchive(paths, root, archive, displaced); }
-      catch { warnings.push("MEMORY_ARCHIVE_FAILED"); }
-    }
+    // Archive displaced records idempotently first: if the active publication then fails, the old active
+    // records remain present and a retry cannot lose or duplicate the displaced entries.
+    if (displaced.length) appendArchive(paths, root, archive, displaced);
+    writeCanonical(paths, root, target, kind, kept);
     if (evicted.length) warnings.push(`evicted ${evicted.length} unpinned fact(s) to stay within the project store cap`);
     return { status: "added", fact, superseded, evicted, warnings };
   });

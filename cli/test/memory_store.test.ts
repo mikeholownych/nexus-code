@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { decodeMemory, encodeMemory, type MemoryFact, type SessionDigest, type WorkingState } from "../src/core/memory_schema.js";
 import {
@@ -105,6 +106,9 @@ test("pin caps reject displacement while unpinned project overflow evicts by sco
         category: "invariant", statement: `Unpinned low-rank convention ${i} ${"y".repeat(80)}`, now: NOW,
       });
       evictedTotal += added.evicted.length;
+      if (added.evicted.length > 0) {
+        assert.ok(fs.readFileSync(memoryPaths(f.workspace, f.home).projectFacts).length <= MEMORY_LIMITS.projectEvictTargetBytes, "overflow eviction continues to the 0.85 retention target");
+      }
     }
     for (let i = 0; i < 12; i++) {
       const added = addMemoryFact({
@@ -112,6 +116,9 @@ test("pin caps reject displacement while unpinned project overflow evicts by sco
         category: "invariant", statement: `Unpinned high-rank convention ${i} ${"z".repeat(260)}`, now: NOW,
       });
       evictedTotal += added.evicted.length;
+      if (added.evicted.length > 0) {
+        assert.ok(fs.readFileSync(memoryPaths(f.workspace, f.home).projectFacts).length <= MEMORY_LIMITS.projectEvictTargetBytes, "overflow eviction continues to the 0.85 retention target");
+      }
     }
     assert.ok(evictedTotal > 0, "project store evicted lower-ranked unpinned facts");
     const paths = memoryPaths(f.workspace, f.home);
@@ -305,6 +312,59 @@ test("session digest retention prioritizes timestamps rather than filenames and 
     assert.equal(files.length, 10);
     assert.ok(files.includes("newest-session.json"));
     assert.ok(!files.includes("zzz-old.json"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("Git workspaces require a verified ignore policy before publishing project facts", () => {
+  const f = fixture();
+  const saved = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: f.workspace });
+    fs.mkdirSync(path.join(f.workspace, ".nexus"), { recursive: true });
+    fs.writeFileSync(path.join(f.workspace, ".nexus", ".gitignore"), "# BEGIN Nexus memory v1\n");
+    assert.throws(() => addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Blocked by unsafe ignore", now: NOW,
+    }), /MEMORY_IGNORE_UNSAFE/);
+    const paths = memoryPaths(f.workspace, f.home);
+    assert.equal(fs.existsSync(paths.projectFacts), false, "no fact file is published before ignore verification");
+  } finally {
+    if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE;
+    else process.env.NEXUS_TRUST_WORKSPACE = saved;
+    f.cleanup();
+  }
+});
+
+test("archive publication precedes active replacement and retries are idempotent after a failed archive", () => {
+  const f = fixture();
+  try {
+    const first = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Original superseded invariant", now: NOW });
+    const paths = memoryPaths(f.workspace, f.home);
+    const archiveDir = path.dirname(paths.projectArchive);
+    fs.mkdirSync(archiveDir, { recursive: true });
+    const outside = path.join(f.root, "outside-archive.jsonl");
+    fs.writeFileSync(outside, "", { mode: 0o600 });
+    fs.symlinkSync(outside, paths.projectArchive);
+    assert.throws(() => addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Successor must not land without archive", supersedes: first.fact.id, now: NOW,
+    }), /MEMORY_ARCHIVE_INVALID|MEMORY_PATH_ESCAPE/);
+    const activeAfterFailure = decodeMemory("project", fs.readFileSync(paths.projectFacts));
+    assert.deepEqual(activeAfterFailure.map((fact) => fact.id), [first.fact.id], "failed archive leaves the active store unchanged");
+    fs.unlinkSync(paths.projectArchive);
+    const retry = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Successor after archive repair", supersedes: first.fact.id, now: NOW,
+    });
+    assert.equal(retry.status, "added");
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id));
+    const retryArchiveBytes = fs.readFileSync(paths.projectArchive, "utf8");
+    const second = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Next active fact", now: NOW });
+    assert.equal(second.status, "added");
+    assert.equal(fs.readFileSync(paths.projectArchive, "utf8"), retryArchiveBytes, "unchanged archive is not duplicated on ordinary writes");
   } finally {
     f.cleanup();
   }
