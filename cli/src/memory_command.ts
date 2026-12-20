@@ -16,6 +16,7 @@ import {
   type MemoryTier,
 } from "./core/memory_store.js";
 import type { MemoryFact } from "./core/memory_schema.js";
+import { projectMemory } from "./core/memory_admission.js";
 
 export interface MemoryCommandOptions {
   readonly workspace: string;
@@ -33,7 +34,7 @@ export interface MemoryCommandResult {
   readonly mutated?: boolean;
 }
 
-const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--dry-run] [--json] | pin <id> [--dry-run] | unpin <id> [--dry-run] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--dry-run] [--json]]";
+const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--dry-run] | unpin <id> [--dry-run] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]";
 
 function safeText(value: string): string {
   return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
@@ -67,18 +68,44 @@ function plainTokens(tokens: readonly MemoryToken[]): string[] {
   return tokens.map((token) => token.value);
 }
 
-function factSummary(fact: MemoryFact, tier: MemoryTier): string {
-  const scope = fact.scope_paths.length ? fact.scope_paths.join(",") : "workspace";
-  return `${fact.id}  ${tier}  ${fact.category}${fact.pinned ? "  pinned" : ""}  ${fact.source}  scope=${safeText(scope)}  tokens=${fact.tokens}  ${safeText(fact.statement)}`;
+interface FactAdmissionStatus {
+  readonly slot: "prefix" | "recall" | null;
+  readonly reason?: string;
 }
 
-function factReport(fact: MemoryFact, tier: MemoryTier): Record<string, unknown> {
+function factSummary(fact: MemoryFact, tier: MemoryTier, admission?: FactAdmissionStatus): string {
+  const scope = fact.scope_paths.length ? fact.scope_paths.join(",") : "workspace";
+  const admissionText = admission ? (admission.slot ? `  slot=${admission.slot}` : `  excluded=${admission.reason ?? "not_admitted"}`) : "";
+  return `${fact.id}  ${tier}  ${fact.category}${fact.pinned ? "  pinned" : ""}  ${fact.source}  scope=${safeText(scope)}  tokens=${fact.tokens}${admissionText}  ${safeText(fact.statement)}`;
+}
+
+function factReport(fact: MemoryFact, tier: MemoryTier, admission?: FactAdmissionStatus): Record<string, unknown> {
   return {
     id: fact.id, tier, category: fact.category, source: fact.source, confidence: fact.confidence,
     pinned: fact.pinned, scope_paths: fact.scope_paths, statement: safeText(fact.statement),
     tokens: fact.tokens, created_at: fact.created_at, last_used_at: fact.last_used_at,
     use_count: fact.use_count, supersedes: fact.supersedes,
+    ...(admission ? { admission: { slot: admission.slot, ...(admission.reason ? { reason: admission.reason } : {}) } } : {}),
   };
+}
+
+function admissionStatuses(projection: ReturnType<typeof projectMemory>): Map<string, FactAdmissionStatus> {
+  const map = new Map<string, FactAdmissionStatus>();
+  const assign = (slot: "prefix" | "recall", ids: readonly string[]): void => {
+    for (const id of ids) if (!map.has(id)) map.set(id, { slot });
+  };
+  assign("prefix", projection.prefix?.factIds ?? []);
+  assign("recall", projection.recall?.factIds ?? []);
+  for (const omission of projection.omissions) {
+    if (omission.kind !== "fact") continue;
+    if (slotOf(map.get(omission.id))) continue;
+    if (omission.reason === "slot_budget" || omission.reason === "total_budget") map.set(omission.id, { slot: null, reason: omission.reason });
+  }
+  return map;
+}
+
+function slotOf(status: FactAdmissionStatus | undefined): "prefix" | "recall" | null {
+  return status?.slot ?? null;
 }
 
 function listMemory(options: MemoryCommandOptions, args: string[]): MemoryCommandResult {
@@ -91,6 +118,12 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
     return { success: false, output: USAGE };
   }
   const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, ...(options.sessionId ? { sessionId: options.sessionId } : {}) });
+  const projection = projectMemory({
+    workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
+  });
+  const admissionByFact = admissionStatuses(projection);
+  const admissionOf = (fact: MemoryFact): FactAdmissionStatus => admissionByFact.get(fact.id) ?? { slot: null };
   const showGlobal = tier === "all" || tier === "global";
   const showProject = tier === "all" || tier === "project";
   const showSession = tier === "all" || tier === "session";
@@ -103,9 +136,21 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
         schemaVersion: 1,
         trusted: loaded.trusted,
         facts: [
-          ...(showGlobal ? loaded.userFacts.map((fact) => factReport(fact, "global")) : []),
-          ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factReport(fact, "project")) : []),
+          ...(showGlobal ? loaded.userFacts.map((fact) => factReport(fact, "global", admissionOf(fact))) : []),
+          ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factReport(fact, "project", admissionOf(fact))) : []),
         ],
+        admission: {
+          estimated: projection.estimated,
+          tokens: projection.tokens,
+          bytes: projection.bytes,
+          limits: projection.limits,
+          slots: {
+            prefix: projection.prefix ? { used_tokens: projection.prefix.tokens, limit_tokens: projection.limits.prefixTokens, bytes: projection.prefix.bytes, fact_ids: projection.prefix.factIds } : null,
+            recall: projection.recall ? { used_tokens: projection.recall.tokens, limit_tokens: projection.limits.recallTokens, bytes: projection.recall.bytes, fact_ids: projection.recall.factIds } : null,
+            working: projection.working ? { used_tokens: projection.working.tokens, limit_tokens: projection.limits.workingTokens, bytes: projection.working.bytes } : null,
+          },
+          omissions: projection.omissions.map((item) => ({ kind: item.kind, id: item.id, reason: item.reason })),
+        },
         working: showSession && loaded.working ? {
           session_id: loaded.working.session_id, active_goal: loaded.working.active_goal ? safeText(loaded.working.active_goal) : null,
           modified_files: loaded.working.modified_files, verified_invariants: loaded.working.verified_invariants,
@@ -125,8 +170,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
   }
   const lines: string[] = [];
   const facts = [
-    ...(showGlobal ? loaded.userFacts.map((fact) => factSummary(fact, "global")) : []),
-    ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factSummary(fact, "project")) : []),
+    ...(showGlobal ? loaded.userFacts.map((fact) => factSummary(fact, "global", admissionOf(fact))) : []),
+    ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factSummary(fact, "project", admissionOf(fact))) : []),
   ];
   if (facts.length) lines.push(...facts);
   if (showSession && loaded.trusted) {
@@ -136,6 +181,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
     for (const digest of loaded.digests) lines.push(`session  digest  ${digest.session_id}  ${safeText(digest.summary)}`);
   }
   if (!lines.length) lines.push("No memory records.");
+  lines.push("", `Memory admission: estimated=${projection.estimated} tokens=${projection.tokens}/${projection.limits.totalTokens} bytes=${projection.bytes}/${projection.limits.totalBytes} omissions=${projection.omissions.length}`);
+  for (const item of projection.omissions) lines.push(`! omitted ${item.kind} ${safeText(item.id)}: ${item.reason}`);
   if (loaded.diagnostics.length) {
     lines.push("", "Diagnostics:");
     for (const item of loaded.diagnostics) lines.push(`! ${item.tier} ${safeText(item.location)}: ${item.code} (${safeText(item.message)})`);
@@ -149,10 +196,16 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
 function showMemory(options: MemoryCommandOptions, id: string, json: boolean): MemoryCommandResult {
   if (!id) return { success: false, output: "Usage: /memory show <id>" };
   const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true });
+  const projection = projectMemory({
+    workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
+  });
+  const admissionByFact = admissionStatuses(projection);
   for (const [tier, facts] of [["global", loaded.userFacts], ["project", loaded.projectFacts]] as const) {
     const fact = facts.find((item) => item.id === id);
     if (!fact) continue;
-    if (json) return { success: true, output: JSON.stringify({ schemaVersion: 1, ...factReport(fact, tier), limits: MEMORY_LIMITS }, null, 2) };
+    const admission: FactAdmissionStatus = admissionByFact.get(fact.id) ?? { slot: null };
+    if (json) return { success: true, output: JSON.stringify({ schemaVersion: 1, ...factReport(fact, tier, admission), estimated: projection.estimated, admission_reasons: projection.omissions.filter((item) => item.id === fact.id), limits: MEMORY_LIMITS }, null, 2) };
     const lines = [
       `Memory ${fact.id}`,
       `Tier: ${tier}`,
@@ -163,6 +216,7 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
       `Tokens: ${fact.tokens} (estimate) · created ${fact.created_at} · last used ${fact.last_used_at}`,
       `Supersedes: ${fact.supersedes ?? "none"}`,
       `Statement: ${safeText(fact.statement)}`,
+      `Admission: ${admission.slot ? `slot=${admission.slot}` : `excluded${admission.reason ? ` (${admission.reason})` : ""}`} · estimated=${projection.estimated}`,
     ];
     return { success: true, output: lines.join("\n") };
   }
@@ -175,7 +229,7 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
   return { success: false, output: `Memory record not found: ${safeText(id)}${suffix}` };
 }
 
-function parseAdd(args: readonly MemoryToken[]): { category: MemoryCategory; statement: string; tier: MemoryTier; scopePaths: string[]; supersedes?: string; pinned?: boolean; json: boolean; dryRun: boolean } | string {
+function parseAdd(args: readonly MemoryToken[]): { category: MemoryCategory; statement: string; tier: MemoryTier; scopePaths: string[]; supersedes?: string; pinned?: boolean; confirm?: string; json: boolean; dryRun: boolean } | string {
   if (args.length < 2) return USAGE;
   const category = args[0]!.value.toLowerCase() as MemoryCategory;
   const words: string[] = [];
@@ -183,6 +237,7 @@ function parseAdd(args: readonly MemoryToken[]): { category: MemoryCategory; sta
   let tier: MemoryTier = "project";
   let supersedes: string | undefined;
   let pinned: boolean | undefined;
+  let confirm: string | undefined;
   let json = false;
   let dryRun = false;
   for (let i = 1; i < args.length; i++) {
@@ -204,12 +259,18 @@ function parseAdd(args: readonly MemoryToken[]): { category: MemoryCategory; sta
       supersedes = value;
       continue;
     }
+    if (!token.quoted && arg === "--confirm") {
+      const value = args[++i]?.value;
+      if (!value) return "--confirm requires the fresh preview digest";
+      confirm = value;
+      continue;
+    }
     if (!token.quoted && arg.startsWith("--")) return `Unknown option: ${safeText(arg)}`;
     words.push(arg);
   }
   const statement = words.join(" ").trim();
   if (!statement) return "Memory statement must not be empty";
-  return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), ...(pinned !== undefined ? { pinned } : {}), json, dryRun };
+  return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), ...(pinned !== undefined ? { pinned } : {}), ...(confirm ? { confirm } : {}), json, dryRun };
 }
 
 function parseDelete(args: readonly MemoryToken[]): { id: string; confirm?: string; dryRun: boolean; json: boolean } | string {
@@ -267,32 +328,81 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
     if (command === "add") {
       const parsed = parseAdd(tokens.slice(1));
       if (typeof parsed === "string") return { success: false, output: parsed };
-      const blocked = mutationAllowed(options, parsed.dryRun || options.dryRun === true);
+      const launchDry = options.dryRun === true;
+      const blocked = mutationAllowed(options, parsed.dryRun || launchDry);
       if (blocked) return { success: false, output: blocked };
+      const previewOnly = parsed.confirm === undefined || parsed.dryRun || launchDry;
+      const preview = addMemoryFact({
+        workspace: options.workspace, homeDir: options.homeDir, tier: parsed.tier, trusted: options.trusted === true,
+        category: parsed.category, statement: parsed.statement, scopePaths: parsed.scopePaths,
+        ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}), ...(parsed.pinned !== undefined ? { pinned: parsed.pinned } : {}),
+        ...(options.now ? { now: options.now } : {}), dryRun: true,
+      });
+      if (previewOnly) {
+        if (parsed.dryRun || launchDry) {
+          if (parsed.json) {
+            return {
+              success: true, mutated: false,
+              output: JSON.stringify({
+                schemaVersion: 1, status: preview.status, dry_run: true, preview: true, confirmed: false,
+                fact: factReport(preview.fact, parsed.tier), superseded: preview.superseded ? factReport(preview.superseded, parsed.tier) : null,
+                evicted: preview.evicted.map((fact) => fact.id), warnings: preview.warnings.map(safeText), revision: preview.revision,
+              }, null, 2),
+            };
+          }
+          const action = preview.status === "duplicate" ? `Duplicate of ${parsed.tier} memory ${preview.fact.id}` : `Would add ${parsed.tier} memory ${preview.fact.id} (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`;
+          const extras = [
+            preview.superseded ? `supersedes ${preview.superseded.id}` : "",
+            preview.evicted.length ? `evicted ${preview.evicted.map((fact) => fact.id).join(", ")}` : "",
+            ...preview.warnings,
+            `Digest: ${preview.revision}`,
+          ].filter(Boolean);
+          return { success: true, mutated: false, output: [action, ...extras.map((line) => `  ${safeText(line)}`)].join("\n") };
+        }
+        const previewReport = {
+          schemaVersion: 1, status: preview.status, preview: true, confirmed: false, dry_run: false,
+          fact: factReport(preview.fact, parsed.tier), superseded: preview.superseded ? factReport(preview.superseded, parsed.tier) : null,
+          evicted: preview.evicted.map((fact) => fact.id), warnings: preview.warnings.map(safeText), revision: preview.revision,
+        };
+        if (parsed.json) return { success: true, mutated: false, output: JSON.stringify(previewReport, null, 2) };
+        const lines = [
+          `${preview.status === "duplicate" ? "Duplicate" : "Add preview"}: ${parsed.tier} memory ${preview.fact.id} (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`,
+          `Statement: ${safeText(preview.fact.statement)}`,
+          ...(preview.superseded ? [`Supersedes: ${preview.superseded.id}`] : []),
+          ...(preview.evicted.length ? [`Evicts: ${preview.evicted.map((fact) => fact.id).join(", ")}`] : []),
+          ...preview.warnings.map((warning) => `Warning: ${safeText(warning)}`),
+          `Digest: ${preview.revision}`,
+          `Confirmation required: rerun the add command with --confirm ${preview.revision}`,
+        ];
+        return { success: true, mutated: false, output: lines.join("\n") };
+      }
+      if (parsed.confirm !== preview.revision) {
+        throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory store changed since preview; run the add command again for a fresh digest");
+      }
       const result = addMemoryFact({
         workspace: options.workspace, homeDir: options.homeDir, tier: parsed.tier, trusted: options.trusted === true,
         category: parsed.category, statement: parsed.statement, scopePaths: parsed.scopePaths,
         ...(parsed.supersedes ? { supersedes: parsed.supersedes } : {}), ...(parsed.pinned !== undefined ? { pinned: parsed.pinned } : {}),
-        ...(options.now ? { now: options.now } : {}), dryRun: parsed.dryRun || options.dryRun === true,
+        ...(options.now ? { now: options.now } : {}), dryRun: false, expectedRevision: parsed.confirm,
       });
       if (parsed.json) {
         return {
           success: true,
-          mutated: result.status === "added" && !(parsed.dryRun || options.dryRun === true),
+          mutated: result.status === "added",
           output: JSON.stringify({
-            schemaVersion: 1, status: result.status, dry_run: parsed.dryRun || options.dryRun === true,
+            schemaVersion: 1, status: result.status, dry_run: false, preview: false, confirmed: true,
             fact: factReport(result.fact, parsed.tier), superseded: result.superseded ? factReport(result.superseded, parsed.tier) : null,
-            evicted: result.evicted.map((fact) => fact.id), warnings: result.warnings.map(safeText),
+            evicted: result.evicted.map((fact) => fact.id), warnings: result.warnings.map(safeText), revision: result.revision,
           }, null, 2),
         };
       }
-      const action = result.status === "duplicate" ? `Duplicate of ${parsed.tier} memory ${result.fact.id}` : `${parsed.dryRun || options.dryRun === true ? "Would add" : "Added"} ${parsed.tier} memory ${result.fact.id} (${result.fact.category}${result.fact.pinned ? ", pinned" : ""})`;
+      const action = result.status === "duplicate" ? `Duplicate of ${parsed.tier} memory ${result.fact.id}` : `Added ${parsed.tier} memory ${result.fact.id} (${result.fact.category}${result.fact.pinned ? ", pinned" : ""})`;
       const extras = [
         result.superseded ? `supersedes ${result.superseded.id}` : "",
         result.evicted.length ? `evicted ${result.evicted.map((fact) => fact.id).join(", ")}` : "",
         ...result.warnings,
       ].filter(Boolean);
-      return { success: true, mutated: result.status === "added" && !(parsed.dryRun || options.dryRun === true), output: [action, ...extras.map((line) => `  ${safeText(line)}`)].join("\n") };
+      return { success: true, mutated: result.status === "added", output: [action, ...extras.map((line) => `  ${safeText(line)}`)].join("\n") };
     }
     if (command === "pin" || command === "unpin") {
       let id = "";
@@ -372,27 +482,52 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
       let tier: MemoryTier = "project";
       let json = false;
       let dryRun = options.dryRun === true;
-      for (const token of tokens.slice(1)) {
+      let confirm: string | undefined;
+      for (let i = 0; i < tokens.slice(1).length; i++) {
+        const token = tokens.slice(1)[i]!;
         const arg = token.value;
         const lower = arg.toLowerCase();
         if (!token.quoted && lower === "--dry-run") { dryRun = true; continue; }
         if (!token.quoted && lower === "--json") { json = true; continue; }
+        if (!token.quoted && lower === "--confirm") {
+          const value = tokens.slice(1)[++i]?.value;
+          if (!value) return { success: false, output: "--confirm requires the fresh prune preview digest" };
+          confirm = value;
+          continue;
+        }
         if (lower === "global" || lower === "project") { tier = lower; continue; }
         return { success: false, output: USAGE };
       }
-      const blocked = mutationAllowed(options, dryRun);
+      const previewOnly = dryRun || confirm === undefined;
+      const blocked = mutationAllowed(options, previewOnly);
       if (blocked) return { success: false, output: blocked };
-      const result = pruneMemoryFacts({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, tier, dryRun, ...(options.now ? { now: options.now } : {}) });
+      const result = pruneMemoryFacts({
+        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, tier,
+        dryRun: previewOnly, ...(confirm ? { expectedRevision: confirm } : {}), ...(options.now ? { now: options.now } : {}),
+      });
+      if (previewOnly) {
+        if (json) {
+          return {
+            success: true, mutated: false,
+            output: JSON.stringify({ schemaVersion: 1, tier, dry_run: dryRun, preview: true, confirmed: false, candidates: result.candidates.map((fact) => fact.id), removed: [], warnings: result.warnings, revision: result.revision }, null, 2),
+          };
+        }
+        const rows = result.candidates.map((fact) => `- ${fact.id}  ${fact.category}  ${safeText(fact.statement)}`);
+        return {
+          success: true, mutated: false,
+          output: [rows.length ? `${dryRun ? "Prunable" : "Prune preview"} ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...rows, `Digest: ${result.revision}`, dryRun ? `Dry run: no memory was changed.` : `Confirmation required: rerun with --confirm ${result.revision}`].join("\n"),
+        };
+      }
       if (json) {
         return {
-          success: true, mutated: !dryRun && result.removed.length > 0,
-          output: JSON.stringify({ schemaVersion: 1, tier, dry_run: dryRun, candidates: result.candidates.map((fact) => fact.id), removed: result.removed.map((fact) => fact.id), warnings: result.warnings }, null, 2),
+          success: true, mutated: result.removed.length > 0,
+          output: JSON.stringify({ schemaVersion: 1, tier, dry_run: false, preview: false, confirmed: true, candidates: result.candidates.map((fact) => fact.id), removed: result.removed.map((fact) => fact.id), warnings: result.warnings, revision: result.revision }, null, 2),
         };
       }
       const rows = result.candidates.map((fact) => `- ${fact.id}  ${fact.category}  ${safeText(fact.statement)}`);
       return {
-        success: true, mutated: !dryRun && result.removed.length > 0,
-        output: [rows.length ? `${dryRun ? "Prunable" : "Pruned"} ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...rows].join("\n"),
+        success: true, mutated: result.removed.length > 0,
+        output: [rows.length ? `Pruned ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...rows].join("\n"),
       };
     }
     return { success: false, output: USAGE };

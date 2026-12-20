@@ -880,13 +880,15 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.observer?.onStreamStall?.(event);
         } catch {}
       };
+      const admittedMessages = this.admittedSubmissionMessages();
+      const admittedTools = this.admittedSubmissionTools();
       try {
         assistantMessage = await recovery.run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-              this.submitGuardingLength(lengthGuard, this.requestMessages(this.messages), (request: any) =>
+              this.submitGuardingLength(lengthGuard, admittedMessages, (request: any) =>
                 activeClient.chatCompletionStream(
                   request,
-                  this.getEffectiveTools(),
+                  admittedTools,
                   (token: string) => {
                     if (!streamedTokens) {
                       this.ui.stopSpinner(true);

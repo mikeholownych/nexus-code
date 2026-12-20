@@ -3,6 +3,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
+import { syncBuiltinESMExports } from "node:module";
 import { test } from "node:test";
 import { decodeMemory, encodeMemory, type MemoryFact, type SessionDigest, type WorkingState } from "../src/core/memory_schema.js";
 import {
@@ -519,6 +520,57 @@ test("project runtime files require a verified ignore policy before publication"
     assert.throws(() => setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, pinned: false }), /MEMORY_IGNORE_UNSAFE/);
   } finally {
     if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = saved;
+    f.cleanup();
+  }
+});
+
+test("failed active or archive publish rolls back the two-file update and retries cleanly", () => {
+  const f = fixture();
+  try {
+    const first = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Transactional original fact", pinned: true, now: NOW });
+    const paths = memoryPaths(f.workspace, f.home);
+    const originalRename = fs.renameSync;
+    try {
+      // Opposite failure ordering: archive is valid but the active-store rename fails first.
+      (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === paths.projectFacts) throw new Error("injected active publish failure");
+        return originalRename(from, to);
+      };
+      syncBuiltinESMExports();
+      assert.throws(() => addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+        category: "invariant", statement: "Successor blocked at active publish", supersedes: first.fact.id, now: NOW,
+      }), /MEMORY_WRITE_FAILED/);
+      assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id), [first.fact.id]);
+      assert.equal(fs.existsSync(paths.projectArchive), false, "failed active publish leaves archive absent/unchanged");
+      assert.equal(fs.existsSync(paths.projectTransaction), false, "failed active publish settles/removes its journal");
+
+      // Archive rename fails after active publish: the active file is rolled back to its old bytes.
+      (fs as any).renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+        if (to === paths.projectArchive) throw new Error("injected archive publish failure");
+        return originalRename(from, to);
+      };
+      syncBuiltinESMExports();
+      assert.throws(() => addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+        category: "invariant", statement: "Successor blocked at archive publish", supersedes: first.fact.id, now: NOW,
+      }), /MEMORY_ARCHIVE_FAILED/);
+      assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id), [first.fact.id], "archive failure rolls active back");
+      assert.equal(fs.existsSync(paths.projectArchive), false, "failed archive publish leaves archive unchanged");
+      assert.equal(fs.existsSync(paths.projectTransaction), false, "rolled-back transaction journal is cleared");
+    } finally {
+      fs.renameSync = originalRename;
+      syncBuiltinESMExports();
+    }
+    const retry = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Successor after transactional failure repair", supersedes: first.fact.id, now: NOW,
+    });
+    assert.equal(retry.status, "added");
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id));
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1);
+    assert.equal(fs.existsSync(paths.projectTransaction), false);
+  } finally {
     f.cleanup();
   }
 });

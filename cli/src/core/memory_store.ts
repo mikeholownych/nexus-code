@@ -66,6 +66,8 @@ export interface MemoryPaths {
   readonly operatorArchive: string;
   readonly projectDeleteState: string;
   readonly operatorDeleteState: string;
+  readonly projectTransaction: string;
+  readonly operatorTransaction: string;
   readonly locksDir: string;
 }
 
@@ -85,6 +87,8 @@ export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
     operatorArchive: path.join(memory, "archive", "evicted.jsonl"),
     projectDeleteState: path.join(project, "delete_state.json"),
     operatorDeleteState: path.join(memory, "delete_state.json"),
+    projectTransaction: path.join(project, "transaction.json"),
+    operatorTransaction: path.join(memory, "transaction.json"),
     locksDir: path.join(memory, "locks"),
   };
 }
@@ -655,6 +659,212 @@ function appendArchive(paths: MemoryPaths, root: string, archive: string, facts:
   }
 }
 
+function archiveContentBytes(root: string, archive: string, facts: readonly MemoryFact[]): Buffer {
+  if (!facts.length) return Buffer.alloc(0);
+  const newFacts = facts.map((fact) => redactForPersistence(fact));
+  const newIds = new Set(newFacts.map((fact) => fact.id));
+  const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
+  if (existing.status === "invalid") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable");
+  const oldLines = existing.status === "ok" ? existing.bytes!.toString("utf8").split("\n").filter((line) => line.length > 0) : [];
+  const records: string[] = [];
+  for (const line of oldLines) {
+    try {
+      const parsed = JSON.parse(line) as { id?: unknown };
+      if (typeof parsed.id === "string" && newIds.has(parsed.id)) continue;
+    } catch {}
+    records.push(line);
+  }
+  for (const fact of newFacts) records.push(JSON.stringify(fact));
+  while (records.length > 0 && Buffer.byteLength(records.join("\n") + "\n", "utf8") > MEMORY_LIMITS.archiveBytes) records.shift();
+  return Buffer.from(records.length ? records.join("\n") + "\n" : "", "utf8");
+}
+
+function bytesDigest(bytes: Buffer | null): string {
+  return bytes === null ? "absent" : createHash("sha256").update(bytes).digest("hex");
+}
+
+function readOptionalRegular(file: string, limit: number, root: string): Buffer | null {
+  const read = readBoundedRegular(file, limit, root);
+  if (read.status === "absent") return null;
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_WRITE_FAILED", "memory file is not readable for transactional publication");
+  return read.bytes!;
+}
+
+function writeBytesAtomic(root: string, target: string, bytes: Buffer, failureCode: string): void {
+  const dir = path.dirname(target);
+  ensureContainedDirectory(root, dir);
+  if (!contained(root, target)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory target escapes its authorized root");
+  const temp = path.join(dir, `.txn.${path.basename(target)}.${randomUUID()}.tmp`);
+  let fd: number | undefined;
+  let renamed = false;
+  try {
+    fd = fs.openSync(temp, "wx", 0o600);
+    writeFully(fd, bytes, "Could not write complete memory record");
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temp, target);
+    renamed = true;
+    try { fs.chmodSync(target, 0o600); } catch {}
+    fsyncDirectoryDurably(dir);
+  } catch (error) {
+    if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+    if (!renamed) { try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
+    if (error instanceof MemoryStoreError) throw error;
+    throw new MemoryStoreError(failureCode, "memory file could not be published");
+  }
+}
+
+interface MemoryAddTransaction {
+  readonly schemaVersion: 1;
+  readonly id: string;
+  readonly tier: MemoryTier;
+  readonly oldActiveDigest: string;
+  readonly newActiveDigest: string;
+  readonly oldArchiveDigest: string;
+  readonly newArchiveDigest: string;
+  readonly newActiveBase64: string;
+  readonly newArchiveBase64: string;
+}
+const TRANSACTION_LIMIT = MEMORY_LIMITS.archiveBytes * 2 + MEMORY_LIMITS.projectBytes * 2 + 4096;
+
+function transactionPath(paths: MemoryPaths, tier: MemoryTier): string {
+  return tier === "global" ? paths.operatorTransaction : paths.projectTransaction;
+}
+
+function readTransaction(file: string, root: string): MemoryAddTransaction | null {
+  const read = readBoundedRegular(file, TRANSACTION_LIMIT, root);
+  if (read.status === "absent") return null;
+  if (read.status !== "ok") throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is not readable");
+  let parsed: unknown;
+  try { parsed = JSON.parse(read.bytes!.toString("utf8")); } catch { throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid"); }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
+  const item = parsed as Record<string, unknown>;
+  const textKeys = ["id", "tier", "oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest", "newActiveBase64", "newArchiveBase64"] as const;
+  for (const key of textKeys) if (typeof item[key] !== "string") throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
+  if (item.schemaVersion !== 1 || (item.tier !== "global" && item.tier !== "project")) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
+  return item as unknown as MemoryAddTransaction;
+}
+
+function writeTransaction(file: string, root: string, journal: MemoryAddTransaction): void {
+  writeBytesAtomic(root, file, Buffer.from(JSON.stringify(journal) + "\n", "utf8"), "MEMORY_TRANSACTION_FAILED");
+}
+
+function clearTransaction(file: string, root: string): void {
+  try { if (fs.existsSync(file)) fs.unlinkSync(file); } catch {}
+  try { fsyncDirectoryDurably(path.dirname(file)); } catch {}
+  void root;
+}
+
+/** Finish or reject a pending active+archive publication from an interrupted add under the owner lock. */
+function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: string): void {
+  const journalPath = transactionPath(paths, tier);
+  const journal = readTransaction(journalPath, root);
+  if (!journal) return;
+  if (journal.tier !== tier) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction tier mismatch");
+  const activePath = tier === "global" ? paths.userFacts : paths.projectFacts;
+  const archivePath = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+  const activeLimit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+  const active = readOptionalRegular(activePath, activeLimit, root);
+  const archive = readOptionalRegular(archivePath, MEMORY_LIMITS.archiveBytes, root);
+  const activeDigest = bytesDigest(active);
+  const archiveDigest = bytesDigest(archive);
+  if (activeDigest === journal.newActiveDigest && archiveDigest === journal.newArchiveDigest) {
+    clearTransaction(journalPath, root);
+    return;
+  }
+  if ((activeDigest !== journal.oldActiveDigest && activeDigest !== journal.newActiveDigest) ||
+      (archiveDigest !== journal.oldArchiveDigest && archiveDigest !== journal.newArchiveDigest)) {
+    throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction found conflicting bytes; refusing to overwrite");
+  }
+  if (activeDigest === journal.oldActiveDigest && archiveDigest === journal.newArchiveDigest) {
+    throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction found conflicting publication ordering");
+  }
+  const newActive = Buffer.from(journal.newActiveBase64, "base64");
+  const newArchive = Buffer.from(journal.newArchiveBase64, "base64");
+  if (bytesDigest(newActive) !== journal.newActiveDigest || bytesDigest(newArchive) !== journal.newArchiveDigest) {
+    throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal content does not match its digest");
+  }
+  if (activeDigest === journal.oldActiveDigest) writeBytesAtomic(root, activePath, newActive, "MEMORY_WRITE_FAILED");
+  writeBytesAtomic(root, archivePath, newArchive, "MEMORY_ARCHIVE_FAILED");
+  clearTransaction(journalPath, root);
+}
+
+function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: string, activePath: string, newActive: Buffer, archivePath: string, newArchive: Buffer): void {
+  const activeLimit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
+  const oldActive = readOptionalRegular(activePath, activeLimit, root);
+  const oldArchive = readOptionalRegular(archivePath, MEMORY_LIMITS.archiveBytes, root);
+  const journalPath = transactionPath(paths, tier);
+  const journal: MemoryAddTransaction = {
+    schemaVersion: 1, id: randomUUID(), tier,
+    oldActiveDigest: bytesDigest(oldActive), newActiveDigest: bytesDigest(newActive),
+    oldArchiveDigest: bytesDigest(oldArchive), newArchiveDigest: bytesDigest(newArchive),
+    newActiveBase64: newActive.toString("base64"), newArchiveBase64: newArchive.toString("base64"),
+  };
+  // Prepare both complete temp files before journaling/publishing so an unwritable target cannot change either file.
+  const activeDir = path.dirname(activePath);
+  const archiveDir = path.dirname(archivePath);
+  ensureContainedDirectory(root, activeDir);
+  ensureContainedDirectory(root, archiveDir);
+  if (!contained(root, activePath) || !contained(root, archivePath)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory transaction target escapes its authorized root");
+  const activeTemp = path.join(activeDir, `.${path.basename(activePath)}.${randomUUID()}.tmp`);
+  const archiveTemp = path.join(archiveDir, `.${path.basename(archivePath)}.${randomUUID()}.tmp`);
+  const prepare = (temp: string, bytes: Buffer): void => {
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(temp, "wx", 0o600);
+      writeFully(fd, bytes, "Could not prepare memory transaction file");
+      fs.fsyncSync(fd);
+      fs.closeSync(fd);
+      fd = undefined;
+    } catch {
+      if (fd !== undefined) { try { fs.closeSync(fd); } catch {} }
+      try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {}
+      throw new MemoryStoreError("MEMORY_WRITE_FAILED", "memory transaction file could not be prepared");
+    }
+  };
+  const cleanupTemps = (): void => {
+    for (const temp of [activeTemp, archiveTemp]) { try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
+  };
+  prepare(activeTemp, newActive);
+  try { prepare(archiveTemp, newArchive); } catch (error) { cleanupTemps(); throw error; }
+  writeTransaction(journalPath, root, journal);
+  let activePublished = false;
+  let archivePublished = false;
+  try {
+    // Publish active first; if the archive rename fails, roll the active file back to its old bytes.
+    fs.renameSync(activeTemp, activePath);
+    activePublished = true;
+    try { fs.chmodSync(activePath, 0o600); } catch {}
+    fsyncDirectoryDurably(activeDir);
+    fs.renameSync(archiveTemp, archivePath);
+    archivePublished = true;
+    try { fs.chmodSync(archivePath, 0o600); } catch {}
+    fsyncDirectoryDurably(archiveDir);
+    clearTransaction(journalPath, root);
+  } catch (error) {
+    if (!activePublished || archivePublished) {
+      cleanupTemps();
+      if (!activePublished) clearTransaction(journalPath, root);
+      throw error instanceof MemoryStoreError ? error : new MemoryStoreError("MEMORY_WRITE_FAILED", "memory transaction could not be published");
+    }
+    try {
+      cleanupTemps();
+      if (oldActive === null) {
+        if (fs.existsSync(activePath)) fs.unlinkSync(activePath);
+        fsyncDirectoryDurably(activeDir);
+      } else {
+        writeBytesAtomic(root, activePath, oldActive, "MEMORY_WRITE_FAILED");
+      }
+      clearTransaction(journalPath, root);
+      throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be published; active replacement was rolled back");
+    } catch (rollbackError) {
+      if (rollbackError instanceof MemoryStoreError && rollbackError.code === "MEMORY_ARCHIVE_FAILED") throw rollbackError;
+      throw new MemoryStoreError("MEMORY_TRANSACTION_INCOMPLETE", "memory transaction failed and rollback could not be completed; recovery journal retained");
+    }
+  }
+}
+
 type GitProbe = "inside" | "outside" | "indeterminate";
 
 function gitWorktreeProbe(workspace: string): GitProbe {
@@ -698,6 +908,8 @@ export interface AddMemoryFactInput {
   readonly confidence?: number;
   readonly now?: Date;
   readonly dryRun?: boolean;
+  /** Fresh preview digest; rechecked under the owner lock before publishing. */
+  readonly expectedRevision?: string;
 }
 
 export interface AddMemoryFactResult {
@@ -706,6 +918,7 @@ export interface AddMemoryFactResult {
   readonly superseded: MemoryFact | null;
   readonly evicted: readonly MemoryFact[];
   readonly warnings: readonly string[];
+  readonly revision: string;
 }
 
 function validateCategory(category: unknown): MemoryCategory {
@@ -792,9 +1005,20 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
   const warnings: string[] = [];
 
   const compute = (): AddMemoryFactResult => {
+    if (input.dryRun !== true && fs.existsSync(transactionPath(paths, tier))) {
+      if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+      reconcileAddTransaction(paths, tier, root);
+    }
     const diagnostics: MemoryDiagnostic[] = [];
     const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
+    const revision = createHash("sha256").update(JSON.stringify({
+      schemaVersion: 1, tier, facts: loaded.facts, category, statement,
+      scopePaths: scopes, supersedes: input.supersedes ?? null, pinned: input.pinned ?? null,
+    })).digest("hex");
+    if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
+      throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory store changed since preview; run the add command again for a fresh digest");
+    }
     let facts = [...loaded.facts];
     let superseded: MemoryFact | null = null;
     if (input.supersedes !== undefined) {
@@ -804,7 +1028,7 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
       facts = facts.filter((fact) => fact.id !== targetFact.id);
     }
     const duplicate = findDuplicate(facts, category, scopes, statement);
-    if (duplicate && !superseded) return { status: "duplicate", fact: duplicate, superseded: null, evicted: [], warnings };
+    if (duplicate && !superseded) return { status: "duplicate", fact: duplicate, superseded: null, evicted: [], warnings, revision };
     if (superseded) {
       const conflict = facts.find((fact) => fact.category === category && sameScope(fact.scope_paths, scopes) && similarity(statement, fact.statement) >= 0.80);
       if (conflict) throw new MemoryStoreError("MEMORY_CONFLICT", "replacement collides with a different active fact; review is required");
@@ -840,7 +1064,7 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
     }
     checkPinCap(kept, tier);
     if (input.dryRun === true) {
-      return { status: "added", fact, superseded, evicted, warnings };
+      return { status: "added", fact, superseded, evicted, warnings, revision };
     }
     if (tier === "project") {
       const ignoreWarning = requireProjectIgnorePolicy(paths.workspace, true);
@@ -848,12 +1072,15 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
     }
     const archive = tier === "global" ? paths.operatorArchive : paths.projectArchive;
     const displaced = [...evicted, ...(superseded ? [superseded] : [])];
-    // Archive displaced records idempotently first: if the active publication then fails, the old active
-    // records remain present and a retry cannot lose or duplicate the displaced entries.
-    if (displaced.length) appendArchive(paths, root, archive, displaced);
-    writeCanonical(paths, root, target, kind, kept);
+    if (displaced.length) {
+      const newActive = encodeMemory(kind, kept);
+      const newArchive = archiveContentBytes(root, archive, displaced);
+      publishAddTransaction(paths, tier, root, target, newActive, archive, newArchive);
+    } else {
+      writeCanonical(paths, root, target, kind, kept);
+    }
     if (evicted.length) warnings.push(`evicted ${evicted.length} unpinned fact(s) to stay within the project store cap`);
-    return { status: "added", fact, superseded, evicted, warnings };
+    return { status: "added", fact, superseded, evicted, warnings, revision };
   };
   // Dry-run previews are read-only: they must not create the lock directory or any store state in a fresh HOME.
   return input.dryRun === true ? compute() : withMemoryLock(paths, tier, compute);
@@ -1104,6 +1331,7 @@ export interface PruneMemoryInput {
   readonly trusted?: boolean;
   readonly tier?: MemoryTier;
   readonly dryRun?: boolean;
+  readonly expectedRevision?: string;
   readonly now?: Date;
 }
 
@@ -1113,6 +1341,7 @@ export interface PruneMemoryResult {
   readonly candidates: readonly MemoryFact[];
   readonly removed: readonly MemoryFact[];
   readonly warnings: readonly string[];
+  readonly revision: string;
 }
 
 export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
@@ -1140,24 +1369,32 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
     const ids = new Set([...stale, ...duplicates].map((fact) => fact.id));
     return facts.filter((fact) => ids.has(fact.id));
   };
-  const read = (): { facts: MemoryFact[]; candidates: MemoryFact[] } => {
+  const revisionOf = (facts: readonly MemoryFact[], candidates: readonly MemoryFact[]): string =>
+    createHash("sha256").update(JSON.stringify({
+      schemaVersion: 1, tier, facts, candidates: candidates.map((fact) => fact.id),
+    })).digest("hex");
+  const read = (): { facts: MemoryFact[]; candidates: MemoryFact[]; revision: string } => {
     const diagnostics: MemoryDiagnostic[] = [];
     const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before pruning");
     const facts = [...loaded.facts];
-    return { facts, candidates: select(facts) };
+    const candidates = select(facts);
+    return { facts, candidates, revision: revisionOf(facts, candidates) };
   };
   const initial = read();
-  if (input.dryRun) return { tier, dryRun: true, candidates: initial.candidates, removed: [], warnings: [] };
+  if (input.dryRun) return { tier, dryRun: true, candidates: initial.candidates, removed: [], warnings: [], revision: initial.revision };
   return withMemoryLock(paths, tier, () => {
     const current = read();
+    if (input.expectedRevision !== undefined && input.expectedRevision !== current.revision) {
+      throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "prune candidates changed since preview; run the prune preview again");
+    }
     const ids = new Set(current.candidates.map((fact) => fact.id));
     const kept = current.facts.filter((fact) => !ids.has(fact.id));
     if (kept.length !== current.facts.length) {
       if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
       writeCanonical(paths, root, target, kind, kept);
     }
-    return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, warnings: [] };
+    return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, warnings: [], revision: current.revision };
   });
 }
 

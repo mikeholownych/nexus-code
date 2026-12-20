@@ -24,19 +24,38 @@ function fixture(): { root: string; home: string; workspace: string; cleanup: ()
 }
 
 const NOW = new Date("2026-12-20T12:00:00.000Z");
+type MemoryOptions = Parameters<typeof executeMemoryCommand>[1];
+
+/** Explicit preview then confirmation for command tests that intend to persist a fact. */
+function addConfirmed(options: MemoryOptions, args: string) {
+  const preview = executeMemoryCommand(`${args} --json`, options);
+  if (!preview.success) return preview;
+  const report = JSON.parse(preview.output);
+  if (typeof report.revision !== "string") return preview;
+  return executeMemoryCommand(`${args} --confirm ${report.revision}`, options);
+}
+
+function pruneConfirmed(options: MemoryOptions, args: string) {
+  const preview = executeMemoryCommand(`${args} --json`, options);
+  if (!preview.success) return preview;
+  const report = JSON.parse(preview.output);
+  if (typeof report.revision !== "string") return preview;
+  return executeMemoryCommand(`${args} --confirm ${report.revision}`, options);
+}
+
 
 test("/memory exposes list/show/add/pin/unpin/delete/prune with JSON, dry-run and read-only guards", () => {
   const f = fixture();
   const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
   try {
-    const addGlobal = executeMemoryCommand('add invariant "Always run make build" --global --json', options);
+    const addGlobal = addConfirmed(options, 'add invariant "Always run make build" --global --json');
     assert.equal(addGlobal.success, true, addGlobal.output);
     assert.equal(addGlobal.mutated, true);
     const globalReport = JSON.parse(addGlobal.output);
     assert.equal(globalReport.fact.tier, "global");
     assert.equal(globalReport.fact.statement, "Always run make build");
 
-    const addProject = executeMemoryCommand('add architecture "core/src/lib.rs owns the engine" --path "core/**" --pinned', options);
+    const addProject = addConfirmed(options, 'add architecture "core/src/lib.rs owns the engine" --path "core/**" --pinned');
     assert.equal(addProject.success, true, addProject.output);
     assert.match(addProject.output, /Added project memory/);
     assert.match(addProject.output, /pinned/);
@@ -99,7 +118,7 @@ test("/memory exposes list/show/add/pin/unpin/delete/prune with JSON, dry-run an
     const preview = JSON.parse(prunePreview.output);
     assert.equal(preview.candidates.length, 1);
     assert.equal(preview.removed.length, 0);
-    const pruned = executeMemoryCommand("prune --json", options);
+    const pruned = pruneConfirmed(options, "prune --json");
     assert.equal(pruned.success, true);
     assert.equal(JSON.parse(pruned.output).removed.length, 1);
     assert.match(executeMemoryCommand("list", { ...options, trusted: false }).output, /not trusted/);
@@ -121,7 +140,15 @@ test("/memory is registered in the slash catalogue and routes through the shared
       mode: () => "review",
       sessionId: () => "session-1",
     } as unknown as SlashHost;
-    const outcome = await routeSlash(host, "memory", 'add invariant "Slash memory fact" --global --json', new AbortController().signal);
+    const previewOutcome = await routeSlash(host, "memory", 'add invariant "Slash memory fact" --global --json', new AbortController().signal);
+    assert.equal(previewOutcome.kind, "reply");
+    const previewReply = previewOutcome as SlashReply;
+    assert.equal(previewReply.success, true, previewReply.output);
+    assert.equal(previewReply.mutated, undefined);
+    const previewReport = JSON.parse(previewReply.output);
+    assert.equal(previewReport.confirmed, false);
+    assert.match(previewReport.revision, /^[a-f0-9]{64}$/);
+    const outcome = await routeSlash(host, "memory", `add invariant "Slash memory fact" --global --json --confirm ${previewReport.revision}`, new AbortController().signal);
     assert.equal(outcome.kind, "reply");
     const reply = outcome as SlashReply;
     assert.equal(reply.command, "memory");
@@ -143,8 +170,8 @@ test("agent prompt orders memory after Markdown rules, survives reset/compaction
   process.env.HOME = f.home;
   process.env.NEXUS_TRUST_WORKSPACE = "1";
   fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), "PROJECT-RULE-MARKER");
-  executeMemoryCommand('add invariant "GLOBAL-MEMORY-MARKER" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
-  executeMemoryCommand('add invariant "PINNED-PROJECT-MEMORY-MARKER" --pinned', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+  addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "GLOBAL-MEMORY-MARKER" --global');
+  addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "PINNED-PROJECT-MEMORY-MARKER" --pinned');
   let agent: AutonomousAgent | undefined;
   try {
     const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", rulesMaxBytes: "1024", rulesMaxTokens: "512" });
@@ -159,11 +186,11 @@ test("agent prompt orders memory after Markdown rules, survives reset/compaction
     const afterReset = String(agent.getMessages()[0]?.content ?? "");
     assert.match(afterReset, /PINNED-PROJECT-MEMORY-MARKER/);
     assert.match(afterReset, /PROJECT-RULE-MARKER/);
-    const added = executeMemoryCommand('add invariant "NEW-SESSION-MEMORY" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    const added = addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "NEW-SESSION-MEMORY" --global');
     assert.equal(added.success, true);
     const addedFact = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.find((fact) => fact.statement === "NEW-SESSION-MEMORY");
     assert.ok(addedFact);
-    executeMemoryCommand('add invariant "UNSCOPED-RECALL-MARKER"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "UNSCOPED-RECALL-MARKER"');
     saveWorkingState({ workspace: f.workspace, homeDir: f.home, trusted: true, state: { session_id: agent.getTaskId(), active_goal: "WORKING-MEMORY-MARKER", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: "next", tokens: 20 } });
     agent.refreshMemoryPromptSection();
     assert.match(String(agent.getMessages()[0]?.content ?? ""), /PINNED-PROJECT-MEMORY-MARKER/);
@@ -192,8 +219,8 @@ test("read-only authority excludes project memory from prompt and slash inspecti
   process.env.NEXUS_TRUST_WORKSPACE = "1";
   let agent: AutonomousAgent | undefined;
   try {
-    executeMemoryCommand('add invariant "GLOBAL-READONLY-VISIBLE" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
-    executeMemoryCommand('add invariant "PROJECT-READONLY-HIDDEN" --pinned', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "GLOBAL-READONLY-VISIBLE" --global');
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "PROJECT-READONLY-HIDDEN" --pinned');
     const config = buildConfig({ workspace: f.workspace, readOnly: true, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
     agent = new AutonomousAgent(config, 0, { durable: false });
     const prompt = String(agent.getMessages()[0]?.content ?? "");
@@ -232,7 +259,7 @@ test("request-time Recall receives active file targets and the current branch", 
   let agent: AutonomousAgent | undefined;
   try {
     execFileSync("git", ["init", "-q", "-b", "main"], { cwd: f.workspace });
-    executeMemoryCommand('add invariant "SCOPED-RECALL-FACT" --path "src/**"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "SCOPED-RECALL-FACT" --path "src/**"');
     const { saveSessionDigest } = await import("../src/core/memory_store.js");
     saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
@@ -271,8 +298,8 @@ test("entering and leaving read-only authority rebuilds the stored prefix for pr
   process.env.NEXUS_TRUST_WORKSPACE = "1";
   let agent: AutonomousAgent | undefined;
   try {
-    executeMemoryCommand('add invariant "GLOBAL-TRANSITION" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
-    executeMemoryCommand('add invariant "PROJECT-TRANSITION" --pinned', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "GLOBAL-TRANSITION" --global');
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "PROJECT-TRANSITION" --pinned');
     const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
     agent = new AutonomousAgent(config, 0, { durable: false });
     assert.match(String(agent.getMessages()[0]?.content ?? ""), /PROJECT-TRANSITION/);
@@ -298,9 +325,9 @@ test("slash supersession omits omitted --pinned so the inherited pin is preserve
   const f = fixture();
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    const first = JSON.parse(executeMemoryCommand('add invariant "Pinned slash fact" --pinned --json', options).output);
+    const first = JSON.parse(addConfirmed(options, 'add invariant "Pinned slash fact" --pinned --json').output);
     assert.equal(first.fact.pinned, true);
-    const successor = JSON.parse(executeMemoryCommand(`add invariant "Pinned slash successor" --supersedes ${first.fact.id} --json`, options).output);
+    const successor = JSON.parse(addConfirmed(options, `add invariant "Pinned slash successor" --supersedes ${first.fact.id} --json`).output);
     assert.equal(successor.fact.pinned, true);
     assert.equal(successor.fact.supersedes, first.fact.id);
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts;
@@ -405,9 +432,9 @@ test("request path admits scoped global and pinned project facts only for matchi
   let agent: AutonomousAgent | undefined;
   let deliverableAgent: AutonomousAgent | undefined;
   try {
-    executeMemoryCommand('add invariant "UNSCOPED-FROZEN-PREFIX" --global', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
-    executeMemoryCommand('add invariant "SCOPED-GLOBAL-REQUEST" --global --path "src/**"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
-    executeMemoryCommand('add invariant "SCOPED-PROJECT-REQUEST" --pinned --path "src/**"', { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "UNSCOPED-FROZEN-PREFIX" --global');
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "SCOPED-GLOBAL-REQUEST" --global --path "src/**"');
+    addConfirmed({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW }, 'add invariant "SCOPED-PROJECT-REQUEST" --pinned --path "src/**"');
     const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
     agent = new AutonomousAgent(config, 0, { durable: false });
     const storedPrefix = String(agent.getMessages()[0]?.content ?? "");
@@ -471,10 +498,10 @@ test("end-to-end provider payload carries scoped global and pinned project facts
     : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Read the scoped fixture." } }] });
   let agent: AutonomousAgent | undefined;
   try {
-    executeMemoryCommand('add invariant "E2E-SCOPED-GLOBAL-MATCH" --global --path "src/**"', options);
-    executeMemoryCommand('add invariant "E2E-SCOPED-PROJECT-MATCH" --pinned --path "src/**"', options);
-    executeMemoryCommand('add invariant "E2E-OUT-OF-SCOPE-GLOBAL" --global --path "docs/**"', options);
-    executeMemoryCommand('add invariant "E2E-OUT-OF-SCOPE-PROJECT" --pinned --path "docs/**"', options);
+    addConfirmed(options, 'add invariant "E2E-SCOPED-GLOBAL-MATCH" --global --path "src/**"');
+    addConfirmed(options, 'add invariant "E2E-SCOPED-PROJECT-MATCH" --pinned --path "src/**"');
+    addConfirmed(options, 'add invariant "E2E-OUT-OF-SCOPE-GLOBAL" --global --path "docs/**"');
+    addConfirmed(options, 'add invariant "E2E-OUT-OF-SCOPE-PROJECT" --pinned --path "docs/**"');
     const config = buildConfig({
       workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0,
       approvalMode: "auto", fullAccess: true,
@@ -517,7 +544,7 @@ test("restored sessions regenerate the Prefix before the first resumed request f
   const agents: AutonomousAgent[] = [];
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    executeMemoryCommand('add invariant "RESTORE-GLOBAL-VALID" --global', options);
+    addConfirmed(options, 'add invariant "RESTORE-GLOBAL-VALID" --global');
     const project = addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
       category: "invariant", statement: "RESTORE-PROJECT-DELETED", pinned: true, now: NOW,
@@ -569,12 +596,12 @@ test("quoted memory statements beginning with option names are stored literally"
   const f = fixture();
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    const first = executeMemoryCommand('add invariant "--pinned means literal text" --global --json', options);
+    const first = addConfirmed(options, 'add invariant "--pinned means literal text" --global --json');
     assert.equal(first.success, true, first.output);
     const firstReport = JSON.parse(first.output);
     assert.equal(firstReport.fact.statement, "--pinned means literal text");
     assert.equal(firstReport.fact.pinned, false);
-    const second = executeMemoryCommand('add invariant "--global" --global --json', options);
+    const second = addConfirmed(options, 'add invariant "--global" --global --json');
     assert.equal(second.success, true, second.output);
     assert.equal(JSON.parse(second.output).fact.statement, "--global");
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 2);
@@ -592,7 +619,7 @@ test("request shaping revalidates the frozen Prefix when another live session de
   const agents: AutonomousAgent[] = [];
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    executeMemoryCommand('add invariant "LIVE-GLOBAL-KEEP" --global', options);
+    addConfirmed(options, 'add invariant "LIVE-GLOBAL-KEEP" --global');
     const firstFact = addMemoryFact({
       workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
       category: "invariant", statement: "LIVE-DELETED-PREFIX-FACT", pinned: true, now: NOW,
@@ -620,7 +647,7 @@ test("request shaping revalidates the frozen Prefix when another live session de
     agents.push(liveC, liveD);
     assert.match(String(liveC.getMessages()[0]?.content ?? ""), /LIVE-SUPERSEDED-PREFIX-FACT/);
     assert.match(String(liveD.getMessages()[0]?.content ?? ""), /LIVE-SUPERSEDED-PREFIX-FACT/);
-    const superseded = executeMemoryCommand(`add invariant "LIVE-SUCCESSOR-PREFIX-FACT" --supersedes ${oldPinned.fact.id}`, options);
+    const superseded = addConfirmed(options, `add invariant "LIVE-SUCCESSOR-PREFIX-FACT" --supersedes ${oldPinned.fact.id}`);
     assert.equal(superseded.success, true, superseded.output);
     const shapedC = (liveC as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(liveC, liveC.getMessages());
     const promptC = String(liveC.getMessages()[0]?.content ?? "");
@@ -647,9 +674,9 @@ test("full-request memory pressure sheds Recall then compacts and omits Working 
   const shedLogs: string[] = [];
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    for (let i = 0; i < 8; i++) executeMemoryCommand(`add invariant "GLOBAL-${i} ${"x".repeat(220)}" --global`, options);
-    for (let i = 0; i < 5; i++) executeMemoryCommand(`add invariant "PIN-${i} ${"y".repeat(220)}" --pinned`, options);
-    for (let i = 0; i < 14; i++) executeMemoryCommand(`add invariant "REC-${i} ${"z".repeat(220)}"`, options);
+    for (let i = 0; i < 8; i++) addConfirmed(options, `add invariant "GLOBAL-${i} ${"x".repeat(220)}" --global`);
+    for (let i = 0; i < 5; i++) addConfirmed(options, `add invariant "PIN-${i} ${"y".repeat(220)}" --pinned`);
+    for (let i = 0; i < 14; i++) addConfirmed(options, `add invariant "REC-${i} ${"z".repeat(220)}"`);
     const config = buildConfig({
       workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 2, temperature: 0,
       approvalMode: "auto", fullAccess: true,
@@ -667,8 +694,8 @@ test("full-request memory pressure sheds Recall then compacts and omits Working 
     });
     console.log = (...args: any[]) => {
       const line = String(args[0]);
-      if (line.startsWith("[context_admission]") && line.includes("state=memory_shed")) shedLogs.push(line);
-      if (!line.startsWith("[context_admission]")) originalLog(...args);
+      if (line.startsWith("[context_memory]") && line.includes("state=memory_shed")) shedLogs.push(line);
+      if (!line.startsWith("[context_admission]") && !line.startsWith("[context_memory]")) originalLog(...args);
     };
     const result = await agent.runTurn("Complete the task.");
     console.log = originalLog;
@@ -688,6 +715,138 @@ test("full-request memory pressure sheds Recall then compacts and omits Working 
     console.log = originalLog;
     agent?.shutdown();
     await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("add and prune previews require a fresh matching confirmation and reject stale revisions", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const addPreviewRun = executeMemoryCommand('add invariant "CONFIRMED-ADD-PREVIEW" --global --json', options);
+    assert.equal(addPreviewRun.success, true, addPreviewRun.output);
+    assert.equal(addPreviewRun.mutated, false);
+    const addPreview = JSON.parse(addPreviewRun.output);
+    assert.equal(addPreview.preview, true);
+    assert.equal(addPreview.confirmed, false);
+    assert.match(addPreview.revision, /^[a-f0-9]{64}$/);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 0, "add preview does not publish");
+    const staleAdd = executeMemoryCommand(`add invariant "CONFIRMED-ADD-PREVIEW" --global --json --confirm ${"0".repeat(64)}`, options);
+    assert.equal(staleAdd.success, false);
+    assert.match(staleAdd.output, /MEMORY_REVISION_CONFLICT/);
+    const confirmedAdd = executeMemoryCommand(`add invariant "CONFIRMED-ADD-PREVIEW" --global --json --confirm ${addPreview.revision}`, options);
+    assert.equal(confirmedAdd.success, true, confirmedAdd.output);
+    assert.equal(confirmedAdd.mutated, true);
+    assert.equal(JSON.parse(confirmedAdd.output).confirmed, true);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 1);
+
+    const staleCandidate = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "build_env", statement: "npm test builds cli/package.json", now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    const prunePreviewRun = executeMemoryCommand("prune --json", options);
+    assert.equal(prunePreviewRun.success, true, prunePreviewRun.output);
+    assert.equal(prunePreviewRun.mutated, false);
+    const prunePreview = JSON.parse(prunePreviewRun.output);
+    assert.equal(prunePreview.preview, true);
+    assert.deepEqual(prunePreview.candidates, [staleCandidate.fact.id]);
+    assert.match(prunePreview.revision, /^[a-f0-9]{64}$/);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 1, "prune preview does not remove");
+    // Another session changes the store after preview: confirmation must fail under the owner lock.
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Concurrent project fact changes prune revision", now: NOW,
+    });
+    const stalePrune = executeMemoryCommand(`prune --json --confirm ${prunePreview.revision}`, options);
+    assert.equal(stalePrune.success, false);
+    assert.match(stalePrune.output, /MEMORY_REVISION_CONFLICT/);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 2, "stale prune confirmation changes nothing");
+    const freshPreview = JSON.parse(executeMemoryCommand("prune --json", options).output);
+    const appliedPrune = executeMemoryCommand(`prune --json --confirm ${freshPreview.revision}`, options);
+    assert.equal(appliedPrune.success, true, appliedPrune.output);
+    assert.equal(appliedPrune.mutated, true);
+    assert.deepEqual(JSON.parse(appliedPrune.output).removed, [staleCandidate.fact.id]);
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).projectFacts.length, 1);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("memory list and show surface slot admission and estimate/omission indicators", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    for (let i = 0; i < 8; i++) addConfirmed(options, `add invariant "PREFIX-OVERFLOW-${i} ${"p".repeat(380)}" --global`);
+    const listed = executeMemoryCommand("list --json", options);
+    assert.equal(listed.success, true, listed.output);
+    const report = JSON.parse(listed.output);
+    assert.equal(report.admission.estimated, true);
+    assert.ok(report.admission.omissions.some((item: { reason: string }) => item.reason === "slot_budget" || item.reason === "total_budget"));
+    assert.ok(report.facts.some((fact: { admission?: { slot: string | null; reason?: string } }) => fact.admission?.slot === null && typeof fact.admission?.reason === "string"), "excluded facts carry their rejection reason");
+    assert.ok(report.facts.some((fact: { admission?: { slot: string | null } }) => fact.admission?.slot === "prefix"), "admitted facts carry their slot");
+    const text = executeMemoryCommand("list", options).output;
+    assert.match(text, /Memory admission: estimated=true/);
+    assert.match(text, /omitted fact .*slot_budget|omitted fact .*total_budget/);
+    const excludedId = report.facts.find((fact: { admission?: { slot: string | null } }) => fact.admission?.slot === null).id;
+    const shown = executeMemoryCommand(`show ${excludedId}`, options);
+    assert.match(shown.output, /Admission: excluded \(/);
+    assert.match(executeMemoryCommand(`show ${excludedId} --json`, options).output, /"estimated": true/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("live memory edits during asynchronous counting repeat admission and bind dispatch to the recounted projection", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "auto", fullAccess: true });
+    config.completionReserveTokens = 1000;
+    config.toolResponseReserveTokens = 1000;
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    (agent as any).capabilities = {
+      model: "m", observedAt: new Date().toISOString(), discovery: "supported",
+      advertised: { via: "aihost_gateway", contextLength: 100000, tokenize: true },
+      tokenCounting: "supported", contextLimit: 100000, contextSource: "advertised",
+      outputAllowance: 1000, outputSource: "advertised",
+    };
+    let countCalls = 0;
+    const fakeClient = {
+      endpoint: config.endpoint,
+      getModel: () => "m",
+      setOutputAllowance: () => {},
+      countRequestTokens: async () => {
+        countCalls++;
+        if (countCalls === 1) {
+          addMemoryFact({
+            workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+            category: "invariant", statement: "ADDED-DURING-COUNTING", now: NOW,
+          });
+        }
+        return { promptTokens: 200, source: "exact_sampled_worker" as const };
+      },
+    };
+    await (agent as any).measureAdmission(fakeClient, 1, "request-count-live-change", undefined);
+    assert.equal(countCalls, 2, "live memory change during count invalidates the first measurement and repeats admission");
+    const bound = (agent as any).admittedRequest;
+    assert.ok(bound, "admission binds the counted request for dispatch");
+    const boundText = JSON.stringify(bound.messages);
+    assert.match(boundText, /ADDED-DURING-COUNTING/);
+    // A later edit after admission does not change the bound dispatch payload or its recovery retries.
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "ADDED-AFTER-ADMISSION", now: NOW,
+    });
+    assert.equal(JSON.stringify((agent as any).admittedRequest.messages), boundText);
+    assert.equal((agent as any).admittedRequest.memoryDigest, bound.memoryDigest);
+  } finally {
+    agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
