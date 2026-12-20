@@ -134,6 +134,19 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   `"--pinned means literal text"` or `"--global"`) are stored as literal statement text rather than parsed as flags;
   regression test covers both.
 
+`2eefad36e` addresses the seventh independent review of `70441ff33`:
+
+- Request shaping now revalidates the frozen Prefix epoch against current stores/trust/read-only authority before every
+  request and regenerates `messages[0]` when admitted facts change or lose eligibility. A second already-running
+  session therefore drops deleted or superseded facts immediately; tests cover two live sessions with deletion and
+  supersession.
+- Optional memory under full-request or measured provider-window pressure is shed in the required order: drop Recall,
+  compact Working to `active_goal`/`next_step`, omit the working mirror, then rebuild the Prefix empty under a new
+  epoch. Each stage is logged with slot/reason; tests exercise the real provider admission path and all four stages.
+- Session digest reads and pruning share one deterministic bounded sorted scan; overflow beyond the bound emits
+  `MEMORY_SCAN_TRUNCATED` in diagnostics instead of silently disagreeing, and tests cover both complete 257-entry
+  retention and visible overflow above the scan bound.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
