@@ -95,6 +95,34 @@ describe("session export history reconciliation (DR238)", () => {
     } finally { f.cleanup(); }
   });
 
+  test("a non-string id in the record's committed list does not disable selection, as in the agent's reader", () => {
+    const f = fixture(
+      { complete: false, compactions: 1, archivedMessages: 1, committedCompactions: ["c1-committed", 7, null] },
+      (sessions) => {
+        sessions.appendArchivedHistory("s1", [msg("committed")], "c1-committed");
+        sessions.appendArchivedHistory("s1", [msg("abandoned")], "c2-abandoned");
+      },
+    );
+    try {
+      assert.deepEqual(f.archived.map((m) => m.content), ["committed"]);
+      assert.equal(f.report.excludedArchiveLines, 1);
+    } finally { f.cleanup(); }
+  });
+
+  test("missing compaction ids in the note are at most five, length-capped and free of control characters", () => {
+    const ids = ["bad\u001b[31m\nid-" + "x".repeat(200), ...Array.from({ length: 7 }, (_, i) => `c${i}-missing`)];
+    const f = fixture({ complete: false, compactions: ids.length, archivedMessages: 1, committedCompactions: ids });
+    try {
+      const note: string = f.report.note;
+      assert.doesNotMatch(note, /[\u0000-\u0009\u000b-\u001f\u007f]/);
+      assert.ok(!note.includes("x".repeat(100)), "long ids are cut");
+      assert.match(note, /8 committed compaction\(s\) have no archived lines: .*, \.\.\./);
+      assert.equal(note.includes("c3-missing"), true);
+      assert.equal(note.includes("c4-missing"), false, "only five ids are named");
+      assert.equal(f.report.missingCompactions.length, 8, "the field keeps the count");
+    } finally { f.cleanup(); }
+  });
+
   test("a torn archive is reported even when no compaction is recorded, and a legacy record with no archive keeps its ordinary note", () => {
     const torn = (sessions: SessionManager, file: string) => {
       fs.mkdirSync(path.dirname(file), { recursive: true });
