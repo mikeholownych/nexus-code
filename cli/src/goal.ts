@@ -484,6 +484,7 @@ export class GoalOrchestrator {
       return { ok: true, projection: prepared.projection };
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
+      console.error("[GOAL2 debug] prepareGoalProjectionForRetry failed", detail);
       const paused: GoalProgressState = {
         ...progress,
         status: "PAUSED",
@@ -531,7 +532,8 @@ export class GoalOrchestrator {
         this.store.saveGoalProgress(goalId, { ...progress, retryAuthorized: false, retryDecision: null, updatedAt: nowIso });
       }
       return this.store.load(goalId);
-    } catch {
+    } catch (error) {
+      console.error("[GOAL2 debug] resetOperationForRetry failed", error instanceof Error ? error.message : String(error));
       return undefined;
     } finally {
       release();
@@ -657,6 +659,19 @@ export class GoalOrchestrator {
       const result = await this.driveGoalLoop(operation, executor, runtime, {});
       const progress = runtime ? this.loadProgress(id) : undefined;
       const sealFailure = runtime && (!progress || progress.status === "ACTIVE") ? this.finalizeRuntime(id, runtime) : undefined;
+      if (sealFailure) {
+        console.error("[GOAL2 debug] start sealFailure", JSON.stringify({
+          sealFailure,
+          progressStatus: progress?.status,
+          progressReason: progress?.reason,
+          progressDetail: progress?.detail,
+          progressAttempts: progress?.attempts.length,
+          progressProjection: Boolean(progress?.projection),
+          operationStatus: result.status,
+          units: result.units.map((unit) => ({ id: unit.id, status: unit.status, summary: unit.result?.summary, blocked: unit.blocked })),
+          journal: runtime ? { status: runtime.record.status, phase: runtime.record.phase, lastCheck: runtime.record.lastCheck?.outcome, turnsUsed: runtime.record.turnsUsed } : null,
+        }));
+      }
       return this.withReason(this.result(result), sealFailure);
     } finally {
       await runner?.shutdown();

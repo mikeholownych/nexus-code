@@ -19,6 +19,7 @@ import { TeamOrchestrator } from "../src/team.js";
 import { createLedger } from "../src/core/objective.js";
 import { admitVerifiedGoal, captureGoalSnapshot } from "../src/goal_runtime.js";
 import {
+  normalizeGoalDiagnosticText,
   buildGoalFailureSignature,
   buildGoalProgressCandidate,
   captureGoalProgressBaseline,
@@ -857,6 +858,8 @@ test("GOAL2 fingerprints: failure normalization ignores noise, preserves asserti
     checkId: "check-1", checkKind: "test", exitCode: 1, signal: null, failureKind: "PRODUCT_FAILURE", stdoutExcerpt: "\x1b[0m\n", workspaceRoot: "/tmp/build-one",
   });
   assert.equal(empty.confidence, "incomplete", "two empty signatures are never equated as a repeat");
+  const genericTmp = normalizeGoalDiagnosticText("noise one /tmp/build-1/cache.o\nnoise two /tmp/build-2/cache.o", "/tmp");
+  assert.deepEqual(genericTmp, ["noise one <ROOT>", "noise two <ROOT>"], "a generic /tmp root does not leave generated child paths behind");
 });
 
 test("GOAL2 stall rules: repeat, A/B/A, progress and input changes produce deterministic decisions", () => {

@@ -405,18 +405,26 @@ function stripAnsi(value: string): string {
 /** Normalize noisy diagnostic output without erasing meaningful numbers, assertions or error codes. */
 export function normalizeGoalDiagnosticText(text: string, workspaceRoot?: string): string[] {
   let normalized = stripAnsi(text).replace(/\r\n?/g, "\n");
+  // Replace complete temporary roots first, including the common roots themselves, so a root such as `/tmp`
+  // cannot strip only the prefix and leave differing generated child directories behind.
+  normalized = normalized
+    .replace(/\/(?:private\/)?var\/folders\/[A-Za-z0-9_./-]+/g, "<ROOT>")
+    .replace(/\/tmp\/[A-Za-z0-9_./-]+/g, "<ROOT>");
   const roots = new Set<string>();
+  const addRoot = (value: string | undefined): void => {
+    if (!value || value.length <= 1) return;
+    if (value === "/tmp" || value === "/var/tmp" || value === "/var" || value === "/private/var") return;
+    roots.add(value);
+  };
+  addRoot(workspaceRoot);
   if (workspaceRoot) {
-    roots.add(workspaceRoot);
-    try { roots.add(fs.realpathSync(workspaceRoot)); } catch { /* current path only */ }
+    try { addRoot(fs.realpathSync(workspaceRoot)); } catch { /* current path only */ }
   }
-  try { roots.add(os.tmpdir()); } catch { /* no tmp dir */ }
-  for (const root of [...roots].filter((value) => value.length > 1).sort((a, b) => b.length - a.length)) {
+  try { addRoot(os.tmpdir()); } catch { /* no tmp dir */ }
+  for (const root of [...roots].sort((a, b) => b.length - a.length)) {
     normalized = normalized.replaceAll(root, "<ROOT>");
   }
   normalized = normalized
-    .replace(/\/(?:private\/)?var\/folders\/[A-Za-z0-9_./-]+/g, "<ROOT>")
-    .replace(/\/tmp\/[A-Za-z0-9_./-]+/g, "<ROOT>")
     .replace(/\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z)?\b/g, "<TIME>")
     .replace(/\b\d{2}:\d{2}:\d{2}(?:\.\d+)?\b/g, "<TIME>")
     .replace(/\b\d+(?:\.\d+)?\s?(?:ms|us|µs|ns|s|sec|secs|seconds?|m|min|minutes?)\b/gi, "<DURATION>")
