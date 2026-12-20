@@ -96,6 +96,21 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   indeterminate probes throw `MEMORY_IGNORE_UNSAFE` before project fact publication. Regression test removes `git`
   from `PATH` in a repository fixture and verifies no fact file is created.
 
+`de37b74ac` addresses the fourth independent review of `3af78acb5`:
+
+- `/memory delete` is now a preview/confirmation flow: the preview reports exact tier, category, pin, archive
+  matches, statement (redacted in output) and a fresh revision digest; nothing mutates without
+  `--confirm <digest>`, a stale digest is rejected under the owner lock, and launch `--dry-run` never mutates.
+- Deletion journals intent under the private `delete_state.json` (0600), purges and verifies archive matches before
+  active removal, fails closed when the archive is unreadable instead of reporting success, persists a complete
+  tombstone that suppresses the ID from admission, and leaves the active record recoverable on preflight failure.
+- Launch dry-run now applies to `pin`, `unpin` and `delete` (and explicit `--dry-run` is accepted for pin/unpin), so
+  writable dry-run sessions return previews without changing storage; command tests compare stored bytes.
+- `add --dry-run` previews without acquiring the write lock and creates no operator/workspace memory directories on a
+  fresh `HOME`; store and command tests verify the fresh-home case.
+- Prefix admission excludes scoped global and pinned project facts unless target eligibility is established; tests
+  cover both tiers with no targets and with matching targets.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
