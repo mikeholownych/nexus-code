@@ -263,3 +263,18 @@ test("memory pressure policy drops Recall, compacts/omits Working and omits Pref
   assert.equal(noPrefix.recall, null);
   assert.equal(noPrefix.working, null);
 });
+
+test("route tokenizer slot fit is checked on the complete rendered slot, not summed fragments", () => {
+  const facts = Array.from({ length: 6 }, (_, i) => fact(`long-${i}`, { statement: `Statement ${i} ${"s".repeat(370)}` }));
+  const boundaryTokenizer = (text: string): number => Math.max(0, text.length - 100);
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    routeTokenizer: boundaryTokenizer,
+    facts: { user: facts, project: [], working: null, digests: [] },
+  });
+  assert.ok(projection.prefix);
+  assert.ok(projection.prefix!.tokens <= MEMORY_ADMISSION_LIMITS.prefixTokens, `prefix tokens ${projection.prefix!.tokens} must fit the slot ceiling`);
+  assert.ok(projection.prefix!.tokens === boundaryTokenizer(projection.prefix!.text));
+  assert.ok(projection.prefix!.factIds.length < facts.length, "items that would push the complete rendered slot over the ceiling are omitted whole");
+  assert.ok(projection.omissions.some((item) => item.reason === "slot_budget"));
+});

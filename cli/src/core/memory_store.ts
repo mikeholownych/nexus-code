@@ -1029,6 +1029,11 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
         throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run the command again for a fresh digest");
       }
+      const warnings: string[] = [];
+      if (tier === "project") {
+        const ignoreWarning = requireProjectIgnorePolicy(paths.workspace, true);
+        if (ignoreWarning) warnings.push(ignoreWarning);
+      }
       const entries = readDeleteState(stateFile, root).filter((entry) => entry.id !== input.id);
       const prepared: DeleteStateEntry = { id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared" };
       const preparedEntries = [...entries, prepared].slice(-DELETE_STATE_MAX_ENTRIES);
@@ -1045,7 +1050,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         tier,
         archiveMatches: snapshot.matches,
         archivePurged,
-        warnings: archivePurged < snapshot.matches ? ["MEMORY_DELETE_INCOMPLETE: some matching archive records could not be removed"] : [],
+        warnings: [...warnings, ...(archivePurged < snapshot.matches ? ["MEMORY_DELETE_INCOMPLETE: some matching archive records could not be removed"] : [])],
       };
     });
   };
@@ -1074,6 +1079,7 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
         if (index < 0) return "not_found" as const;
         const next = loaded.facts.map((fact, i) => i === index ? { ...fact, pinned: input.pinned } : fact);
         checkPinCap(next, tier);
+        if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
         writeCanonical(paths, root, target, kind, next);
         return next[index]!;
       }),
@@ -1147,7 +1153,10 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
     const current = read();
     const ids = new Set(current.candidates.map((fact) => fact.id));
     const kept = current.facts.filter((fact) => !ids.has(fact.id));
-    if (kept.length !== current.facts.length) writeCanonical(paths, root, target, kind, kept);
+    if (kept.length !== current.facts.length) {
+      if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
+      writeCanonical(paths, root, target, kind, kept);
+    }
     return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, warnings: [] };
   });
 }
@@ -1156,6 +1165,7 @@ export function saveWorkingState(input: { workspace: string; homeDir: string; tr
   if (input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "working state requires a trusted workspace");
   if (!secretFree(JSON.stringify(input.state))) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored in working state");
   const paths = memoryPaths(input.workspace, input.homeDir);
+  requireProjectIgnorePolicy(paths.workspace, true);
   writeCanonical(paths, paths.workspace, paths.working, "working", input.state);
 }
 
@@ -1189,6 +1199,7 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
   const paths = memoryPaths(input.workspace, input.homeDir);
   const name = sessionDigestFileName(input.digest.session_id);
   withMemoryLock(paths, "project", () => {
+    requireProjectIgnorePolicy(paths.workspace, true);
     writeCanonical(paths, paths.workspace, path.join(paths.sessionsDir, name), "digest", input.digest);
     pruneSessionDigests(paths);
   });

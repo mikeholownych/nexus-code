@@ -490,3 +490,35 @@ test("session digest reads and pruning use the same bounded scan and report over
     f.cleanup();
   }
 });
+
+test("project runtime files require a verified ignore policy before publication", () => {
+  const f = fixture();
+  const saved = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  try {
+    execFileSync("git", ["init", "-q"], { cwd: f.workspace });
+    const fact = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "Existing project fact before ignore damage", pinned: true, now: NOW,
+    });
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.writeFileSync(path.join(f.workspace, ".nexus", ".gitignore"), "# BEGIN Nexus memory v1\n", { mode: 0o644 });
+    assert.throws(() => deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id }), /MEMORY_IGNORE_UNSAFE/);
+    assert.equal(fs.existsSync(paths.projectDeleteState), false, "delete state is not created before ignore verification");
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1, "active fact remains unchanged");
+    assert.throws(() => saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: { session_id: "s1", active_goal: "goal", modified_files: [], verified_invariants: [], failed_attempts: [], next_step: null, tokens: 1 },
+    }), /MEMORY_IGNORE_UNSAFE/);
+    assert.equal(fs.existsSync(paths.working), false, "working state is not created before ignore verification");
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { session_id: "s1", timestamp: NOW.toISOString(), branch: "main", summary: "summary", touched_paths: [], promoted_fact_ids: [], tokens: 1 },
+    }), /MEMORY_IGNORE_UNSAFE/);
+    assert.equal(fs.existsSync(paths.sessionsDir), false, "session digest directory is not created before ignore verification");
+    assert.throws(() => setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, pinned: false }), /MEMORY_IGNORE_UNSAFE/);
+  } finally {
+    if (saved === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = saved;
+    f.cleanup();
+  }
+});

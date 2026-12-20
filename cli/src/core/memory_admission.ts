@@ -133,8 +133,6 @@ interface BuiltSlot {
 
 class SlotBuilder {
   private lines: string[] = [];
-  private usedTokens = 0;
-  private usedBytes = 0;
   readonly factIds: string[] = [];
   readonly digestIds: string[] = [];
   constructor(
@@ -142,26 +140,20 @@ class SlotBuilder {
     private readonly tokenLimit: number,
     private readonly byteLimit: number,
     private readonly tokenizer?: (text: string) => number,
-  ) {
-    const measured = measure(`${header}\n`, tokenizer);
-    this.usedTokens = measured.tokens;
-    this.usedBytes = measured.bytes;
-  }
-  get remainingTokens(): number { return Math.max(0, this.tokenLimit - this.usedTokens); }
-  get remainingBytes(): number { return Math.max(0, this.byteLimit - this.usedBytes); }
-  tryAdd(line: string, maxTokens = this.remainingTokens, maxBytes = this.remainingBytes): boolean {
-    const sep = this.lines.length ? "\n" : "";
-    const measured = measure(sep + line, this.tokenizer);
-    if (measured.tokens > maxTokens || measured.bytes > maxBytes) return false;
-    this.lines.push(line);
-    this.usedTokens += measured.tokens;
-    this.usedBytes += measured.bytes;
+  ) {}
+  /** Fit is decided on the complete rendered candidate slot, including header and separators. */
+  tryAdd(line: string): boolean {
+    const candidate = [...this.lines, line];
+    const measured = measure(`${this.header}\n${candidate.join("\n")}`, this.tokenizer);
+    if (measured.tokens > this.tokenLimit || measured.bytes > this.byteLimit) return false;
+    this.lines = candidate;
     return true;
   }
   build(kind: MemorySlot["kind"]): BuiltSlot | null {
     if (!this.lines.length) return null;
     const text = `${this.header}\n${this.lines.join("\n")}`;
     const measured = measure(text, this.tokenizer);
+    if (measured.tokens > this.tokenLimit || measured.bytes > this.byteLimit) return null;
     return { kind, text, tokens: measured.tokens, bytes: measured.bytes, factIds: [...this.factIds], digestIds: [...this.digestIds] };
   }
 }
