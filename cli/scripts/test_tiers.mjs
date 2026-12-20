@@ -52,6 +52,7 @@ export const UNIT_FILES = [
   "test/retention_startup.test.ts",
   "test/retention_ack.test.ts",
   "test/retention_scope.test.ts",
+  "test/retention_report.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

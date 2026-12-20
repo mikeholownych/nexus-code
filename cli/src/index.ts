@@ -1093,6 +1093,11 @@ program
       maxSizeBytes,
     });
 
+    // Skipped or failed work (a busy store, a record that changed, a deadline) is not a successful run, even when the
+    // plan was empty: report it and exit nonzero so scripts and operators can retry.
+    const incomplete = result.errors.length > 0 || result.timedOut;
+    if (incomplete) process.exitCode = 1;
+
     if (options.json) {
       console.log(JSON.stringify(result, null, 2));
       return;
@@ -1111,9 +1116,11 @@ program
           console.log(`  • ${kind}s: ${stats.count} items (${mb} MB)`);
         }
       }
-      console.log(pc.dim("\nRun 'nexus gc' without --dry-run to apply this cleanup.\n"));
+      // The same selection, with only --dry-run removed: a bare `nexus gc` would apply the default policy instead.
+      const applyArgs = ["nexus gc", ...(options.onlyTestPollution ? ["--only-test-pollution"] : []), ...(maxAgeDays !== undefined ? ["--max-age-days", String(maxAgeDays)] : []), ...(maxSizeMb !== undefined ? ["--max-size-mb", String(maxSizeMb)] : [])];
+      console.log(pc.dim(`\nRun '${applyArgs.join(" ")}' to apply this cleanup.\n`));
     } else {
-      console.log(pc.bold(pc.green("\n=== Nexus State Garbage Collection Complete ===\n")));
+      console.log(incomplete ? pc.bold(pc.yellow("\n=== Nexus State Garbage Collection Incomplete ===\n")) : pc.bold(pc.green("\n=== Nexus State Garbage Collection Complete ===\n")));
       console.log(`Reclaimed: ${pc.bold(pc.green(result.deletedCount.toString()))} items (${mbDeleted} MB) in ${result.durationMs} ms`);
       for (const [kind, stats] of Object.entries(result.byKind)) {
         if (stats.count > 0) {
@@ -1122,6 +1129,10 @@ program
         }
       }
       console.log();
+    }
+    if (incomplete) {
+      console.error(pc.yellow(`${result.errors.length} item(s) were skipped or failed${result.timedOut ? " and the time budget ran out" : ""}; nothing was removed from them. Fix the cause and run the command again.`));
+      for (const entry of result.errors) console.error(pc.yellow(`  • ${entry.path}: ${redactDiagnosticForOutput(entry.error)}`));
     }
   });
 
