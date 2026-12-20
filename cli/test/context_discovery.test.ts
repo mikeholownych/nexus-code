@@ -403,7 +403,10 @@ test("6. Representative real Nexus Code query + end-to-end /context discover|map
     const nexusDiscovery = await discoverRepositoryContext({
       workspace: repoRoot,
       query: "deriveTaskCompletionReport assertTaskCompletionInvariants",
-      maxFilesScanned: 1000,
+      // The scan visits src/ before test/ in sorted order, so a budget close to the repository's size drops the later
+      // test files (test/verified_task_completion.test.ts) every time a file is added. Use the largest budget the
+      // discovery accepts so this pairing check does not depend on how many files the repository has.
+      maxFilesScanned: 5000,
       maxTokens: 4000,
       posture: { surface: "agent", readOnly: true, trusted: true, sandboxActive: false, cdpAvailable: false },
     });
