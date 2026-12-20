@@ -244,6 +244,21 @@ export class GoalRuntime {
     return result.record;
   }
 
+  /** Reduce without persisting, used to compose the seal transition with the ledger update atomically. */
+  preview(event: GoalEventBody): GoalReduceResult {
+    const full = { ...event, driverGeneration: this.recordValue.driverGeneration } as GoalEvent;
+    return reduceGoalEvent(this.recordValue, full);
+  }
+
+  /** Atomically persist a prepared sealed record and objective ledger, then advance the in-memory record. */
+  commitSeal(record: GoalRecord, objective: ObjectiveLedger): GoalRecord {
+    const validated = validateGoalRecord(record);
+    if (!validated.ok) throw new Error(`Invalid sealed goal journal: ${validated.errors[0]?.message ?? "validation failed"}`);
+    const saved = this.store.saveGoalSeal(this.goalId, validated.record, objective);
+    this.recordValue = saved;
+    return saved;
+  }
+
   /** A dispatched attempt with no durable outcome is never blindly repeated; pause for reconciliation. */
   recoverInterrupted(): boolean {
     const active = this.recordValue.activeAttempt;
@@ -391,21 +406,28 @@ export function finalizeVerifiedGoal(
   if (!ledger) return { sealed: false, reason: "objective ledger missing" };
   const requirements = verifyLedgerRequirements(ledger, record.contract, record, now);
   if (!requirements.ok) return { sealed: false, reason: requirements.reason };
-  state.objective = ledger;
-  store.manager.saveTaskState(state);
   const candidate = record.candidate!;
   const manifestDigest = sha256(JSON.stringify([
     "goal-seal-v1", record.contract.planDigest, candidate.candidateId, candidate.tree, candidate.materialHash,
     record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
   ]));
   const intentId = `seal-${goalId}`;
+  const prepared = runtime.preview({ type: "prepare_seal", intentId, manifestDigest });
+  if (!prepared.accepted) return { sealed: false, reason: `prepare_seal: ${prepared.reason ?? "refused"}` };
+  const receiptDigest = sha256(JSON.stringify([
+    "goal-local-receipt-v1", intentId, manifestDigest, candidate.candidateId,
+    record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
+  ]));
+  const committed = reduceGoalEvent(prepared.record, {
+    type: "commit_seal",
+    driverGeneration: prepared.record.driverGeneration,
+    intentId,
+    receiptDigest,
+  });
+  if (!committed.accepted) return { sealed: false, reason: `commit_seal: ${committed.reason ?? "refused"}` };
   try {
-    runtime.require({ type: "prepare_seal", intentId, manifestDigest });
-    const receiptDigest = sha256(JSON.stringify([
-      "goal-local-receipt-v1", intentId, manifestDigest, candidate.candidateId,
-      record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
-    ]));
-    runtime.require({ type: "commit_seal", intentId, receiptDigest });
+    // Neither the sealed journal nor promoted requirements become durable unless both publish together.
+    runtime.commitSeal(committed.record, ledger);
     return { sealed: true };
   } catch (error) {
     return { sealed: false, reason: error instanceof Error ? error.message : String(error) };
@@ -484,7 +506,12 @@ class GoalWiringExecutor implements WorkUnitExecutor {
 
   private async runImplement(unit: Parameters<WorkUnitExecutor["run"]>[0], resource: ResourceDescriptor, ctx: UnitRunContext): Promise<UnitRunResult> {
     const started = (this.options.now ?? Date.now)();
-    const current = this.runtime.record;
+    let current = this.runtime.record;
+    if (current.status === "ACTIVE" && current.phase === "EVALUATE") {
+      const retried = this.runtime.apply({ type: "request_retry" });
+      if (!retried.accepted) return failedResult(unit.title, `GOAL1 retry refused: ${retried.reason ?? "no failed attempt or review to retry"}`);
+      current = this.runtime.record;
+    }
     if (current.status !== "ACTIVE" || (current.phase !== "PLAN" && current.phase !== "IMPLEMENT")) {
       return failedResult(unit.title, `GOAL1 journal is ${current.status}/${current.phase} (${current.pause?.reason ?? current.pendingDecision?.reason ?? "not ready"})`);
     }
@@ -609,7 +636,8 @@ class GoalWiringExecutor implements WorkUnitExecutor {
       }
       const implementer = operation.units.find((candidateUnit) => candidateUnit.id === "implement");
       const implementerModels = new Set(implementer?.modelsUsed ?? []);
-      const independent = unit.modelsUsed.length > 0
+      const independent = implementerModels.size > 0
+        && unit.modelsUsed.length > 0
         && unit.modelsUsed.every((model) => !implementerModels.has(model))
         && (unit.requires.independentOf ?? []).includes("implement");
       if (!independent) {

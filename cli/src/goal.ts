@@ -396,13 +396,31 @@ export class GoalOrchestrator {
   async resume(id?: string): Promise<GoalResult> {
     const selected = this.resolveTarget(id);
     if (selected.status === "CANCELLED") throw new Error(`goal ${selected.id} was cancelled and cannot be resumed`);
-    const runtime = GoalRuntime.load(this.store, selected.id);
-    if (!runtime) {
-      return this.driveResumed(selected, this.executor);
+    let release: (() => void) | undefined;
+    try { release = this.store.acquire(selected.id); }
+    catch (error) {
+      if (error instanceof OperationLockedError) return this.result(selected);
+      throw error;
     }
-    if (runtime.recoverInterrupted()) return this.result(selected);
-    if (runtime.record.status === "PAUSED") runtime.resumeJournal();
-    if (runtime.record.status === "SETTLED" || runtime.record.status === "CANCELLED") return this.result(selected);
+    let fresh = selected;
+    let runtime: GoalRuntime | undefined;
+    let stop = false;
+    try {
+      fresh = this.store.load(selected.id);
+      if (fresh.status === "CANCELLED") throw new Error(`goal ${fresh.id} was cancelled and cannot be resumed`);
+      runtime = GoalRuntime.load(this.store, fresh.id);
+      if (!runtime) {
+        // Legacy goal: driveOperation takes the lock itself.
+      } else {
+        if (runtime.recoverInterrupted()) stop = true;
+        else if (runtime.record.status === "PAUSED") runtime.resumeJournal();
+        if (runtime.record.status === "SETTLED" || runtime.record.status === "CANCELLED") stop = true;
+      }
+    } finally {
+      release();
+    }
+    if (stop) return this.result(fresh);
+    if (!runtime) return this.driveResumed(fresh, this.executor);
     const runner = this.commandRunner();
     try {
       const executor = wrapGoalExecutor(this.executor, runtime, {
@@ -412,8 +430,8 @@ export class GoalOrchestrator {
         runCommand: runner.run,
         ...(this.options.now ? { now: this.options.now } : {}),
       });
-      const result = await this.driveResumed(selected, executor);
-      this.finalizeRuntime(selected.id, runtime);
+      const result = await this.driveResumed(fresh, executor);
+      this.finalizeRuntime(fresh.id, runtime);
       return result;
     } finally {
       await runner.shutdown();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createHash } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -11,6 +11,7 @@ import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import { projectGoal, type GoalRecord } from "../src/goal_reducer.js";
+import { processStartTicks } from "../src/core/process_identity.js";
 import type { GoalRunCommandRequest } from "../src/goal_verification.js";
 import type { ExecutionResult, HarnessConfig } from "../src/types.js";
 
@@ -314,7 +315,7 @@ function wiringFixture() {
 function wiringExecutor(
   workspace: string,
   onImplement: (ctx: { operationId: string }) => Promise<void> | void = () => {},
-  options: { reviewModels?: (implementModel: string) => string[]; failReview?: boolean; throwImplement?: string } = {},
+  options: { reviewModels?: (implementModel: string) => string[]; failReview?: boolean; throwImplement?: string; clearImplementerModels?: boolean } = {},
 ) {
   const calls: string[] = [];
   const implementModels: string[] = [];
@@ -326,6 +327,7 @@ function wiringExecutor(
         await onImplement(ctx);
         if (options.throwImplement) throw new Error(options.throwImplement);
         fs.writeFileSync(path.join(workspace, "base.txt"), `changed-${calls.length}\n`);
+        if (options.clearImplementerModels) unit.modelsUsed = [];
         return { kind: "completed", summary: "implemented the change", outcome: "COMPLETED" };
       }
       if (unit.id === "verify") throw new Error("model verifier must not run for a verified goal");
@@ -531,6 +533,27 @@ test("GOAL1 live wiring: a dispatched attempt without a durable outcome is recon
       async run(unit) { resumedCalls.push(unit.id); return { kind: "completed", summary: "should not run", outcome: "COMPLETED" }; },
     };
     const resumedOrchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, resumedExecutor, async () => commandResult(nodeReport(1), 0)));
+    // While another live driver holds the lock, resume returns a read-only view and never mutates the journal.
+    const holder = spawn(process.execPath, ["-e", "setInterval(()=>{},1000)"], { stdio: "ignore" });
+    try {
+      assert.ok(holder.pid);
+      const lockPath = path.join(f.store.manager.getBaseDir(), `${result.id}.lock`);
+      fs.writeFileSync(lockPath, JSON.stringify({
+        pid: holder.pid, host: os.hostname(), at: new Date().toISOString(), startTicks: processStartTicks(holder.pid),
+      }));
+      const locked = await resumedOrchestrator.resume(result.id);
+      assert.match(locked.reason ?? "", /Driven by pid .*read-only view/);
+      assert.equal(locked.journal?.status, "ACTIVE");
+      assert.equal(locked.journal?.pendingDecision, null);
+      assert.equal(locked.journal?.activeAttempt?.status, "DISPATCHED");
+      fs.unlinkSync(lockPath);
+    } finally {
+      if (holder.exitCode === null && holder.signalCode === null) {
+        const exited = new Promise<void>((resolve) => holder.once("exit", () => resolve()));
+        holder.kill("SIGKILL");
+        await exited;
+      }
+    }
     const resumed = await resumedOrchestrator.resume(result.id);
     assert.equal(resumed.status, "BLOCKED");
     assert.match(resumed.reason ?? "", /GOAL1 journal: .*dispatched without a durable outcome/i);
@@ -539,6 +562,53 @@ test("GOAL1 live wiring: a dispatched attempt without a durable outcome is recon
     assert.equal(resumed.journal?.activeAttempt?.status, "DISPATCHED");
     assert.deepEqual(resumedCalls, [], "an uncertain dispatched attempt is not blindly repeated");
   } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: empty implementer model identity fails closed as non-independent", async () => {
+  const f = wiringFixture();
+  const { executor } = wiringExecutor(f.workspace, () => {}, { clearImplementerModels: true });
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    const result = await orchestrator.start("Fail closed without implementer model identity", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.journal?.review.state, "BLOCKED");
+    assert.equal(result.journal?.pendingDecision?.reason, "REVIEW_INSUFFICIENT");
+    assert.equal(result.journal?.seal, null);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromoted and the journal unsealed", async () => {
+  const f = wiringFixture();
+  const { executor } = wiringExecutor(f.workspace);
+  const original = f.store.saveGoalSeal.bind(f.store);
+  let attempted = false;
+  try {
+    const orchestrator = new GoalOrchestrator(f.config, orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0)));
+    f.store.saveGoalSeal = () => {
+      attempted = true;
+      throw new Error("simulated atomic seal failure");
+    };
+    const result = await orchestrator.start("Do not promote requirements before seal commits", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(attempted, true);
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.journal?.phase, "EVALUATE");
+    assert.equal(result.journal?.status, "ACTIVE");
+    assert.equal(result.journal?.seal, null);
+    const persisted = f.store.manager.loadTaskState(result.id, f.workspace);
+    assert.equal(persisted.objective?.requirements.every((requirement) => requirement.status === "open"), true, "no requirement is promoted without a committed seal");
+    const persistedJournal = f.store.loadGoalJournal(result.id);
+    assert.equal(persistedJournal?.phase, "EVALUATE");
+    assert.equal(persistedJournal?.seal, null);
+  } finally {
+    f.store.saveGoalSeal = original;
     f.cleanup();
   }
 });

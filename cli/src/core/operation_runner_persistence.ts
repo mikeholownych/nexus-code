@@ -228,6 +228,17 @@ export class OperationStore {
     return validated.record;
   }
 
+  /** Atomically publish the sealed journal with the updated objective ledger in one task-state write. */
+  saveGoalSeal(id: string, journal: GoalRecord, objective: NonNullable<DurableTaskState["objective"]>): GoalRecord {
+    const validated = validateGoalRecord(journal);
+    if (!validated.ok) throw new Error(`Refusing to persist invalid goal seal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
+    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    state.objective = objective;
+    writeGoalJournalField(state, validated.record);
+    this.manager.saveTaskState(state, [this.workspace]);
+    return validated.record;
+  }
+
   /**
    * Create one per-change quality record under the operation lock. Repeating the same write is safe; reusing a
    * change ID for different evidence fails closed. The operation file remains a snapshot, not a tamper-evident log.
