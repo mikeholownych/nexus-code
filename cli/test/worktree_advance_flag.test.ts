@@ -46,3 +46,28 @@ describe("/worktree merge --advance", () => {
     assert.deepEqual([...holders].sort(), ["agent.ts", "repl.ts", "slash/workspace_commands.ts", "worktree.ts", "worktrunk/command.ts"]);
   });
 });
+
+describe("merge reports", () => {
+  test("a retry that only finished cleanup does not claim it merged 0 commits", async () => {
+    const agent = {
+      getActiveWorktree: () => ({ taskId: "t", worktreePath: "/w", branch: "nexus/t", kind: "task" }),
+      mergeActiveWorktree: () => ({ success: true, branch: "nexus/t", commitsMerged: 0 }),
+    };
+    const host = { app: { getAgent: () => agent } } as unknown as SlashHost;
+    const out = (await routeSlash(host, "worktree", "merge", new AbortController().signal)) as SlashReply;
+    assert.equal(out.success, true);
+    assert.doesNotMatch(out.output, /Merged 0/);
+    assert.match(out.output, /already merged/i);
+  });
+
+  test("a completed merge with cleanup pending says so", async () => {
+    const agent = {
+      getActiveWorktree: () => ({ taskId: "t", worktreePath: "/w", branch: "nexus/t", kind: "task" }),
+      mergeActiveWorktree: () => ({ success: true, branch: "nexus/t", commitsMerged: 1, cleanup: { complete: false, error: "locked" }, error: "Changes were merged; removing the task checkout failed: locked." }),
+    };
+    const host = { app: { getAgent: () => agent } } as unknown as SlashHost;
+    const out = (await routeSlash(host, "worktree", "merge", new AbortController().signal)) as SlashReply;
+    assert.match(out.output, /Merged 1/);
+    assert.match(out.output, /removing the task checkout failed: locked/);
+  });
+});

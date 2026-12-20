@@ -349,7 +349,9 @@ async function worktree(ctx: SlashContext): Promise<SlashOutcome> {
       // Typed by the operator only: the decision to merge onto a moved or unrecorded destination.
       const result = advance ? agent.mergeActiveWorktree(undefined, undefined, { allowDestinationAdvance: true }) : agent.mergeActiveWorktree();
       return result.success
-        ? reply("worktree", `Merged ${result.commitsMerged} speculative commit(s) from ${result.branch}.`)
+        ? reply("worktree", result.commitsMerged === 0 && !result.cleanup
+          ? `Already merged: finished removing the worktree for ${result.branch}.`
+          : `Merged ${result.commitsMerged} speculative commit(s) from ${result.branch}.${result.cleanup && result.error ? ` ${result.error}` : ""}`)
         : reply("worktree", `Merge failed: ${result.error}`, false);
     }
     const result = agent.discardActiveWorktree();

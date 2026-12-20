@@ -42,7 +42,7 @@ import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core/workspace_git_safety.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
-import { readWorktreeDestination, type WorktreeDestination } from "./core/state_schema.js";
+import { readWorktreeDestination, readWorktreeMergedTip, type WorktreeDestination } from "./core/state_schema.js";
 import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -127,7 +127,7 @@ function objectiveStepCeiling(config: HarnessConfig): number {
 }
 
 /** The task checkout a session runs in; a task checkout also records the destination its work merges back into. */
-export type ActiveWorktree = { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } & Partial<WorktreeDestination>;
+export type ActiveWorktree = { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } & Partial<WorktreeDestination> & { mergedTip?: string };
 
 export class AutonomousAgent {
   private client: LocalLlmClient;
@@ -1136,6 +1136,7 @@ export class AutonomousAgent {
             kind: this.activeWorktree.kind ?? "task",
             bindingVersion: WORKTREE_BINDING_VERSION,
             ...readWorktreeDestination(this.activeWorktree),
+            ...(this.activeWorktree.mergedTip ? { mergedTip: this.activeWorktree.mergedTip } : {}),
           }
         : null,
       candidateId: this.activeValidationReceipt?.candidateId || null,
@@ -1240,6 +1241,7 @@ export class AutonomousAgent {
         branch: state.worktreeBinding.branch,
         kind: state.worktreeBinding.kind ?? "task",
         ...readWorktreeDestination(state.worktreeBinding),
+        ...(readWorktreeMergedTip(state.worktreeBinding) ? { mergedTip: readWorktreeMergedTip(state.worktreeBinding) } : {}),
       };
       // Remember the checkout the task was resumed from so /merge and /discard can return there.
       this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
@@ -1444,7 +1446,7 @@ export class AutonomousAgent {
     commitMessage?: string,
     receipt?: ValidationReceipt,
     options?: { allowDestinationAdvance?: boolean }
-  ): { success: boolean; taskId?: string; branch?: string; commitsMerged: number; code?: string; error?: string } {
+  ): { success: boolean; taskId?: string; branch?: string; commitsMerged: number; code?: string; error?: string; cleanup?: { complete: false; error: string } } {
     if (!this.activeWorktree) {
       return { success: false, commitsMerged: 0, error: "No active worktree" };
     }
@@ -1452,7 +1454,10 @@ export class AutonomousAgent {
       return { success: false, commitsMerged: 0, error: "This is a named worktree: merge it with `nexus worktree merge` (it needs a recorded verification) from inside it." };
     }
     const destination = readWorktreeDestination(this.activeWorktree);
-    if (!destination && !options?.allowDestinationAdvance) {
+    if (!destination && !options?.allowDestinationAdvance &&
+        // A cleanup retry of a merge that already landed has no destination to check: but only while the checkout still
+        // holds exactly what was merged. New work needs the operator's decision again.
+        !(this.activeWorktree.mergedTip && this.worktreeManager.holdsOnlyMergedTip(this.activeWorktree.taskId, this.activeWorktree.mergedTip))) {
       return {
         success: false,
         taskId: this.activeWorktree.taskId,
@@ -1468,13 +1473,31 @@ export class AutonomousAgent {
       commitMessage,
       receiptToUse,
       this.candidateTracker,
-      destination ? {
-        expectedDestinationHead: destination.destinationHead,
-        expectedDestinationRef: destination.destinationRef,
-        expectedDestinationCheckout: destination.destinationCheckout,
+      {
+        ...(destination ? {
+          expectedDestinationHead: destination.destinationHead,
+          expectedDestinationRef: destination.destinationRef,
+          expectedDestinationCheckout: destination.destinationCheckout,
+        } : {}),
         ...(options?.allowDestinationAdvance ? { allowDestinationAdvance: true } : {}),
-      } : undefined
+        ...(this.activeWorktree.mergedTip ? { alreadyMergedTip: this.activeWorktree.mergedTip } : {}),
+      }
     );
+    if (res.success && res.cleanup) {
+      // The merge landed but the checkout or branch could not be removed. Stay bound to it, durably, with the merged
+      // commit recorded: a retry only finishes the cleanup, and the checkout is never an unreachable orphan.
+      this.activeWorktree = { ...this.activeWorktree, mergedTip: res.mergedTip };
+      let note = `Changes were merged; removing the task checkout failed: ${res.cleanup.error}. Run the merge again after resolving it to finish cleanup; nothing will be merged twice.`;
+      if (this.durable) {
+        try {
+          this.checkpointDurableState("worktree merged; cleanup pending");
+        } catch (error) {
+          note += ` The pending cleanup could not be saved: ${error instanceof Error ? error.message : String(error)}`;
+        }
+      }
+      console.warn(pc.yellow(`⚠️ ${note}`));
+      return { success: true, taskId: res.taskId, branch: res.branch, commitsMerged: res.commitsMerged, cleanup: res.cleanup, error: note };
+    }
     if (res.success && this.originalWorkspace) {
       const originalWorkspace = this.originalWorkspace;
       this.activeWorktree = undefined;
