@@ -244,6 +244,32 @@ test("byte and token budgets bound the prompt, mark partial/omitted sources and 
   }
 });
 
+test("multi-block exact byte boundary accounts for inter-block separators", () => {
+  const f = workspaceFixture({
+    ".nexus/rules/10-a.md": "---\npaths: [\"src/**\"]\nstage: test\n---\nFIRST-BLOCK " + "a".repeat(60),
+    ".nexus/rules/20-b.md": "---\npaths: [\"src/**\"]\nstage: test\n---\nSECOND-BLOCK " + "b".repeat(60),
+  });
+  try {
+    const fullConfig = rulesConfig(f, { maxBytes: 4096, maxTokens: 4096 });
+    const full = resolveRules({ workspace: f.workspace, homeDir: f.home, trusted: true, targets: ["src/a.ts"], stage: "test", config: fullConfig });
+    assert.ok(full.prompt);
+    assert.equal(full.entries.filter((entry) => entry.projectionStatus === "INCLUDED").length, 2);
+    assert.ok(full.bytes === Buffer.byteLength(full.prompt!, "utf8"));
+    const exact = rulesConfig(f, { maxBytes: full.bytes, maxTokens: 4096 });
+    const fitsExactly = resolveRules({ workspace: f.workspace, homeDir: f.home, trusted: true, targets: ["src/a.ts"], stage: "test", config: exact });
+    assert.equal(fitsExactly.prompt, full.prompt);
+    assert.ok(fitsExactly.bytes <= exact.maxBytes);
+    const under = rulesConfig(f, { maxBytes: full.bytes - 1, maxTokens: 4096 });
+    const squeezed = resolveRules({ workspace: f.workspace, homeDir: f.home, trusted: true, targets: ["src/a.ts"], stage: "test", config: under });
+    assert.ok(squeezed.bytes <= under.maxBytes, `${squeezed.bytes} > ${under.maxBytes}`);
+    assert.ok(squeezed.tokens <= under.maxTokens);
+    assert.ok(squeezed.prompt);
+    assert.ok(squeezed.entries.filter((entry) => entry.projectionStatus === "INCLUDED").length < 2, "separator bytes force a second block to partial/omit");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("/rules inspection is read-only, content-free, redacted and supports list/show/explain/json", () => {
   const marker = path.join(os.tmpdir(), `nexus-rules-check-${process.pid}-${Date.now()}`);
   const f = workspaceFixture({
@@ -302,6 +328,10 @@ test("prompt integration uses the resolver and keeps legacy untrusted behavior",
     assert.match(trusted, /project instruction ROOT-PROMPT/);
     assert.match(trusted, /MODULE-PROMPT/);
     assert.match(trusted, /Project Instructions/);
+    const tiny = rulesConfig(f, { maxBytes: 32, maxTokens: 4096 });
+    const bounded = trustedProjectRules(f.workspace, () => true, { rules: tiny, readOnly: false });
+    assert.ok(bounded === null || Buffer.byteLength(bounded, "utf8") <= 32, "explicit rules config bounds system prompt projection");
+    assert.equal(trustedProjectRules(f.workspace, undefined, { readOnly: true }), null, "read-only mode does not trust workspace rules");
   } finally {
     f.cleanup();
   }

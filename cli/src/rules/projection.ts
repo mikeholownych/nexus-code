@@ -311,19 +311,26 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
   const activeEntries = internals.filter((entry) => entry.active && entry.body.trim() !== "").sort((a, b) => a.base.priority - b.base.priority || byteCompare(a.base.id, b.base.id));
   const allocationOrder = [...activeEntries].sort((a, b) => b.base.priority - a.base.priority || byteCompare(a.base.id, b.base.id));
   const extraWarnings: string[] = [];
+  const blockSeparator = "\n\n";
+  const separatorBytes = byteLen(blockSeparator);
+  const separatorTokens = countTokens(blockSeparator);
   let usedBytes = 0;
   let usedTokens = 0;
+  let usedBlocks = 0;
   for (const entry of allocationOrder) {
     const full = blockText(entry, entry.body);
     const fullBytes = byteLen(full);
     const fullTokens = countTokens(full);
-    if (fits(usedBytes + fullBytes, usedTokens + fullTokens, blockBytesBudget, blockTokensBudget)) {
+    const joinBytes = usedBlocks > 0 ? separatorBytes : 0;
+    const joinTokens = usedBlocks > 0 ? separatorTokens : 0;
+    if (fits(usedBytes + joinBytes + fullBytes, usedTokens + joinTokens + fullTokens, blockBytesBudget, blockTokensBudget)) {
       entry.status = "INCLUDED";
       entry.block = full;
       entry.projectedBytes = fullBytes;
       entry.estimatedTokens = fullTokens;
-      usedBytes += fullBytes;
-      usedTokens += fullTokens;
+      usedBytes += joinBytes + fullBytes;
+      usedTokens += joinTokens + fullTokens;
+      usedBlocks++;
       continue;
     }
     if (entry.mandatory) {
@@ -351,7 +358,9 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       const candidate = blockText(entry, `${prefix}\n\n[... ${omitted} bytes omitted by the rules budget ...]`);
       const bytes = byteLen(candidate);
       const tokens = countTokens(candidate);
-      if (fits(usedBytes + bytes, usedTokens + tokens, blockBytesBudget, blockTokensBudget)) {
+      const prefixJoinBytes = usedBlocks > 0 ? separatorBytes : 0;
+      const prefixJoinTokens = usedBlocks > 0 ? separatorTokens : 0;
+      if (fits(usedBytes + prefixJoinBytes + bytes, usedTokens + prefixJoinTokens + tokens, blockBytesBudget, blockTokensBudget)) {
         best = { block: candidate, bytes, tokens };
       } else {
         break;
@@ -362,8 +371,9 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
       entry.block = best.block;
       entry.projectedBytes = best.bytes;
       entry.estimatedTokens = best.tokens;
-      usedBytes += best.bytes;
-      usedTokens += best.tokens;
+      usedBytes += (usedBlocks > 0 ? separatorBytes : 0) + best.bytes;
+      usedTokens += (usedBlocks > 0 ? separatorTokens : 0) + best.tokens;
+      usedBlocks++;
       extraWarnings.push(`Rules warning: rules source ${cleanPath(entry.base.relPath)} was truncated to fit the budget`);
     } else {
       entry.status = "OMITTED";
@@ -382,7 +392,7 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
   const promptParts = [finalWarningText, blocksText].filter(Boolean);
   let prompt = promptParts.length ? promptParts.join("\n\n") : null;
   if (prompt && !fits(byteLen(prompt), countTokens(prompt), maxBytes, maxTokens)) {
-    prompt = blocksText && fits(blockBytesBudget, blockTokensBudget, maxBytes, maxTokens) ? blocksText : null;
+    prompt = blocksText && fits(blocksBytes, blocksTokens, maxBytes, maxTokens) ? blocksText : null;
   }
   const promptBytes = prompt ? byteLen(prompt) : 0;
   const promptTokens = prompt ? countTokens(prompt) : 0;

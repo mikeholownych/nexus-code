@@ -5016,7 +5016,10 @@ export class AutonomousAgent {
       this.systemPromptSectionMessageDigest = createHash("sha256").update(this.isolatedSystemPrompt).digest("hex");
       return this.isolatedSystemPrompt;
     }
-    const projectRules = trustedProjectRules(this.config.workspace);
+    const projectRules = trustedProjectRules(this.config.workspace, undefined, {
+      ...(this.config.rules ? { rules: this.config.rules } : {}),
+      readOnly: Boolean(this.config.readOnly),
+    });
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const limit = this.contextLimit();
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";

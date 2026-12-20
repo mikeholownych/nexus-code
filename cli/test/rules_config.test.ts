@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { execFileSync } from "node:child_process";
 import { test } from "node:test";
 import { loadRulesConfig, RULES_CONFIG_DEFAULTS, RulesConfigError } from "../src/rules/config.js";
 import { buildConfig } from "../src/config.js";
@@ -190,6 +191,18 @@ test("buildConfig exposes effective rules configuration and rejects invalid rule
     assert.equal(config.rules?.origins.maxBytes, "flag");
     assert.throws(() => buildConfig({ workspace: f.workspace, rulesMaxBytes: "0" }), /rules-max-bytes|command line/);
     assert.throws(() => buildConfig({ workspace: f.workspace, rulesMaxTokens: "99999" }), /rules-max-tokens|command line/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("a FIFO or non-regular project config is rejected without blocking", () => {
+  const f = fixture();
+  try {
+    const fifo = path.join(f.workspace, "nexus.toml");
+    execFileSync("mkfifo", [fifo]);
+    assert.throws(() => loadRulesConfig({ workspace: f.workspace, homeDir: f.home, trustedWorkspace: true }),
+      (error: unknown) => error instanceof RulesConfigError && /regular file/.test(error.message));
   } finally {
     f.cleanup();
   }

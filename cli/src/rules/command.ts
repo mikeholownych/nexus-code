@@ -244,7 +244,7 @@ export function executeRulesCommand(args: string, options: RulesCommandOptions):
       if (json) return { success: true, output: jsonReport(resolution, countsOf(resolution)) };
       const matched = resolution.entries.filter((entry) => entry.matchedPaths.length > 0 || entry.reasons.includes("active"));
       const lines = [
-        `Rules for ${resolution.stage}: ${target}`,
+        `Rules for ${resolution.stage}: ${redactSecrets(target)}`,
         `Active: ${resolution.selection.active.length} · Checks ${resolution.obligations.length} required · approval not evaluated`,
         ...(matched.length
           ? matched.map((entry) => `- ${entry.tier} ${entry.relPath} · ${entry.reasons.join(", ")}${entry.matchedPaths.length ? ` · matched ${entry.matchedPaths.join(", ")}` : ""}`)

@@ -85,12 +85,22 @@ function readBoundedToml(file: string, source: string, allowSymlink: boolean): R
   }
   if (!stat.isFile()) throw new RulesConfigError("file", source, "expected a regular file");
   if (stat.size > RULES_CONFIG_DEFAULTS.configBytes) throw new RulesConfigError("file", source, "file exceeds the 256 KiB limit");
+  const openFlags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK | (allowSymlink ? 0 : fs.constants.O_NOFOLLOW);
+  let fd: number;
+  try {
+    fd = fs.openSync(file, openFlags);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ELOOP") throw new RulesConfigError("file", source, "symlinks are not allowed");
+    throw new RulesConfigError("file", source, "file is unreadable");
+  }
   let text: string;
   try {
-    const fd = fs.openSync(file, fs.constants.O_RDONLY);
     try {
       const opened = fs.fstatSync(fd);
-      if (!opened.isFile() || opened.size > RULES_CONFIG_DEFAULTS.configBytes) throw new RulesConfigError("file", source, "file exceeds the 256 KiB limit");
+      if (!opened.isFile()) throw new RulesConfigError("file", source, "expected a regular file");
+      if (opened.dev !== stat.dev || opened.ino !== stat.ino) throw new RulesConfigError("file", source, "file changed during read");
+      if (opened.size > RULES_CONFIG_DEFAULTS.configBytes) throw new RulesConfigError("file", source, "file exceeds the 256 KiB limit");
       const buffer = Buffer.allocUnsafe(RULES_CONFIG_DEFAULTS.configBytes + 1);
       let total = 0;
       while (total < buffer.length) {

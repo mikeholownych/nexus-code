@@ -3,6 +3,7 @@ import * as path from "node:path";
 import * as readline from "node:readline";
 import { operatorConfigHome } from "./config.js";
 import { resolveRules } from "./rules/projection.js";
+import type { RulesConfig } from "./rules/config.js";
 import { isWorkspaceTrusted, setWorkspaceTrusted } from "./workspace_trust.js";
 
 export type WorkspaceTrustDecision = "trusted" | "untrusted" | "exit";
@@ -108,12 +109,23 @@ const wrapProse = (text: string, width: number, indent = ""): string[] =>
 const wrapPath = (value: string, width: number): string[] => wrapTokens(value.match(/[^/]*\/?/g) ?? [], width, "");
 
 /** Project instructions are untrusted workspace input and are injected only after the operator explicitly trusts it. */
+export interface TrustedProjectRulesOptions {
+  readonly rules?: RulesConfig;
+  readonly readOnly?: boolean;
+}
+
 export function trustedProjectRules(
   workspace: string,
-  isTrusted: (workspace: string) => boolean = isWorkspaceTrusted,
+  isTrusted?: (workspace: string) => boolean,
+  options: TrustedProjectRulesOptions = {},
 ): string | null {
-  const trusted = isTrusted(workspace);
-  const resolution = resolveRules({ workspace, homeDir: operatorConfigHome(), trusted });
+  const trusted = (isTrusted ?? ((candidate: string) => isWorkspaceTrusted(candidate, Boolean(options.readOnly))))(workspace);
+  const resolution = resolveRules({
+    workspace,
+    homeDir: operatorConfigHome(),
+    trusted,
+    ...(options.rules ? { config: options.rules } : {}),
+  });
   if (!trusted && resolution.includeSourceIds.length === 0) return null;
   return resolution.prompt;
 }
