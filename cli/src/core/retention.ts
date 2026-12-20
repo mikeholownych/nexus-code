@@ -1473,6 +1473,12 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   if (!gcState.acknowledged) {
+    // Every launch would otherwise walk the store (up to the whole budget on a large one) just to repeat the same
+    // notice: estimate and show it once a day. The time lives in its own marker so gc_state.json stays untouched.
+    const noticeMarker = path.join(home, ".nexus", "gc_notice_at");
+    try {
+      if (Date.now() - fs.statSync(noticeMarker).mtimeMs < 24 * 60 * 60 * 1000) return { status: "needs_acknowledgement" };
+    } catch {}
     // The estimate spends the same budget as a run: an expired or short deadline does less work and says so.
     const estimateDeadline = options.deadline !== undefined ? options.deadline : Date.now() + (options.timeBudgetMs ?? DEFAULT_AUTO_GC_TIME_BUDGET_MS);
     const dryRunPlan = planRetention({ home, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
@@ -1481,6 +1487,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
       ? `at least ${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable so far (the estimate is incomplete: its time budget ran out)`
       : `${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable`;
     const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${estimate}). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    try { ensurePrivateDir(path.dirname(noticeMarker)); writePrivateFile(noticeMarker, new Date().toISOString()); } catch {}
     return { status: "needs_acknowledgement", notice };
   }
 
