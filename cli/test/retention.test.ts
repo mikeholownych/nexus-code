@@ -103,7 +103,7 @@ describe("PLAN-08 PR-8c: Persistence retention, GC, and indexed sessions (REQ-PE
           taskId,
           sessionId: taskId,
           id: taskId,
-          workspacePath: isOld && i < 2000 ? `/tmp/nexus-app-test-${i}/repo` : `/home/user/work-${i % 20}`,
+          workspacePath: isOld && i < 2000 ? `/tmp/nexus-app-test-${i.toString(36).padStart(6, "a")}` : `/home/user/work-${i % 20}`,
           updatedAt: (isOld ? oldTime : new Date()).toISOString(),
         };
         fs.writeFileSync(filePath, JSON.stringify(taskData));

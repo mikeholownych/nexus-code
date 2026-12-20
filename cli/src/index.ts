@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { parseOperatorAnswers } from "./core/needs_input.js";
 import { forkStartError, forkStartNotice, startFork } from "./core/fork_start.js";
+import type { StartupSessionOptions } from "./core/startup_gc.js";
 import { Command } from "commander";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -238,14 +239,12 @@ function spawnTui(tuiBin: string, sidecarScript: string): void {
   process.exit(result.status ?? (result.signal ? 1 : 0));
 }
 
-function triggerBackgroundGc(): void {
-  void import("./core/retention.js").then(({ maybeRunDailyGc }) => {
-    maybeRunDailyGc().then((res) => {
-      if (res.status === "needs_acknowledgement" && res.notice) {
-        console.error(pc.yellow(`\n[Notice] ${res.notice}\n`));
-      }
-    }).catch(() => {});
-  }).catch(() => {});
+async function runStartupGc(options: StartupSessionOptions): Promise<void> {
+  try {
+    await (await import("./core/startup_gc.js")).runStartupGc(options);
+  } catch {
+    // Collection is best effort and must never block a start-up.
+  }
 }
 
 let firstRunOnboardingAttempted = false;
@@ -294,7 +293,7 @@ async function startRepl(options: any): Promise<void> {
     exitAfterFlush(2);
     return;
   }
-  triggerBackgroundGc();
+  await runStartupGc(options);
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
   if (config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
@@ -360,7 +359,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    triggerBackgroundGc();
+    await runStartupGc(options);
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -376,7 +375,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    triggerBackgroundGc();
+    await runStartupGc(options);
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -1041,15 +1040,15 @@ sessionsCommand
 
 program
   .command("gc")
-  .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11)")
+  .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11). Exits 1 when any item was skipped or failed, or the time budget ran out; --json then carries incomplete: true and incompleteReasons")
   .option("--dry-run", "Report what would be deleted without deleting")
-  .option("--only-test-pollution", "Only delete records from temporary test runs (/tmp/nexus-app-test-*)")
+  .option("--only-test-pollution", "Only delete records whose workspace is a directory a test run generated directly under the temp root: nexus-app-test-<6 chars>, nexus-test-<kind>-<6 chars> and the legacy perm-ws-<6 chars> / perm-home-<6 chars> (exact shapes only; pinned and current records are kept)")
   .option("--max-age-days <days>", "Retention age limit in whole days (default: 90)")
   .option("--max-size-mb <mb>", "Retention size limit in whole MiB (default: 2048)")
   .option("--ack", "Acknowledge and enable automatic daily background GC")
   .option("--json", "Output results as machine-readable JSON")
   .action(async (options: any) => {
-    const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit } = await import("./core/retention.js");
+    const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit, gcIncompleteReasons } = await import("./core/retention.js");
     const { echoInput } = await import("./core/echo_input.js");
     // Validate before anything is planned or changed, in real and dry-run mode alike.
     let maxAgeDays: number | undefined;
@@ -1068,6 +1067,16 @@ program
       }
     }
     if (options.ack) {
+      // Acknowledging is a settings change, not a run: it cannot ride along with a preview, a filter or a limit.
+      const incompatible = [["--dry-run", options.dryRun], ["--only-test-pollution", options.onlyTestPollution], ["--max-age-days", options.maxAgeDays], ["--max-size-mb", options.maxSizeMb]]
+        .filter(([, value]) => value !== undefined && value !== false).map(([flag]) => flag);
+      if (incompatible.length > 0) {
+        const message = `option '--ack' cannot be combined with ${incompatible.join(", ")}: acknowledgement only enables automatic daily cleanup. Run 'nexus gc --ack' by itself.`;
+        if (options.json) console.log(JSON.stringify({ error: message }));
+        else console.error(`error: ${message}`);
+        process.exitCode = 1;
+        return;
+      }
       acknowledgeDailyGc();
       if (options.json) {
         console.log(JSON.stringify({ acknowledged: true }));
@@ -1085,8 +1094,14 @@ program
       maxSizeBytes,
     });
 
+    // Skipped or failed work (a busy store, a record that changed, a deadline) is not a successful run, even when the
+    // plan was empty: report it and exit nonzero so scripts and operators can retry.
+    const incompleteReasons = gcIncompleteReasons(result);
+    const incomplete = incompleteReasons.length > 0;
+    if (incomplete) process.exitCode = 1;
+
     if (options.json) {
-      console.log(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify({ ...result, incomplete, incompleteReasons }, null, 2));
       return;
     }
 
@@ -1103,9 +1118,11 @@ program
           console.log(`  • ${kind}s: ${stats.count} items (${mb} MB)`);
         }
       }
-      console.log(pc.dim("\nRun 'nexus gc' without --dry-run to apply this cleanup.\n"));
+      // The same selection, with only --dry-run removed: a bare `nexus gc` would apply the default policy instead.
+      const applyArgs = ["nexus gc", ...(options.onlyTestPollution ? ["--only-test-pollution"] : []), ...(maxAgeDays !== undefined ? ["--max-age-days", String(maxAgeDays)] : []), ...(maxSizeMb !== undefined ? ["--max-size-mb", String(maxSizeMb)] : [])];
+      console.log(pc.dim(`\nRun '${applyArgs.join(" ")}' to apply this cleanup.\n`));
     } else {
-      console.log(pc.bold(pc.green("\n=== Nexus State Garbage Collection Complete ===\n")));
+      console.log(incomplete ? pc.bold(pc.yellow("\n=== Nexus State Garbage Collection Incomplete ===\n")) : pc.bold(pc.green("\n=== Nexus State Garbage Collection Complete ===\n")));
       console.log(`Reclaimed: ${pc.bold(pc.green(result.deletedCount.toString()))} items (${mbDeleted} MB) in ${result.durationMs} ms`);
       for (const [kind, stats] of Object.entries(result.byKind)) {
         if (stats.count > 0) {
@@ -1114,6 +1131,10 @@ program
         }
       }
       console.log();
+    }
+    if (incomplete) {
+      console.error(pc.yellow(`${result.errors.length} item(s) were skipped or failed${result.timedOut ? " and the time budget ran out" : ""}; nothing was removed from them. Fix the cause and run the command again.`));
+      for (const entry of result.errors) console.error(pc.yellow(`  • ${entry.path}: ${redactDiagnosticForOutput(entry.error)}`));
     }
   });
 

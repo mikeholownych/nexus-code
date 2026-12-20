@@ -50,7 +50,20 @@ export interface RetentionPolicyOptions {
   deadline?: number;
   currentSessionId?: string;
   home?: string;
+  /** Root holding `tasks/` and `sessions/`. Defaults to `NEXUS_STATE_DIR` when no explicit `home` is given. */
+  stateDir?: string;
   workspace?: string;
+}
+
+/**
+ * The state root the task and session stores live under: an explicit `stateDir`, else `NEXUS_STATE_DIR` (which the
+ * stores honour) unless the caller named a `home`, else `<home>/.nexus`. Checkpoints, flights and the GC state stay
+ * under `<home>/.nexus`: they are located independently of the task and session stores.
+ */
+export function resolveStateRoot(options: { home?: string; stateDir?: string }): string {
+  if (options.stateDir) return options.stateDir;
+  if (!options.home && process.env.NEXUS_STATE_DIR) return process.env.NEXUS_STATE_DIR;
+  return path.join(options.home || os.homedir(), ".nexus");
 }
 
 export interface RetentionPlan {
@@ -90,9 +103,27 @@ export interface GcState {
   };
 }
 
+/**
+ * The shapes test helpers give their throwaway directories: `fs.mkdtemp(<temp root>/<prefix>-)` appends exactly six
+ * random `[A-Za-z0-9]` characters. `nexus-app-test-` (app tests) and `nexus-test-<kind>-` (home, shards, pkg) are the
+ * current prefixes; `perm-ws-` and `perm-home-` are the legacy permission-suite ones. None can be told apart from a
+ * real project without the random tail, so a bare prefix selects nothing.
+ */
+const TEST_DIRECTORY_SHAPE = /^(?:nexus-app-test|nexus-test-[a-z]{2,12}|perm-(?:ws|home))-[A-Za-z0-9]{6}$/;
+
+/**
+ * A workspace that only a test run creates: exactly one generated directory (see above) directly under the temp root
+ * (`/tmp` or this process's `os.tmpdir()`). The match is on the literal, already-normal absolute path: a trailing slash,
+ * a nested path, `.`/`..` segments, a different case or a relative path is not a test record. Selection is opt-in
+ * (`gc --only-test-pollution`) and still skips pinned and current records.
+ */
 export function isTestPollutionPath(wsPath?: string): boolean {
-  if (!wsPath) return false;
-  return /^\/tmp\/nexus-(app-)?test-/.test(wsPath) || /^\/tmp\/perm-/.test(wsPath);
+  if (typeof wsPath !== "string" || !path.posix.isAbsolute(wsPath)) return false;
+  const base = path.posix.basename(wsPath);
+  const parent = path.posix.dirname(wsPath);
+  if (wsPath !== `${parent === "/" ? "" : parent}/${base}`) return false;
+  const roots = new Set(["/tmp", os.tmpdir().replace(/\/+$/, "")]);
+  return roots.has(parent) && TEST_DIRECTORY_SHAPE.test(base);
 }
 
 function safeStat(p: string): fs.Stats | null {
@@ -781,8 +812,9 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
     : (options.timeBudgetMs !== undefined ? startTime + options.timeBudgetMs : undefined);
 
   const nexusDir = path.join(home, ".nexus");
-  const tasksDir = path.join(nexusDir, "tasks");
-  const sessionsDir = path.join(nexusDir, "sessions");
+  const stateRoot = resolveStateRoot(options);
+  const tasksDir = path.join(stateRoot, "tasks");
+  const sessionsDir = path.join(stateRoot, "sessions");
   const checkpointsDir = path.join(nexusDir, "checkpoints");
   const flightsDir = options.workspace ? path.join(options.workspace, ".nexus", "flights") : path.join(nexusDir, "flights");
 
@@ -1419,12 +1451,26 @@ export function runRetentionGc(options: RetentionPolicyOptions = {}): GcExecutio
   return result;
 }
 
+/** Why a run did not finish everything it set out to do: skipped or failed items, or an exhausted time budget. */
+export function gcIncompleteReasons(result: Pick<GcExecutionResult, "errors" | "timedOut">): string[] {
+  const reasons = result.errors.map((entry) => `${entry.path}: ${entry.error}`);
+  if (result.timedOut) reasons.push("the time budget ran out before every record was considered");
+  return reasons;
+}
+
 export function getGcState(home: string = os.homedir()): GcState {
   const stateFile = path.join(home, ".nexus", "gc_state.json");
   if (fs.existsSync(stateFile)) {
     try {
       const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-      if (raw && raw.version === 1) return raw as GcState;
+      if (raw && raw.version === 1) {
+        // Only a literal `true` acknowledges: "false", objects and numbers are truthy but are not a deliberate opt-in.
+        const state: GcState = { version: 1, acknowledged: raw.acknowledged === true };
+        if (typeof raw.acknowledgedAt === "string") state.acknowledgedAt = raw.acknowledgedAt;
+        if (typeof raw.lastRunAt === "string") state.lastRunAt = raw.lastRunAt;
+        if (raw.lastRunSummary && typeof raw.lastRunSummary === "object" && !Array.isArray(raw.lastRunSummary)) state.lastRunSummary = raw.lastRunSummary;
+        return state;
+      }
     } catch {}
   }
   return { version: 1, acknowledged: false };
@@ -1447,7 +1493,7 @@ export function acknowledgeDailyGc(home: string = os.homedir()): GcState {
 /**
  * Background daily GC runner with first-run acknowledgement check (REQ-PER-102, DEC-11).
  */
-export async function maybeRunDailyGc(options: { home?: string; force?: boolean; timeBudgetMs?: number; deadline?: number } = {}): Promise<{
+export async function maybeRunDailyGc(options: { home?: string; stateDir?: string; force?: boolean; timeBudgetMs?: number; deadline?: number; currentSessionId?: string } = {}): Promise<{
   status: "ran" | "already_ran_today" | "disabled" | "needs_acknowledgement";
   summary?: GcExecutionResult;
   notice?: string;
@@ -1457,6 +1503,7 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   const home = options.home || os.homedir();
+  const stateDir = resolveStateRoot(options);
   const gcState = getGcState(home);
 
   if (process.env.NEXUS_GC === "auto" && !gcState.acknowledged) {
@@ -1466,9 +1513,21 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   if (!gcState.acknowledged) {
-    const dryRunPlan = planRetention({ home, dryRun: true });
+    // Every launch would otherwise walk the store (up to the whole budget on a large one) just to repeat the same
+    // notice: estimate and show it once a day. The time lives in its own marker so gc_state.json stays untouched.
+    const noticeMarker = path.join(home, ".nexus", "gc_notice_at");
+    try {
+      if (Date.now() - fs.statSync(noticeMarker).mtimeMs < 24 * 60 * 60 * 1000) return { status: "needs_acknowledgement" };
+    } catch {}
+    // The estimate spends the same budget as a run: an expired or short deadline does less work and says so.
+    const estimateDeadline = options.deadline !== undefined ? options.deadline : Date.now() + (options.timeBudgetMs ?? DEFAULT_AUTO_GC_TIME_BUDGET_MS);
+    const dryRunPlan = planRetention({ home, stateDir, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
     const mbReclaimable = (dryRunPlan.reclaimableBytes / (1024 * 1024)).toFixed(1);
-    const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    const estimate = dryRunPlan.timedOut
+      ? `at least ${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable so far (the estimate is incomplete: its time budget ran out)`
+      : `${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable`;
+    const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${estimate}). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    try { ensurePrivateDir(path.dirname(noticeMarker)); writePrivateFile(noticeMarker, new Date().toISOString()); } catch {}
     return { status: "needs_acknowledgement", notice };
   }
 
@@ -1490,9 +1549,11 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   // reaches its deadline.
   const result = runRetentionGc({
     home,
+    stateDir,
     dryRun: false,
     deadline,
     timeBudgetMs: budgetMs,
+    currentSessionId: options.currentSessionId,
   });
 
   gcState.lastRunAt = new Date().toISOString();
