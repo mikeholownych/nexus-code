@@ -303,7 +303,9 @@ function maskGoalProgressField(
     if (branch !== undefined && branchFindings.length > 0 && !isValidatedGoalBranch(state, selectedWorkspace, root, branch)) {
       throw new Error("Goal progress branch has no validated identity");
     }
-    const maskRoot = rootFindings.length > 0;
+    // A selected worktree root is an admitted identity the next load needs verbatim. Mask it even when the
+    // standalone classifier finds no entropy, because the serialized-context pass can still classify the path.
+    const maskRoot = true;
     const maskBranch = branch !== undefined && branchFindings.length > 0;
     if (!maskRoot && !maskBranch) return undefined;
     const masked: UnknownRecord = { ...candidateValue };
