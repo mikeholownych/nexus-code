@@ -885,7 +885,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       try {
         assistantMessage = await recovery.run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-              this.submitGuardingLength(lengthGuard, admittedMessages, (request: any) =>
+              this.submitGuardingLength(lengthGuard, admittedMessages, (request: ChatMessage[]) =>
                 activeClient.chatCompletionStream(
                   request,
                   admittedTools,
