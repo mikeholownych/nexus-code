@@ -206,6 +206,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - `/memory list`/`show` label admission as an untargeted preview so command output is not mistaken for the live request
   projection's targets, branch, frozen prefix and shedding policy.
 
+`c30bff232` and `350264d07` address the thirteenth independent review of `2e3bce309`:
+
+- `c30bff232` narrows the amended recovery token-count catch value without an explicit `any`; `check_no_new_any`
+  passes against CI base `6c19be5a18a2743ea2e71b5428ffcb032ad0fb48` (and current release base) and tsc/build/lint remain
+  clean.
+- `350264d07` carries the reduced admission forward in both streaming and non-streaming recovery callers after a
+  length-guarded retry sheds/rebinds memory, so a subsequent recovery submission starts from the fitting reduced base.
+- Delete recovery tracks archive removals per fact so single-fact confirmations report only that fact's purge count.
+- Session digest directory enumeration now uses a bounded `opendir` loop (at most the scan bound of `.json` entries)
+  instead of reading and sorting the entire directory before capping; overflow remains visibly diagnostic.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -243,3 +254,5 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - `test/sidecar.test.ts`: 68 passed, 0 failed; `test/slash_router.test.ts`: 42 passed, 0 failed (built `cli/dist` and Rust core available).
 - `node cli/scripts/test_tiers.mjs` full T0 unit tier: 1408 passed, 0 failed (7 skipped, 0 cancelled).
 - Tests run with throwaway `HOME`/`TMPDIR`, no GitHub/git-config injection (`GIT_CONFIG_*` unset) and built `cli/dist`.
+- Latest follow-up `350264d07`: tsc/build/lint/check_no_new_any (CI base)/check_sdk_first/complexity exit 0; focused
+  memory/context/rules/compaction suites 120 passed on Node 24 and 120 on Node 22.
