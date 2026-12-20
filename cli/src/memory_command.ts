@@ -39,22 +39,32 @@ function safeText(value: string): string {
   return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
 
-function tokenize(input: string): string[] | null {
-  const out: string[] = [];
+interface MemoryToken {
+  readonly value: string;
+  readonly quoted: boolean;
+}
+
+function tokenize(input: string): MemoryToken[] | null {
+  const out: MemoryToken[] = [];
   let cur = "";
+  let quoted = false;
   let quote: '"' | "'" | undefined;
   let escaped = false;
   for (const char of input) {
     if (escaped) { cur += char; escaped = false; continue; }
     if (char === "\\" && quote !== "'") { escaped = true; continue; }
     if (quote) { if (char === quote) quote = undefined; else cur += char; continue; }
-    if (char === '"' || char === "'") { quote = char; continue; }
-    if (/\s/.test(char)) { if (cur) { out.push(cur); cur = ""; } continue; }
+    if (char === '"' || char === "'") { quote = char; quoted = true; continue; }
+    if (/\s/.test(char)) { if (cur) { out.push({ value: cur, quoted }); cur = ""; quoted = false; } continue; }
     cur += char;
   }
   if (quote || escaped) return null;
-  if (cur) out.push(cur);
+  if (cur) out.push({ value: cur, quoted });
   return out;
+}
+
+function plainTokens(tokens: readonly MemoryToken[]): string[] {
+  return tokens.map((token) => token.value);
 }
 
 function factSummary(fact: MemoryFact, tier: MemoryTier): string {
@@ -165,9 +175,9 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
   return { success: false, output: `Memory record not found: ${safeText(id)}${suffix}` };
 }
 
-function parseAdd(args: string[]): { category: MemoryCategory; statement: string; tier: MemoryTier; scopePaths: string[]; supersedes?: string; pinned?: boolean; json: boolean; dryRun: boolean } | string {
+function parseAdd(args: readonly MemoryToken[]): { category: MemoryCategory; statement: string; tier: MemoryTier; scopePaths: string[]; supersedes?: string; pinned?: boolean; json: boolean; dryRun: boolean } | string {
   if (args.length < 2) return USAGE;
-  const category = args[0]!.toLowerCase() as MemoryCategory;
+  const category = args[0]!.value.toLowerCase() as MemoryCategory;
   const words: string[] = [];
   const scopePaths: string[] = [];
   let tier: MemoryTier = "project";
@@ -176,24 +186,25 @@ function parseAdd(args: string[]): { category: MemoryCategory; statement: string
   let json = false;
   let dryRun = false;
   for (let i = 1; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--global") { tier = "global"; continue; }
-    if (arg === "--pinned") { pinned = true; continue; }
-    if (arg === "--json") { json = true; continue; }
-    if (arg === "--dry-run") { dryRun = true; continue; }
-    if (arg === "--path") {
-      const value = args[++i];
+    const token = args[i]!;
+    const arg = token.value;
+    if (!token.quoted && arg === "--global") { tier = "global"; continue; }
+    if (!token.quoted && arg === "--pinned") { pinned = true; continue; }
+    if (!token.quoted && arg === "--json") { json = true; continue; }
+    if (!token.quoted && arg === "--dry-run") { dryRun = true; continue; }
+    if (!token.quoted && arg === "--path") {
+      const value = args[++i]?.value;
       if (!value) return "--path requires a workspace-relative glob";
       scopePaths.push(value);
       continue;
     }
-    if (arg === "--supersedes") {
-      const value = args[++i];
+    if (!token.quoted && arg === "--supersedes") {
+      const value = args[++i]?.value;
       if (!value) return "--supersedes requires a fact id";
       supersedes = value;
       continue;
     }
-    if (arg.startsWith("--")) return `Unknown option: ${safeText(arg)}`;
+    if (!token.quoted && arg.startsWith("--")) return `Unknown option: ${safeText(arg)}`;
     words.push(arg);
   }
   const statement = words.join(" ").trim();
@@ -201,22 +212,23 @@ function parseAdd(args: string[]): { category: MemoryCategory; statement: string
   return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), ...(pinned !== undefined ? { pinned } : {}), json, dryRun };
 }
 
-function parseDelete(args: string[]): { id: string; confirm?: string; dryRun: boolean; json: boolean } | string {
+function parseDelete(args: readonly MemoryToken[]): { id: string; confirm?: string; dryRun: boolean; json: boolean } | string {
   let id = "";
   let confirm: string | undefined;
   let dryRun = false;
   let json = false;
   for (let i = 0; i < args.length; i++) {
-    const arg = args[i]!;
-    if (arg === "--dry-run") { dryRun = true; continue; }
-    if (arg === "--json") { json = true; continue; }
-    if (arg === "--confirm") {
-      const value = args[++i];
+    const token = args[i]!;
+    const arg = token.value;
+    if (!token.quoted && arg === "--dry-run") { dryRun = true; continue; }
+    if (!token.quoted && arg === "--json") { json = true; continue; }
+    if (!token.quoted && arg === "--confirm") {
+      const value = args[++i]?.value;
       if (!value) return "--confirm requires the fresh preview digest";
       confirm = value;
       continue;
     }
-    if (arg.startsWith("--") || id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
+    if ((!token.quoted && arg.startsWith("--")) || id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
     id = arg;
   }
   if (!id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
@@ -242,11 +254,11 @@ function mutationAllowed(options: MemoryCommandOptions, dryRun: boolean): string
 export function executeMemoryCommand(args: string, options: MemoryCommandOptions): MemoryCommandResult {
   const tokens = tokenize(args.trim());
   if (tokens === null) return { success: false, output: USAGE };
-  const command = (tokens[0] ?? "list").toLowerCase();
+  const command = (tokens[0]?.value ?? "list").toLowerCase();
   try {
-    if (command === "list") return listMemory(options, tokens.slice(1));
+    if (command === "list") return listMemory(options, plainTokens(tokens.slice(1)));
     if (command === "show") {
-      const rest = tokens.slice(1);
+      const rest = plainTokens(tokens.slice(1));
       const json = rest.includes("--json");
       const id = rest.find((item) => item !== "--json") ?? "";
       if (rest.some((item) => item !== "--json" && item !== id)) return { success: false, output: "Usage: /memory show <id>" };
@@ -285,9 +297,10 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
     if (command === "pin" || command === "unpin") {
       let id = "";
       let dryRun = options.dryRun === true;
-      for (const arg of tokens.slice(1)) {
-        if (arg === "--dry-run") { dryRun = true; continue; }
-        if (arg.startsWith("--") || id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
+      for (const token of tokens.slice(1)) {
+        const arg = token.value;
+        if (!token.quoted && arg === "--dry-run") { dryRun = true; continue; }
+        if ((!token.quoted && arg.startsWith("--")) || id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
         id = arg;
       }
       if (!id) return { success: false, output: `Usage: /memory ${command} <id> [--dry-run]` };
@@ -359,10 +372,11 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
       let tier: MemoryTier = "project";
       let json = false;
       let dryRun = options.dryRun === true;
-      for (const arg of tokens.slice(1)) {
+      for (const token of tokens.slice(1)) {
+        const arg = token.value;
         const lower = arg.toLowerCase();
-        if (lower === "--dry-run") { dryRun = true; continue; }
-        if (lower === "--json") { json = true; continue; }
+        if (!token.quoted && lower === "--dry-run") { dryRun = true; continue; }
+        if (!token.quoted && lower === "--json") { json = true; continue; }
         if (lower === "global" || lower === "project") { tier = lower; continue; }
         return { success: false, output: USAGE };
       }

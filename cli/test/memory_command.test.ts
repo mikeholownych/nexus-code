@@ -507,3 +507,78 @@ test("end-to-end provider payload carries scoped global and pinned project facts
     f.cleanup();
   }
 });
+
+test("restored sessions regenerate the Prefix before the first resumed request for deletions and read-only authority", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const agents: AutonomousAgent[] = [];
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    executeMemoryCommand('add invariant "RESTORE-GLOBAL-VALID" --global', options);
+    const project = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "RESTORE-PROJECT-DELETED", pinned: true, now: NOW,
+    });
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const first = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(first);
+    const saved = first.getMessages().map((message) => ({ ...message }));
+    assert.match(String(saved[0]?.content ?? ""), /RESTORE-PROJECT-DELETED/);
+    const preview = JSON.parse(executeMemoryCommand(`delete ${project.fact.id} --json`, options).output);
+    assert.equal(executeMemoryCommand(`delete ${project.fact.id} --confirm ${preview.revision}`, options).success, true);
+
+    const resumed = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(resumed);
+    resumed.restoreSession(saved, false);
+    const restoredPrompt = String(resumed.getMessages()[0]?.content ?? "");
+    assert.match(restoredPrompt, /RESTORE-GLOBAL-VALID/);
+    assert.ok(!restoredPrompt.includes("RESTORE-PROJECT-DELETED"), "resume removes a pinned fact deleted in another session");
+    const requestMessages = (resumed as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
+    const shaped = requestMessages.call(resumed, resumed.getMessages());
+    assert.equal(shaped.some((message) => String(message.content).includes("RESTORE-PROJECT-DELETED")), false, "deleted Prefix text never reaches a resumed request");
+
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "RESTORE-PROJECT-READONLY", pinned: true, now: NOW,
+    });
+    const writable = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(writable);
+    const writableSaved = writable.getMessages().map((message) => ({ ...message }));
+    assert.match(String(writableSaved[0]?.content ?? ""), /RESTORE-PROJECT-READONLY/);
+    const readOnlyConfig = buildConfig({ workspace: f.workspace, readOnly: true, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model" });
+    const readOnlyResumed = new AutonomousAgent(readOnlyConfig, 0, { durable: false });
+    agents.push(readOnlyResumed);
+    readOnlyResumed.restoreSession(writableSaved, false);
+    const readOnlyPrompt = String(readOnlyResumed.getMessages()[0]?.content ?? "");
+    assert.match(readOnlyPrompt, /RESTORE-GLOBAL-VALID/);
+    assert.ok(!readOnlyPrompt.includes("RESTORE-PROJECT-READONLY"), "resume under read-only authority drops project Prefix text");
+    const readOnlyShaped = (readOnlyResumed as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(readOnlyResumed, readOnlyResumed.getMessages());
+    assert.equal(readOnlyShaped.some((message) => String(message.content).includes("RESTORE-PROJECT-READONLY")), false, "read-only resumed request carries no project Prefix");
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("quoted memory statements beginning with option names are stored literally", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const first = executeMemoryCommand('add invariant "--pinned means literal text" --global --json', options);
+    assert.equal(first.success, true, first.output);
+    const firstReport = JSON.parse(first.output);
+    assert.equal(firstReport.fact.statement, "--pinned means literal text");
+    assert.equal(firstReport.fact.pinned, false);
+    const second = executeMemoryCommand('add invariant "--global" --global --json', options);
+    assert.equal(second.success, true, second.output);
+    assert.equal(JSON.parse(second.output).fact.statement, "--global");
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 2);
+  } finally {
+    f.cleanup();
+  }
+});
