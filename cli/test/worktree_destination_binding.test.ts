@@ -550,3 +550,31 @@ describe("DR86 destination files and operations", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 });
+
+describe("task merge preparation", () => {
+  test("a same-size edit that ties the index timestamp is still prepared and merged", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      const task = created.worktreePath;
+      git(task, "config", "core.trustctime", "false");
+      const index = git(task, "rev-parse", "--path-format=absolute", "--git-path", "index");
+      // The coarse file clock can give an edit the exact timestamp the index recorded for the file. Git then reads the
+      // content (the entry is "racily clean") only while the index file carries that same timestamp.
+      // Record a stat for the file that Git cannot have smudged: older than the moment the index is written.
+      execFileSync("touch", ["-d", "2020-01-01 00:00:00.123456789", path.join(task, "base.txt")]);
+      git(task, "update-index", "--refresh");
+      const reference = path.join(root, "reference");
+      execFileSync("cp", ["-p", path.join(task, "base.txt"), reference]);
+      fs.writeFileSync(path.join(task, "base.txt"), "task\n"); // same size as "base\n"
+      execFileSync("touch", ["-r", reference, path.join(task, "base.txt")]);
+      execFileSync("touch", ["-r", reference, index]);
+      assert.equal(git(task, "--no-optional-locks", "status", "--porcelain"), "M base.txt", "Git itself sees the edit");
+      const merged = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+      assert.equal(merged.success, true, merged.error);
+      assert.equal(fs.readFileSync(path.join(repo, "base.txt"), "utf8"), "task\n", "the edit reached the destination");
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+});

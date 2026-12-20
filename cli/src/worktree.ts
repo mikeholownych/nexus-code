@@ -835,6 +835,11 @@ function prepareTaskMerge(dir: string, branch: string, destination: string, mess
     }
     const index = pinnedGit(dir, ["rev-parse", "--path-format=absolute", "--git-path", "index"]).stdout.trimEnd();
     fs.copyFileSync(index, env.GIT_INDEX_FILE, fs.constants.COPYFILE_EXCL);
+    // Git trusts a file's recorded stat data only when the file is older than the index. A copy stamped "now" would
+    // make an edit that shares the recorded timestamp (same size, same clock tick) look unchanged and drop it from the
+    // commit. Keep the original timestamp, rounded down so ties still count as ties.
+    const indexTime = (fs.statSync(index).mtimeMs - 2) / 1000;
+    fs.utimesSync(env.GIT_INDEX_FILE, indexTime, indexTime);
     const run = (args: string[]) => pinnedGit(dir, args, { env }).stdout.trim();
     const dirty = run(["status", "--porcelain"]).length > 0;
     if (dirty) run(["add", "-A"]);
