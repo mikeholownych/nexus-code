@@ -57,6 +57,23 @@ folding/source-witness expiry and legacy `/knowledge` promotion preview; DX1 opt
 protocol payload and Ratatui inspector row; M3 parallel child finding distillation; Q1 operator memory profile config
 and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection workflow.
 
+## Independent review follow-up
+
+`e2b3e7d6d` addresses Antigravity's review of `b548a9940`:
+
+- Memory trust on prompt startup, request-time projection and `/memory` slash inspection now receives the effective
+  read-only state, so a previously trusted workspace cannot inject project memory into read-only prompts or
+  inspection; regression tests cover both paths.
+- Request-time projection now receives bounded workspace-relative targets from operator deliverables and executed
+  file tool calls plus the current hardened-Git branch, so scoped Recall facts and branch-matched session digests are
+  eligible; request-level test covers both.
+- Session directory enumeration validates every existing component under the workspace canonical root before reading,
+  directory writes create only under verified non-link ancestors, and unresolved ancestry fails closed; tests cover a
+  symlinked sessions directory and a symlinked `.nexus` write escape.
+- Session digest retention now decodes bounded candidates and sorts by timestamp descending/session ID ascending
+  before keeping ten, and writable saves prune older valid records under the project lock; test covers filename-order
+  mismatch and write-time pruning.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
