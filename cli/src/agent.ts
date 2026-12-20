@@ -1459,7 +1459,7 @@ export class AutonomousAgent {
         branch: this.activeWorktree.branch,
         commitsMerged: 0,
         code: "DESTINATION_UNRECORDED",
-        error: `DESTINATION_UNRECORDED: Worktree '${this.activeWorktree.taskId}' was created before its merge destination was recorded, so movement of the destination cannot be detected. Review the destination and merge again with an explicit decision to accept it; nothing was changed.`,
+        error: `DESTINATION_UNRECORDED: Worktree '${this.activeWorktree.taskId}' was created before its merge destination was recorded, so movement of the destination cannot be detected. Review the destination, then merge with \`/worktree merge --advance\` to accept it; nothing was changed.`,
       };
     }
     const receiptToUse = receipt || this.activeValidationReceipt;
