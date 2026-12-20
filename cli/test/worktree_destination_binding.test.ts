@@ -531,6 +531,43 @@ describe("DR86 destination files and operations", () => {
     } finally { fs.rmSync(root, { recursive: true, force: true }); }
   });
 
+  test("D172 an operation that appears just before our merge fails is the operator's and is never aborted", () => {
+    const root = tmp();
+    try {
+      const repo = makeRepo(root);
+      git(repo, "switch", "-q", "-c", "side");
+      git(repo, "commit", "-q", "--allow-empty", "-m", "empty side commit");
+      git(repo, "switch", "-q", "main");
+      const manager = new WorktreeManager(repo);
+      const created = manager.createWorktree("task-a");
+      fs.writeFileSync(path.join(created.worktreePath, "task.txt"), "task\n");
+      const real = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+      const bin = path.join(root, "bin");
+      const log = path.join(root, "git-calls.log");
+      fs.mkdirSync(bin);
+      // The operator starts their own no-commit merge in the instant before our merge fails without starting.
+      fs.writeFileSync(path.join(bin, "git"), [
+        "#!/bin/sh", `echo "$*" >> '${log}'`,
+        `case " $* " in *" merge --no-ff "*) '${real}' -C '${repo}' merge --no-commit --no-ff side >/dev/null 2>&1; echo "simulated failure" >&2; exit 1 ;; esac`,
+        `exec '${real}' "$@"`, "",
+      ].join("\n"), { mode: 0o755 });
+      const previous = { PATH: process.env.PATH, parameters: process.env.GIT_CONFIG_PARAMETERS };
+      process.env.PATH = `${bin}${path.delimiter}${previous.PATH}`;
+      process.env.GIT_CONFIG_PARAMETERS = "'nexus.test.wrapper2'='1'";
+      try {
+        const result = manager.mergeWorktree("task-a", "merge", undefined, undefined, expectation(created));
+        assert.equal(result.success, false);
+        assert.equal(result.code, "OPERATION_IN_PROGRESS");
+        assert.ok(fs.existsSync(path.join(repo, ".git", "MERGE_HEAD")), "the operator's merge was not aborted");
+        assert.equal(fs.readFileSync(path.join(root, "git-calls.log"), "utf8").includes("merge --abort"), false);
+      } finally {
+        process.env.PATH = previous.PATH;
+        if (previous.parameters === undefined) delete process.env.GIT_CONFIG_PARAMETERS; else process.env.GIT_CONFIG_PARAMETERS = previous.parameters;
+      }
+      assert.ok(fs.existsSync(created.worktreePath));
+    } finally { fs.rmSync(root, { recursive: true, force: true }); }
+  });
+
   test("D172 a merge that fails without starting is not a conflict and aborts nothing", () => {
     const root = tmp();
     try {

@@ -682,8 +682,21 @@ export class WorktreeManager {
           try {
             pinnedGit(this.checkoutRoot, ["merge", "--no-ff", "-m", commitMessage, "--end-of-options", tip]);
           } catch (mergeErr: any) {
-            // The destination had no operation in progress, so a MERGE_HEAD now belongs to this attempt.
-            const started = fs.existsSync(pinnedGit(this.checkoutRoot, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"]).stdout.trim());
+            // A MERGE_HEAD is ours only when it names the commit this attempt merged. Anything else is an operation the
+            // operator started in the meantime: leave it exactly as it is.
+            const mergeHeadFile = pinnedGit(this.checkoutRoot, ["rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD"]).stdout.trim();
+            const mergeHead = fs.existsSync(mergeHeadFile) ? fs.readFileSync(mergeHeadFile, "utf8").trim() : undefined;
+            if (mergeHead !== undefined && mergeHead !== tip) {
+              return {
+                success: false,
+                code: "OPERATION_IN_PROGRESS",
+                taskId,
+                branch,
+                commitsMerged: 0,
+                error: `OPERATION_IN_PROGRESS: A merge you started appeared in the destination checkout while '${branch}' was being merged. It was left as it is; finish or abort it yourself, then merge again. Worktree '${worktreePath}' was preserved.`,
+              };
+            }
+            const started = mergeHead !== undefined;
             if (!started) {
               return {
                 success: false,
