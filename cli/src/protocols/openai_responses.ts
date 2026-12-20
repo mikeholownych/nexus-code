@@ -120,7 +120,7 @@ function assemble(output: any[], status: string | undefined, incompleteReason: s
 }
 
 /** A failure report wins over any status; "completed" with incomplete details contradicts itself. */
-function checkTerminal(response: any, completed: boolean, text: string): void {
+function checkTerminal(response: { status?: string; error?: { message?: string; code?: string } | null; incomplete_details?: unknown }, completed: boolean, text: string): void {
   if (response.status === "failed" || response.error) {
     throw new ProviderStreamError(`Response failed: ${response.error?.message ?? "unknown error"}`, response.error?.code, text);
   }
