@@ -1139,18 +1139,28 @@ export interface GoalProgressValidationFailure {
   reason: string;
 }
 
-function validCandidate(value: unknown): value is GoalProgressCandidate {
-  if (!isRecord(value)) return false;
-  return value.schemaVersion === GOAL_PROGRESS_SCHEMA_VERSION
-    && safeId(value.repoId) && typeof value.branch === "string" && value.branch.length > 0
-    && typeof value.head === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.head)
-    && typeof value.tree === "string" && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.tree)
-    && shaHex(value.indexDigest) && shaHex(value.materialHash) && safeId(value.candidateId) && shaHex(value.candidateDigest)
-    && numField(value, "scopeRevision") !== undefined && numField(value, "ledgerRevision") !== undefined
-    && shaHex(value.planDigest) && shaHex(value.verifierPlanDigest)
-    && typeof value.worktreeRoot === "string" && value.worktreeRoot.startsWith("/");
+function invalidCandidateReason(value: unknown): string | null {
+  if (!isRecord(value)) return "candidate must be an object";
+  if (value.schemaVersion !== GOAL_PROGRESS_SCHEMA_VERSION) return "schemaVersion is invalid";
+  if (!safeId(value.repoId)) return "repoId is invalid";
+  if (typeof value.branch !== "string" || value.branch.length === 0) return "branch is invalid";
+  if (typeof value.head !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.head)) return "head is invalid";
+  if (typeof value.tree !== "string" || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(value.tree)) return "tree is invalid";
+  if (!shaHex(value.indexDigest)) return "indexDigest is invalid";
+  if (!shaHex(value.materialHash)) return "materialHash is invalid";
+  if (!safeId(value.candidateId)) return "candidateId is invalid";
+  if (!shaHex(value.candidateDigest)) return "candidateDigest is invalid";
+  if (numField(value, "scopeRevision") === undefined) return "scopeRevision is invalid";
+  if (numField(value, "ledgerRevision") === undefined) return "ledgerRevision is invalid";
+  if (!shaHex(value.planDigest)) return "planDigest is invalid";
+  if (!shaHex(value.verifierPlanDigest)) return "verifierPlanDigest is invalid";
+  if (typeof value.worktreeRoot !== "string" || !value.worktreeRoot.startsWith("/")) return "worktreeRoot is invalid";
+  return null;
 }
 
+function validCandidate(value: unknown): value is GoalProgressCandidate {
+  return invalidCandidateReason(value) === null;
+}
 function validDelta(value: unknown): value is GoalProgressDelta {
   if (!isRecord(value)) return false;
   return value.schemaVersion === GOAL_PROGRESS_SCHEMA_VERSION
@@ -1180,7 +1190,8 @@ function invalidAttemptReason(value: unknown): string | null {
   if (!safeId(value.attemptId)) return "attemptId is invalid";
   if (numField(value, "turn") === undefined) return "turn is invalid";
   if (value.settledAtRevision !== null && numField(value, "settledAtRevision") === undefined) return "settledAtRevision is invalid";
-  if (!validCandidate(value.candidate)) return "candidate is invalid";
+  const candidateReason = invalidCandidateReason(value.candidate);
+  if (candidateReason) return `candidate is invalid: ${candidateReason}`;
   if (!validDelta(value.delta)) return "delta is invalid";
   if (!shaHex(value.deltaDigest)) return "deltaDigest is invalid";
   if (!validFailure(value.failure)) return "failure is invalid";
