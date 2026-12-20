@@ -252,6 +252,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Prefix revalidation uses `prefixOnly` loading, skipping working-state and session-digest directory traversal when
   only fact stores are needed for the Prefix; store test verifies prefix-only loads omit runtime projections.
 
+`6528e3b19` addresses the seventeenth independent review of `9903075fa`:
+
+- `/memory pin` and `unpin` are preview-first with a fresh revision bound to tier, current fact, current pin and
+  requested pin state, and apply requires `--confirm <digest>` rechecked under the tier lock (`setMemoryPin` accepts
+  `expectedRevision`). Stale confirmations are rejected; command tests cover preview/no-mutation, stale state and
+  confirmed unpin, with usage catalog updated.
+- Resumed deletion recovery reports total verified archive purge progress: when the archive has no matching records
+  left, the original preview match count is reported as purged and no `MEMORY_DELETE_INCOMPLETE` warning is emitted;
+  partial-delete command test asserts the resumed confirmation reports full purge progress.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -294,3 +304,4 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `14ca21337`: same gates exit 0; focused suites 122 passed on Node 24 and 122 on Node 22.
 - Follow-up `1abf0681c`: same gates exit 0; focused suites 123 passed on Node 24 and 123 on Node 22.
 - Follow-up `c66c2303e`: same gates exit 0; focused suites 126 passed on Node 24 and 126 on Node 22.
+- Follow-up `6528e3b19`: same gates exit 0; focused suites 127 passed on Node 24 and 127 on Node 22.
