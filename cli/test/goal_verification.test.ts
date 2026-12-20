@@ -9,7 +9,7 @@ import {
   type GoalVerificationPlanContext,
   type GoalVerificationSnapshot,
 } from "../src/goal_verification.js";
-import { validateGoalCheckEvidence } from "../src/goal_check_evidence.js";
+import { goalCheckDefinitionDigest, qualifyCheck, validateGoalCheckEvidence, type CheckExpectation } from "../src/goal_check_evidence.js";
 import type { ExecutionResult } from "../src/types.js";
 
 const H = (c: string) => c.repeat(64);
@@ -408,6 +408,41 @@ describe("executeGoalCheck: capture contract and qualification", () => {
     assert.equal(out.res.evidence!.verdict.executed, null);
     assert.equal(hasReason(out.res, "TRUNCATED_REPORT"), true);
     assert.equal(out.res.evidence!.streams.stdout.sha256, sha(stdout));
+  });
+
+  it("binds expected identity fields and replays the definition digest during qualification", async () => {
+    const definition = {
+      id: "check-unit", kind: "test" as const, command: "npm test", cwd: ".", requirement: "required" as const,
+      requirementIds: ["R1"], timeoutMs: 300_000, authority: "operator" as const, profileDigest: null,
+    };
+    const digest = goalCheckDefinitionDigest(definition);
+    const out = await exec(rawResult(nodeReport()), {
+      check: check({ definitionDigest: digest, authority: "operator", profileDigest: null }),
+    });
+    validEvidence(out.res);
+    assert.equal(out.res.qualification.qualified, true, JSON.stringify(out.res.qualification));
+    const expectation: CheckExpectation = {
+      kind: "test", definitionDigest: digest, currentTreeHash: TREE, currentMaterialHash: H("4"), candidateId: "cand-1",
+      requirementIds: ["R1"], scopeRevision: 2, goalId: "goal-1", attemptId: "att-1", planDigest: H("1"), policyDigest: H("3"),
+      repoId: "repo-1", head: HEAD, worktreeRoot: "/work/tree", checkId: "check-unit", cwd: "/work/tree", display: "npm test",
+      branch: "feature/goal", sessionId: "sess-1", turn: 1, definition,
+    };
+    type MutableEvidence = { identity: { checkId: string; cwd: string; display: string; definitionDigest: string }; candidate: { branch: string } };
+    const mutated = JSON.parse(JSON.stringify(out.res.evidence)) as MutableEvidence;
+    mutated.identity.checkId = "other-check";
+    mutated.identity.cwd = "/work/tree/sub";
+    mutated.identity.display = "other";
+    mutated.candidate.branch = "other-branch";
+    const verdict = qualifyCheck(mutated as never, expectation);
+    assert.equal(verdict.qualified, false);
+    for (const code of ["CHECK_ID_MISMATCH", "CWD_MISMATCH", "DISPLAY_MISMATCH", "BRANCH_MISMATCH"]) {
+      assert.equal(verdict.reasons.includes(code), true, code);
+    }
+    const changedDigest = JSON.parse(JSON.stringify(out.res.evidence)) as MutableEvidence;
+    changedDigest.identity.definitionDigest = H("9");
+    const digestVerdict = qualifyCheck(changedDigest as never, expectation);
+    assert.equal(digestVerdict.qualified, false);
+    assert.equal(digestVerdict.reasons.includes("DEFINITION_DIGEST_MISMATCH"), true);
   });
 
   it("rejects complete captures whose count or digest does not describe the captured bytes", async () => {
