@@ -6,6 +6,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { gcIncompleteReasons } from "../src/core/retention.js";
 import { acquireFileGuard, releaseFileGuard } from "../src/core/file_guard.js";
 
 const cliRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -102,6 +103,8 @@ describe("DR109 D222: busy or skipped cleanup is not reported as success", () =>
       assert.notEqual(busy.status, 0, busy.out);
       const parsed = JSON.parse(busy.stdout);
       assert.ok(parsed.errors.length > 0 && /busy/i.test(parsed.errors[0].error));
+      assert.equal(parsed.incomplete, true, "the JSON states the run is incomplete");
+      assert.ok(Array.isArray(parsed.incompleteReasons) && parsed.incompleteReasons.some((r: string) => /busy/i.test(r)), JSON.stringify(parsed.incompleteReasons));
       assert.equal(fs.existsSync(fx.aged200), true);
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
   });
@@ -115,6 +118,23 @@ describe("DR109 D222: busy or skipped cleanup is not reported as success", () =>
       assert.equal(empty.status, 0, empty.out);
       assert.match(plain(empty.stdout), /Garbage Collection Complete/);
       assert.match(plain(empty.stdout), /Reclaimed: 0 items/);
+      const json = JSON.parse(gc(fx, ["--max-age-days", "9999", "--json"]).stdout);
+      assert.equal(json.incomplete, false);
+      assert.deepEqual(json.incompleteReasons, []);
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+});
+
+describe("DR109 review: what makes a run incomplete", () => {
+  const base = { dryRun: false, scannedCount: 0, scannedBytes: 0, deletedCount: 0, deletedBytes: 0, deletedItems: [], byKind: {} as any, errors: [], timedOut: false, durationMs: 1 };
+  test("errors and a deadline each make a run incomplete with a reason; a clean run has none", () => {
+    assert.deepEqual(gcIncompleteReasons(base), []);
+    assert.deepEqual(gcIncompleteReasons({ ...base, timedOut: true }), ["the time budget ran out before every record was considered"]);
+    assert.deepEqual(gcIncompleteReasons({ ...base, errors: [{ path: "/s", error: "State store is busy; collection skipped" }] }), ["/s: State store is busy; collection skipped"]);
+    assert.equal(gcIncompleteReasons({ ...base, timedOut: true, errors: [{ path: "/s", error: "x" }] }).length, 2);
+  });
+  test("gc --help documents the exit status", { timeout: 120_000 }, () => {
+    const fx = fixture();
+    try { assert.match(plain(gc(fx, ["--help"]).stdout), /exits? 1.*(skipped|failed|time budget)/is); } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
   });
 });

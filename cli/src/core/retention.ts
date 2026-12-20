@@ -1451,6 +1451,13 @@ export function runRetentionGc(options: RetentionPolicyOptions = {}): GcExecutio
   return result;
 }
 
+/** Why a run did not finish everything it set out to do: skipped or failed items, or an exhausted time budget. */
+export function gcIncompleteReasons(result: Pick<GcExecutionResult, "errors" | "timedOut">): string[] {
+  const reasons = result.errors.map((entry) => `${entry.path}: ${entry.error}`);
+  if (result.timedOut) reasons.push("the time budget ran out before every record was considered");
+  return reasons;
+}
+
 export function getGcState(home: string = os.homedir()): GcState {
   const stateFile = path.join(home, ".nexus", "gc_state.json");
   if (fs.existsSync(stateFile)) {

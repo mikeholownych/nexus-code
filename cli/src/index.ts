@@ -1039,7 +1039,7 @@ sessionsCommand
 
 program
   .command("gc")
-  .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11)")
+  .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11). Exits 1 when any item was skipped or failed, or the time budget ran out; --json then carries incomplete: true and incompleteReasons")
   .option("--dry-run", "Report what would be deleted without deleting")
   .option("--only-test-pollution", "Only delete records whose workspace is a directory a test run generated directly under the temp root: nexus-app-test-<6 chars>, nexus-test-<kind>-<6 chars> and the legacy perm-ws-<6 chars> / perm-home-<6 chars> (exact shapes only; pinned and current records are kept)")
   .option("--max-age-days <days>", "Retention age limit in whole days (default: 90)")
@@ -1047,7 +1047,7 @@ program
   .option("--ack", "Acknowledge and enable automatic daily background GC")
   .option("--json", "Output results as machine-readable JSON")
   .action(async (options: any) => {
-    const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit } = await import("./core/retention.js");
+    const { runRetentionGc, acknowledgeDailyGc, parseRetentionLimit, gcIncompleteReasons } = await import("./core/retention.js");
     const { echoInput } = await import("./core/echo_input.js");
     // Validate before anything is planned or changed, in real and dry-run mode alike.
     let maxAgeDays: number | undefined;
@@ -1095,11 +1095,12 @@ program
 
     // Skipped or failed work (a busy store, a record that changed, a deadline) is not a successful run, even when the
     // plan was empty: report it and exit nonzero so scripts and operators can retry.
-    const incomplete = result.errors.length > 0 || result.timedOut;
+    const incompleteReasons = gcIncompleteReasons(result);
+    const incomplete = incompleteReasons.length > 0;
     if (incomplete) process.exitCode = 1;
 
     if (options.json) {
-      console.log(JSON.stringify(result, null, 2));
+      console.log(JSON.stringify({ ...result, incomplete, incompleteReasons }, null, 2));
       return;
     }
 
