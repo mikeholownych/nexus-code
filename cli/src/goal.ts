@@ -7,7 +7,21 @@ import { TeamOrchestrator } from "./team.js";
 import type { DurableOperationState, OperationEvent, WorkUnit } from "./core/operation.js";
 import { collectOperationUsage, operationTaskWorkspace, type OperationUsage } from "./core/operation_usage.js";
 import type { ResourceDescriptor } from "./core/resources.js";
-import type { HarnessConfig } from "./types.js";
+import type { HarnessConfig, ExecutionResult, ChatMessage } from "./types.js";
+import { GOAL_DEFAULT_CHECK_TIMEOUT_MS, type GoalStartOptions } from "./goal_options.js";
+import { MAX_TOTAL_TOKENS } from "./core/operation_schema.js";
+import { admitVerifiedGoal, captureGoalSnapshot, createRustGoalCommandRunner, finalizeVerifiedGoal, GoalRuntime, wrapGoalExecutor, type GoalCommandRunnerHandle } from "./goal_runtime.js";
+import type { GoalCheckAuthority, GoalRecord } from "./goal_reducer.js";
+import { createGoalRecord, projectGoal } from "./goal_reducer.js";
+import type { GoalRunCommandRequest } from "./goal_verification.js";
+import {
+  captureGoalProgressBaseline,
+  createGoalProgressState,
+  goalFinishLineDigest,
+  prepareGoalPromptProjection,
+  type GoalProgressState,
+  type GoalPromptProjection,
+} from "./core/goal_progress.js";
 
 export const GOAL_ID_PREFIX = "goal-";
 export type GoalStatus = "RUNNING" | "WAITING" | "PAUSED" | "BLOCKED" | "COMPLETE" | "CANCELLED";
@@ -21,6 +35,19 @@ export interface GoalResult {
   ledger?: ObjectiveLedger;
   reason?: string;
   usage?: GoalUsage;
+  /** GOAL1 durable reducer journal for verified goals. */
+  journal?: GoalRecord;
+  /** GOAL2 deterministic fingerprints, stall state and bounded prompt projection. */
+  progress?: GoalProgressState;
+}
+
+export interface GoalResumeOptions {
+  /** Recorded operator corrective instruction permitting one more attempt after a stall. */
+  correctiveInstruction?: string;
+  /** Explicit operator retry decision permitting one more attempt after a stall. */
+  retry?: boolean;
+  /** Re-capture the baseline and finish line from the current reviewed workspace state. */
+  rebaseline?: boolean;
 }
 
 export interface GoalRunnerOptions {
@@ -31,6 +58,15 @@ export interface GoalRunnerOptions {
   resources?: ResourceDescriptor[];
   maxInProcessWaitMs?: number;
   now?: () => number;
+  /** Deterministic check command runner for /goal --verify (tests inject a fixture). */
+  runCommand?: (request: GoalRunCommandRequest) => Promise<ExecutionResult>;
+  verificationAuthority?: GoalCheckAuthority;
+  verificationProfileDigest?: string;
+}
+
+function tightened(...values: Array<number | null | undefined>): number | null {
+  const defined = values.filter((value): value is number => typeof value === "number" && Number.isFinite(value));
+  return defined.length ? Math.min(...defined) : null;
 }
 
 function isGoal(operation: DurableOperationState): boolean {
@@ -178,6 +214,68 @@ export class GoalOrchestrator {
     });
   }
 
+  private verifiedBounds(options: GoalStartOptions): { maxTurns: number | null; maxTokens: number | null; timeoutMs: number | null; checkTimeoutMs: number } {
+    return {
+      maxTurns: tightened(options.maxTurns, this.config.operationPolicy?.maxAgentRuns, this.config.continuation?.maxTotalSteps),
+      maxTokens: tightened(options.maxTokens, this.config.operationPolicy?.maxTotalTokens, MAX_TOTAL_TOKENS),
+      timeoutMs: tightened(options.timeoutMs, this.config.operationPolicy?.maxTotalActiveMs),
+      checkTimeoutMs: options.checkTimeoutMs,
+    };
+  }
+
+  private commandRunner(): GoalCommandRunnerHandle {
+    if (this.options.runCommand) return { run: this.options.runCommand, shutdown: async () => {} };
+    return createRustGoalCommandRunner(this.config);
+  }
+
+  private journalResult(
+    result: GoalResult,
+    fresh: DurableOperationState,
+    ledger: ObjectiveLedger | undefined,
+    journal: GoalRecord | undefined,
+    journalError?: string,
+    progress?: GoalProgressState,
+    progressError?: string,
+  ): GoalResult {
+    const state = goalStatus(fresh, ledger);
+    let projected: { status: GoalStatus; reason?: string } = state;
+    if (journalError) {
+      projected = { status: "BLOCKED", reason: `GOAL1 journal is invalid: ${journalError}` };
+    } else if (progressError) {
+      projected = { status: "BLOCKED", reason: `GOAL2 progress state is invalid: ${progressError}` };
+    } else if (journal) {
+      const projection = projectGoal(journal);
+      if (projection.goalStatus === "CANCELLED") projected = { status: "CANCELLED", ...(projection.reason ? { reason: projection.reason } : {}) };
+      else if (state.status === "CANCELLED") projected = state;
+      else if (state.status === "PAUSED" && journal.status !== "PAUSED") projected = state;
+      else if (projection.goalStatus === "PAUSED" || projection.goalStatus === "BLOCKED") {
+        projected = { status: projection.goalStatus, reason: `GOAL1 journal: ${projection.reason ?? projection.phase}` };
+      } else if (projection.goalStatus === "COMPLETE") {
+        projected = state.status === "COMPLETE" ? state : { status: "BLOCKED", reason: state.reason ?? "GOAL1 journal is not accepted by the goal ledger." };
+      } else if (fresh.status === "COMPLETE") {
+        projected = { status: "BLOCKED", reason: `GOAL1 journal is ${journal.status}/${journal.phase} (${projection.goalStatus}); seal is incomplete.` };
+      }
+    }
+    if (!journalError && !progressError && progress && progress.status !== "ACTIVE" && projected.status !== "COMPLETE" && projected.status !== "CANCELLED") {
+      const reasons = progress.reasons.length > 1 ? ` (${progress.reasons.join(", ")})` : "";
+      projected = {
+        status: progress.status === "PAUSED" ? "PAUSED" : "BLOCKED",
+        reason: `GOAL2 progress: ${progress.reason ?? "UNKNOWN"}${reasons}${progress.detail ? `: ${progress.detail}` : ""}${progress.nextChoice ? ` — ${progress.nextChoice}` : ""}`,
+      };
+    }
+    const reason = [projected.reason, result.reason].filter((text, index, all): text is string => Boolean(text) && all.indexOf(text) === index).join(" ");
+    return {
+      id: fresh.id,
+      status: projected.status,
+      operation: result.operation,
+      ...(ledger ? { ledger } : {}),
+      ...(reason ? { reason } : {}),
+      ...(result.usage ? { usage: result.usage } : {}),
+      ...(journal ? { journal } : {}),
+      ...(progress ? { progress } : {}),
+    };
+  }
+
   list(): GoalResult[] {
     return this.store.list().filter(isGoal).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt)).map((operation) => this.result(operation));
   }
@@ -222,55 +320,458 @@ export class GoalOrchestrator {
       }
       const state = goalStatus(fresh, ledger);
       const holder = release ? undefined : this.store.activeLock(operation.id);
-      const reason = [state.reason, holder ? `Driven by pid ${holder.pid} on ${holder.host ?? "unknown host"}; this is a read-only view.` : undefined].filter(Boolean).join(" ");
       // Nested operation.status must match result.status for API consumers (derived pause; nothing written).
       const view = withDerivedPause(fresh);
-      return { id: fresh.id, status: state.status, operation: view, usage: this.usage(view), ...(ledger ? { ledger } : {}), ...(reason ? { reason } : {}) };
+      let journal: GoalRecord | undefined;
+      let journalError: string | undefined;
+      try { journal = this.store.loadGoalJournal(fresh.id); }
+      catch (error) { journalError = error instanceof Error ? error.message : String(error); }
+      let progress: GoalProgressState | undefined;
+      let progressError: string | undefined;
+      try { progress = this.store.loadGoalProgress(fresh.id); }
+      catch (error) { progressError = error instanceof Error ? error.message : String(error); }
+      const effectiveView = progress && progress.status !== "ACTIVE" && view.status !== "COMPLETE" && view.status !== "CANCELLED"
+        ? { ...view, status: progress.status === "PAUSED" ? "PAUSED" as const : "BLOCKED" as const, ...(progress.detail ? { pauseReason: `GOAL2 progress: ${progress.detail}` } : {}) }
+        : view;
+      const combined = this.journalResult(
+        { id: fresh.id, status: state.status, operation: effectiveView, usage: this.usage(effectiveView), ...(ledger ? { ledger } : {}) },
+        fresh, ledger, journal, journalError, progress, progressError,
+      );
+      const reason = [combined.reason, holder ? `Driven by pid ${holder.pid} on ${holder.host ?? "unknown host"}; this is a read-only view.` : undefined]
+        .filter((text, index, all): text is string => Boolean(text) && all.indexOf(text) === index).join(" ");
+      return { ...combined, ...(reason ? { reason } : {}) };
     } finally {
       release?.();
     }
   }
 
-  async start(objective: string): Promise<GoalResult> {
-    const text = objective.trim();
-    if (!text) throw new Error("goal objective cannot be empty");
-    if (text.length > 24_000) throw new Error("goal objective exceeds 24,000 characters");
-    const id = `${GOAL_ID_PREFIX}${randomUUID()}`;
-    const team = new TeamOrchestrator(this.config, {
-      id,
-      independentReview: true,
-      resources: this.options.resources,
+  private finalizeRuntime(goalId: string, runtime: GoalRuntime): string | undefined {
+    const release = this.store.acquire(goalId);
+    try {
+      const expectsSeal = runtime.record.status === "ACTIVE" && runtime.record.phase === "EVALUATE";
+      const outcome = finalizeVerifiedGoal(this.store, goalId, this.config.workspace, runtime, this.options.now ?? Date.now);
+      return !outcome.sealed && expectsSeal ? `GOAL1 seal failed: ${outcome.reason ?? "unknown reason"}` : undefined;
+    } catch (error) {
+      // Leave the journal unsealed; the result projection reports BLOCKED and this diagnostic names why.
+      return `GOAL1 seal failed: ${error instanceof Error ? error.message : String(error)}`;
+    } finally { release(); }
+  }
+
+  private withReason(result: GoalResult, extra: string | undefined): GoalResult {
+    if (!extra || result.reason?.includes(extra)) return result;
+    const reason = [result.reason, extra].filter((text): text is string => Boolean(text)).join(" ");
+    return { ...result, reason };
+  }
+
+  private loadProgress(goalId: string): GoalProgressState | undefined {
+    try { return this.store.loadGoalProgress(goalId); } catch { return undefined; }
+  }
+
+  private unsettledToolCalls(messages: readonly ChatMessage[]): string[] {
+    const answered = new Set<string>();
+    for (const message of messages) {
+      if (message.role === "tool" && typeof message.tool_call_id === "string") answered.add(message.tool_call_id);
+    }
+    const missing: string[] = [];
+    for (const message of messages) {
+      if (message.role !== "assistant") continue;
+      for (const call of message.tool_calls ?? []) {
+        if (typeof call?.id === "string" && !answered.has(call.id)) missing.push(call.id);
+      }
+    }
+    return missing;
+  }
+
+  /** Build and archive the bounded GOAL2 projection before retrying; keeps the prior projection on failure. */
+  private prepareGoalProjectionForRetry(
+    goalId: string,
+    progress: GoalProgressState,
+    runtime: GoalRuntime,
+    operation: DurableOperationState,
+  ): { ok: true; projection: GoalPromptProjection } | { ok: false } {
+    const nowIso = new Date((this.options.now ?? Date.now)()).toISOString();
+    try {
+      const contract = runtime.record.contract;
+      let ledger: ObjectiveLedger | undefined;
+      try { ledger = this.store.manager.loadTaskState(goalId, this.config.workspace).objective ?? undefined; } catch { /* requirement ids still pinned from contract */ }
+      const requirements = ledger?.requirements.map((requirement) => ({
+        id: requirement.id,
+        text: requirement.text,
+        ...(requirement.kind ? { kind: requirement.kind } : {}),
+      })) ?? contract.requirements.map((requirement) => ({ id: requirement.id, text: requirement.id, kind: requirement.kind }));
+      const implement = operation.units.find((unit) => unit.id === "implement");
+      const resources = this.options.resources ?? [];
+      const resource = resources.find((candidate) => candidate.id === implement?.assignment?.resourceId)
+        ?? resources.find((candidate) => candidate.model === this.config.model);
+      const capacity = Math.min(this.config.contextLimit ?? 65536, resource?.contextLength ?? Number.MAX_SAFE_INTEGER);
+      const completionReserveTokens = this.config.completionReserveTokens ?? 8192;
+      const toolResponseReserveTokens = this.config.toolResponseReserveTokens ?? Math.min(4096, Math.floor(capacity / 8));
+      const originalMessagesByAttempt = new Map<string, readonly ChatMessage[]>();
+      if (implement?.agentTaskId) {
+        try {
+          const child = this.store.manager.loadTaskState(implement.agentTaskId, this.config.workspace);
+          const attemptId = progress.attempts[progress.attempts.length - 1]?.attemptId;
+          if (attemptId && Array.isArray(child.messages) && child.messages.length > 0) originalMessagesByAttempt.set(attemptId, child.messages);
+        } catch { /* fallback archive payload preserves the attempt evidence */ }
+      }
+      const unsettled = [...originalMessagesByAttempt.values()].flatMap((messages) => this.unsettledToolCalls(messages));
+      if (unsettled.length > 0) {
+        const paused: GoalProgressState = {
+          ...progress,
+          status: "PAUSED",
+          reason: "EVIDENCE_INCOMPLETE",
+          reasons: ["EVIDENCE_INCOMPLETE"],
+          detail: `cannot project ${unsettled.length} unsettled tool call(s): ${unsettled.slice(0, 3).join(", ")}`.slice(0, 500),
+          retryAuthorized: false,
+          retryDecision: null,
+          nextChoice: "Reconcile the unsettled tool call, then apply an explicit retry.",
+          updatedAt: nowIso,
+        };
+        this.store.saveGoalProgress(goalId, paused);
+        return { ok: false };
+      }
+      const record = runtime.record;
+      const prepared = prepareGoalPromptProjection({
+        state: progress,
+        contract,
+        requirements,
+        limits: {
+          maxTurns: record.limits.maxTurns,
+          maxTokens: record.limits.maxTokens,
+          timeoutMs: record.limits.timeoutMs,
+          checkTimeoutMs: record.limits.checkTimeoutMs,
+          turnsUsed: record.turnsUsed,
+          activeMs: record.activeMs,
+          tokensUsed: record.usage.reportedTokens + record.usage.estimatedTokens,
+        },
+        contextCapacityTokens: capacity,
+        completionReserveTokens,
+        toolResponseReserveTokens,
+        model: resource?.model ?? implement?.assignment?.model ?? null,
+        archiveReferences: [],
+        recordedAt: nowIso,
+        manager: this.store.manager,
+        goalId,
+        originalMessagesByAttempt,
+      });
+      if (!prepared.ok) {
+        const paused: GoalProgressState = {
+          ...progress,
+          status: "PAUSED",
+          reason: prepared.reason,
+          reasons: [prepared.reason],
+          detail: prepared.detail.slice(0, 500),
+          retryAuthorized: false,
+          retryDecision: null,
+          nextChoice: prepared.reason === "CONTEXT_LIMIT"
+            ? "Reduce mandatory content or use a larger context capacity, then retry explicitly."
+            : "Repair the protected archive storage, then retry explicitly.",
+          updatedAt: nowIso,
+        };
+        this.store.saveGoalProgress(goalId, paused);
+        return { ok: false };
+      }
+      const committed: GoalProgressState = {
+        ...progress,
+        status: "ACTIVE",
+        reason: null,
+        reasons: [],
+        detail: progress.detail,
+        projection: prepared.projection,
+        updatedAt: nowIso,
+      };
+      this.store.saveGoalProgress(goalId, committed);
+      return { ok: true, projection: prepared.projection };
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : String(error);
+      const paused: GoalProgressState = {
+        ...progress,
+        status: "PAUSED",
+        reason: "ARCHIVE_FAILED",
+        reasons: ["ARCHIVE_FAILED"],
+        detail: detail.slice(0, 500),
+        retryAuthorized: false,
+        retryDecision: null,
+        nextChoice: "Repair the protected archive storage, then retry explicitly.",
+        updatedAt: nowIso,
+      };
+      try { this.store.saveGoalProgress(goalId, paused); } catch { /* result projection still fails closed */ }
+      return { ok: false };
+    }
+  }
+
+  /** Reset the implement/verify/review units while retaining counters, decisions and attempt history. */
+  private resetOperationForRetry(goalId: string, projection: GoalPromptProjection): DurableOperationState | undefined {
+    const release = this.store.acquire(goalId);
+    try {
+      const operation = this.store.load(goalId);
+      const nowIso = new Date((this.options.now ?? Date.now)()).toISOString();
+      for (const unit of operation.units) {
+        if (!["implement", "verify", "review"].includes(unit.id)) continue;
+        if (unit.id === "implement") unit.prompt = projection.prompt;
+        unit.status = "WAITING_ON_DEPENDENCY";
+        delete unit.result;
+        delete unit.blocked;
+        delete unit.failedRun;
+        delete unit.parked;
+        delete unit.pendingDecision;
+        delete unit.assignment;
+        delete unit.agentTaskId;
+        delete unit.renderedInputsHash;
+        delete unit.context;
+      }
+      delete operation.blocked;
+      delete operation.wait;
+      delete operation.pauseReason;
+      // A same-process retry is a recorded transition, not an interrupted driver: keep a non-active status until
+      // driveOperation's prepare restores RUNNING after its stale-driver reconciliation (hosts without /proc cannot
+      // prove a live driver identity for a RUNNING record).
+      operation.status = "PAUSED";
+      operation.updatedAt = nowIso;
+      this.store.save(operation);
+      const progress = this.store.loadGoalProgress(goalId);
+      if (progress && progress.retryAuthorized) {
+        this.store.saveGoalProgress(goalId, { ...progress, retryAuthorized: false, retryDecision: null, updatedAt: nowIso });
+      }
+      return this.store.load(goalId);
+    } catch {
+      return undefined;
+    } finally {
+      release();
+    }
+  }
+
+  private async driveGoalLoop(
+    operation: DurableOperationState,
+    executor: WorkUnitExecutor,
+    runtime: GoalRuntime | undefined,
+    extras: { prepare?: (state: DurableOperationState) => void; resumeAfterDecision?: boolean },
+  ): Promise<DurableOperationState> {
+    const drive = (current: DurableOperationState) => driveOperation(current, {
       store: this.store,
-      executor: this.executor,
-      signal: this.options.signal,
-      onEvent: this.options.onEvent,
-      maxInProcessWaitMs: this.options.maxInProcessWaitMs,
-    });
-    const operation = team.plan("full", text);
-    stampDriver(operation);
-    const reviewer = operation.units.find((unit) => unit.id === "review");
-    if (!reviewer || !operation.units.some((unit) => unit.id === "verify")) throw new Error("goal workflow is missing its verification or independent review unit");
-    // Independent acceptance review must inspect the post-verification candidate, including any test changes.
-    reviewer.dependsOn = ["verify"];
-    this.store.save(operation, createLedger(text, new Date(this.options.now?.() ?? Date.now()).toISOString()));
-    const result = await driveOperation(operation, {
-      store: this.store,
-      executor: this.executor,
+      executor,
       workspace: this.config.workspace,
       signal: this.options.signal,
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
       entry: "existing",
+      prepare: (state) => {
+        extras.prepare?.(state);
+        if (state.status === "PAUSED" && !state.pauseReason) {
+          state.status = state.wait ? "WAITING" : "RUNNING";
+          delete state.pauseReason;
+        }
+      },
+      ...(extras.resumeAfterDecision ? { resumeAfterDecision: true } : {}),
     });
-    return this.result(result);
+    let current = operation;
+    for (let cycle = 0; cycle < 256; cycle++) {
+      if (this.options.signal?.aborted) break;
+      if (current.status === "CANCELLED" || current.status === "COMPLETE" || current.status === "PAUSED") break;
+      if (runtime) {
+        const progress = this.loadProgress(operation.id);
+        if (progress?.status === "ACTIVE" && progress.retryAuthorized) {
+          const prepared = this.prepareGoalProjectionForRetry(operation.id, progress, runtime, current);
+          if (!prepared.ok) break;
+          const reset = this.resetOperationForRetry(operation.id, prepared.projection);
+          if (!reset) break;
+          current = reset;
+        }
+      }
+      current = await drive(current);
+      if (!runtime) break;
+      if (this.options.signal?.aborted || current.status === "CANCELLED" || current.status === "COMPLETE" || current.status === "PAUSED") break;
+      const progress = this.loadProgress(operation.id);
+      if (!progress || progress.status !== "ACTIVE" || !progress.retryAuthorized) break;
+    }
+    return current;
   }
 
-  async resume(id?: string): Promise<GoalResult> {
+  async start(objective: string, options: GoalStartOptions = { checkTimeoutMs: GOAL_DEFAULT_CHECK_TIMEOUT_MS }): Promise<GoalResult> {
+    const text = objective.trim();
+    if (!text) throw new Error("goal objective cannot be empty");
+    if (text.length > 24_000) throw new Error("goal objective exceeds 24,000 characters");
+    if (options.verify === undefined && options.checkTimeoutExplicit === true) {
+      throw new Error("--check-timeout requires at least one --verify command; no goal check would run");
+    }
+    const id = `${GOAL_ID_PREFIX}${randomUUID()}`;
+    const nowIso = new Date(this.options.now?.() ?? Date.now()).toISOString();
+    let ledger: ObjectiveLedger | undefined;
+    let runtime: GoalRuntime | undefined;
+    let record: GoalRecord | undefined;
+    let runner: GoalCommandRunnerHandle | undefined;
+    let executor = this.executor;
+    if (options.verify !== undefined) {
+      ledger = createLedger(text, nowIso);
+      const bounds = this.verifiedBounds(options);
+      const admitted = admitVerifiedGoal({
+        goalId: id,
+        sessionId: `session-${id}`,
+        objective: text,
+        workspace: this.config.workspace,
+        ledger,
+        verify: options.verify,
+        bounds,
+        maxAllowedTokens: tightened(this.config.operationPolicy?.maxTotalTokens, MAX_TOTAL_TOKENS) ?? MAX_TOTAL_TOKENS,
+        ...(this.options.verificationAuthority ? { authority: this.options.verificationAuthority } : {}),
+        ...(this.options.verificationAuthority === "approved-profile"
+          ? { profileDigest: this.options.verificationProfileDigest ?? "" }
+          : {}),
+      });
+      if (!admitted.ok) {
+        throw new Error(`GOAL1 admission failed: ${admitted.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
+      }
+      record = createGoalRecord(admitted.contract, { driverGeneration: 1 });
+      runtime = new GoalRuntime(this.store, id, record);
+      runner = this.commandRunner();
+      executor = wrapGoalExecutor(this.executor, runtime, {
+        store: this.store,
+        workspace: this.config.workspace,
+        config: this.config,
+        runCommand: runner.run,
+        ...(this.options.now ? { now: this.options.now } : {}),
+      });
+    }
+    try {
+      const team = new TeamOrchestrator(this.config, {
+        id,
+        independentReview: true,
+        resources: this.options.resources,
+        store: this.store,
+        executor,
+        signal: this.options.signal,
+        onEvent: this.options.onEvent,
+        maxInProcessWaitMs: this.options.maxInProcessWaitMs,
+      });
+      const operation = team.plan("full", text);
+      stampDriver(operation);
+      const reviewer = operation.units.find((unit) => unit.id === "review");
+      if (!reviewer || !operation.units.some((unit) => unit.id === "verify")) throw new Error("goal workflow is missing its verification or independent review unit");
+      // Independent acceptance review must inspect the post-verification candidate, including any test changes.
+      reviewer.dependsOn = ["verify"];
+      if (runtime && record) {
+        // Journal, progress baseline and operation are persisted together before any unit can dispatch.
+        const baseline = captureGoalProgressBaseline(
+          this.config.workspace,
+          record.contract,
+          captureGoalSnapshot(this.config.workspace, record.contract),
+          0,
+        );
+        const progressState = createGoalProgressState(id, record.contract, baseline, nowIso);
+        this.store.save(operation, ledger, record, progressState);
+        runtime.require({ type: "start_planning" });
+      } else {
+        this.store.save(operation, createLedger(text, nowIso));
+      }
+      const result = await this.driveGoalLoop(operation, executor, runtime, {});
+      const progress = runtime ? this.loadProgress(id) : undefined;
+      const sealFailure = runtime && (!progress || progress.status === "ACTIVE") ? this.finalizeRuntime(id, runtime) : undefined;
+      return this.withReason(this.result(result), sealFailure);
+    } finally {
+      await runner?.shutdown();
+    }
+  }
+
+  async resume(id?: string, options: GoalResumeOptions = {}): Promise<GoalResult> {
     const selected = this.resolveTarget(id);
     if (selected.status === "CANCELLED") throw new Error(`goal ${selected.id} was cancelled and cannot be resumed`);
+    const existingProgress = this.loadProgress(selected.id);
+    const corrective = options.correctiveInstruction?.trim();
+    const explicitRetry = options.retry === true;
+    const rebaseline = options.rebaseline === true;
+    const needsRebaselineOnly = existingProgress?.status !== "ACTIVE" && existingProgress?.reason === "INPUT_CHANGED";
+    if (existingProgress && existingProgress.status !== "ACTIVE") {
+      const authorized = needsRebaselineOnly ? rebaseline : Boolean(corrective || explicitRetry || rebaseline);
+      if (!authorized) return this.result(selected);
+    }
+    let release: (() => void) | undefined;
+    try { release = this.store.acquire(selected.id); }
+    catch (error) {
+      if (error instanceof OperationLockedError) return this.result(selected);
+      throw error;
+    }
+    let fresh = selected;
+    let runtime: GoalRuntime | undefined;
+    let stop = false;
+    try {
+      fresh = this.store.load(selected.id);
+      if (fresh.status === "CANCELLED") throw new Error(`goal ${fresh.id} was cancelled and cannot be resumed`);
+      runtime = GoalRuntime.load(this.store, fresh.id);
+      const progress = this.loadProgress(fresh.id);
+      if (progress && progress.status !== "ACTIVE") {
+        const inputChanged = progress.reason === "INPUT_CHANGED";
+        const authorized = inputChanged ? rebaseline : Boolean(corrective || explicitRetry || rebaseline);
+        if (authorized) {
+          const nowIso = new Date((this.options.now ?? Date.now)()).toISOString();
+          let updated: GoalProgressState = {
+            ...progress,
+            status: "ACTIVE",
+            reason: null,
+            reasons: [],
+            detail: corrective
+              ? `operator corrective instruction: ${corrective.slice(0, 500)}`
+              : explicitRetry ? "operator explicitly authorized one more attempt"
+                : rebaseline ? "operator supplied a reviewed new baseline" : "retrying after a non-stall pause",
+            retryAuthorized: true,
+            retryDecision: corrective ? `corrective:${corrective.slice(0, 200)}` : explicitRetry ? "operator_retry" : rebaseline ? "rebaseline" : "resume",
+            ...(corrective ? { correctiveInstruction: corrective.slice(0, 2000) } : {}),
+            nextChoice: "Retry implementation with the bounded projection, then rerun deterministic verification.",
+            updatedAt: nowIso,
+          };
+          if (rebaseline && runtime) {
+            const baseline = captureGoalProgressBaseline(
+              this.config.workspace,
+              runtime.record.contract,
+              captureGoalSnapshot(this.config.workspace, runtime.record.contract),
+              runtime.record.revision,
+            );
+            updated = { ...updated, baseline, finishLineDigest: goalFinishLineDigest(runtime.record.contract) };
+          }
+          this.store.saveGoalProgress(fresh.id, updated);
+        }
+      }
+      if (!runtime) {
+        // Legacy goal: driveOperation takes the lock itself.
+      } else {
+        if (runtime.recoverInterrupted()) stop = true;
+        else if (runtime.record.status === "PAUSED") runtime.resumeJournal();
+        if (runtime.record.status === "SETTLED" || runtime.record.status === "CANCELLED") stop = true;
+      }
+    } finally {
+      release();
+    }
+    if (stop) return this.result(fresh);
+    if (!runtime) return this.driveResumed(fresh, this.executor);
+    const runner = this.commandRunner();
+    try {
+      const executor = wrapGoalExecutor(this.executor, runtime, {
+        store: this.store,
+        workspace: this.config.workspace,
+        config: this.config,
+        runCommand: runner.run,
+        ...(this.options.now ? { now: this.options.now } : {}),
+      });
+      const result = await this.driveGoalLoop(fresh, executor, runtime, {
+        resumeAfterDecision: true,
+        prepare: (state) => {
+          if (state.status === "PAUSED") {
+            state.status = state.wait ? "WAITING" : "RUNNING";
+            delete state.pauseReason;
+          }
+        },
+      });
+      const progress = this.loadProgress(fresh.id);
+      const sealFailure = !progress || progress.status === "ACTIVE" ? this.finalizeRuntime(fresh.id, runtime) : undefined;
+      return this.withReason(this.result(result), sealFailure);
+    } finally {
+      await runner.shutdown();
+    }
+  }
+
+  private async driveResumed(selected: DurableOperationState, executor: WorkUnitExecutor): Promise<GoalResult> {
     const result = await driveOperation(selected, {
       store: this.store,
-      executor: this.executor,
+      executor,
       workspace: this.config.workspace,
       signal: this.options.signal,
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
@@ -291,8 +792,10 @@ export class GoalOrchestrator {
     const selected = this.resolveTarget(id);
     const release = this.store.acquire(selected.id);
     let result: DurableOperationState;
+    let runtime: GoalRuntime | undefined;
     try {
       const fresh = this.store.load(selected.id);
+      try { runtime = GoalRuntime.load(this.store, selected.id); } catch { runtime = undefined; }
       if (fresh.status === "COMPLETE" || fresh.status === "CANCELLED") result = fresh;
       else if (fresh.units.some((unit) => unit.status === "RUNNING")) {
         throw new Error(`goal ${fresh.id} has an unsettled work unit; resume it first so Nexus can reconcile unknown effects before cancellation`);
@@ -305,6 +808,7 @@ export class GoalOrchestrator {
           ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
         }).run(AbortSignal.abort());
       }
+      if (runtime && fresh.status !== "COMPLETE" && fresh.status !== "CANCELLED") runtime.cancelJournal("operator", "Cancelled by operator");
     } finally { release(); }
     return this.result(result);
   }
@@ -338,6 +842,10 @@ export class GoalOrchestrator {
         runner.scheduler.pause();
         operation.pauseReason = "Paused by operator at a safe boundary.";
         this.store.save(operation);
+        try {
+          const runtime = GoalRuntime.load(this.store, operation.id);
+          runtime?.pause("Paused by operator at a safe boundary.");
+        } catch { /* legacy or corrupt journal: the operation pause remains authoritative */ }
       }
     } finally { release(); }
     return this.result(unchanged ? selected : operation!);

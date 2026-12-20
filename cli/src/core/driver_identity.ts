@@ -44,16 +44,24 @@ export function clearDriver(state: DriverFields): void {
 
 const isText = (value: unknown): value is string => typeof value === "string" && value.length > 0;
 
-function isUndriven(state: DurableOperationState): boolean {
-  const anyIdentity = state.activePid !== undefined || state.activeHost !== undefined || state.activeBootId !== undefined || state.activeStartTicks !== undefined;
-  // A plan nobody has started has no execution to reconcile, so its first driver may start it.
-  return !anyIdentity && state.status === "RUNNING" && state.units.every((unit) => unit.status === "WAITING_ON_DEPENDENCY" && unit.runs === 0 && unit.agentTaskId === undefined);
+function isUndriven(state: DurableOperationState, host = os.hostname()): boolean {
+  if (state.status !== "RUNNING") return false;
+  // A plan nobody has started has no execution to reconcile, so its first driver may start it. A freshly admitted goal
+  // is persisted with this process's pid/host before its first driver enters; on hosts without /proc it carries no
+  // boot/start proof yet, but no unit has run, so it is still an unstarted plan rather than a stale driver.
+  const untouched = state.units.every((unit) => unit.status === "WAITING_ON_DEPENDENCY" && unit.runs === 0 && unit.agentTaskId === undefined);
+  if (!untouched) return false;
+  const fields = state as { [K in keyof DriverFields]?: unknown };
+  const anyIdentity = fields.activePid !== undefined || fields.activeHost !== undefined || fields.activeBootId !== undefined || fields.activeStartTicks !== undefined;
+  if (!anyIdentity) return true;
+  const proofMissing = !isText(fields.activeBootId) || !isText(fields.activeStartTicks);
+  return proofMissing && fields.activePid === process.pid && fields.activeHost === host;
 }
 
 /** The verdict for an operation that claims to be driven (RUNNING or WAITING); undefined when its driver is provably alive. */
 export function staleDriver(state: DurableOperationState, reader: ProcessIdentityReader = systemProcessIdentity, host = os.hostname()): StaleDriver | undefined {
   if (state.status !== "RUNNING" && state.status !== "WAITING") return undefined;
-  if (isUndriven(state)) return undefined;
+  if (isUndriven(state, host)) return undefined;
   const stale = (cause: StaleDriverCause, detail: string): StaleDriver => ({
     cause,
     reason: `${STALE_PAUSE_PREFIX} ${detail}. The operation was not cleanly paused, so it is not resumed automatically; inspect it, then resume it explicitly.`,
