@@ -277,6 +277,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Stack-frame rejection inspects raw multiline structure before whitespace normalization, catching short JS traces;
   digest retention reports `incomplete` when a stale unlink fails and keeps unresolved state visible; tests added.
 
+`58a3dc0bf` addresses the twentieth independent review of `ba0c09a43`:
+
+- Resume memory-section replacement scans only exact generated heading candidates whose list uses generated fact-line
+  format and whose end is anchored to skills/knowledge/runtime sections; multiple candidates fail closed. Rule content
+  containing an example heading/list is preserved and the deleted fact is removed from outgoing requests; test added.
+- Ordinary admission revalidates effective tools alongside memory after async counting and repeats bounded admission
+  when either changed; live-count test changes both memory and tools.
+- Delete journals reject partial digest sets and refuse legacy prepared entries lacking verified pre/post digests rather
+  than deleting by ID. Archive-only preparation preserves the actual absent active digest and post-state, so retry after
+  archive failure succeeds without conflict; tests cover partial/legacy refusal and absent-active retry.
+- macOS/unsupported platforms now test fail-closed `MEMORY_IGNORE_UNSAFE` project publication instead of Linux-only
+  success; Git-backed Recall test initializes Git only on Linux. New test code removes `as any` casts via typed
+  adapters and narrowed filesystem mocks.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -322,3 +336,5 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `6528e3b19`: same gates exit 0; focused suites 127 passed on Node 24 and 127 on Node 22.
 - Follow-up `74b0eea18`: same gates exit 0; focused suites 130 passed on Node 24 and 130 on Node 22; isolated
   `context_convergence` findings-recovery and `request_shape` resume tests pass.
+- Follow-up `58a3dc0bf`: same gates exit 0; focused suites 132 passed on Node 24 and 132 on Node 22; isolated
+  `request_shape` and `context_convergence` tests pass.
