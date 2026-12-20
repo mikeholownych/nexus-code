@@ -1424,7 +1424,14 @@ export function getGcState(home: string = os.homedir()): GcState {
   if (fs.existsSync(stateFile)) {
     try {
       const raw = JSON.parse(fs.readFileSync(stateFile, "utf8"));
-      if (raw && raw.version === 1) return raw as GcState;
+      if (raw && raw.version === 1) {
+        // Only a literal `true` acknowledges: "false", objects and numbers are truthy but are not a deliberate opt-in.
+        const state: GcState = { version: 1, acknowledged: raw.acknowledged === true };
+        if (typeof raw.acknowledgedAt === "string") state.acknowledgedAt = raw.acknowledgedAt;
+        if (typeof raw.lastRunAt === "string") state.lastRunAt = raw.lastRunAt;
+        if (raw.lastRunSummary && typeof raw.lastRunSummary === "object" && !Array.isArray(raw.lastRunSummary)) state.lastRunSummary = raw.lastRunSummary;
+        return state;
+      }
     } catch {}
   }
   return { version: 1, acknowledged: false };
@@ -1466,9 +1473,14 @@ export async function maybeRunDailyGc(options: { home?: string; force?: boolean;
   }
 
   if (!gcState.acknowledged) {
-    const dryRunPlan = planRetention({ home, dryRun: true, currentSessionId: options.currentSessionId });
+    // The estimate spends the same budget as a run: an expired or short deadline does less work and says so.
+    const estimateDeadline = options.deadline !== undefined ? options.deadline : Date.now() + (options.timeBudgetMs ?? DEFAULT_AUTO_GC_TIME_BUDGET_MS);
+    const dryRunPlan = planRetention({ home, dryRun: true, deadline: estimateDeadline, currentSessionId: options.currentSessionId });
     const mbReclaimable = (dryRunPlan.reclaimableBytes / (1024 * 1024)).toFixed(1);
-    const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
+    const estimate = dryRunPlan.timedOut
+      ? `at least ${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable so far (the estimate is incomplete: its time budget ran out)`
+      : `${dryRunPlan.reclaimableCount} items / ${mbReclaimable} MB reclaimable`;
+    const notice = `Nexus retention: automatic daily GC keeps state for 90 days or up to 2 GB (${estimate}). Run 'nexus gc --ack' or set NEXUS_GC=auto to enable automatic background cleanup.`;
     return { status: "needs_acknowledgement", notice };
   }
 

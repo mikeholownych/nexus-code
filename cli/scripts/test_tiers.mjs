@@ -50,6 +50,7 @@ export const UNIT_FILES = [
   "test/schedule.test.ts",
   "test/session_diff_hunk_payload.test.ts",
   "test/retention_startup.test.ts",
+  "test/retention_ack.test.ts",
 ];
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

@@ -1066,6 +1066,16 @@ program
       }
     }
     if (options.ack) {
+      // Acknowledging is a settings change, not a run: it cannot ride along with a preview, a filter or a limit.
+      const incompatible = [["--dry-run", options.dryRun], ["--only-test-pollution", options.onlyTestPollution], ["--max-age-days", options.maxAgeDays], ["--max-size-mb", options.maxSizeMb]]
+        .filter(([, value]) => value !== undefined && value !== false).map(([flag]) => flag);
+      if (incompatible.length > 0) {
+        const message = `option '--ack' cannot be combined with ${incompatible.join(", ")}: acknowledgement only enables automatic daily cleanup. Run 'nexus gc --ack' by itself.`;
+        if (options.json) console.log(JSON.stringify({ error: message }));
+        else console.error(`error: ${message}`);
+        process.exitCode = 1;
+        return;
+      }
       acknowledgeDailyGc();
       if (options.json) {
         console.log(JSON.stringify({ acknowledged: true }));
