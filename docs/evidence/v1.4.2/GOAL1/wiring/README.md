@@ -13,18 +13,19 @@ This slice connects the frozen contract/reducer (#1530) and deterministic stream
 
 ## Independent review follow-up
 
-Commits `e7496d9f7` (resume lock and atomic seal), `a50bd9e7b` (validated journal worktree/branch persistence protection and seal-failure diagnostics) and `bf4ebe09a` (short reconcile decision ids) address the Antigravity review on `353f5936f`:
+Commits `e7496d9f7` (resume lock and atomic seal), `a50bd9e7b` (validated journal worktree/branch persistence protection and seal-failure diagnostics), `bf4ebe09a` (short reconcile decision ids) and `bd0fc1c74` (macOS material digest fallback) address the Antigravity review on `353f5936f`:
 
 - `GoalOrchestrator.resume()` acquires the operation lock before loading the journal and before `recoverInterrupted()`/`resumeJournal()`, returning a read-only view while another live driver owns the lock.
 - Reviewer independence fails closed when implementer model identity is empty; seal requirements are promoted only in the same task-state write that commits the seal; `prepare_seal`/`commit_seal` failures leave requirements unpromoted and are surfaced on `GoalResult.reason`.
 - `redactTaskStateForPersistence` masks and restores validated `goalJournal` worktree roots and branches (contract, candidate, active attempt and attempt history) so macOS `/var/folders` temp roots survive, while unrelated high-entropy journal content remains redacted and unvalidated high-entropy paths are refused.
 - Failed verification/review retries transition `EVALUATE -> IMPLEMENT` via `request_retry`; `resume()` refreshes the result after finalization; reconcile decision ids stay below the persistence entropy threshold so a random attempt suffix cannot be redacted into an invalid pending decision.
+- Verification material hashing falls back to a verified path walk when Linux descriptor traversal is unavailable (macOS), with a forced-fallback parity test against descriptor traversal; this fixes the macOS live-wiring suite.
 
-On follow-up commits `e7496d9f7`/`a50bd9e7b`/`bf4ebe09a` with throwaway `HOME` and `TMPDIR`:
+On follow-up commits `e7496d9f7`/`a50bd9e7b`/`bf4ebe09a`/`bd0fc1c74` with throwaway `HOME` and `TMPDIR`:
 
-- Node 24.21.0 `test/goal_command_wiring.test.ts`: 26 passed, 0 failed (includes the high-entropy workspace root persistence test).
+- Node 24.21.0 `test/goal_command_wiring.test.ts`: 27 passed, 0 failed (includes the high-entropy workspace root persistence test and material digest fallback parity).
 - Node 24.21.0 `test/persistence_protection.test.ts`: 28 passed, 0 failed.
-- Node 22.22.2 wiring/options/reducer/check-evidence/verification suites: 479 passed, 0 failed.
+- Node 22.22.2 `test/goal_command_wiring.test.ts` fallback parity case: 1 passed; the preceding follow-up head passed the Node 22.22.2 wiring/options/reducer/check-evidence/verification suites: 479 passed, 0 failed.
 - `npm --prefix cli run typecheck`, `npm --prefix cli run build`, `cli/scripts/check_critical_complexity.ts`, `check_no_new_any.mjs` and `check_sdk_first.mjs` exit 0 on the final head; `make lint` (Rust Clippy v1.95.0 and fmt-check, unchanged by the TypeScript follow-ups) exit 0.
 
 ## Validation
