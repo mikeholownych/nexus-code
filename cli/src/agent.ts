@@ -25,7 +25,8 @@ import { ExecutionTracker, actionKind, combineState, ledgerStateIdentity, normal
 import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from "./parser.js";
 import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
-import { trustedProjectRules } from "./startup_trust.js";
+import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
+import { reloadRulesConfigForWorkspace } from "./config.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
@@ -227,6 +228,8 @@ export class AutonomousAgent {
   private turnConvergenceUpTo?: number;
   private duplicateReads?: DuplicateReads;
   private turnRepeatedCall?: NonNullable<TurnResult["repeatedCall"]>;
+  /** Set when a rules configuration error was captured at config build; turns refuse before inference while /rules still works. */
+  private rulesStartupError?: RulesConfigurationError;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
   private operationSeq = 0;
   /** Told after each durable progress write, so a host can keep its own session record in step. */
@@ -768,7 +771,18 @@ export class AutonomousAgent {
     if (this.durable) {
       this.initTaskState();
     }
-    this.resetConversation();
+    try {
+      this.resetConversation();
+    } catch (error) {
+      // Constructor failures (for example RULES_CONTEXT_LIMIT while building the system prompt) must release the
+      // native bridge and extension clients before propagating.
+      this.integrator.close();
+      this.pluginManager.shutdown();
+      this.bridge.shutdown();
+      this.skillManager.stopWatcher();
+      this.mcpManager.shutdownAll();
+      throw error;
+    }
   }
 
   /** The current in-memory verifier baseline, if one is captured. */
@@ -2394,6 +2408,7 @@ export class AutonomousAgent {
         : [this.primaryWorkspacePathIdentity, this.workspacePathIdentity]
     );
     this.config.workspace = newWorkspace;
+    reloadRulesConfigForWorkspace(this.config);
     this.bridge = this.carryVerificationAttempts(new RustCoreBridge(
       this.config.workspace,
       this.config.shell,
@@ -5069,9 +5084,24 @@ export class AutonomousAgent {
       this.systemPromptSectionMessageDigest = createHash("sha256").update(this.isolatedSystemPrompt).digest("hex");
       return this.isolatedSystemPrompt;
     }
-    const projectRules = trustedProjectRules(this.config.workspace);
-    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
+    this.rulesStartupError = undefined;
+    let projectRules: string | null = null;
+    if (this.config.rulesConfigError) {
+      const issue = this.config.rulesConfigError;
+      this.rulesStartupError = new RulesConfigurationError(issue.field, issue.source, issue.message);
+    } else {
+      const rulesStartup = resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens,
+      });
+      if (rulesStartup.contextLimitReached) throw new RulesContextLimitError(rulesStartup.warnings);
+      projectRules = rulesStartup.prompt;
+    }
+    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     this.skillCatalog = { text: catalog, limit, discovered: Boolean(this.capabilities) };
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
@@ -5564,6 +5594,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   async runTurn(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    if (this.rulesStartupError) throw this.rulesStartupError;
     const ownsWorktreeDelegation = this.config.worktree && !this.worktreeRunTurnAuthorized;
     const delegatedWorktreeCall = this.worktreeRunTurnAuthorized && this.worktreeDelegatedTurnInProgress;
     if (!delegatedWorktreeCall) {

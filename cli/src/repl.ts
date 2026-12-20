@@ -125,6 +125,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   }
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
+  if (name === "rules") return true;
   if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
 }
@@ -482,6 +483,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/export [md|json]"))}    Export session transcript to file in workspace`);
     console.log(`  ${pc.bold(pc.yellow("/tokens"))}             Show context message count and token usage`);
     console.log(`  ${pc.bold(pc.yellow("/init"))}               Scaffold AGENTS.md rules file in workspace`);
+    console.log(`  ${pc.bold(pc.yellow("/rules [list | show <id> | explain <path>]"))} Inspect Markdown rules, scopes and checks`);
     console.log(`  ${pc.bold(pc.yellow("/model [name]"))}       View or switch loaded model`);
     console.log(`  ${pc.bold(pc.yellow("/shell [bash|zsh]"))}   Switch Linux execution shell`);
     console.log(`  ${pc.bold(pc.yellow("/cd <path>"))}          Change active workspace directory`);
@@ -739,7 +741,7 @@ export class InteractiveRepl {
           "/diff", "/review", "/git", "/commit", "/sessions", "/save", "/resume", "/fork", "/skills",
           "/skill", "/mcp", "/plugins", "/plan", "/checkpoint",
           "/checkpoints", "/undo", "/audit", "/export", "/tokens", "/init",
-          "/onboard", "/test",
+          "/onboard", "/rules", "/test",
           "/model", "/shell", "/cd", "/history", "/copy", "/paste",
           "/image", "/theme", "/team", "/batch", "/goal", "/loop", "/advisor", "/simplify", "/btw", "/poll", "/upgrade",
           "/exit", "/quit"
@@ -987,7 +989,7 @@ export class InteractiveRepl {
               console.error(pc.red(formatReplStepError(err)));
             }
             continue;
-          } else if (cmd === "context" || cmd === "review") {
+          } else if (cmd === "context" || cmd === "review" || cmd === "rules") {
             const host = { app: this.app, sessionId: () => this.currentSessionId } as unknown as SlashHost;
             const outcome = await routeSlash(host, cmd, arg, new AbortController().signal);
             if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);

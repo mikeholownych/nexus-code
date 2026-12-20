@@ -496,3 +496,13 @@ test("review: an already-included file imported at the depth limit is not report
   const r = run(mem, "@b.md\n@a.md", { maxDepth: 1 });
   assert.ok(!codes(r).includes("RULE_IMPORT_DEPTH"), JSON.stringify(codes(r)));
 });
+
+test("a very long punctuation-only import token resolves in bounded time and stores a bounded refusal", () => {
+  const mem = makeMem({});
+  const started = Date.now();
+  const r = run(mem, "@" + ".".repeat(65_000) + "a");
+  const elapsed = Date.now() - started;
+  assert.ok(elapsed < 3000, `punctuation import took ${elapsed}ms`);
+  assert.ok(r.refused.length >= 1);
+  assert.ok(r.refused[0]!.ref.length <= 260, `ref length ${r.refused[0]!.ref.length}`);
+});

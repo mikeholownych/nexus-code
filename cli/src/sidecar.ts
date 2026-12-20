@@ -87,7 +87,7 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   const value = args.trim().toLowerCase();
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
-  if (name === "review") return true;
+  if (name === "review" || name === "rules") return true;
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -1798,6 +1798,7 @@ export class SidecarServer {
 /** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
+  if (name === "rules") return true;
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");
   if (name === "diff") {
     const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -1960,18 +1961,9 @@ function loadPromptHistory(file: string): string[] {
   }
 }
 
-/**
- * Process entry point. Stdout is reserved for protocol lines: the real writer is captured first, then every
- * other stdout write (agent banners, spinners, console.log) is dropped, or sent to stderr with NEXUS_DEBUG=1.
- */
-async function main(argv: string[]): Promise<void> {
-  const protocolWrite = process.stdout.write.bind(process.stdout);
-  const debug = process.env.NEXUS_DEBUG === "1";
-  const toStderr = (...args: unknown[]): void => {
-    if (debug) process.stderr.write(`${formatSafeSidecarDiagnostic(args)}\n`);
-  };
-
-  const program = new Command()
+/** Options shared by the packaged sidecar entry point; exported so option parsing is testable without spawning. */
+export function createSidecarProgram(): Command {
+  return new Command()
     .allowExcessArguments(true) // as the nexus CLI: commander 13+ would otherwise reject extra arguments the sidecar always ignored
     .name("nexus-sidecar")
     .option("-e, --endpoint <url>", "Local LLM endpoint")
@@ -1993,6 +1985,8 @@ async function main(argv: string[]): Promise<void> {
     .option("--shell <type>", "Shell for commands", "bash")
     .option("--fallback <urls>", "Comma-separated fallback LLM endpoints")
     .option("--context-limit <tokens>", "Model context window limit in tokens")
+    .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
+    .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
     .option("--dry-run", "Simulate file modifications without writing changes to disk")
     .option("--read-only", "Reject all mutating tool executions and commands")
     .option("--sandbox [mode]", "Isolate command execution using bubblewrap or Docker")
@@ -2010,8 +2004,21 @@ async function main(argv: string[]): Promise<void> {
     .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
     .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
     .option("-r, --resume [id]", "Resume a saved session (the latest when no id is given)")
-    .option("--listen", "Also accept clients on a private unix socket; the socket path is printed as one stdout line and the token is in a 0600 descriptor file. Stdio stays the owner. Refused under auto approval")
-    .parse(argv);
+    .option("--listen", "Also accept clients on a private unix socket; the socket path is printed as one stdout line and the token is in a 0600 descriptor file. Stdio stays the owner. Refused under auto approval");
+}
+
+/**
+ * Process entry point. Stdout is reserved for protocol lines: the real writer is captured first, then every
+ * other stdout write (agent banners, spinners, console.log) is dropped, or sent to stderr with NEXUS_DEBUG=1.
+ */
+async function main(argv: string[]): Promise<void> {
+  const protocolWrite = process.stdout.write.bind(process.stdout);
+  const debug = process.env.NEXUS_DEBUG === "1";
+  const toStderr = (...args: unknown[]): void => {
+    if (debug) process.stderr.write(`${formatSafeSidecarDiagnostic(args)}\n`);
+  };
+
+  const program = createSidecarProgram().parse(argv);
 
   // Commander help is ordinary CLI output, before protocol-only stdout
   // handling begins. Parsing help and metadata invocations is read-only: do

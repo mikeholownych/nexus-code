@@ -1,7 +1,9 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
-import { getProjectRules } from "./git.js";
+import { operatorConfigHome } from "./config.js";
+import { resolveRules } from "./rules/projection.js";
+import type { RulesConfig } from "./rules/config.js";
 import { isWorkspaceTrusted, setWorkspaceTrusted } from "./workspace_trust.js";
 
 export type WorkspaceTrustDecision = "trusted" | "untrusted" | "exit";
@@ -107,11 +109,71 @@ const wrapProse = (text: string, width: number, indent = ""): string[] =>
 const wrapPath = (value: string, width: number): string[] => wrapTokens(value.match(/[^/]*\/?/g) ?? [], width, "");
 
 /** Project instructions are untrusted workspace input and are injected only after the operator explicitly trusts it. */
+export interface TrustedProjectRulesOptions {
+  readonly rules?: RulesConfig;
+  /** Retained for callers; folder trust for instruction reading is independent of read-only tool authority. */
+  readonly readOnly?: boolean;
+  /** Remaining model input capacity; rules receive at most 20% of this after reserves. */
+  readonly availableInputTokens?: number;
+}
+
+export interface TrustedProjectRulesResult {
+  readonly prompt: string | null;
+  readonly contextLimitReached: boolean;
+  readonly blocksCertification: boolean;
+  readonly warnings: readonly string[];
+  readonly generation: string;
+}
+
+export class RulesContextLimitError extends Error {
+  readonly code = "RULES_CONTEXT_LIMIT" as const;
+  constructor(readonly warnings: readonly string[]) {
+    super(`RULES_CONTEXT_LIMIT: mandatory Markdown rules do not fit the startup context budget${warnings.length ? ` (${warnings.slice(0, 4).join("; ")})` : ""}`);
+    this.name = "RulesContextLimitError";
+  }
+}
+
+/** Invalid rules configuration keeps inspection available but blocks execution that would depend on it. */
+export class RulesConfigurationError extends Error {
+  readonly code = "RULES_CONFIG_INVALID" as const;
+  constructor(readonly field: string, readonly source: string, message: string) {
+    super(`RULES_CONFIG_INVALID: ${source} (${field}): ${message}`);
+    this.name = "RulesConfigurationError";
+  }
+}
+
+/** Startup-facing resolution carrying the mandatory-overflow signal instead of dropping it behind a nullable prompt. */
+export function resolveTrustedProjectRules(
+  workspace: string,
+  isTrusted?: (workspace: string) => boolean,
+  options: TrustedProjectRulesOptions = {},
+): TrustedProjectRulesResult {
+  const trusted = (isTrusted ?? ((candidate: string) => isWorkspaceTrusted(candidate)))(workspace);
+  const resolution = resolveRules({
+    workspace,
+    homeDir: operatorConfigHome(),
+    trusted,
+    ...(options.rules ? { config: options.rules } : {}),
+    ...(options.availableInputTokens !== undefined ? { availableInputTokens: options.availableInputTokens } : {}),
+  });
+  const suppressUntrustedNotice = !trusted && resolution.includeSourceIds.length === 0 && !resolution.contextLimitReached;
+  return {
+    prompt: suppressUntrustedNotice ? null : resolution.prompt,
+    contextLimitReached: resolution.contextLimitReached,
+    blocksCertification: resolution.blocksCertification,
+    warnings: resolution.warnings,
+    generation: resolution.generation,
+  };
+}
+
 export function trustedProjectRules(
   workspace: string,
-  isTrusted: (workspace: string) => boolean = isWorkspaceTrusted,
+  isTrusted?: (workspace: string) => boolean,
+  options: TrustedProjectRulesOptions = {},
 ): string | null {
-  return isTrusted(workspace) ? getProjectRules(workspace, { trusted: true }) : null;
+  const result = resolveTrustedProjectRules(workspace, isTrusted, options);
+  if (result.contextLimitReached) throw new RulesContextLimitError(result.warnings);
+  return result.prompt;
 }
 
 /**

@@ -395,14 +395,14 @@ const stripSlash = (t: string): string => (t.length > 1 && t.endsWith("/") ? t.s
 const canonicalRoot = (root: string): boolean => root === "." || targetOk(root);
 
 function within(target: string, root: string): boolean {
-  return root === "." || target === root || target.startsWith(`${root}/`);
+  return root === "." || root === "~" || target === root || target.startsWith(`${root}/`);
 }
 
 /** Skip reason for a valid header, or null when the source is active. */
 function skipReason(h: RuleHeader, s: RuleScopeSource, input: SelectInput): "stage" | "paths" | "ancestor" | null {
   if (!STAGE_INCLUDES[input.stage].includes(h.stage)) return "stage";
   const inScope = input.targets.map(stripSlash).filter(targetOk).filter((t) => within(t, s.scopeRoot));
-  if (s.scopeRoot !== "." && inScope.length === 0) return "ancestor";
+  if (s.scopeRoot !== "." && s.scopeRoot !== "~" && inScope.length === 0) return "ancestor";
   if (!h.paths) return null;
   return inScope.some((t) => h.paths!.some((g) => matchRulePath(g, t))) ? null : "paths";
 }

@@ -12,7 +12,7 @@
 import { createHash } from "node:crypto";
 import * as path from "node:path";
 import { MAX_IMPORT_DEPTH } from "../project_rules.js";
-import { RULE_LIMITS, type RuleFileStat, type RuleFs, type RuleTier } from "./discovery.js";
+import { RULE_LIMITS, isDeniedRulePath, type RuleFileStat, type RuleFs, type RuleTier } from "./discovery.js";
 
 export interface ImportBudget { maxFiles: number; maxTotalBytes: number }
 export interface ExpandInput {
@@ -42,9 +42,6 @@ const IMPORT_TOKEN = /(^|[\s(])@([A-Za-z0-9_.\-/~]+)/g;
 const FRONT_MATTER = /^---[ \t]*\r?\n(?:([\s\S]*?)\r?\n)?---[ \t]*(?:\r?\n|$)/;
 const FRONT_MATTER_OPEN = /^---[ \t]*(?:\r?\n|$)/;
 const SCOPED_KEY = /^["']?paths["']?[ \t]*:/m;
-const DENY_EXACT = new Set([".ssh", ".aws", ".gnupg", ".git", ".kube", ".docker", ".netrc", ".npmrc", ".pypirc", ".git-credentials", "nexus-claims", "auth.json"]);
-// Names are matched lower-cased. `token` counts only as a whole word (`my-token.md`, `tokens/`), so `tokenizer.md` still imports.
-const DENY_NAME: readonly RegExp[] = [/^\.env(\..+)?$/, /\.env$/, /\.(pem|key|p12|pfx|jks)$/, /^id_(rsa|dsa|ecdsa|ed25519)/, /credentials/, /secret/, /(^|[-_.])tokens?([-_.]|$)/, /keychain/];
 
 interface Fail { readonly code: string; readonly fatal: boolean; readonly chain?: readonly string[] }
 interface Loaded { text: string; bytes: number; digest: string }
@@ -70,12 +67,6 @@ const isFail = (x: unknown): x is Fail => typeof x === "object" && x !== null &&
 const errCode = (e: unknown): string | undefined => (e as NodeJS.ErrnoException | undefined)?.code;
 const isAbsent = (e: unknown): boolean => errCode(e) === "ENOENT" || errCode(e) === "ENOTDIR";
 
-/** Credential, operation-state and key material; matched per path component, case-insensitively. */
-function isDenied(rel: string): boolean {
-  const parts = rel.toLowerCase().split("/");
-  const named = parts.some((p) => DENY_EXACT.has(p) || DENY_NAME.some((re) => re.test(p)));
-  return named || parts.some((p, i) => p === ".nexus" && parts[i + 1] === "state");
-}
 
 function resolveRef(run: Run, importerRel: string, ref: string): string | Fail {
   if (ref.includes("\\") || ref.includes("\0")) return fail("RULE_IMPORT_INVALID");
@@ -182,7 +173,7 @@ function loadFile(run: Run, rel: string): Loaded | Fail {
 function importOne(run: Run, importerRel: string, ref: string, depth: number): string | Fail {
   const rel = resolveRef(run, importerRel, ref);
   if (isFail(rel)) return rel;
-  if (isDenied(rel)) return fail("RULE_IMPORT_DENIED");
+  if (isDeniedRulePath(rel)) return fail("RULE_IMPORT_DENIED");
   const loop = run.stack.indexOf(rel);
   if (loop >= 0) return fail("RULE_IMPORT_CYCLE", false, [...run.stack.slice(loop), rel]);
   if (run.seen.has(rel)) return "";
@@ -217,14 +208,25 @@ function record(run: Run, ref: string, f: Fail): void {
     run.complete = false;
     return;
   }
-  const shown = ref.startsWith("~") || path.posix.isAbsolute(ref) ? "<absolute>" : ref;
+  const rawShown = ref.startsWith("~") || path.posix.isAbsolute(ref) ? "<absolute>" : ref;
+  const shown = rawShown.length > 256 ? `${rawShown.slice(0, 253)}...` : rawShown;
   run.refused.push(f.chain ? { ref: shown, code: f.code, chain: f.chain } : { ref: shown, code: f.code });
   if (f.fatal || (f.code === "RULE_IMPORT_MISSING" && run.required && looksLikePath(ref))) run.complete = false;
 }
 
+function trimTrailingPunct(raw: string): string {
+  let end = raw.length;
+  while (end > 0) {
+    const c = raw.charCodeAt(end - 1);
+    if (c === 46 || c === 44 || c === 59 || c === 58) end--;
+    else break;
+  }
+  return raw.slice(0, end);
+}
+
 function expandSegment(run: Run, segment: string, importerRel: string, depth: number): string {
   return segment.replace(IMPORT_TOKEN, (match: string, lead: string, raw: string) => {
-    const ref = raw.replace(/[.,;:]+$/, "");
+    const ref = trimTrailingPunct(raw);
     if (!ref.includes(".") && !ref.includes("/")) return match;
     const out = importOne(run, importerRel, ref, depth);
     if (!isFail(out)) return lead + out + raw.slice(ref.length);

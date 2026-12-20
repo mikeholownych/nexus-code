@@ -129,6 +129,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "history", usage: "/history [query|run <n>]", summary: "Search earlier prompts or run one again", cancellable: true },
   { name: "export", usage: "/export [md|json]", summary: "Write the session transcript into the workspace" },
   { name: "init", usage: "/init", summary: "Create a project rules file" },
+  { name: "rules", usage: "/rules [list [--json] | show <id> | explain <path> [--stage dev|test|release] [--json]]", summary: "Inspect Markdown rules, scope matching, check obligations and budget" },
   { name: "onboard", usage: "/onboard", summary: "Scan the workspace and write a tailored AGENTS.md" },
   { name: "plan", usage: "/plan [add <phase>|start <n>|done <n>|clear]", summary: "Show or edit the active plan" },
   { name: "requirements", usage: "/requirements [status [--json]|accept <id>...|check <list|add|run|poll|cancel|recover>|decision <add|resolve>|review <require|approve|changes>|clear|obligate <attempt> <test>|minimise|retire|reference]", summary: "Task acceptance contract, completion handoff status, bound checks, decisions, review and scope changes" },

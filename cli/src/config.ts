@@ -21,6 +21,8 @@ import { managedPolicy } from "./core/policy_runtime.js";
 import { readSmallFile } from "./core/checkout_trust.js";
 import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
+import { isWorkspaceTrusted } from "./workspace_trust.js";
+import { loadRulesConfig, parseRulesFlags, RulesConfigError } from "./rules/config.js";
 import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
@@ -620,6 +622,24 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const verifierTimeoutRaw = Number(effectiveSetting("NEXUS_VERIFIER_TIMEOUT_SECS"));
   const verifierTimeoutSecs = Number.isFinite(verifierTimeoutRaw) && verifierTimeoutRaw > 0 ? verifierTimeoutRaw : undefined;
   const retainDeniedDiffs = configuredRetainDeniedDiffs(options);
+  const rulesFlags = parseRulesFlags({ maxBytes: options.rulesMaxBytes, maxTokens: options.rulesMaxTokens });
+  let rules: HarnessConfig["rules"];
+  let rulesConfigError: HarnessConfig["rulesConfigError"];
+  try {
+    rules = loadRulesConfig({
+      workspace,
+      homeDir: operatorConfigHome(),
+      // Folder trust is about reading project instructions; read-only authority still loads them (it only restricts execution).
+      trustedWorkspace: isWorkspaceTrusted(workspace),
+      flags: rulesFlags,
+    });
+  } catch (error) {
+    if (error instanceof RulesConfigError && error.source !== "command line") {
+      rulesConfigError = { field: error.field, source: error.source, message: error.message };
+    } else {
+      throw error;
+    }
+  }
   const taskClass = effectiveSetting("NEXUS_TASK_CLASS") || effectiveSetting("LOCAL_LLM_TASK_CLASS") || undefined;
   const plannerTaskClass = effectiveSetting("PLANNER_TASK_CLASS") || undefined;
   return {
@@ -642,6 +662,9 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     approvalMode,
     yes,
     fullAccess,
+    ...(rules ? { rules } : {}),
+    rulesFlags,
+    ...(rulesConfigError ? { rulesConfigError } : {}),
     sandbox,
     ...(expanded.profile ? { sandboxProfile: expanded.profile } : {}),
     fallbackEndpoints,
@@ -670,6 +693,28 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     ...(retainDeniedDiffs !== undefined ? { approval: { retainDeniedDiffs } } : {}),
     ...(options.step ? { step: true } : {}),
   };
+}
+
+/** Reload operator/project `[rules]` configuration after a workspace switch, preserving explicit operator flags. */
+export function reloadRulesConfigForWorkspace(config: HarnessConfig): void {
+  const flags = config.rulesFlags ?? {};
+  try {
+    const rules = loadRulesConfig({
+      workspace: config.workspace,
+      homeDir: operatorConfigHome(),
+      trustedWorkspace: isWorkspaceTrusted(config.workspace),
+      flags,
+    });
+    config.rules = rules;
+    delete config.rulesConfigError;
+  } catch (error) {
+    if (error instanceof RulesConfigError && error.source !== "command line") {
+      delete config.rules;
+      config.rulesConfigError = { field: error.field, source: error.source, message: error.message };
+      return;
+    }
+    throw error;
+  }
 }
 
 /**
