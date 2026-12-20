@@ -880,7 +880,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.observer?.onStreamStall?.(event);
         } catch {}
       };
-      const admittedMessages = this.admittedSubmissionMessages();
+      let admittedMessages = this.admittedSubmissionMessages();
       const admittedTools = this.admittedSubmissionTools();
       try {
         assistantMessage = await recovery.run(requestId, {
@@ -904,7 +904,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                   s.requestId,
                   signal,
                 ),
-                (amended: ChatMessage[]) => this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal),
+                async (amended: ChatMessage[]) => {
+                  const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                  admittedMessages = this.admittedSubmissionMessages();
+                  return rechecked;
+                },
               ),
             ),
           probe: (probeSignal, opts) =>

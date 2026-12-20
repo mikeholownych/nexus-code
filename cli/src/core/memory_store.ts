@@ -409,12 +409,12 @@ function writeDeleteState(file: string, root: string, entries: readonly DeleteSt
 }
 
 /** Finish prepared deletions under the tier lock, including when the active record is already absent. */
-function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: string): { recovered: Map<string, MemoryFact>; archivePurged: number } {
+function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: string): { recovered: Map<string, MemoryFact>; archivePurgedByFact: Map<string, number> } {
   const stateFile = deleteStatePath(paths, tier);
-  if (!fs.existsSync(stateFile)) return { recovered: new Map(), archivePurged: 0 };
+  if (!fs.existsSync(stateFile)) return { recovered: new Map(), archivePurgedByFact: new Map() };
   const entries = readDeleteState(stateFile, root);
   const prepared = entries.filter((entry) => entry.stage === "prepared" && entry.tier === tier);
-  if (!prepared.length) return { recovered: new Map(), archivePurged: 0 };
+  if (!prepared.length) return { recovered: new Map(), archivePurgedByFact: new Map() };
   if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
   const kind: MemoryFactKind = tier === "global" ? "user" : "project";
   const target = tier === "global" ? paths.userFacts : paths.projectFacts;
@@ -425,9 +425,9 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before recovering deletions");
   const active = new Map(loaded.facts.map((fact) => [fact.id, fact]));
   const recovered = new Map<string, MemoryFact>();
-  let archivePurged = 0;
+  const archivePurgedByFact = new Map<string, number>();
   for (const entry of prepared) {
-    archivePurged += purgeArchiveId(paths, root, archive, entry.id);
+    archivePurgedByFact.set(entry.id, purgeArchiveId(paths, root, archive, entry.id));
     const fact = active.get(entry.id) ?? entry.fact;
     if (fact) recovered.set(entry.id, fact);
   }
@@ -438,7 +438,7 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
     ? { id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: "complete" as const }
     : entry);
   writeDeleteState(stateFile, root, boundDeleteEntries(updated));
-  return { recovered, archivePurged };
+  return { recovered, archivePurgedByFact };
 }
 
 /** Read-only tombstone view for admission; malformed private metadata never blocks inspection. */
@@ -454,9 +454,22 @@ const SESSION_SCAN_LIMIT = 1024;
 
 /** The same deterministic bounded digest scan is used for reads and pruning; overflow is reported, never silent. */
 function sessionDigestScan(dir: string): { names: string[]; total: number; truncated: boolean } {
-  const names = fs.readdirSync(dir).filter((name) => name.endsWith(".json"))
-    .sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  return { names: names.slice(0, SESSION_SCAN_LIMIT), total: names.length, truncated: names.length > SESSION_SCAN_LIMIT };
+  const names: string[] = [];
+  let total = 0;
+  const handle = fs.opendirSync(dir);
+  try {
+    for (;;) {
+      const entry = handle.readSync();
+      if (!entry) break;
+      if (!entry.name.endsWith(".json")) continue;
+      total++;
+      if (names.length < SESSION_SCAN_LIMIT) names.push(entry.name);
+    }
+  } finally {
+    handle.closeSync();
+  }
+  names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
+  return { names, total, truncated: total > SESSION_SCAN_LIMIT };
 }
 
 export interface MemoryLoadInput {
@@ -1366,7 +1379,8 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
         const fact = reconciled.recovered.get(input.id) ?? recovering.fact;
         if (fact) {
           return {
-            fact, tier, archiveMatches: recovering.archiveMatches, archivePurged: reconciled.archivePurged,
+            fact, tier, archiveMatches: recovering.archiveMatches,
+            archivePurged: reconciled.archivePurgedByFact.get(input.id) ?? 0,
             warnings: [],
           };
         }

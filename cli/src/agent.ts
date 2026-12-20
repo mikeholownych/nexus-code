@@ -6346,7 +6346,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         await this.measureAdmission(activeClient, currentStep, requestId, signal);
         const policy = this.recoveryPolicy ?? recoveryPolicyFromEnv();
         const lengthGuard = { step: currentStep, cutAfterMs: 0 };
-        const admittedMessages = this.admittedSubmissionMessages(this.messages);
+        let admittedMessages = this.admittedSubmissionMessages(this.messages);
         const admittedTools = this.admittedSubmissionTools();
         assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
@@ -6357,7 +6357,11 @@ ${NEXUS_RUNTIME_IDENTITY}`;
               lengthGuard,
               admittedMessages,
               (request: ChatMessage[]) => activeClient.chatCompletion(request, admittedTools, s.requestId, signal),
-              (amended: ChatMessage[]) => this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal),
+              async (amended: ChatMessage[]) => {
+                const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                admittedMessages = this.admittedSubmissionMessages(this.messages);
+                return rechecked;
+              },
             )),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
