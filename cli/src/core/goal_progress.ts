@@ -1174,23 +1174,38 @@ function validFailure(value: unknown): value is GoalFailureSignature {
     && shaHex(value.digest);
 }
 
-function validAttempt(value: unknown): value is GoalProgressAttempt {
-  if (!isRecord(value)) return false;
+function invalidAttemptReason(value: unknown): string | null {
+  if (!isRecord(value)) return "attempt must be an object";
+  if (value.schemaVersion !== GOAL_PROGRESS_SCHEMA_VERSION) return "schemaVersion is invalid";
+  if (!safeId(value.attemptId)) return "attemptId is invalid";
+  if (numField(value, "turn") === undefined) return "turn is invalid";
+  if (value.settledAtRevision !== null && numField(value, "settledAtRevision") === undefined) return "settledAtRevision is invalid";
+  if (!validCandidate(value.candidate)) return "candidate is invalid";
+  if (!validDelta(value.delta)) return "delta is invalid";
+  if (!shaHex(value.deltaDigest)) return "deltaDigest is invalid";
+  if (!validFailure(value.failure)) return "failure is invalid";
+  if (!shaHex(value.failureDigest)) return "failureDigest is invalid";
+  if (!Array.isArray(value.passingRequiredChecks) || !value.passingRequiredChecks.every((item) => typeof item === "string")) return "passingRequiredChecks are invalid";
+  if (!Array.isArray(value.failedRequiredChecks) || !value.failedRequiredChecks.every((item) => typeof item === "string")) return "failedRequiredChecks are invalid";
   const nullableCount = (field: unknown): boolean => field === null || numField({ field }, "field") !== undefined;
-  return value.schemaVersion === GOAL_PROGRESS_SCHEMA_VERSION
-    && safeId(value.attemptId) && numField(value, "turn") !== undefined
-    && (value.settledAtRevision === null || numField(value, "settledAtRevision") !== undefined)
-    && validCandidate(value.candidate) && validDelta(value.delta)
-    && shaHex(value.deltaDigest) && validFailure(value.failure) && shaHex(value.failureDigest)
-    && Array.isArray(value.passingRequiredChecks) && value.passingRequiredChecks.every((item) => typeof item === "string")
-    && Array.isArray(value.failedRequiredChecks) && value.failedRequiredChecks.every((item) => typeof item === "string")
-    && nullableCount(value.executed) && nullableCount(value.passed) && nullableCount(value.failed) && nullableCount(value.skipped)
-    && shaHex(value.checkDefinitionsDigest) && shaHex(value.finishLineDigest)
-    && Array.isArray(value.evidenceDigests) && value.evidenceDigests.every(shaHex)
-    && Array.isArray(value.changedPaths) && value.changedPaths.every((item) => typeof item === "string")
-    && typeof value.summary === "string" && typeof value.repairable === "boolean" && typeof value.progress === "boolean" && typeof value.recordedAt === "string";
+  if (!nullableCount(value.executed)) return "executed is invalid";
+  if (!nullableCount(value.passed)) return "passed is invalid";
+  if (!nullableCount(value.failed)) return "failed is invalid";
+  if (!nullableCount(value.skipped)) return "skipped is invalid";
+  if (!shaHex(value.checkDefinitionsDigest)) return "checkDefinitionsDigest is invalid";
+  if (!shaHex(value.finishLineDigest)) return "finishLineDigest is invalid";
+  if (!Array.isArray(value.evidenceDigests) || !value.evidenceDigests.every(shaHex)) return "evidenceDigests are invalid";
+  if (!Array.isArray(value.changedPaths) || !value.changedPaths.every((item) => typeof item === "string")) return "changedPaths are invalid";
+  if (typeof value.summary !== "string") return "summary is invalid";
+  if (typeof value.repairable !== "boolean") return "repairable is invalid";
+  if (typeof value.progress !== "boolean") return "progress is invalid";
+  if (typeof value.recordedAt !== "string") return "recordedAt is invalid";
+  return null;
 }
 
+function validAttempt(value: unknown): value is GoalProgressAttempt {
+  return invalidAttemptReason(value) === null;
+}
 function validProjection(value: unknown): value is GoalPromptProjection {
   if (!isRecord(value)) return false;
   const refOk = (ref: unknown): boolean => isRecord(ref) && typeof ref.attemptId === "string" && typeof ref.archiveId === "string"
@@ -1221,7 +1236,11 @@ export function validateGoalProgressState(value: unknown): GoalProgressValidatio
   }
   if (value.finishLineDigest !== null && !shaHex(value.finishLineDigest)) return { ok: false, reason: "progress finishLineDigest is invalid" };
   if (!shaHex(value.checkDefinitionsDigest)) return { ok: false, reason: "progress checkDefinitionsDigest is invalid" };
-  if (!Array.isArray(value.attempts) || value.attempts.length > GOAL_PROGRESS_MAX_ATTEMPTS || !value.attempts.every(validAttempt)) return { ok: false, reason: "progress attempts are invalid" };
+  if (!Array.isArray(value.attempts) || value.attempts.length > GOAL_PROGRESS_MAX_ATTEMPTS) return { ok: false, reason: "progress attempts are invalid" };
+  for (const [index, attempt] of value.attempts.entries()) {
+    const reason = invalidAttemptReason(attempt);
+    if (reason) return { ok: false, reason: `progress attempt ${index} is invalid: ${reason}` };
+  }
   if (value.status !== "ACTIVE" && value.status !== "PAUSED" && value.status !== "BLOCKED") return { ok: false, reason: "progress status is invalid" };
   if (value.reason !== null && !PROGRESS_REASONS.includes(value.reason as GoalProgressReason)) return { ok: false, reason: "progress reason is invalid" };
   if (!Array.isArray(value.reasons) || !value.reasons.every((reason) => PROGRESS_REASONS.includes(reason as GoalProgressReason))) return { ok: false, reason: "progress reasons are invalid" };
