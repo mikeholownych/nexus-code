@@ -12,7 +12,7 @@ import { captureVerificationState, recordVerificationIfEligible } from "../workt
 import { runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
 import { TOOL_GROUPS } from "./tool_groups.js";
 import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
-import { VerificationEvidence } from "./turn.js";
+import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
 import { canonicalJson } from "./hash_chain.js";
@@ -41,6 +41,19 @@ import {
   recordValidationCheck,
   recordValidationFailureAndPlanCorrection,
 } from "./task_contract.js";
+
+/** What the reusable attempt records when the tests passed but a mandatory type-check did not: the failing component, never a pass. */
+function typecheckAttemptFailure(typecheck?: TypecheckEvidence): { timedOut: boolean; evidence: { failedCheck: string; classification?: "ENVIRONMENT" | "CANDIDATE_FAILED" } } {
+  const failing = typecheck?.projects?.find((p) => p.status === "FAILED" || p.status === "TIMED_OUT") ?? typecheck;
+  const timedOut = failing?.status === "TIMED_OUT";
+  return {
+    timedOut,
+    evidence: {
+      failedCheck: (failing?.firstDiagnostics?.[0] ?? `mandatory type-check ${failing?.status ?? "did not pass"}`).slice(0, 240),
+      ...(timedOut ? {} : { classification: failing?.status === "FAILED" ? "CANDIDATE_FAILED" as const : "ENVIRONMENT" as const }),
+    },
+  };
+}
 
 function sha256Digest(value: unknown): value is string {
   return typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
@@ -438,6 +451,7 @@ export function setupSpineHandlersImpl(this: any): void {
             candidateId,
             at: new Date().toISOString(),
           };
+          const typecheckFailure = testRes.success && !testsAndTypesPass ? typecheckAttemptFailure(typecheck) : undefined;
           this.verificationEvidence = evidence;
           this.verificationEvidenceRawOutput = testRes.rawOutput || "";
           this.turnVerifierRuns.push({ command: verifierCommand, phase: "completion", passed: testsAndTypesPass });
@@ -450,11 +464,15 @@ export function setupSpineHandlersImpl(this: any): void {
               // Read after the run: the verifier's own command is not a change to its inputs.
               mutationSeq: this.mutationSeq,
               external: externalInputsFingerprint(this.config.workspace),
-              status: testRes.success ? "PASSED" : testRes.timedOut ? "TIMED_OUT" : "FAILED",
+              // Component results stay visible on the evidence and validation records, but this attempt is the reusable
+              // verdict: a run with an outstanding mandatory type-check failure is never a PASSED attempt.
+              status: testsAndTypesPass ? "PASSED" : testRes.timedOut || typecheckFailure?.timedOut ? "TIMED_OUT" : "FAILED",
               isDeliverableBound,
               ...(independence ? { independent: independence.independent } : {}),
               filtered: isFilteredVerifierCommand(verifierCommand),
-              ...(testRes.success ? {} : { failedCheck: failedCheckFrom(testRes.rawOutput || ""), ...attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed }) }),
+              ...(testRes.success
+                ? typecheckFailure ? typecheckFailure.evidence : {}
+                : { failedCheck: failedCheckFrom(testRes.rawOutput || ""), ...attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed }) }),
             }, undefined, testRes.rawOutput || "");
             try {
               const endFp = computeValidationFingerprint(this.config.workspace, undefined, this.candidateTracker);

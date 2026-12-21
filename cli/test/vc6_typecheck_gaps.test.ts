@@ -406,3 +406,40 @@ describe("VC-6: UNAVAILABLE evidence", () => {
     assert.equal(ran, false, "a missing tool is never run");
   });
 });
+
+describe("DR72 (D142): a failed mandatory type-check keeps the run out of the reusable verdict", () => {
+  const files = { "tsconfig.json": TSCONFIG, "typed.ts": "export const n: number = 1;\n" };
+  const bad = write("typed.ts", "export const n: string = 5 as number;\n");
+  const good = write("typed.ts", "export const n: number = 5;\n");
+  const general = (agent: AutonomousAgent) => (agent as any).objective.verification.filter((a: any) => !/\btsc\b/.test(a.command) && !a.requirementId && a.status !== "SKIPPED_UNCHANGED_INPUTS");
+
+  test("the runtime test passes, the compiler fails: the general attempt is FAILED and not a current pass", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [fix, bad, done] }, async (agent) => {
+      const turn = await agent.runTurn("npm test fails; fix math.js.");
+      assert.notEqual(turn.outcome, "VERIFIED");
+      assert.equal(turn.verification?.typecheck?.status, "FAILED", JSON.stringify([turn.outcome, turn.verification]));
+      const attempts = general(agent);
+      assert.ok(attempts.length > 0, `the general verifier run is recorded: ${JSON.stringify((agent as any).objective.verification.map((a: any) => [a.command, a.status]))}`);
+      assert.equal(attempts.at(-1).status, "FAILED", "an outstanding mandatory failure is not a PASSED attempt");
+      assert.equal((agent as any).currentPassingAttempt(), undefined);
+      assert.ok((agent as any).objective.validationChecks.some((c: any) => c.outcome === "failed"), "validation still records the failure");
+    });
+  });
+
+  test("after the type error is corrected the same command passes again", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [fix, bad, done, good, done] }, async (agent) => {
+      const turn = await agent.runTurn("npm test fails; fix math.js, then the type error in typed.ts.");
+      const statuses = general(agent).map((a: any) => a.status);
+      assert.deepEqual(statuses.slice(0, 2), ["FAILED", "PASSED"], `same command: refused while the type error stands, passing once corrected (${statuses})`);
+      assert.equal(turn.verification?.typecheck?.status, "PASSED");
+      assert.equal((agent as any).currentPassingAttempt()?.status, "PASSED");
+    });
+  });
+
+  test("an optional (disabled) check does not demote a passing run", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [fix, bad, done], env: { NEXUS_TYPECHECK: "off" } }, async (agent) => {
+      await agent.runTurn("npm test fails; fix math.js.");
+      assert.equal(general(agent).at(-1).status, "PASSED");
+    });
+  });
+});
