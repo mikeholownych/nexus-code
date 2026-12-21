@@ -1146,8 +1146,12 @@ export class OperationGit {
   /** True only when the unit worktree directory and its own `.git` entry exist AND resolve as a valid Git worktree. */
   private isUsableWorktree(worktree: string): boolean {
     if (!fs.existsSync(worktree) || !fs.existsSync(path.join(worktree, ".git"))) return false;
-    const probe = gitResult(worktree, [...trustedGitArgs(worktree), ...GIT_SAFE, "rev-parse", "--is-inside-work-tree"]);
-    return probe.ok && probe.stdout.trim() === "true";
+    try {
+      const probe = gitResult(worktree, [...trustedGitArgs(worktree), ...GIT_SAFE, "rev-parse", "--is-inside-work-tree"]);
+      return probe.ok && probe.stdout.trim() === "true";
+    } catch {
+      return false; // a Git directory that cannot be pinned (missing, corrupted, or pointing elsewhere) is not usable
+    }
   }
 
   /** A missing or gitdir-corrupted worktree is recoverable only when its retained branch is already merged. */
