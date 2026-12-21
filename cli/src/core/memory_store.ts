@@ -1509,7 +1509,10 @@ function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: s
   const read = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
   if (read.status === "absent") return 0;
   if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion was not committed");
-  const lines = read.bytes!.toString("utf8").split("\n").filter(Boolean);
+  const bytes = read.bytes!;
+  const text = bytes.toString("utf8");
+  const endsWithNewline = text.endsWith("\n");
+  const lines = text.split("\n").filter(Boolean);
   const kept: string[] = [];
   let purged = 0;
   for (const line of lines) {
@@ -1530,9 +1533,14 @@ function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: s
   const temp = path.join(dir, `.evicted.${randomUUID()}.tmp`);
   let renamed = false;
   try {
+    const output = kept.length === 0
+      ? ""
+      : endsWithNewline
+        ? kept.join("\n") + "\n"
+        : kept.join("\n");
     const fd = fs.openSync(temp, "wx", 0o600);
     try {
-      writeFully(fd, Buffer.from(kept.length ? kept.join("\n") + "\n" : "", "utf8"), "Could not rewrite memory archive");
+      writeFully(fd, Buffer.from(output, "utf8"), "Could not rewrite memory archive");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -1563,7 +1571,9 @@ function archiveDigestAfterPurge(root: string, archive: string, id: string): str
   if (read.status === "absent") return "absent";
   if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion requires archive access");
   const bytes = read.bytes!;
-  const lines = bytes.toString("utf8").split("\n").filter(Boolean);
+  const text = bytes.toString("utf8");
+  const endsWithNewline = text.endsWith("\n");
+  const lines = text.split("\n");
   const kept: string[] = [];
   let changed = false;
   for (const line of lines) {
@@ -1573,7 +1583,12 @@ function archiveDigestAfterPurge(root: string, archive: string, id: string): str
     else kept.push(line);
   }
   if (!changed) return bytesDigest(bytes);
-  return bytesDigest(Buffer.from(kept.length ? kept.join("\n") + "\n" : "", "utf8"));
+  const output = kept.length === 0
+    ? ""
+    : endsWithNewline
+      ? kept.join("\n") + "\n"
+      : kept.join("\n");
+  return bytesDigest(Buffer.from(output, "utf8"));
 }
 
 export interface MemoryDeletePreview {
