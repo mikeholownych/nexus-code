@@ -540,6 +540,22 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   later same-session update stays writable. Overflow beyond the scan bound still refuses with
   `MEMORY_RETENTION_INCOMPLETE` without writing. Tests cover the 1,024-entry bound and repeated overflow refusal.
 
+`fe9d53a76` (review turn at head `d999f4042`) addresses comment 7903682598:
+
+- Recovery syncs observed post-image directories before settling completion:
+  - Prepared-delete recovery fsyncs the active and archive directories whenever the visible digest is the new post-image
+    before removing active state or writing the complete tombstone; archive purge and active publication already sync
+    their own renames.
+  - Add-transaction recovery fast path fsyncs both active and archive directories before clearing the journal, and
+    fsyncs any visible new post-image before writing the missing companion file.
+  - Tests interrupt the archive directory fsync after rename for both delete purge and transactional add, then verify
+    recovery syncs the affected directory (and both directories for add) before completion/journal removal.
+- Memory target extraction uses verified paths computed from structured successful tool receipts at dispatch time,
+  before presentation notices wrap message content; a bounded-turn test (finite maxSteps) proves a successful read
+  whose tool message begins with the harness step notice still activates its scoped fact on the next provider request.
+- `/memory list` and `show` admission projections now use the exact loaded memory snapshot shown by inspection instead
+  of rereading stores, so displayed records and admission totals cannot combine two revisions.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -647,4 +663,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   and `context_convergence` tests pass.
 - Follow-up review fixes for `86f83a17b`: same gates exit 0; focused suites including skill injection, capacity and
   sidecar tests 245 passed on Node 24 and 245 passed on Node 22 (sequential file execution); isolated `request_shape`
+  and `context_convergence` tests pass.
+- Follow-up review fixes for `d999f4042`: same gates exit 0; focused suites including skill injection, capacity and
+  sidecar tests 248 passed on Node 24 and 248 passed on Node 22 (sequential file execution); isolated `request_shape`
   and `context_convergence` tests pass.
