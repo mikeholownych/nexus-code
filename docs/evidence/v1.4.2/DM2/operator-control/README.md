@@ -500,6 +500,15 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   share an admitted/omitted state. Tests cover global admitted vs scoped project excluded with the same ID.
 - Removed the unused `findPinTarget` helper so preview pin resolution stays in the store.
 
+`62a3762d1` addresses the runtime review of `a1f3aa6b4`:
+
+- `saveSessionDigest` now checks an existing canonical destination under the writer lock; a destination holding a valid
+  digest for a different session (or unreadable bytes) raises `MEMORY_DIGEST_CONFLICT` and preserves the bytes. Tests
+  cover the refusal and preservation.
+- Aggregate projection totals now measure the rendered Prefix span including its leading/trailing LF delimiters (and
+  slot separators), matching single-Prefix and Prefix+Recall byte sums; tests cover both. README wording corrected to
+  two bytes smaller.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -598,4 +607,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `context_convergence` tests pass.
 - Follow-up `a4e67d53d`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 237
   passed on Node 24 and 237 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
+- Follow-up `62a3762d1`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 239
+  passed on Node 24 and 239 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
