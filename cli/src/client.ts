@@ -2606,9 +2606,9 @@ export class LocalLlmClient {
         }
         this.setCurrentPending({ endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.currentPending?.executions });
         if (result.finish === "incomplete") {
-          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
+          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended without a completed response from the provider (no terminal event, or an unfinished status); response is incomplete and no tool call from it runs.", {
             requestId,
-            partialText: result.text,
+            partialText: redactSecrets(result.text),
           });
         }
         if (result.finish === "length") {
@@ -2618,7 +2618,7 @@ export class LocalLlmClient {
             result.message.tool_calls?.length
               ? "Model output was truncated (max output tokens) inside a tool call; refusing to run partial arguments."
               : "Model output was truncated (max output tokens); refusing to treat it as a complete answer.",
-            { requestId, partialText: result.text, failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
+            { requestId, partialText: redactSecrets(result.text), failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
           );
         }
         if (result.finish === "refusal") {
