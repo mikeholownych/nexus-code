@@ -277,11 +277,20 @@ const DEFAULT_CLASSIFICATION: Record<InferenceFailureKind, ProviderClassificatio
   configuration_error: { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" },
 };
 
-/** One receipt's usage over several sends: a cost counts as known only when every send that reported usage also reported one. */
-function receiptUsage(earlier: UsageReport | undefined, answering: UsageReport | undefined): UsageReport | undefined {
-  if (!earlier || !answering || earlier === answering) return earlier ?? answering;
-  const total = sumUsage([earlier, answering]);
-  if (total && (earlier.costUsd === undefined || answering.costUsd === undefined)) delete total.costUsd;
+/**
+ * One receipt's usage over several sends. `latest` is what the last send reported; `lastUnreported` says that send
+ * went out and reported nothing, so it may have been billed and no cost is known. A cost counts as known only when
+ * every send that went out reported one.
+ */
+function receiptUsage(earlier: UsageReport | undefined, latest: UsageReport | undefined, lastUnreported: boolean): UsageReport | undefined {
+  if (!earlier) return latest;
+  if (!latest) {
+    if (!lastUnreported) return earlier;
+    const { costUsd: _unknown, ...tokens } = earlier;
+    return tokens;
+  }
+  const total = sumUsage([earlier, latest]);
+  if (total && (earlier.costUsd === undefined || latest.costUsd === undefined)) delete total.costUsd;
   return total;
 }
 
@@ -992,10 +1001,15 @@ export class LocalLlmClient {
     const scope: RequestScope = { reservation: randomUUID(), submissions: 0, billable: false };
     const pending = (): PendingRequest | undefined => scope.pending;
     const refused = (err: unknown) => err instanceof InferenceError && (err.kind === "policy_denied" || err.kind === "configuration_error");
+    let reported = false;
     const base = (afterRefusal = false) => {
       this.lastEffectiveModel = pending()?.effectiveModel;
       const p = pending();
-      const usage = receiptUsage(scope.earlierUsage, p?.usage);
+      // After a failed re-request `pending` still holds the first send's report: only another report is the second's.
+      const latest = p?.usage !== scope.earlierUsage ? p?.usage : undefined;
+      const lastUnreported = scope.earlierUsage !== undefined && scope.submissions > 1 && latest === undefined;
+      const usage = receiptUsage(scope.earlierUsage, latest, lastUnreported);
+      reported = latest !== undefined || (scope.earlierUsage !== undefined && !lastUnreported);
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);
       return {
@@ -1022,7 +1036,7 @@ export class LocalLlmClient {
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
-      UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage || scope.earlierUsage ? "provider" : "uncertain" }, this.workspace);
+      UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: reported ? "provider" : "uncertain" }, this.workspace);
       return result;
     } catch (err: any) {
       releaseAll();
@@ -1033,7 +1047,7 @@ export class LocalLlmClient {
         ...base(refused(err)),
         outcome: err instanceof InferenceError && err.kind === "aborted" ? "aborted" : "failed",
         failureKind: err instanceof InferenceError ? err.kind : "error",
-        usageConfidence: pending()?.usage || scope.earlierUsage ? "provider" : scope.billable || (!notSent && maybeBilled) ? "uncertain" : "none",
+        usageConfidence: reported ? "provider" : scope.billable || (!notSent && maybeBilled) ? "uncertain" : "none",
       }, notSent ? undefined : this.workspace);
       throw err;
     }

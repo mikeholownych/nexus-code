@@ -1193,6 +1193,38 @@ describe("every sent attempt stays accounted (DR178/D358)", () => {
     });
   }
 
+  for (const how of ["fails with HTTP 500", "is aborted mid-flight"] as const) {
+    test(`an empty stream that reported cost 0, then a re-request that ${how}, is uncertain and unpriced`, async () => {
+      let second: http.ServerResponse | undefined;
+      const m = await mock((_s, res, n) => {
+        if (n === 1) return sendSse(res, emptyStream({ prompt_tokens: 700, completion_tokens: 0, cost: 0 }));
+        if (how === "fails with HTTP 500") return json(res, 500, { error: { message: "boom" } });
+        second = res;
+      });
+      try {
+        UsageLedger.global().limits = { maxCostUsd: 1 };
+        const stop = new AbortController();
+        const call = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined, "req", stop.signal);
+        if (how !== "fails with HTTP 500") {
+          for (let i = 0; !second && i < 500; i++) await new Promise((done) => setTimeout(done, 10));
+          stop.abort();
+        }
+        await rejects(call);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.executions, 2);
+        assert.equal(receipt.usageConfidence, "uncertain", "the second send may have been billed with nothing reported");
+        assert.equal(receipt.costConfidence, "unknown");
+        assert.equal(receipt.usage?.costUsd, undefined);
+        assert.equal(receipt.usage?.inputTokens, 700, "what the first send reported still counts");
+        const totals = UsageLedger.global().cloudTotals();
+        assert.equal(totals.uncertainRequests, 1);
+        assert.equal(totals.unpricedRequests, 1);
+        const next = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+        assert.match(next.message, /cannot be enforced/, "a cost cap stops admitting");
+      } finally { await m.close(); }
+    });
+  }
+
   for (const cost of [0, undefined]) {
     test(`an empty stream keeps its ${cost === 0 ? "reported zero cost" : "unknown cost"} when the re-request is refused`, async () => {
       const m = await mock((_s, res) => sendSse(res,
