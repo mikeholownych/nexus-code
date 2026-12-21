@@ -609,6 +609,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   instruction, never in the leading system message or persisted conversation history. (The serializer fix is in
   `54e2415be`; `appendArchive` was removed there as well.)
 
+`d4c32b426` (review turn at head `a9e3c0818`) addresses comment 7906385734:
+
+- Working slot admission now includes the `[System notice]\n` label in the slot text and combined measurement
+  (shared `SYSTEM_NOTICE_PREFIX`/`withSystemNotice` in `protocols/common.ts`); Chat Completions, Anthropic, Gemini and
+  Bedrock Converse notice conversion does not double the label if it is already present. A boundary test fills Working
+  to exactly 1,500 bytes/tokens and verifies Chat Completions, Responses, Anthropic, Gemini and Bedrock each serialize
+  the Working content at 1,500 bytes with exactly one notice label; combined projection respects the ceilings.
+- Canonical root aliases were already isolated in `59263b5c9` via `canonicalLocation`; both symlink directions and
+  interrupted global-supersession/project-write transactions are covered by regression tests (see above).
+- `appendArchive` remains removed; archive publication uses only the transactional path.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -735,3 +746,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up symlink/wire regression fixes for `a9e3c0818`: same gates exit 0; focused suites including skill injection,
   capacity, sidecar and OpenAI chat protocol tests 275 passed on Node 24 and 275 passed on Node 22 (sequential files);
   isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up Working notice-label fixes for `a9e3c0818`: same gates exit 0; focused suites including skill injection,
+  capacity, sidecar and OpenAI chat protocol tests 276 passed on Node 24 and 276 passed on Node 22 (sequential files);
+  provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
