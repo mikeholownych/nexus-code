@@ -990,6 +990,8 @@ test("case-sensitive identifiers remain distinct for deduplication and prune", (
       ["Edit App.ts carefully", "Edit app.ts carefully"],
       ["Call Store.load during startup", "Call store.load during startup"],
       ["Run make WarmCache before release", "Run make warmcache before release"],
+      ["Use git -C . switch Birch for the branch", "Use git -C . switch birch for the branch"],
+      ["Edit Makefile before building", "Edit makefile before building"],
     ];
     for (const [first, second] of pairs) {
       const added = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: first });

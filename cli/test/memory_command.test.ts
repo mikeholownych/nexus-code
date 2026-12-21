@@ -17,7 +17,8 @@ import { startGateway } from "./helpers/provider_fixture.js";
 import { calculateContextBudget } from "../src/tokens.js";
 
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-command-"));
+  // Canonical root so the macOS seatbelt worker can access the fixture through its granted workspace path.
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-command-")));
   const home = path.join(root, "home");
   const workspace = path.join(root, "workspace");
   fs.mkdirSync(home, { recursive: true });
@@ -708,6 +709,10 @@ test("failed and mixed-batch reads never activate scoped memory", async () => {
       agents.push(agent);
       await agent.runTurn("Read the files and complete the task.");
       assert.ok(gw2.requests.length >= 2);
+      const batchMessage = agent.getMessages().find((message) => message.role === "tool" && message.name === "batch_read");
+      assert.ok(batchMessage && typeof batchMessage.content === "string", "the worker returned a batch_read receipt");
+      const batchReceipt = JSON.parse(String(batchMessage.content)) as { files?: Array<{ path?: string; success?: boolean }> };
+      assert.deepEqual(batchReceipt.files?.map((entry) => [entry.path, entry.success]), [["src/a.ts", true], ["src/missing.ts", false]], "mixed batch receipt proves one successful and one failed file");
       const second = payloadMessageText(gw2.requests[1]?.body?.messages);
       assert.match(second, /BATCH-OK-SCOPED/, "successful batch entry activates its scoped fact");
       assert.doesNotMatch(second, /MISSING-READ-SCOPED/, "failed batch entry does not activate its scoped fact");
