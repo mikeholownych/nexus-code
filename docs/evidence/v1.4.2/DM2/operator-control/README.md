@@ -582,6 +582,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   against the combined ceiling, omitting the remaining Prefix if it still exceeds. Tests cover rendered token/byte
   equality and omission of an over-budget frozen Prefix addition.
 
+`54e2415be` (review turn at head `8647b43be`) addresses comment 7905628174:
+
+- Chat Completions serialization preserves the turn boundary: leading system messages are still combined at the start,
+  while a system message after conversation history (Working memory, etc.) stays in place as a user-role
+  `[System notice]` message, matching the native wire adapters. Tests cover the unit serializer ordering and a
+  request-shaping test with prior user/assistant history asserting Working appears after history and before the current
+  user instruction, never hoisted into leading system content.
+- Coincident operator-home workspace metadata paths are separated: when `.nexus/memory` resolves to the same directory
+  for both tiers (workspace == home), project archive/delete-state/transaction use distinct project-suffixed names while
+  the documented operator paths stay unchanged. Tests assert distinct paths, a pending project add transaction does not
+  block a global write, project recovery archives only to the project archive, and a global tombstone does not suppress
+  a same-ID project fact.
+- Removed the unused `appendArchive` writer; archive publication goes only through the transactional path.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -702,3 +716,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `df5f93767`: route-tokenizer fallback now also records dropped Recall/Working slots and an omitted remaining
   Prefix as `total_budget` omissions; the reset/duplicate regression keeps its two reused call IDs and provider payload
   assertions while pinning workspace identity and the duplicate guard fingerprint deterministically across platforms.
+- Follow-up review fixes for `8647b43be`: same gates exit 0; focused suites including skill injection, capacity,
+  sidecar and OpenAI chat protocol tests 273 passed on Node 24 and 273 passed on Node 22 (sequential files); provider
+  wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
