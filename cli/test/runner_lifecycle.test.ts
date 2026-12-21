@@ -357,3 +357,126 @@ test("resume is durable and observable: the receipt survives an interrupted or f
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+// DR42 review blockers (cycle 1): each scenario at an explicit persistence boundary, not at a count of clock reads.
+// Spec: docs/RUNNER.md "State and limits" (private, bounded, no-link files) and "Resume" (one acknowledgement per request).
+const blockedBench = async (extra: Partial<Parameters<ReturnType<typeof bench>["runner"]>[0]> = {}) => {
+  const repo = makeRepo();
+  const b = bench(repo);
+  const runner = b.runner({ standIn: () => ({ command: ["true"], result: { operationStatus: "BLOCKED", exit: 2 } }), schedules: false, ...extra });
+  runner.start();
+  const id = b.submit();
+  await b.drive(runner, () => { try { return b.job(id).state === "BLOCKED"; } catch { return false; } });
+  runner.abandon();
+  const ack = (requestId: string, fields: Record<string, unknown>) => writePrivateJson(path.join(b.paths.accepted, `${requestId}.json`), { format: "nexus-resume-ack", version: RUNNER_FILE_VERSION, requestId, jobId: id, attempts: b.job(id).attempts.length, at: new Date().toISOString(), phase: "prepared", ...fields });
+  const request = (requestId: string) => writePrivateJson(b.paths.request(requestId), { format: "nexus-runner-request", version: RUNNER_FILE_VERSION, id: requestId, at: new Date().toISOString(), kind: "resume", jobId: id });
+  return { repo, b, id, ack, request, done: async () => { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); } };
+};
+const restart = (w: Awaited<ReturnType<typeof blockedBench>>, options: Partial<Parameters<ReturnType<typeof bench>["runner"]>[0]> = {}) => {
+  const runner = w.b.runner({ standIn: () => ({ command: ["true"], result: { operationStatus: "BLOCKED", exit: 2 } }), schedules: false, ...options });
+  runner.start();
+  return runner;
+};
+
+test("a crash after the acknowledgement is written and before QUEUED is committed: the restart finishes that request, and a competing one is not also accepted", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    const winner = "req-bbbbbbbbbbbbbbbb";
+    const rival = "req-aaaaaaaaaaaaaaaa"; // sorts first
+    w.ack(winner, {});
+    w.request(winner);
+    w.request(rival);
+    const runner = restart(w);
+    runner.tick();
+    const outcomes = [resumeOutcome(w.b.paths, winner, w.id), resumeOutcome(w.b.paths, rival, w.id)];
+    assert.ok(outcomes[0] && "accepted" in outcomes[0], "the request that was acknowledged is the one accepted");
+    assert.ok(outcomes[1] && "refused" in outcomes[1], JSON.stringify(outcomes[1]));
+    await w.b.drive(runner, () => w.b.job(w.id).attempts.length === attempts + 1);
+    runner.tick();
+    assert.equal(w.b.job(w.id).attempts.length, attempts + 1, "one transition, one attempt");
+  } finally { await w.done(); }
+});
+
+test("an acknowledgement is strictly validated: a wrong version, an extra field or a negative count answers nothing", async () => {
+  const w = await blockedBench();
+  try {
+    const requestId = "req-cccccccccccccccc";
+    for (const bad of [{ version: 99, attempts: -1, phase: "committed" }, { phase: "committed", extra: true }, { phase: "committed", attempts: -1 }, { phase: "committed", jobId: "job-000000000000" }]) {
+      w.ack(requestId, bad);
+      assert.equal(resumeOutcome(w.b.paths, requestId, w.id), undefined, JSON.stringify(bad));
+    }
+  } finally { await w.done(); }
+});
+
+test("a resume needs its receipt as private, bounded, unlinked evidence: an absent, group-readable or aliased receipt is refused and nothing is requeued", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    const runner = restart(w);
+    const refuse = (label: string) => {
+      const id = submitRequest(w.b.paths, { kind: "resume", jobId: w.id });
+      runner.tick();
+      assert.ok(requestRefusal(w.b.paths, id), `${label}: refused`);
+      assert.equal(w.b.job(w.id).state, "BLOCKED", label);
+      assert.equal(w.b.job(w.id).attempts.length, attempts, label);
+    };
+    const receipt = w.b.paths.receipt(w.id);
+    const archive = path.join(w.b.paths.jobDir(w.id), `receipt.blocked-${attempts}.json`);
+    const original = fs.readFileSync(receipt);
+
+    fs.chmodSync(receipt, 0o640);
+    refuse("group-readable receipt");
+    fs.chmodSync(receipt, 0o600);
+
+    fs.symlinkSync(receipt, archive);
+    refuse("an archive that is a link to the receipt");
+    fs.rmSync(archive);
+
+    fs.rmSync(receipt);
+    refuse("an absent receipt with no archive");
+    fs.writeFileSync(receipt, original, { mode: 0o600 });
+  } finally { await w.done(); }
+});
+
+test("a replayable request still answers after its acknowledgement is a day old, and cannot launch another attempt", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    const requestId = "req-dddddddddddddddd";
+    w.ack(requestId, { phase: "committed", attempts: attempts - 1 });
+    const file = path.join(w.b.paths.accepted, `${requestId}.json`);
+    const old = new Date(Date.now() - 25 * 3_600_000);
+    fs.utimesSync(file, old, old);
+    w.request(requestId); // the inbox removal failed after the resume, so the request is replayed
+    const runner = restart(w);
+    assert.ok(fs.existsSync(file), "the acknowledgement of a request that can still recur is kept");
+    runner.tick();
+    assert.equal(w.b.job(w.id).state, "BLOCKED");
+    assert.equal(w.b.job(w.id).attempts.length, attempts, "the replay did not launch an attempt");
+    assert.equal(requestRefusal(w.b.paths, requestId), undefined);
+    // Once its request is gone, an old acknowledgement is pruned at the next start.
+    runner.abandon();
+    fs.rmSync(w.b.paths.request(requestId), { force: true });
+    fs.utimesSync(file, old, old);
+    restart(w);
+    assert.equal(fs.existsSync(file), false);
+  } finally { await w.done(); }
+});
+
+test("an inbox request that cannot be removed after it was carried out is not refused; the acknowledgement answers its replay", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    const runner = restart(w);
+    const id = submitRequest(w.b.paths, { kind: "resume", jobId: w.id });
+    fs.chmodSync(w.b.paths.inbox, 0o500); // entries cannot be unlinked
+    try { runner.tick(); } finally { fs.chmodSync(w.b.paths.inbox, 0o700); }
+    assert.equal(requestRefusal(w.b.paths, id), undefined, "no contradictory refusal");
+    const outcome = resumeOutcome(w.b.paths, id, w.id);
+    assert.ok(outcome && "accepted" in outcome);
+    await w.b.drive(runner, () => w.b.job(w.id).attempts.length === attempts + 1);
+    runner.tick();
+    assert.equal(w.b.job(w.id).attempts.length, attempts + 1);
+  } finally { await w.done(); }
+});
