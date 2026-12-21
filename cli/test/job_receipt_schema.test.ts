@@ -179,3 +179,114 @@ test("the job status document: checked-in schema, ledger, and what `job status -
   assert.ok(validate({ ...queued, schema_version: 3 }, statusSchema, statusSchema).length > 0);
   assert.ok(validate({ job: j, operation: null, receipt: null }, statusSchema, statusSchema).length > 0);
 });
+
+// DR43 (D76): the verifier state is read from the evidence that applies to the job's command, in the order it ran.
+const verification = (status: string, command = "npm test") => ({ command, status, hasExecutedTests: true });
+const operatorRun = (outcome: string, at: string, command = "npm test") => ({
+  runId: `run-${at}`, checkId: "nexus-operator-verifier", required: true, applicability: "APPLICABLE" as const,
+  command, workingDirectory: "/work/repo", configurationSha256: "c".repeat(64), tool: "nexus-verifier-shell", toolVersion: "v24",
+  startedAt: at, completedAt: at, outcome: outcome as any, exitCode: 0, outputSha256: "d".repeat(64),
+});
+function verifiedUnit(op: DurableOperationState, status: string, at: string, command?: string) {
+  Object.assign(op.units[0], { status: "COMPLETE", result: { summary: "done", completedAt: at, resourceId: "r1", outcome: "VERIFIED", verification: verification(status, command) } });
+}
+function withRuns(op: DurableOperationState, ...runs: ReturnType<typeof operatorRun>[]) {
+  op.qualityChanges.push({ formatVersion: 1, binding: {} as any, checkRuns: runs, reviewRuns: [], findingDispositions: [], deliveryAttempts: [] });
+}
+const statusOf = (j: JobRecord, op: DurableOperationState) => buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
+
+test("a later failed operator check beats an earlier passing unit, whatever the order of the units and runs", () => {
+  const j = job();
+  const op = operation(j.operationId);
+  verifiedUnit(op, "PASSED", "2026-11-24T10:01:00.000Z");
+  withRuns(op, operatorRun("FAILED", "2026-11-24T10:02:00.000Z"));
+  const receipt = statusOf(j, op);
+  assert.equal(receipt.verifier?.status, "FAILED");
+  assert.equal(receipt.reason, "VERIFIER_FAILED");
+
+  // A later timeout, and a later unit failure over an earlier passing run.
+  op.qualityChanges[0].checkRuns[0] = operatorRun("TIMED_OUT", "2026-11-24T10:03:00.000Z");
+  assert.equal(statusOf(j, op).verifier?.status, "TIMED_OUT");
+  const reversed = operation(j.operationId);
+  Object.assign(reversed.units[1], { status: "BLOCKED", failedRun: { at: "2026-11-24T10:04:00.000Z", reason: "x", summary: "x", verification: verification("FAILED") } });
+  verifiedUnit(reversed, "PASSED", "2026-11-24T10:01:00.000Z");
+  assert.equal(statusOf(j, reversed).verifier?.status, "FAILED", "the unit order does not decide");
+});
+
+test("a successful retry after a failure reports PASSED; an unrelated command and a stale candidate are ignored", () => {
+  const j = job();
+  const retried = operation(j.operationId);
+  withRuns(retried, operatorRun("FAILED", "2026-11-24T10:01:00.000Z"), operatorRun("PASSED", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, retried).verifier?.status, "PASSED");
+
+  const unrelated = operation(j.operationId);
+  verifiedUnit(unrelated, "FAILED", "2026-11-24T10:05:00.000Z", "npm run lint");
+  withRuns(unrelated, operatorRun("PASSED", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, unrelated).verifier?.status, "PASSED", "a failing check of another command is not this verifier");
+
+  const stale = operation(j.operationId);
+  verifiedUnit(stale, "FAILED", "2026-11-24T10:05:00.000Z");
+  (stale.units[0].result!.verification as any).frozenCandidateRelationship = "stale_mismatch";
+  withRuns(stale, operatorRun("PASSED", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, stale).verifier?.status, "PASSED", "evidence bound to another candidate does not count");
+});
+
+test("a pending later check, an unordered pair and equal times with different results are UNKNOWN, never a pass", () => {
+  const j = job();
+  const pending = operation(j.operationId);
+  verifiedUnit(pending, "PASSED", "2026-11-24T10:01:00.000Z");
+  withRuns(pending, operatorRun("PENDING", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, pending).verifier?.status, "UNKNOWN");
+
+  const tied = operation(j.operationId);
+  verifiedUnit(tied, "PASSED", "2026-11-24T10:02:00.000Z");
+  withRuns(tied, operatorRun("FAILED", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, tied).verifier?.status, "UNKNOWN");
+
+  const unordered = operation(j.operationId);
+  verifiedUnit(unordered, "PASSED", "not a time");
+  withRuns(unordered, operatorRun("FAILED", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, unordered).verifier?.status, "UNKNOWN");
+});
+
+// DR43 (D77): finished counts, advisory work and decisions on a COMPLETE job.
+test("a complete job counts only finished units, lists unfinished advisory work, and carries no failure reason or decision for it", () => {
+  const j = job({ policy: "read-only", verifier: null });
+  const op = operation(j.operationId);
+  op.units[1].required = false;
+  Object.assign(op.units[0], { status: "COMPLETE", result: { summary: "done", completedAt: ENDED, resourceId: "r1", outcome: "VERIFIED" } });
+  const decision = { id: "second#1", unitId: "second", cause: "EXECUTION_FAILED" as const, question: "second failed. Retry it, or drop it?", options: [{ id: "1", label: "drop", action: { kind: "drop" } as any }] };
+  Object.assign(op.units[1], { status: "BLOCKED", blocked: { since: ENDED, reason: "BLOCKED/UNVERIFIED (NEEDS_INPUT): x", decision } });
+  op.status = "COMPLETE";
+  const receipt = buildJobReceipt(j, op, { outcome: "COMPLETE", endedAt: ENDED });
+  assert.deepEqual(validate(receipt, schema, schema), []);
+  assert.match(receipt.summary, /^COMPLETE: 1 unit\(s\) finished; 1 advisory unit\(s\) not finished: second \(BLOCKED\);/);
+  assert.equal(receipt.reason, null);
+  assert.deepEqual(receipt.pending_decisions, []);
+  assert.deepEqual(receipt.units.map((unit) => [unit.id, unit.status, unit.blocked?.cause ?? null]), [["task", "COMPLETE", null], ["second", "BLOCKED", "EXECUTION_FAILED"]], "the advisory unit stays visible in units");
+
+  for (const status of ["DROPPED", "WAITING_ON_DEPENDENCY", "PARKED"] as const) {
+    op.units[1].status = status as any;
+    delete (op.units[1] as any).blocked;
+    const again = buildJobReceipt(j, op, { outcome: "COMPLETE", endedAt: ENDED });
+    assert.match(again.summary, new RegExp(`^COMPLETE: 1 unit\\(s\\) finished; 1 advisory unit\\(s\\) not finished: second \\(${status}\\);`), status);
+    assert.equal(again.reason, null);
+  }
+  op.units[1].status = "COMPLETE" as any;
+  assert.match(buildJobReceipt(j, op, { outcome: "COMPLETE", endedAt: ENDED }).summary, /^COMPLETE: 2 unit\(s\) finished; results/);
+});
+
+test("a blocked job names the required unit's reason and decision before an advisory one's", () => {
+  const j = job({ policy: "read-only", verifier: null });
+  const op = operation(j.operationId);
+  op.units[0].required = false;
+  const advisory = { id: "task#1", unitId: "task", cause: "INTERRUPTED" as const, question: "advisory?", options: [{ id: "1", label: "drop", action: { kind: "drop" } as any }] };
+  const required = { id: "second#1", unitId: "second", cause: "EXECUTION_FAILED" as const, question: "required?", options: [{ id: "1", label: "retry", action: { kind: "retry" } as any }] };
+  Object.assign(op.units[0], { status: "BLOCKED", blocked: { since: ENDED, reason: "advisory trouble", decision: advisory } });
+  Object.assign(op.units[1], { status: "BLOCKED", blocked: { since: ENDED, reason: "BLOCKED/UNVERIFIED (NEEDS_INPUT): required trouble", decision: required } });
+  op.status = "BLOCKED";
+  const receipt = buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
+  assert.equal(receipt.reason, "NEEDS_INPUT");
+  assert.match(receipt.summary, /^BLOCKED: unit 'second'/);
+  assert.equal(receipt.pending_decisions[0].id, "second#1");
+});
