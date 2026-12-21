@@ -82,17 +82,23 @@ function forgetMissingWorktree(repoRoot: string, worktree: string): void {
   if (!fs.existsSync(worktree)) gitResult(repoRoot, ["worktree", "remove", "--force", worktree]);
 }
 
-/** Why the integration path is not this repository's checkout of the operation branch; undefined when it is. */
-function integrationCheckoutProblem(plan: OperationGitPlan): string | undefined {
+/** Whether `worktree` is itself (not a folder inside) a linked checkout of the repository at `repoRoot`. Throws when Git cannot say. */
+function isLinkedCheckoutOf(repoRoot: string, worktree: string): boolean {
   const commonDir = (cwd: string, pin: string[]) =>
     fs.realpathSync(git(cwd, [...pin, "rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  const pin = trustedGitArgs(worktree);
+  const top = fs.realpathSync(git(worktree, [...pin, "rev-parse", "--show-toplevel"]));
+  return top === fs.realpathSync(worktree) && commonDir(worktree, pin) === commonDir(repoRoot, []);
+}
+
+/** Why the integration path is not this repository's checkout of the operation branch; undefined when it is. */
+function integrationCheckoutProblem(plan: OperationGitPlan): string | undefined {
   try {
     const worktree = plan.integrationWorktree;
-    const pin = trustedGitArgs(worktree);
-    const top = fs.realpathSync(git(worktree, [...pin, "rev-parse", "--show-toplevel"]));
-    if (top !== fs.realpathSync(worktree) || commonDir(worktree, pin) !== commonDir(plan.repoRoot, [])) {
+    if (!isLinkedCheckoutOf(plan.repoRoot, worktree)) {
       return "the integration worktree is not a linked checkout of the operation's repository";
     }
+    const pin = trustedGitArgs(worktree);
     const head = gitResult(worktree, [...pin, "symbolic-ref", "--quiet", "HEAD"]);
     if (head.stdout.trim() !== `refs/heads/${plan.integrationBranch}`) {
       return `the integration worktree is not on the integration branch ${plan.integrationBranch}; check that branch out there again`;
@@ -210,6 +216,10 @@ export function ensureIntegrationWorktree(plan: OperationGitPlan, state: Operati
     const problem = integrationCheckoutProblem(plan);
     if (problem) throw new Error(problem);
     return;
+  }
+  if (branchExists && !gitResult(plan.repoRoot, ["merge-base", "--is-ancestor", plan.baseCommit, `refs/heads/${plan.integrationBranch}`]).ok) {
+    // The checkout is about to be recreated from this branch: it must still be this operation's.
+    throw new Error("the integration branch no longer contains the operation's base commit; restore the branch");
   }
   if (!branchExists && worktreeExists) {
     throw new Error("the integration worktree exists but its branch is gone; restore the branch or remove the worktree");
@@ -919,6 +929,9 @@ export class OperationGit {
       // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
       // the candidate between the commit and merge steps.
       : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, commit];
+    // The checkout was verified earlier, before checks and status reads ran: confirm it again, on the expected tip, at the write.
+    const target = integrationCheckoutProblem(this.plan) ?? (this.currentTip() === tip ? undefined : "the integration tip moved");
+    if (target) return { kind: "failed", reason: `${target}; nothing was merged` };
     const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
     if (!merged.ok) {
       if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
@@ -929,6 +942,8 @@ export class OperationGit {
       return { kind: "conflict", files: conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
     }
 
+    const advanceProblem = this.integrationAdvanceProblem(tip);
+    if (advanceProblem) return { kind: "failed", reason: advanceProblem };
     const mergedTip = this.currentTip();
     const takeover = this.verificationTakeover(unit, tip, mergedTip, earlier);
     if (takeover) {
@@ -1175,6 +1190,17 @@ export class OperationGit {
       return { ok: false, reason: "integration verification changed the integration worktree" };
     }
     return { ok: true };
+  }
+
+  /** After a merge Git called successful: the integration branch itself, not another ref or the index, must hold the new tip. */
+  private integrationAdvanceProblem(before: string): string | undefined {
+    const problem = integrationCheckoutProblem(this.plan);
+    if (problem) return `${problem}; the merge did not land on the integration branch`;
+    const branch = gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${this.plan.integrationBranch}^{commit}`]).stdout.trim();
+    if (!branch || branch === before || branch !== this.currentTip()) {
+      return "the integration branch did not advance to the merge (a squash or other inherited merge setting, or a concurrent change); inspect the integration worktree";
+    }
+    return undefined;
   }
 
   private restoreIntegration(commit: string): string | undefined {
