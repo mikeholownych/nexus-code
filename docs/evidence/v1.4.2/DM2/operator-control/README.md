@@ -654,6 +654,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   (`761404838`) and delegated subagent loop (`89a1a039b`), including amended length-guard requests.
 - `ChatMessage` test type import was added in `761404838`.
 
+`4d2ed59b5` (review turn at head `94f4eeea4`) addresses comment 7908220385:
+
+- Digest writes recover a one-entry overflow left by an interrupted post-publication prune: under the lock a truncated
+  normal scan retries with a bounded +1 allowance, deletes only stale canonical digests down to the ten newest, and
+  then rechecks the normal scan/room before proceeding. Larger overflows still refuse with
+  `MEMORY_RETENTION_INCOMPLETE`, and unrelated alias/non-JSON files are preserved.
+- Tests extend both scan-bound cases with a single injected post-publication unlink failure, then verify same-session
+  and new-save retries finish pruning, succeed, and preserve every unrelated file at each boundary.
+- Delegated subagent estimated usage now captures the exact successful dispatch messages/tools (including length-guard
+  amendments) in `89a1a039b`.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -790,5 +801,8 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   injection, capacity, sidecar and OpenAI chat protocol tests 279 passed on Node 24 and 279 passed on Node 22
   (sequential files); provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
 - Follow-up subagent usage/scan-bound tests for `427bd1a7a`: same gates exit 0; focused suites including skill
+  injection, capacity, sidecar and OpenAI chat protocol tests 280 passed on Node 24 and 280 passed on Node 22
+  (sequential files); isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up interrupted-prune recovery fixes for `94f4eeea4`: same gates exit 0; focused suites including skill
   injection, capacity, sidecar and OpenAI chat protocol tests 280 passed on Node 24 and 280 passed on Node 22
   (sequential files); isolated `request_shape` and `context_convergence` tests pass.
