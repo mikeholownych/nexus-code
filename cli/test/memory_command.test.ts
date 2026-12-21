@@ -89,6 +89,40 @@ function pruneConfirmed(options: MemoryOptions, args: string) {
 }
 
 
+test("untrusted loads and /memory list never resolve project memory paths", () => {
+  const f = fixture();
+  try {
+    const external = path.join(f.root, "external-memory");
+    fs.mkdirSync(path.join(external, "memory"), { recursive: true });
+    fs.writeFileSync(path.join(external, "memory", "facts.jsonl"), encodeMemory("project", []), { mode: 0o600 });
+    fs.symlinkSync(external, path.join(f.workspace, ".nexus"), "dir");
+    const originalRealpath = fs.realpathSync;
+    const mutableFs = fs as unknown as { realpathSync: typeof fs.realpathSync };
+    const projectLookups: string[] = [];
+    mutableFs.realpathSync = ((file: fs.PathLike): string => {
+      const text = String(file);
+      if (text.startsWith(f.workspace) || text.startsWith(external)) projectLookups.push(text);
+      return originalRealpath(file);
+    }) as typeof fs.realpathSync;
+    syncBuiltinESMExports();
+    try {
+      const full = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: false });
+      assert.equal(full.trusted, false);
+      const prefixOnly = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: false, prefixOnly: true });
+      assert.equal(prefixOnly.projectFacts.length, 0);
+      const listed = executeMemoryCommand("list", { workspace: f.workspace, homeDir: f.home, trusted: false, now: NOW });
+      assert.equal(listed.success, true, listed.output);
+      assert.match(listed.output, /not trusted/);
+      assert.deepEqual(projectLookups, [], "untrusted memory inspection performs zero workspace/project path lookups");
+    } finally {
+      mutableFs.realpathSync = originalRealpath;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("/memory exposes list/show/add/pin/unpin/delete/prune with JSON, dry-run and read-only guards", () => {
   const f = fixture();
   const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };

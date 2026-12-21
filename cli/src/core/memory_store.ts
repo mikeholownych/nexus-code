@@ -582,12 +582,15 @@ export interface MemoryLoadInput {
 }
 
 export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
-  const paths = memoryPaths(input.workspace, input.homeDir);
   const trusted = input.trusted === true;
+  const home = path.resolve(input.homeDir);
+  const operatorRoot = path.join(home, ".nexus", "memory");
+  const userFacts = path.join(operatorRoot, "user_facts.jsonl");
+  const operatorDeleteState = path.join(operatorRoot, "delete_state.json");
   const diagnostics: MemoryDiagnostic[] = [];
   const warnings: string[] = [];
-  const user = decodeFacts("user", paths.userFacts, paths.home, MEMORY_LIMITS.userBytes, diagnostics, "global");
-  const userDeleted = deletedIds(paths.operatorDeleteState, paths.home);
+  const user = decodeFacts("user", userFacts, home, MEMORY_LIMITS.userBytes, diagnostics, "global");
+  const userDeleted = deletedIds(operatorDeleteState, home);
   if (!userDeleted.valid) {
     diagnostics.push({ tier: "global", location: "~/.nexus/memory/delete_state.json", code: "MEMORY_DELETE_STATE_INVALID", message: "operator deletion journal is unreadable or invalid; operator facts withheld until recovery" });
     user.facts = [];
@@ -599,6 +602,8 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
   let working: WorkingState | null = null;
   const digests: SessionDigest[] = [];
   if (trusted) {
+    // Project paths (including canonical alias resolution) are resolved only after the trust check.
+    const paths = memoryPaths(input.workspace, input.homeDir);
     project = decodeFacts("project", paths.projectFacts, paths.workspace, MEMORY_LIMITS.projectBytes, diagnostics, "project");
     const projectDeleted = deletedIds(paths.projectDeleteState, paths.workspace);
     if (!projectDeleted.valid) {
