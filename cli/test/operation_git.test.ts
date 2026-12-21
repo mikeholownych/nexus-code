@@ -1774,3 +1774,68 @@ test("DR223 D446: a collision that appears while the merge is being made is not 
   assert.equal(ops.currentTip(), tip);
   assert.equal(fs.readFileSync(localPath, "utf8"), "local bytes\n");
 });
+
+function plantedFsmonitor(workspace: string): string {
+  // A repository whose config runs a script on every status; the unit's own `.git` pointer is rewritten to use it.
+  const evil = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-evil-"));
+  const marker = path.join(evil, "ran");
+  git(evil, ["init", "-q", "-b", "main"]);
+  const script = path.join(evil, "hook.sh");
+  fs.writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nprintf '\\0'\n`, { mode: 0o755 });
+  git(evil, ["config", "core.fsmonitor", script]);
+  fs.writeFileSync(path.join(workspace, ".git"), `gitdir: ${path.join(evil, ".git")}\n`);
+  return marker;
+}
+
+test("DR223 hardening: reading a unit's status never runs what its model planted", () => {
+  for (const dispose of [false, true]) {
+    const { ops } = freshOps(`dr223-fsmonitor-${dispose}`);
+    const prep = ops.prepareUnit(unit("u1"));
+    const marker = plantedFsmonitor(prep.workspace);
+    if (dispose) ops.disposeUnit("u1");
+    else assert.deepEqual(ops.preservedWorktrees().map((entry) => entry.reason), ["dirty"], "an unreadable checkout is kept, not assumed clean");
+    assert.equal(fs.existsSync(marker), false, "the planted fsmonitor script did not run");
+    assert.equal(fs.existsSync(prep.workspace), true, "an unreadable checkout is never removed");
+    ops.disposeAllUnits();
+    assert.equal(fs.existsSync(marker), false);
+  }
+});
+
+test("DR223 D445: an integration worktree whose status cannot be read refuses the merge", async () => {
+  const { p, ops } = freshOps("dr223-unreadable");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  // The trust checks pass; only the status read fails (a lock or a damaged index appearing after them).
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => args[0] === "status" ? { ok: false, stdout: "", stderr: "fatal: unreadable" } : run(args);
+  const tip = ops.currentTip();
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") assert.match(result.reason, /could not be inspected/);
+  assert.equal(ops.currentTip(), tip);
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+});
+
+test("DR223 D446: a fast-forward refused because the tip moved is not reported as a local-file collision", async () => {
+  const { p, ops } = freshOps("dr223-moved");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    if (args.includes("--ff-only") && !(internals as { moved?: boolean }).moved) {
+      (internals as { moved?: boolean }).moved = true;
+      fs.writeFileSync(path.join(p.integrationWorktree, "other.txt"), "other\n");
+      git(p.integrationWorktree, ["add", "other.txt"]);
+      git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "moved tip"]);
+    }
+    return run(args);
+  };
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") {
+    assert.match(result.reason, /integration branch moved/);
+    assert.doesNotMatch(result.reason, /local files/);
+  }
+});
