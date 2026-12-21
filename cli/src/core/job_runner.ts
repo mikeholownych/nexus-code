@@ -218,9 +218,10 @@ function archiveReceipt(receipt: string, archive: string): void {
   let bytes: Buffer;
   try {
     bytes = fs.readFileSync(receipt);
-  } catch (error: any) {
-    if (error?.code === "ENOENT") return; // there is none to keep
-    throw new RunnerStoreError(`the BLOCKED receipt cannot be read for archiving (${error?.code ?? "error"})`);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return; // there is none to keep
+    throw new RunnerStoreError(`the BLOCKED receipt cannot be read for archiving (${code ?? "error"})`);
   }
   if (fs.existsSync(archive)) {
     if (!fs.readFileSync(archive).equals(bytes)) throw new RunnerStoreError(`${path.basename(archive)} already holds a different receipt`);
