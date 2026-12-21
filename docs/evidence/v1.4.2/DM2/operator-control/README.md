@@ -371,6 +371,21 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   `src/a.ts` scope matches both `src/a.ts` and `src/a.ts.`; test covers both spellings.
 - New request-message fixtures use narrowed `unknown` parsing without adding explicit `any` annotations.
 
+`f02d8489d` addresses the remaining findings of the `22c506074`/`2472196aa` review round:
+
+- Provider dispatch is tracked as soon as the send callback starts within the current step, so a capacity refusal during
+  a recovery retry after a partial stream or 503 returns `BLOCKED / CONTEXT_CAPACITY_EXCEEDED` with `modelCalled: true`
+  and retains the operator submission; zero-send admission still withdraws it. Tests cover partial stream, 503 and the
+  existing zero-send control.
+- Protected identifiers in duplicate/prune decisions now include root filenames (`App.ts`), dotted/qualified symbols and
+  function/type symbols (`Store.load`), and command invocations with arguments (`make WarmCache`) while ordinary sentence
+  capitalization still coalesces. Tests cover each conflict pair, a prose-only duplicate control and prune selection.
+- Scoped tool observations validate successful receipts for every listed file tool: `file_info` activates only on a
+  matching receipt with `exists: true` (absence or mismatched/unverifiable receipts never activate), `outline_file`
+  requires outline content, and write/edit/patch/delete require their success result fields. Tests cover absence,
+  existing-file and mismatched-path receipts.
+- Remaining test-only explicit `any` annotations were narrowed to typed config/unknown fixtures.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -431,4 +446,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `7de1120f0`: same gates exit 0; focused suites including capacity tests 142 passed on Node 24 and 142 on
   Node 22; isolated `request_shape` and `context_convergence` tests pass.
 - Follow-up `6da0bb825`: same gates exit 0; focused suites including capacity tests 143 passed on Node 24 and 143 on
+  Node 22; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up `f02d8489d`: same gates exit 0; focused suites including capacity tests 144 passed on Node 24 and 144 on
   Node 22; isolated `request_shape` and `context_convergence` tests pass.
