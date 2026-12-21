@@ -71,14 +71,29 @@ export interface MemoryPaths {
   readonly locksDir: string;
 }
 
+/** Resolve symlinks in the longest existing ancestor so coincident roots are detected even before `.nexus` exists. */
+function canonicalLocation(target: string): string {
+  const resolved = path.resolve(target);
+  try { return fs.realpathSync(resolved); } catch {}
+  const tail: string[] = [];
+  let cursor = resolved;
+  for (;;) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) return resolved;
+    tail.unshift(path.basename(cursor));
+    cursor = parent;
+    try { return path.join(fs.realpathSync(cursor), ...tail); } catch {}
+  }
+}
+
 export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
   const ws = path.resolve(workspace);
   const home = path.resolve(homeDir);
   const memory = path.join(home, ".nexus", "memory");
   const project = path.join(ws, ".nexus", "memory");
-  // When the workspace is the operator home the two roots coincide: keep project atomic metadata distinct from the
-  // private operator journal/archive/transaction so the tier locks cannot race on one file or reject each other.
-  const sharedRoot = memory === project;
+  // When the workspace and operator home coincide (including through symlink aliases), keep project atomic metadata
+  // distinct from the private operator journal/archive/transaction so the tier locks cannot race or reject recovery.
+  const sharedRoot = canonicalLocation(memory) === canonicalLocation(project);
   return {
     home,
     workspace: ws,

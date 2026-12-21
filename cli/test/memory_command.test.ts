@@ -1136,6 +1136,71 @@ test("serialized Chat Completions request keeps Working memory at the turn bound
   }
 });
 
+test("two-turn Chat Completions wire payload keeps Working ephemeral at the boundary after an intact tool exchange", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "a.ts"), "export const wireValue = 1;\n");
+  const gw = await startGateway((n) => {
+    if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/a.ts" } }] };
+    if (n === 2) return { kind: "text", content: "first turn complete" };
+    return { kind: "text", content: "second turn complete" };
+  });
+  let agent: AutonomousAgent | undefined;
+  try {
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, continuation: false, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: {
+        session_id: agent.getTaskId(), active_goal: "WIRE-WORKING-GOAL", modified_files: ["src/a.ts"],
+        verified_invariants: [], failed_attempts: [], next_step: "WIRE-WORKING-NEXT", tokens: 12,
+      },
+    });
+    const first = await agent.runTurn("FIRST-TURN-USER inspect src/a.ts");
+    assert.notEqual(first.execution, "BLOCKED", `first turn should complete, got ${first.reason ?? first.execution}`);
+    const second = await agent.runTurn("SECOND-TURN-USER");
+    assert.notEqual(second.execution, "BLOCKED", `second turn should complete, got ${second.reason ?? second.execution}`);
+    assert.equal(gw.requests.length, 3);
+    const wire = gw.requests[2]!.body.messages as Array<{
+      role: string; content?: unknown;
+      tool_calls?: Array<{ id: string; function: { name: string } }>;
+      tool_call_id?: string;
+    }>;
+    const text = (message: { content?: unknown }): string => typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
+    assert.equal(wire[0]?.role, "system");
+    assert.doesNotMatch(text(wire[0]!), /WIRE-WORKING-GOAL/, "Working is not in the leading system instructions");
+    const earlierUser = wire.findIndex((message) => message.role === "user" && text(message).includes("FIRST-TURN-USER"));
+    const toolCall = wire.findIndex((message) => message.role === "assistant" && Array.isArray(message.tool_calls) && message.tool_calls.length === 1);
+    const toolResult = wire.findIndex((message, index) => index > toolCall && message.role === "tool");
+    const working = wire.findIndex((message) => text(message).includes("WIRE-WORKING-GOAL"));
+    const currentUser = wire.findIndex((message) => message.role === "user" && text(message).includes("SECOND-TURN-USER"));
+    assert.ok(earlierUser >= 0 && toolCall > earlierUser && toolResult > toolCall && working > toolResult && currentUser > working,
+      `order roles=${wire.map((message) => message.role).join(",")}`);
+    assert.equal(toolResult, toolCall + 1, "tool result remains paired directly after its assistant call");
+    assert.equal(wire[toolResult]!.tool_call_id, wire[toolCall]!.tool_calls![0]!.id, "tool exchange id is intact");
+    assert.match(text(wire[toolResult]!), /wireValue/);
+    assert.equal(wire[working]?.role, "user");
+    assert.match(text(wire[working]!), /^\[System notice\]\n/);
+    assert.equal(working, currentUser - 1, "Working sits immediately before the current user turn");
+    for (const message of agent.getMessages()) {
+      assert.doesNotMatch(String(message.content ?? ""), /WIRE-WORKING-GOAL/, "Working is ephemeral and never persisted into conversation history");
+    }
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("scoped memory follows the current turn's explicit paths and drops earlier turns' targets", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;

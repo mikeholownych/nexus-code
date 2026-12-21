@@ -826,6 +826,78 @@ test("operator-home workspace keeps global and project atomic metadata distinct"
   }
 });
 
+test("coincident symlinked roots isolate global and project transactions in both alias directions", () => {
+  for (const variant of ["workspace-symlink", "home-symlink"] as const) {
+    const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-alias-")));
+    const originalOpen = fs.openSync;
+    const originalFsync = fs.fsyncSync;
+    try {
+      const home = path.join(root, "home");
+      fs.mkdirSync(home);
+      const alias = path.join(root, "alias");
+      fs.symlinkSync(home, alias, "dir");
+      const workspace = variant === "workspace-symlink" ? alias : home;
+      const homeDir = variant === "workspace-symlink" ? home : alias;
+      const paths = memoryPaths(workspace, homeDir);
+      assert.notEqual(paths.projectArchive, paths.operatorArchive);
+      assert.notEqual(paths.projectDeleteState, paths.operatorDeleteState);
+      assert.notEqual(paths.projectTransaction, paths.operatorTransaction);
+      const archiveDir = path.resolve(path.dirname(paths.operatorArchive));
+      const first = addMemoryFact({
+        workspace, homeDir, tier: "global", trusted: true,
+        category: "invariant", statement: "SHARED-HOME-GLOBAL-ORIGINAL-FACT", pinned: true, now: NOW,
+      });
+      const fdPaths = new Map<number, string>();
+      let failArchiveSync = true;
+      mutableFs.openSync = ((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+        const fd = mode === undefined ? originalOpen(file, flags) : originalOpen(file, flags, mode);
+        if (typeof file === "string") fdPaths.set(fd, path.resolve(file));
+        return fd;
+      }) as typeof fs.openSync;
+      mutableFs.fsyncSync = ((fd: number): void => {
+        const target = fdPaths.get(fd);
+        if (failArchiveSync && target === archiveDir) {
+          failArchiveSync = false;
+          throw new Error("injected archive directory sync interruption");
+        }
+        originalFsync(fd);
+      }) as typeof fs.fsyncSync;
+      syncBuiltinESMExports();
+      assert.throws(() => addMemoryFact({
+        workspace, homeDir, tier: "global", trusted: true,
+        category: "invariant", statement: "SHARED-HOME-GLOBAL-SUCCESSOR-FACT", supersedes: first.fact.id, now: NOW,
+      }), /MEMORY_WRITE_FAILED/);
+      assert.ok(fs.existsSync(paths.operatorTransaction), "global transaction journal remains pending");
+      assert.match(fs.readFileSync(paths.operatorArchive, "utf8"), new RegExp(first.fact.id), "global eviction is visible");
+      const projectAdded = addMemoryFact({
+        workspace, homeDir, tier: "project", trusted: true,
+        category: "invariant", statement: "SHARED-HOME-PROJECT-ADD-FACT", now: NOW,
+      });
+      assert.equal(projectAdded.status, "added", "project add does not reconcile or collide with the global journal");
+      assert.equal(fs.existsSync(paths.projectTransaction), false);
+      assert.ok(fs.existsSync(paths.operatorTransaction), "project write leaves the global journal pending");
+      if (fs.existsSync(paths.projectArchive)) {
+        assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id), "project archive does not expose global eviction");
+      }
+      const active = decodeMemory("user", fs.readFileSync(paths.userFacts));
+      const successor = active.find((fact) => fact.statement === "SHARED-HOME-GLOBAL-SUCCESSOR-FACT");
+      assert.ok(successor);
+      const duplicate = addMemoryFact({
+        workspace, homeDir, tier: "global", trusted: true,
+        category: successor.category, statement: successor.statement, scopePaths: successor.scope_paths, now: NOW,
+      });
+      assert.equal(duplicate.status, "duplicate", "global recovery settles its own pending journal");
+      assert.equal(fs.existsSync(paths.operatorTransaction), false);
+      assert.match(fs.readFileSync(paths.operatorArchive, "utf8"), new RegExp(first.fact.id));
+    } finally {
+      mutableFs.openSync = originalOpen;
+      mutableFs.fsyncSync = originalFsync;
+      syncBuiltinESMExports();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("project runtime files require a verified ignore policy before publication", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;
