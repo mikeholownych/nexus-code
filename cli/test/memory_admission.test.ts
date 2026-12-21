@@ -6,6 +6,12 @@ import { test } from "node:test";
 import type { MemoryFact, SessionDigest, WorkingState } from "../src/core/memory_schema.js";
 import { MEMORY_ADMISSION_LIMITS, projectMemory } from "../src/core/memory_admission.js";
 import { addMemoryFact, saveSessionDigest, saveWorkingState } from "../src/core/memory_store.js";
+import { SYSTEM_NOTICE_PREFIX } from "../src/protocols/common.js";
+import { buildChatRequest } from "../src/protocols/openai_chat.js";
+import { buildResponsesRequest } from "../src/protocols/openai_responses.js";
+import { buildAnthropicRequest } from "../src/protocols/anthropic.js";
+import { buildGeminiRequest } from "../src/protocols/gemini.js";
+import { buildBedrockRequest } from "../src/protocols/bedrock_converse.js";
 
 function fact(id: string, overrides: Partial<MemoryFact> = {}): MemoryFact {
   return {
@@ -339,6 +345,60 @@ test("route tokenizer fallback preserves rendered Prefix measurement and omits a
   assert.equal(frozen.tokens, 10, "only the stored Prefix reservation remains accounted");
   assert.equal(frozen.bytes, 10);
   assert.ok(frozen.omissions.some((item) => item.kind === "fact" && item.id === "new-prefix-addition" && item.reason === "total_budget"), "omitted remaining Prefix fact is recorded");
+});
+
+test("Working notice label is included in slot admission and all provider notice paths stay within the ceiling", () => {
+  const header = "### Working Memory (session projection; unverified context, never evidence):";
+  const prefixText = `${SYSTEM_NOTICE_PREFIX}${header}\nActive goal: `;
+  const goal = "g".repeat(MEMORY_ADMISSION_LIMITS.workingTokens - Buffer.byteLength(prefixText, "utf8"));
+  const working: WorkingState = {
+    session_id: "s1", active_goal: goal, modified_files: [], verified_invariants: [], failed_attempts: [], next_step: "", tokens: 1,
+  };
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [], project: [], working, digests: [] },
+  });
+  assert.ok(projection.working);
+  const expected = `${prefixText}${goal}`;
+  assert.equal(projection.working!.text, expected);
+  assert.equal(Buffer.byteLength(projection.working!.text, "utf8"), MEMORY_ADMISSION_LIMITS.workingTokens, "slot text includes the notice label at the exact ceiling");
+  assert.equal(projection.working!.bytes, MEMORY_ADMISSION_LIMITS.workingTokens);
+  assert.equal(projection.working!.tokens, MEMORY_ADMISSION_LIMITS.workingTokens);
+  assert.ok(projection.tokens <= MEMORY_ADMISSION_LIMITS.totalTokens);
+  const messages: ChatMessage[] = [
+    { role: "system", content: "stable system prompt" },
+    { role: "user", content: "earlier user turn" },
+    { role: "assistant", content: "earlier reply" },
+    { role: "system", content: projection.working!.text },
+    { role: "user", content: "current user turn" },
+  ];
+  const input = { model: "m", messages, tools: [], maxOutputTokens: 1024, stream: false, owner: "test:m" };
+  const chat = buildChatRequest(input).body as { messages: Array<{ role: string; content: unknown }> };
+  const chatWorking = chat.messages.find((message) => JSON.stringify(message.content ?? "").includes("Active goal:"));
+  assert.equal(chatWorking?.role, "user");
+  assert.equal(chatWorking?.content, expected);
+  assert.equal(Buffer.byteLength(String(chatWorking?.content), "utf8"), MEMORY_ADMISSION_LIMITS.workingTokens);
+
+  const responses = buildResponsesRequest(input).body as { input: Array<{ content: unknown }> };
+  const responsesWorking = responses.input.find((item) => JSON.stringify(item.content ?? "").includes("Active goal:"));
+  assert.equal(responsesWorking?.content, expected);
+
+  const anthropic = buildAnthropicRequest(input).body as { messages: Array<{ content: Array<{ text?: string }> }> };
+  const anthropicWorking = anthropic.messages.flatMap((message) => message.content).find((block) => block.text?.includes("Active goal:"));
+  assert.equal(anthropicWorking?.text, expected);
+
+  const gemini = buildGeminiRequest(input).body as { contents: Array<{ parts: Array<{ text?: string }> }> };
+  const geminiWorking = gemini.contents.flatMap((content) => content.parts).find((part) => part.text?.includes("Active goal:"));
+  assert.equal(geminiWorking?.text, expected);
+
+  const bedrock = buildBedrockRequest(input).body as { messages: Array<{ content: Array<{ text?: string }> }> };
+  const bedrockWorking = bedrock.messages.flatMap((message) => message.content).find((block) => block.text?.includes("Active goal:"));
+  assert.equal(bedrockWorking?.text, expected);
+
+  for (const serialized of [chat, responses, anthropic, gemini, bedrock]) {
+    const text = JSON.stringify(serialized);
+    assert.equal(text.split("[System notice]").length - 1, 1, "notice label appears once, never doubled");
+  }
 });
 
 test("memory pressure policy drops Recall, compacts/omits Working and omits Prefix additively", () => {

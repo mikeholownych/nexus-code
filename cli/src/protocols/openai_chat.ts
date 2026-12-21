@@ -8,7 +8,7 @@
  */
 import type { ChatMessage, ToolCall } from "../types.js";
 import type { UsageReport } from "../usage.js";
-import { drainStreamAfterProviderError, num, ProviderStreamError, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
+import { drainStreamAfterProviderError, num, ProviderStreamError, withSystemNotice, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
 
 /** Chat Completions usage (OpenRouter adds `cost`). */
 export function chatUsage(u: any): UsageReport | undefined {
@@ -53,7 +53,7 @@ function canonicalChatMessages(messages: ChatMessage[]): ChatMessage[] {
         continue;
       }
       const text = chatSystemText(message);
-      if (text) rest.push({ role: "user", content: `[System notice]\n${text}` });
+      if (text) rest.push({ role: "user", content: withSystemNotice(text) });
       continue;
     }
     seenNonSystem = true;

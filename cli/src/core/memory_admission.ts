@@ -10,6 +10,7 @@ import {
 } from "./memory_store.js";
 import type { MemoryFact, SessionDigest, WorkingState } from "./memory_schema.js";
 import { matchRulePath } from "../rules/scope.js";
+import { SYSTEM_NOTICE_PREFIX } from "../protocols/common.js";
 import { redactForPersistence } from "./persistence_protection.js";
 
 export const MEMORY_ADMISSION_LIMITS = Object.freeze({
@@ -308,7 +309,7 @@ function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null
     omissions.push({ kind: "working", id: working.session_id, reason: "secret" });
     return null;
   }
-  const header = "### Working Memory (session projection; unverified context, never evidence):";
+  const header = `${SYSTEM_NOTICE_PREFIX}### Working Memory (session projection; unverified context, never evidence):`;
   const modes = input.memoryPolicy?.working === "compact" ? [true] : [false, true];
   for (const compact of modes) {
     let lines = workingLines(working, compact);
