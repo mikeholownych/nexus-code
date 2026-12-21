@@ -47,7 +47,8 @@ function fakeChild() {
   };
 }
 
-const turnResult = (id: string, outcome = "VERIFIED") => ({ type: "turn.result", turn_id: id, heading: outcome, line: "", turn: { outcome }, model_summary: null, saved: true });
+// A caller may name an interrupted turn by passing the execution state as the outcome.
+const turnResult = (id: string, outcome = "VERIFIED") => ({ type: "turn.result", turn_id: id, heading: outcome, line: "", turn: outcome === "INTERRUPTED" ? { execution: "INTERRUPTED", outcome: "NOT_ESTABLISHED" } : { execution: "COMPLETED", outcome }, model_summary: null, saved: true });
 const approvalRequest = (id: string, turn: string, tool = "run_command") => ({ type: "approval.request", id, turn_id: turn, tool, subject: "x", preview: "{}", review: { kind: "command", command: "echo x" } });
 const isClientError = (code: string) => (error: unknown) => error instanceof SidecarClientError && error.code === code;
 
@@ -473,4 +474,24 @@ test("the same project with no approval handler: the command is denied, nothing 
   assert.ok(run.written.some((command) => command.type === "deny"));
   assert.equal(run.written.some((command) => command.type === "approve"), false);
   assert.deepEqual(run.exit, { code: 0, signal: null });
+});
+
+test("a turn.result without the fields a client reads is dropped with a protocol-error and rejects its prompt", async () => {
+  const fake = fakeChild();
+  const client = new SidecarClient(fake.child);
+  const events: SidecarEvent[] = [];
+  const problems: string[] = [];
+  client.on("event", (event) => events.push(event)).on("protocol-error", (message) => problems.push(message));
+  const pending = client.prompt("do it");
+  const rejected = assert.rejects(pending, isClientError("PROTOCOL_ERROR"));
+  await tick();
+  await fake.say({ type: "turn.result", turn_id: "lib-1", turn: {} });
+  await rejected;
+  assert.deepEqual(events, []);
+  assert.equal(problems.length, 1);
+  // The same client then runs a well-formed turn, additive fields included.
+  const next = client.prompt("again");
+  await tick();
+  await fake.say({ ...turnResult("lib-2"), future_field: 1, turn: { execution: "FAILED", outcome: "NOT_ESTABLISHED", extra: true } });
+  assert.equal((await next).turn.execution, "FAILED");
 });

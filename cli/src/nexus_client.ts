@@ -43,6 +43,17 @@ export class NexusClientError extends Error {
   }
 }
 
+/** A PROTOCOL_ERROR raised because the sidecar's output had a line the client had to discard. */
+class DiscardedLineError extends NexusClientError {
+  constructor(message: string) {
+    super("PROTOCOL_ERROR", message);
+  }
+}
+
+function protocolFailure(message: string): NexusClientError {
+  return new DiscardedLineError(`the sidecar sent output the client could not use: ${message}`);
+}
+
 /**
  * Public SDK client options. Process selection options are embedder authority (Q4),
  * while protocol and Nexus gates remain enforced by the selected sidecar.
@@ -115,8 +126,13 @@ export class NexusClient implements AsyncDisposable {
   /** Runs one turn and returns Nexus's own outcome fields unchanged. */
   async runTask(prompt: string, options: PromptOptions = {}): Promise<TaskResult> {
     const sidecar = this.beginTurn(options.signal);
+    // The slot is the prompt's until the sidecar settles it, even when a protocol failure rejects this call first.
     try {
-      const result = await sidecar.prompt(prompt, this.promptOptions(options));
+      const result = await this.guard(
+        sidecar,
+        () => sidecar.prompt(prompt, this.promptOptions(options)).finally(() => { this.activeTurn = false; }),
+        () => sidecar.cancel(),
+      );
       return {
         execution: result.turn.execution,
         outcome: result.turn.outcome,
@@ -128,8 +144,6 @@ export class NexusClient implements AsyncDisposable {
       };
     } catch (error) {
       throw this.fromTurn(error);
-    } finally {
-      this.activeTurn = false;
     }
   }
 
@@ -142,17 +156,28 @@ export class NexusClient implements AsyncDisposable {
     let done = false;
     let overflow = false;
     let resultSeen = false;
+    let cancelled = false;
+    const cancelOnce = (): void => { if (!cancelled) { cancelled = true; sidecar.cancel(); } };
     const signal = (): void => { wake?.(); wake = undefined; };
+    // A discarded line may have been this turn's own event: fail it, once, and stop collecting. Listening starts
+    // before the prompt is written, so a line discarded straight after it is not missed.
+    const onProtocolError = (message: string): void => {
+      if (resultSeen || failure) return;
+      failure = protocolFailure(message);
+      cancelOnce();
+      signal();
+    };
+    sidecar.on("protocol-error", onProtocolError);
     const busyBefore = activeTurnIdOf(sidecar) !== undefined;
     const promptPromise = sidecar.prompt(prompt, this.promptOptions(options)).then(
       () => { done = true; signal(); },
-      (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
+      (error: unknown) => { failure ??= this.fromTurn(error); done = true; signal(); },
     );
     // prompt() registers the turn synchronously, so its id is known before any event can arrive.
     const turnId = busyBefore ? undefined : activeTurnIdOf(sidecar);
     const onEvent = (event: SidecarEvent): void => {
       if (!belongsToTurn(event, turnId)) return;
-      if (resultSeen) return;
+      if (resultSeen || failure) return;
       if (queue.length >= STREAM_BUFFER_LIMIT) {
         overflow = true;
         sidecar.cancel();
@@ -181,7 +206,8 @@ export class NexusClient implements AsyncDisposable {
       }
     } finally {
       sidecar.off("event", onEvent);
-      if (!resultSeen) sidecar.cancel();
+      sidecar.off("protocol-error", onProtocolError);
+      if (!resultSeen) cancelOnce();
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
       // After a completed turn, wait for that settlement so `for await (...) {}` followed by runTask() is not BUSY.
       // promptPromise never rejects: both outcomes are handled where it is created.
@@ -199,11 +225,12 @@ export class NexusClient implements AsyncDisposable {
   /** Inspect the current workspace's verification gate without recording a verification. */
   async gateStatus({ cwd, branch }: { cwd: string; branch?: string }): Promise<GateStatus> {
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    const sidecar = this.sidecar;
     if (!this.hello?.capabilities?.includes("gate.status")) {
       throw new NexusClientError("UNSUPPORTED_PROTOCOL", "The sidecar does not support gate.status");
     }
     try {
-      return (await this.sidecar.gateStatus(cwd, branch)).status;
+      return (await this.guard(sidecar, () => sidecar.gateStatus(cwd, branch))).status;
     } catch (error) {
       throw this.fromTurn(error);
     }
@@ -213,8 +240,9 @@ export class NexusClient implements AsyncDisposable {
   async receipt(): Promise<Receipt> {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    const sidecar = this.sidecar;
     try {
-      return await this.sidecar.receipt();
+      return await this.guard(sidecar, () => sidecar.receipt());
     } catch (error) {
       throw this.fromTurn(error);
     }
@@ -224,11 +252,12 @@ export class NexusClient implements AsyncDisposable {
   async resumeSession(sessionId: string): Promise<void> {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    const sidecar = this.sidecar;
     if (this.options.experimental !== true || !this.negotiatedExperimental.has("session.resume")) {
       throw new NexusClientError("EXPERIMENTAL_DISABLED", "session.resume was not enabled by both client and sidecar");
     }
     try {
-      await this.sidecar.resumeSession(sessionId);
+      await this.guard(sidecar, () => sidecar.resumeSession(sessionId));
     } catch (error) {
       throw this.fromTurn(error);
     }
@@ -238,14 +267,33 @@ export class NexusClient implements AsyncDisposable {
   async verifyReceiptChain(): Promise<ChainVerdict> {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    const sidecar = this.sidecar;
     if (this.options.experimental !== true || !this.negotiatedExperimental.has("receipt.verify")) {
       throw new NexusClientError("EXPERIMENTAL_DISABLED", "receipt.verify was not enabled by both client and sidecar");
     }
     try {
-      return (await this.sidecar.verifyReceiptChain()).verdict;
+      return (await this.guard(sidecar, () => sidecar.verifyReceiptChain())).verdict;
     } catch (error) {
       throw this.fromTurn(error);
     }
+  }
+
+  /**
+   * Settles with `work`, or rejects as soon as the sidecar's output has a line the client had to discard: that line may
+   * have been the reply `work` is waiting for, so waiting on would never end. `onInvalid` runs once, then.
+   */
+  private guard<T>(sidecar: SidecarClient, start: () => Promise<T>, onInvalid?: () => void): Promise<T> {
+    return new Promise<T>((resolve, reject) => {
+      const onProtocolError = (message: string): void => {
+        stop();
+        onInvalid?.();
+        reject(protocolFailure(message));
+      };
+      const stop = (): void => { sidecar.off("protocol-error", onProtocolError); };
+      // Listen before the request is written: a reply can come back, and be discarded, before start() returns.
+      sidecar.on("protocol-error", onProtocolError);
+      start().then((value) => { stop(); resolve(value); }, (error: unknown) => { stop(); reject(error); });
+    });
   }
 
   private beginTurn(signal?: AbortSignal): SidecarClient {
@@ -357,14 +405,14 @@ export class NexusClient implements AsyncDisposable {
     });
 
     try {
-      const initialized = await sidecar.initialize(
+      const initialized = await this.guard(sidecar, () => sidecar.initialize(
         { name: "nexus-sdk", version: "1" },
         {
           protocol_min: NEXUS_PROTOCOL_MIN,
           protocol_max: NEXUS_PROTOCOL_MAX,
           ...(this.options.experimental === true ? { experimental: true } : {}),
         },
-      );
+      ));
       if ((this.phase as Phase) !== "connecting") {
         const code = (this.phase as Phase) === "exited" ? "CHILD_EXITED" : this.closeReason === "signal" ? "ABORTED" : "CLOSED";
         await this.shutdownSidecar();
@@ -388,7 +436,8 @@ export class NexusClient implements AsyncDisposable {
       this.negotiatedExperimental = new Set((experimental as string[] | undefined) ?? []);
       this.phase = "connected";
     } catch (error) {
-      if (error instanceof NexusClientError) throw error;
+      // A NexusClientError thrown above has already stopped the sidecar; a discarded line has not.
+      if (error instanceof NexusClientError && !(error instanceof DiscardedLineError)) throw error;
       const preShutdownPhase = this.phase as Phase;
       await this.shutdownSidecar();
       this.cleanupUserSignal();

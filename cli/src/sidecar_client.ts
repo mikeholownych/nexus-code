@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import type { Readable, Writable } from "node:stream";
 import { BoundedLineReader } from "./acp/jsonrpc.js";
 import { ACP_MAX_CHILD_LINE_BYTES } from "./acp/types.js";
+import type { EngineeringOutcome, ExecutionState } from "./core/turn.js";
 import type { ErrorCode, SidecarCommand, SidecarEvent } from "./protocol.js";
 
 /** The sidecar protocol version this client writes; equal to `PROTOCOL_VERSION` in protocol.ts (a test compares them). */
@@ -46,6 +47,20 @@ function isApprovalReview(value: unknown): boolean {
     default:
       return false;
   }
+}
+
+const EXECUTIONS: ReadonlySet<unknown> = new Set<ExecutionState>(["COMPLETED", "INTERRUPTED", "FAILED", "BLOCKED", "LIMIT_REACHED"]);
+const OUTCOMES: ReadonlySet<unknown> = new Set<EngineeringOutcome>(["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_ESTABLISHED", "NOT_REQUIRED"]);
+
+/** What a client reads from a `turn.result`: its id, line, supported execution and outcome, and well-typed optional fields. Additive fields are accepted. */
+function isTurnResult(value: Record<string, unknown>): boolean {
+  const turn = value.turn as Record<string, unknown> | null | undefined;
+  return typeof value.turn_id === "string" && value.turn_id.length > 0 &&
+    typeof value.line === "string" &&
+    typeof turn === "object" && turn !== null && !Array.isArray(turn) &&
+    EXECUTIONS.has(turn.execution) && OUTCOMES.has(turn.outcome) &&
+    (value.receipt_id === undefined || typeof value.receipt_id === "string") &&
+    (value.usage === undefined || (typeof value.usage === "object" && value.usage !== null && !Array.isArray(value.usage)));
 }
 
 function isApprovalRequest(value: Record<string, unknown>): value is Record<string, unknown> & ApprovalRequest {
@@ -92,7 +107,7 @@ export interface SpawnSidecarOptions {
   readyTimeoutMs?: number;
 }
 
-export type SidecarClientErrorCode = ErrorCode | "ABORTED" | "CHILD_EXITED" | "CLOSED" | "SPAWN_FAILED" | "TIMEOUT";
+export type SidecarClientErrorCode = ErrorCode | "ABORTED" | "CHILD_EXITED" | "CLOSED" | "PROTOCOL_ERROR" | "SPAWN_FAILED" | "TIMEOUT";
 
 export class SidecarClientError extends Error {
   constructor(public readonly code: SidecarClientErrorCode, message: string) {
@@ -372,6 +387,17 @@ export class SidecarClient {
       this.emitter.emit("protocol-error", "a malformed approval.request event was dropped");
       if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
       else if (this.activePrompt) this.cancel();
+      return;
+    }
+    if ((raw as { type?: unknown }).type === "turn.result" && !isTurnResult(raw as Record<string, unknown>)) {
+      // An unusable result is not delivered: a caller waiting on its turn learns the sidecar broke the protocol.
+      this.emitter.emit("protocol-error", "a malformed turn.result event was dropped");
+      const id = (raw as { turn_id?: unknown }).turn_id;
+      const waiting = typeof id === "string" ? this.pending.get(id) : undefined;
+      if (typeof id === "string" && waiting) {
+        this.pending.delete(id);
+        waiting.reject(new SidecarClientError("PROTOCOL_ERROR", "the sidecar sent a malformed turn.result"));
+      }
       return;
     }
     const event = raw as SidecarEvent;
