@@ -643,6 +643,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Added the missing `ChatMessage` test type import (comment 7907266449); untrusted project path deferral remains in
   `1e9d7492b`.
 
+`89a1a039b` (review turn at head `427bd1a7a`) addresses comment 7907681718:
+
+- Digest publication order was corrected in `761404838`: incoming schema validation and destination conflict checks
+  happen before any removal, the bounded snapshot plus incoming digest determines retained records and room, and
+  publication precedes pruning. Follow-up tests in `89a1a039b` add injected publication failures at both the JSON-name
+  and total-entry scan limits (asserting all existing records remain and retry succeeds) and a backdated same-session
+  update (asserting newer records win retention).
+- Estimated usage now captures the exact messages/tools passed to successful dispatch in both the main turn loop
+  (`761404838`) and delegated subagent loop (`89a1a039b`), including amended length-guard requests.
+- `ChatMessage` test type import was added in `761404838`.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -778,3 +789,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up digest publication/usage-estimate fixes for `44b1f6a11`: same gates exit 0; focused suites including skill
   injection, capacity, sidecar and OpenAI chat protocol tests 279 passed on Node 24 and 279 passed on Node 22
   (sequential files); provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up subagent usage/scan-bound tests for `427bd1a7a`: same gates exit 0; focused suites including skill
+  injection, capacity, sidecar and OpenAI chat protocol tests 280 passed on Node 24 and 280 passed on Node 22
+  (sequential files); isolated `request_shape` and `context_convergence` tests pass.
