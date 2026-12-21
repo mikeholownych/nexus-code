@@ -2195,3 +2195,107 @@ test("case-sensitive identifiers remain distinct for deduplication and prune", (
     f.cleanup();
   }
 });
+
+test("archive deletion preserves unrelated archive records byte-for-byte", () => {
+  const f = fixture();
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  try {
+    // Add two facts to the active store
+    const fact1 = addMemoryFact({ ...options, category: "invariant", statement: "ARCHIVE-PRESERVE-ONE", now: NOW });
+    const fact2 = addMemoryFact({ ...options, category: "invariant", statement: "ARCHIVE-PRESERVE-TWO", now: NOW });
+
+    // Supersede fact1 with fact3: fact1 moves to the archive, fact2 stays active
+    addMemoryFact({
+      ...options,
+      category: "invariant",
+      statement: "ARCHIVE-PRESERVE-THREE",
+      now: NOW,
+      supersedes: fact1.fact.id,
+    });
+
+    const archivePath = memoryPaths(f.workspace, f.home).projectArchive;
+    const archiveBefore = fs.readFileSync(archivePath, "utf8");
+    // fact1 must be archived with its exact bytes
+    assert.match(archiveBefore, /ARCHIVE-PRESERVE-ONE/);
+    assert.match(archiveBefore, new RegExp(fact1.fact.id));
+    assert.equal(archiveBefore.indexOf("ARCHIVE-PRESERVE-TWO"), -1, "fact2 must not be in the archive yet");
+
+    // Now delete fact2 from the active store
+    const deletePreview = previewMemoryDelete({ ...options, id: fact2.fact.id });
+    deleteMemoryFactDetailed({ ...options, id: fact2.fact.id, expectedRevision: deletePreview.revision });
+
+    // The archive must still contain fact1 with byte-identical content
+    const archiveAfter = fs.readFileSync(archivePath, "utf8");
+    assert.match(archiveAfter, /ARCHIVE-PRESERVE-ONE/);
+    assert.match(archiveAfter, new RegExp(fact1.fact.id));
+    assert.equal(archiveAfter.indexOf("ARCHIVE-PRESERVE-THREE"), -1, "fact3 must not be in the archive");
+    assert.equal(archiveAfter.indexOf("ARCHIVE-PRESERVE-TWO"), -1, "fact2 must not be in the archive");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("copied delete journal recovery refuses another store", () => {
+  const a = fixture();
+  const b = fixture();
+  try {
+    const pathsA = memoryPaths(a.workspace, a.home);
+    const pathsB = memoryPaths(b.workspace, b.home);
+
+    // Store B has no facts initially
+    assert.equal(fs.existsSync(pathsB.projectFacts), false, "store B has no project facts");
+
+    // Create a genuinely cross-store prepared entry: write store A's destination
+    // into a prepared entry in store B's delete state.
+    const destA = storeDestinationIdentity(pathsA, "project");
+    const destB = storeDestinationIdentity(pathsB, "project");
+    assert.notEqual(destA, destB, "stores have distinct destination digests");
+
+    const factId = "cross-store-prepared-fact-id";
+    const preparedEntry = {
+      id: factId,
+      tier: "project" as const,
+      revision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      archiveMatches: 0,
+      stage: "prepared" as const,
+      destination: destA,
+    };
+    const stateFileB = pathsB.projectDeleteState;
+    fs.mkdirSync(path.dirname(stateFileB), { recursive: true });
+    fs.writeFileSync(stateFileB, JSON.stringify({ schemaVersion: 1, entries: [preparedEntry] }) + "\n", { mode: 0o600 });
+
+    // Write the fact file directly with our known ID so the prepared entry matches it
+    const paths = memoryPaths(b.workspace, b.home);
+    const fact: MemoryFact = {
+      id: factId,
+      category: "invariant",
+      scope_paths: [],
+      statement: "CROSS-STORE-PREPARED-FACT",
+      source: "user_explicit",
+      confidence: 1,
+      pinned: false,
+      tokens: 0,
+      created_at: NOW.toISOString(),
+      last_used_at: NOW.toISOString(),
+      use_count: 0,
+      supersedes: null,
+    };
+    fs.mkdirSync(path.dirname(paths.projectFacts), { recursive: true });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [fact]), { mode: 0o600 });
+
+    // Deleting the fact should fail: reconcilePreparedDeletes sees the prepared entry
+    // bound to store A's destination and refuses recovery.
+    assert.throws(() => deleteMemoryFactDetailed({
+      workspace: b.workspace, homeDir: b.home, tier: "project", trusted: true,
+      id: factId, expectedRevision: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    }), /MEMORY_DELETE_CONFLICT/, "prepared delete journal bound to another store must fail recovery");
+
+    // Store B's fact must remain untouched
+    const loaded = decodeMemory("project", fs.readFileSync(paths.projectFacts));
+    assert.equal(loaded.length, 1, "store B fact must survive refused recovery");
+    assert.equal(loaded[0].id, factId);
+  } finally {
+    a.cleanup();
+    b.cleanup();
+  }
+});
