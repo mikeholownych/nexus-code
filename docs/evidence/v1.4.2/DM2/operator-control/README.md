@@ -511,6 +511,22 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   slot separators), matching single-Prefix and Prefix+Recall byte sums; tests cover both. README wording corrected to
   two bytes smaller.
 
+`70ab2400b` (review turn at head `5d304a580`) addresses comment 7902593469:
+
+- Fact selection, preview and confirmation carry tier plus ID:
+  - `/memory show`, `pin`/`unpin` and `delete` accept `<global|project>:<id>` or `--tier global|project`;
+    bare IDs that match facts in both stores fail with `MEMORY_TARGET_AMBIGUOUS` and list qualified targets. List/show
+    reports carry `target: "<tier>:<id>"`; confirmation text names the qualified target.
+  - Store preview/delete/mutation APIs accept an optional `tier` and reject ambiguous bare IDs across tiers. Commands
+    pass the previewed tier and fact ID into confirmation, so a same-ID fact appearing in the other store between
+    preview and confirmation cannot redirect the mutation.
+  - Tests cover qualified show/pin/delete leaving the other tier untouched, ambiguous bare preview/show/pin/delete
+    rejection, direct API rejection, and a bare preview followed by cross-tier ID appearance where bare confirmation is
+    refused while qualified confirmation applies only to the previewed tier.
+- Truncated digest retention no longer grows the directory: `saveSessionDigest` verifies the bounded scan (and
+  directory containment) under the lock before publishing and throws `MEMORY_RETENTION_INCOMPLETE` without writing when
+  retention cannot be verified. The overflow test asserts repeated refused writes leave the directory unchanged.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -613,3 +629,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `62a3762d1`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 239
   passed on Node 24 and 239 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
+- Follow-up review fixes for `5d304a580`: same gates exit 0; focused suites including skill injection, capacity and
+  sidecar tests 242 passed on Node 24 and 242 passed on Node 22 (sequential file execution); isolated `request_shape`
+  and `context_convergence` tests pass.
