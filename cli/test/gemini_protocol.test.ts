@@ -181,6 +181,25 @@ describe("gemini: through the client", () => {
   const candidate = (finishReason?: string, text = "partial") => ({ candidates: [{ content: { parts: text ? [{ text }] : [] }, ...(finishReason ? { finishReason } : {}) }] });
 
   for (const stream of [false, true]) {
+    test(`${stream ? "streamed" : "non-streamed"}: a key in a refusal never reaches the error or the receipt (DR21)`, async () => {
+      const text = "I cannot use sk-ant-api03-AAAABBBBCCCCDDDDEEEE or Bearer abcdefghijklmnop1234567890 here.";
+      const body = candidate("SAFETY", text);
+      server.removeAllListeners("request");
+      server.on("request", (req, res) => {
+        req.resume();
+        req.on("end", () => {
+          res.writeHead(200, { "Content-Type": stream ? "text/event-stream" : "application/json" });
+          res.end(stream ? sse(body) : JSON.stringify(body));
+        });
+      });
+      const e: any = await ask(new LocalLlmClient(config()), stream).then(() => assert.fail("expected a refusal"), (err) => err);
+      assert.equal(e.kind, "protocol_error");
+      assert.match(e.message, /I cannot use/);
+      assert.doesNotMatch(JSON.stringify([e.message, e.partialText, UsageLedger.global().all()]), /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/);
+    });
+  }
+
+  for (const stream of [false, true]) {
     test(`${stream ? "streamed" : "non-streamed"}: only a finished candidate is a completed answer (DR21/D36, D37)`, async () => {
       const cases: Array<[string, unknown, string | undefined]> = [
         ["no finishReason", candidate(), "stream_incomplete"],
