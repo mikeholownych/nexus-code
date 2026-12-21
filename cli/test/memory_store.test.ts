@@ -721,6 +721,22 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
     const aliasFile = path.join(paths.sessionsDir, "alias-0000.json");
     const aliasBytes = fs.readFileSync(aliasFile);
     assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024);
+    const originalRename = fs.renameSync;
+    const destination = path.join(paths.sessionsDir, "new-session.json");
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === destination) throw new Error("injected digest publication failure at JSON scan bound");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("new-session", "2026-12-20T00:00:00.000Z"),
+    }), /MEMORY_WRITE_FAILED/);
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024, "failed publication removes no existing record at the JSON bound");
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "owned-0.json")));
+    assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes);
     const saved = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: make("new-session", "2026-12-20T00:00:00.000Z"),
@@ -746,6 +762,33 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
   }
 });
 
+test("backdating a same-session digest update keeps the ten newer records", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, timestamp: string, summary = `summary-${sessionId}`): SessionDigest => ({
+      session_id: sessionId, timestamp, branch: "main", summary,
+      touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    for (let i = 0; i < 11; i++) {
+      const digest = make(`dated-${String(i).padStart(2, "0")}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    const updated = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("dated-10", "2026-11-01T00:00:00.000Z", "backdated"),
+    });
+    assert.equal(updated.incomplete, false);
+    const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 10);
+    assert.ok(!files.includes("dated-10.json"), "backdated replacement is pruned in favor of the ten newer records");
+    assert.ok(files.includes("dated-09.json"));
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("saving a digest at the total scan bound evicts a canonical digest and refuses when no retention victim exists", () => {
   const f = fixture();
   const f2 = fixture();
@@ -764,6 +807,21 @@ test("saving a digest at the total scan bound evicts a canonical digest and refu
       fs.writeFileSync(path.join(paths.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
     }
     assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
+    const originalRename = fs.renameSync;
+    const destination = path.join(paths.sessionsDir, "entry-new-session.json");
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === destination) throw new Error("injected digest publication failure at total scan bound");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-new-session", "2026-12-20T00:00:00.000Z"),
+    }), /MEMORY_WRITE_FAILED/);
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047, "failed publication removes no existing record at the total bound");
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "entry-owned-0.json")));
     const saved = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: make("entry-new-session", "2026-12-20T00:00:00.000Z"),

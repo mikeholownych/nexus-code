@@ -6804,6 +6804,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
+      let dispatchedMessages: ChatMessage[] = [];
+      let dispatchedTools: ToolDefinition[] = [];
       try {
         // Subagent inference uses the selected connection's advertised limits too; after the first discovery the depth
         // guard prevents nested workers from repeatedly reading the same catalog.
@@ -6814,6 +6816,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         const lengthGuard = { step: currentStep, cutAfterMs: 0 };
         let admittedMessages = this.admittedSubmissionMessages(this.messages);
         let admittedTools = this.admittedSubmissionTools();
+        dispatchedMessages = admittedMessages;
+        dispatchedTools = admittedTools;
         assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
@@ -6822,10 +6826,16 @@ ${NEXUS_RUNTIME_IDENTITY}`;
             const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
             admittedMessages = refreshed.messages;
             admittedTools = refreshed.tools;
+            dispatchedMessages = admittedMessages;
+            dispatchedTools = admittedTools;
             return this.submitGuardingLength(
               lengthGuard,
               admittedMessages,
-              (request: ChatMessage[]) => activeClient.chatCompletion(request, admittedTools, s.requestId, signal),
+              (request: ChatMessage[]) => {
+                dispatchedMessages = request;
+                dispatchedTools = admittedTools;
+                return activeClient.chatCompletion(request, admittedTools, s.requestId, signal);
+              },
               async (amended: ChatMessage[]) => {
                 const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
                 admittedMessages = this.admittedSubmissionMessages(this.messages);
@@ -6857,8 +6867,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
       previousReplyTruncated = false;
       const promptEst = calculateContextBudget(
-        this.requestMessages(this.messages),
-        this.getEffectiveTools(),
+        dispatchedMessages,
+        dispatchedTools,
         this.contextLimit(),
       ).totalActiveTokens;
       const compContent = typeof assistantMessage.content === "string"
