@@ -447,7 +447,9 @@ export interface AcpValidationReceipt {
 
 /**
  * What Nexus can demonstrate about a turn. `end_turn` says nothing about verification; this object does.
- * `receipt_id`: the validation receipt id when one is active, else `turn:<sessionId>:<turnId>`. `turn_id` is null only
+ * `receipt_id`: the validation receipt id when one is active, else `turn:<sessionId>:<turnId>`. A validation receipt can
+ * cover several turns, so `_nexus/receipt/get` also accepts the turn's own key `turn:<sessionId>:<turn_id>` (always
+ * unique); the validation id then names the latest turn it covered. `turn_id` is null only
  * for the last outcome of a loaded session, whose turn id the session record does not carry.
  */
 export interface AcpVerification {

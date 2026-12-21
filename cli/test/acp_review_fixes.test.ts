@@ -65,7 +65,7 @@ function fakeAdapter(onPrompt: (write: (line: string) => void, n: number) => voi
 }
 
 const approval = (n: number) => ({ type: "approval.request", id: `approval-${n}`, turn_id: `turn-${n}`, tool: "write_file", subject: "x", preview: "x", review: { kind: "args", text: "x", truncated: false } });
-const interrupted = (n: number) => ({ type: "turn.result", turn_id: `turn-${n}`, heading: "Interrupted", line: "", turn: { execution: "INTERRUPTED" }, model_summary: null, saved: false });
+const interrupted = (commandId: string) => ({ type: "turn.result", turn_id: commandId, heading: "Interrupted", line: "", turn: { execution: "INTERRUPTED" }, model_summary: null, saved: false });
 
 test("nexus acp is refused under automatic approval, whichever way it was selected", () => {
   assert.equal(acpStartupRefusal({ approvalMode: "review" }), undefined);
@@ -134,7 +134,7 @@ test("a prompt cancelled while it waits for a permission leaves nothing behind: 
     assert.match(early.error.message, /still stopping/);
     assert.equal(adapter.commands.filter((command) => command.type === "prompt.submit").length, 1);
 
-    adapter.sidecarEvent(interrupted(1));
+    adapter.sidecarEvent(interrupted(adapter.commands.filter((command) => command.type === "prompt.submit")[0].id));
     adapter.send({ jsonrpc: "2.0", id: 5, method: "session/prompt", params: { sessionId: SESSION, prompt: [{ type: "text", text: "write a file" }] } });
     const requests = await until(() => {
       const all = messages(adapter.output).filter((item) => item.method === "session/request_permission");
@@ -194,7 +194,7 @@ test("a prompt whose turn has ended is answered once, even when its cancellation
     await adapter.open();
     adapter.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: { sessionId: SESSION, prompt: [{ type: "text", text: "do it" }] } });
     await until(() => adapter.commands.some((command) => command.type === "prompt.submit"), "the prompt reaching the sidecar");
-    adapter.sidecarEvent(interrupted(1));
+    adapter.sidecarEvent(interrupted(adapter.commands.filter((command) => command.type === "prompt.submit")[0].id));
     await until(() => adapter.commands.some((command) => command.type === "receipt"), "the receipt being fetched");
     adapter.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 3 } });
     await until(() => messages(adapter.output).some((item) => item.id === 3), "the prompt's answer", 10_000);
@@ -423,7 +423,7 @@ test("a new prompt waits for the previous receipt: no reply is lost and the late
   }
 });
 
-test("a receipt that never arrives is answered as missing evidence and a late reply changes no other turn", async () => {
+test("a receipt that never arrives is answered as missing evidence, a late reply changes no other turn, and a reused request id keeps its own receipt", async () => {
   const adapter = fakeAdapter(() => {}, { receiptTimeoutMs: 20 });
   try {
     await adapter.open();
@@ -432,21 +432,142 @@ test("a receipt that never arrives is answered as missing evidence and a late re
     const first = submits(adapter)[0].id;
     endTurn(adapter, first);
     const timedOut = await until(() => messages(adapter.output).find((item) => item.id === 3 && item.result), "the first answer after the receipt timed out");
-    assert.equal(timedOut.result._meta["nexus/verification"].receipt_id.startsWith("turn:"), true);
+    const firstReceipt = timedOut.result._meta["nexus/verification"].receipt_id;
 
-    adapter.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: promptParams("second") });
+    // The same request id is used again once its first use has been answered.
+    adapter.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: promptParams("second") });
     await until(() => submits(adapter).length === 2, "the second prompt");
     const second = submits(adapter)[1].id;
     endTurn(adapter, second);
     await until(() => adapter.commands.filter((command) => command.type === "receipt").length === 2, "the second receipt being fetched");
     answerReceipt(adapter, first, "late");
     answerReceipt(adapter, second);
-    await until(() => messages(adapter.output).find((item) => item.id === 4 && item.result), "the second answer");
-    adapter.send({ jsonrpc: "2.0", id: 5, method: "_nexus/receipt/get", params: { sessionId: SESSION } });
-    const latest = await until(() => messages(adapter.output).find((item) => item.id === 5 && item.result), "the latest receipt");
+    await until(() => messages(adapter.output).filter((item) => item.id === 3 && item.result).length === 2, "the second answer");
+    const secondReceipt = messages(adapter.output).filter((item) => item.id === 3 && item.result)[1].result._meta["nexus/verification"].receipt_id;
+    assert.notEqual(secondReceipt, firstReceipt, "a reused request id does not reuse a receipt");
+
+    adapter.send({ jsonrpc: "2.0", id: 5, method: "_nexus/receipt/get", params: { sessionId: SESSION, receiptId: firstReceipt } });
+    const early = await until(() => messages(adapter.output).find((item) => item.id === 5 && item.result), "the first receipt");
+    assert.deepEqual(early.result.sections, [], "the first turn stays without evidence; the late reply was not attached to it or to another turn");
+    adapter.send({ jsonrpc: "2.0", id: 6, method: "_nexus/receipt/get", params: { sessionId: SESSION, receiptId: secondReceipt } });
+    const latest = await until(() => messages(adapter.output).find((item) => item.id === 6 && item.result), "the second receipt");
     assert.equal(latest.result.sections.length, 1);
     assert.equal(latest.result.sections[0].rows[0][1], second);
-    assert.notEqual(latest.result.sections[0].title, "late");
+  } finally {
+    await adapter.server.close();
+  }
+});
+
+const sharedValidation = (commandId: string) => [
+  { title: "Validation receipt", rows: [["receipt", "vr-shared"], ["status", "active"]] },
+  { title: "evidence", rows: [["note", commandId]] },
+];
+const answerWithValidation = (adapter: ReturnType<typeof fakeAdapter>, commandId: string) =>
+  adapter.sidecarEvent({ type: "receipt", id: `acp-receipt-${commandId}`, sections: sharedValidation(commandId) });
+const waitReceiptFetch = (adapter: ReturnType<typeof fakeAdapter>, commandId: string) =>
+  until(() => adapter.commands.some((command) => command.type === "receipt" && command.id === `acp-receipt-${commandId}`), `the receipt of ${commandId} being fetched`);
+
+test("turns that share one validation receipt keep separate, retrievable receipts and the validation metadata", async () => {
+  const adapter = fakeAdapter(() => {});
+  try {
+    await adapter.open();
+    const ids: string[] = [];
+    for (const [index, execution] of ["INTERRUPTED", "COMPLETED"].entries()) {
+      adapter.send({ jsonrpc: "2.0", id: 10 + index, method: "session/prompt", params: promptParams(`turn ${index}`) });
+      await until(() => submits(adapter).length === index + 1, `prompt ${index}`);
+      const commandId = submits(adapter)[index].id;
+      endTurn(adapter, commandId, execution);
+      await waitReceiptFetch(adapter, commandId);
+      answerWithValidation(adapter, commandId);
+      const reply = await until(() => messages(adapter.output).find((item) => item.id === 10 + index && item.result), `answer ${index}`);
+      const verification = reply.result._meta["nexus/verification"];
+      assert.equal(verification.validation_receipt.id, "vr-shared", "the validation receipt is still reported");
+      ids.push(verification.receipt_id);
+    }
+    assert.equal(ids[0], ids[1], "the validation receipt id is what verification.receipt_id reports, as documented");
+    const turnKeys = submits(adapter).map((command) => `turn:${SESSION}:${command.id}`);
+    for (const [index, receiptId] of turnKeys.entries()) {
+      adapter.send({ jsonrpc: "2.0", id: 50 + index, method: "_nexus/receipt/get", params: { sessionId: SESSION, receiptId } });
+      const got = await until(() => messages(adapter.output).find((item) => item.id === 50 + index && item.result), `lookup ${index}`);
+      assert.equal(got.result.verification.execution, index === 0 ? "INTERRUPTED" : "COMPLETED");
+      assert.equal(got.result.sections[1].rows[0][1], submits(adapter)[index].id);
+    }
+    // The shared validation id names the latest turn it covered.
+    adapter.send({ jsonrpc: "2.0", id: 70, method: "_nexus/receipt/get", params: { sessionId: SESSION, receiptId: ids[0] } });
+    const byValidation = await until(() => messages(adapter.output).find((item) => item.id === 70 && item.result), "lookup by the validation id");
+    assert.equal(byValidation.result.verification.execution, "COMPLETED");
+  } finally {
+    await adapter.server.close();
+  }
+});
+
+test("only the submitted turn's result answers a prompt: a replayed, missing or foreign result changes nothing", async () => {
+  const adapter = fakeAdapter(() => {});
+  try {
+    await adapter.open();
+    adapter.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: promptParams("first") });
+    await until(() => submits(adapter).length === 1, "the first prompt");
+    const first = submits(adapter)[0].id;
+    endTurn(adapter, first, "INTERRUPTED");
+    await waitReceiptFetch(adapter, first);
+    answerReceipt(adapter, first);
+    await until(() => messages(adapter.output).find((item) => item.id === 3 && item.result), "the first answer");
+
+    adapter.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: promptParams("second") });
+    await until(() => submits(adapter).length === 2, "the second prompt");
+    const second = submits(adapter)[1].id;
+    const receiptsBefore = adapter.commands.filter((command) => command.type === "receipt").length;
+    endTurn(adapter, first, "INTERRUPTED"); // replay of the first turn's result
+    adapter.sidecarEvent({ type: "turn.result", heading: "x", line: "", turn: { execution: "FAILED", outcome: "NOT_ESTABLISHED" }, model_summary: null, saved: false });
+    endTurn(adapter, "acp-999", "FAILED");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(adapter.commands.filter((command) => command.type === "receipt").length, receiptsBefore, "no receipt is fetched for a result that is not the second turn's");
+    assert.equal(messages(adapter.output).some((item) => item.id === 4), false, "the second prompt is still waiting");
+
+    endTurn(adapter, second, "COMPLETED");
+    await waitReceiptFetch(adapter, second);
+    answerReceipt(adapter, second);
+    const answered = await until(() => messages(adapter.output).find((item) => item.id === 4 && item.result), "the second answer");
+    assert.equal(answered.result._meta["nexus/verification"].execution, "COMPLETED");
+    assert.equal(answered.result._meta["nexus/verification"].turn_id, second);
+  } finally {
+    await adapter.server.close();
+  }
+});
+
+test("a turn's completion is claimed once: duplicate results in one tick and a cancellation right after answer once", async () => {
+  const adapter = fakeAdapter(() => {});
+  try {
+    await adapter.open();
+    adapter.send({ jsonrpc: "2.0", id: 3, method: "session/prompt", params: promptParams("first") });
+    await until(() => submits(adapter).length === 1, "the first prompt");
+    const first = submits(adapter)[0].id;
+    endTurn(adapter, first);
+    endTurn(adapter, first);
+    await waitReceiptFetch(adapter, first);
+    answerReceipt(adapter, first);
+    await until(() => messages(adapter.output).find((item) => item.id === 3 && item.result), "the first answer");
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(adapter.commands.filter((command) => command.type === "receipt").length, 1, "one receipt fetch for one turn");
+    assert.equal(messages(adapter.output).filter((item) => item.id === 3).length, 1, "one answer");
+
+    adapter.send({ jsonrpc: "2.0", id: 4, method: "session/prompt", params: promptParams("second") });
+    await until(() => submits(adapter).length === 2, "the second prompt");
+    const second = submits(adapter)[1].id;
+    endTurn(adapter, second);
+    adapter.send({ jsonrpc: "2.0", method: "$/cancel_request", params: { requestId: 4 } });
+    await waitReceiptFetch(adapter, second);
+    answerReceipt(adapter, second);
+    await until(() => messages(adapter.output).some((item) => item.id === 4), "the second answer");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const answers = messages(adapter.output).filter((item) => item.id === 4);
+    assert.equal(answers.length, 1, JSON.stringify(answers));
+    assert.equal(answers[0].error, undefined, "the turn that had ended is not also answered as cancelled");
+    assert.equal(adapter.commands.some((command) => command.type === "cancel"), false);
+
+    adapter.send({ jsonrpc: "2.0", id: 5, method: "session/prompt", params: promptParams("third") });
+    await until(() => submits(adapter).length === 3, "a third prompt is accepted afterwards");
+    assert.equal(messages(adapter.output).some((item) => item.id === 5 && item.error), false);
   } finally {
     await adapter.server.close();
   }
