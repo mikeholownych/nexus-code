@@ -629,6 +629,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   resolution is deferred until trust. Test spies `realpathSync` over full load, Prefix-only load and untrusted list and
   asserts zero workspace/project path lookups, while the external directory contains no project file access.
 
+`761404838` (review turn at head `44b1f6a11`) addresses comments 7907446288 and 7907266449:
+
+- Session digest saves now validate the incoming record and destination conflict before any removal, and publish before
+  pruning: the bounded pre-publication scan snapshot plus incoming digest determines the ten newest records and scan
+  room before writing; publication failure leaves every existing record intact. Pruning uses that known snapshot after
+  publication (including at JSON-name and total-entry scan bounds), refusing only when retention cannot leave room and
+  preserving non-canonical aliases. Tests cover invalid/conflict/write-failure preservation beyond ten records, both
+  scan bounds, oldest-digest eviction, and same-session updates.
+- Estimated prompt usage uses the exact messages and tools passed to the successful dispatch callback (including any
+  length-guard amended request), not a later rebuild of live memory. Test adds memory during dispatch with a provider
+  that reports no usage and asserts the estimated prompt total equals the dispatched payload estimate.
+- Added the missing `ChatMessage` test type import (comment 7907266449); untrusted project path deferral remains in
+  `1e9d7492b`.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -761,3 +775,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up untrusted path-resolution fix for `5f9bcb26d`: same gates exit 0; focused suites including skill injection,
   capacity, sidecar and OpenAI chat protocol tests 277 passed on Node 24 and 277 passed on Node 22 (sequential files);
   provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up digest publication/usage-estimate fixes for `44b1f6a11`: same gates exit 0; focused suites including skill
+  injection, capacity, sidecar and OpenAI chat protocol tests 279 passed on Node 24 and 279 passed on Node 22
+  (sequential files); provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
