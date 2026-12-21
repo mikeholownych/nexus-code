@@ -10,7 +10,7 @@ import type { ChainVerdict } from "./core/hash_chain.js";
 import {
   SidecarClient,
   SidecarClientError,
-  activeTurnIdOf,
+  promptWithTurnId,
   spawnSidecar,
   type ApprovalHandler,
   type ApprovalRequest,
@@ -143,16 +143,14 @@ export class NexusClient implements AsyncDisposable {
     let overflow = false;
     let resultSeen = false;
     const signal = (): void => { wake?.(); wake = undefined; };
-    const busyBefore = activeTurnIdOf(sidecar) !== undefined;
-    const promptPromise = sidecar.prompt(prompt, this.promptOptions(options)).then(
-      () => { done = true; signal(); },
-      (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
-    );
-    // prompt() registers the turn synchronously, so its id is known before any event can arrive.
-    const turnId = busyBefore ? undefined : activeTurnIdOf(sidecar);
+    // The turn's id is learned as the prompt is registered, before its command is written: a transport that answers
+    // inside the write is still seen by this subscription.
+    let turnId: string | undefined;
+    let errorSeen = false;
     const onEvent = (event: SidecarEvent): void => {
       if (!belongsToTurn(event, turnId)) return;
-      if (resultSeen) return;
+      // The first terminal frame (result or the prompt's own error) decides the turn; later frames are dropped.
+      if (resultSeen || errorSeen) return;
       if (queue.length >= STREAM_BUFFER_LIMIT) {
         overflow = true;
         sidecar.cancel();
@@ -161,9 +159,14 @@ export class NexusClient implements AsyncDisposable {
       }
       queue.push(event);
       if (event.type === "turn.result") resultSeen = true;
+      if (event.type === "error") errorSeen = true;
       signal();
     };
     sidecar.on("event", onEvent);
+    const promptPromise = promptWithTurnId(sidecar, prompt, this.promptOptions(options), (id) => { turnId = id; }).then(
+      () => { done = true; signal(); },
+      (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
+    );
     // Prevent a rejected promise from becoming unhandled if the consumer exits before the sidecar answers.
     void promptPromise;
     try {
@@ -181,7 +184,8 @@ export class NexusClient implements AsyncDisposable {
       }
     } finally {
       sidecar.off("event", onEvent);
-      if (!resultSeen) sidecar.cancel();
+      // A stream that never owned a turn (BUSY, aborted before sending) has nothing to cancel.
+      if (!resultSeen && turnId !== undefined) sidecar.cancel();
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
       // After a completed turn, wait for that settlement so `for await (...) {}` followed by runTask() is not BUSY.
       // promptPromise never rejects: both outcomes are handled where it is created.

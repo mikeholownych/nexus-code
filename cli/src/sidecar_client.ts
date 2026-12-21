@@ -221,6 +221,11 @@ export class SidecarClient {
    * or exits first.
    */
   async prompt(text: string, options: PromptOptions = {}): Promise<EventOf<"turn.result">> {
+    return this.runPrompt(text, options);
+  }
+
+  /** `prompt`, which also tells `onTurnId` the turn's id before the command is written, so a caller can subscribe to its events first. */
+  private async runPrompt(text: string, options: PromptOptions, onTurnId?: (id: string) => void): Promise<EventOf<"turn.result">> {
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
     if (options.signal?.aborted) throw new SidecarClientError("ABORTED", "the prompt was aborted before it was sent");
     const id = this.nextId();
@@ -232,6 +237,7 @@ export class SidecarClient {
       turnEnd: new AbortController(),
     };
     this.activePrompt = active;
+    onTurnId?.(id);
     const onAbort = (): void => {
       if (active.pendingApproval && !active.pendingApproval.settled) {
         active.pendingApproval.settled = true;
@@ -389,7 +395,10 @@ export class SidecarClient {
     }
     // No choice is granted on the embedder's behalf (the others drop the rollback checkpoint or persist sensitive
     // content): the turn is cancelled, which the sidecar takes as the choice "cancel", instead of waiting for ever.
-    else if (event.type === "checkpoint.choice.request") this.cancel();
+    else if (event.type === "checkpoint.choice.request") {
+      // Only the running turn's own request cancels it; another turn's is not this client's to answer.
+      if (this.activePrompt && event.turn_id === this.activePrompt.id) this.cancel();
+    }
     else this.settle(event);
     this.emitter.emit("event", event);
   }
@@ -487,6 +496,11 @@ export class SidecarClient {
  */
 export function activeTurnIdOf(client: SidecarClient): string | undefined {
   return client["activePrompt"]?.id;
+}
+
+/** Package-internal `prompt` that reports the turn's id before the command is written. */
+export function promptWithTurnId(client: SidecarClient, text: string, options: PromptOptions, onTurnId: (id: string) => void): Promise<EventOf<"turn.result">> {
+  return client["runPrompt"](text, options, onTurnId);
 }
 
 function sidecarCommand(options: SpawnSidecarOptions): { node: string; args: string[] } {

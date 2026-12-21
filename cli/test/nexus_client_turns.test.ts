@@ -4,11 +4,12 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { SidecarClient, type SidecarChild, type SpawnSidecarOptions } from "../src/sidecar_client.js";
-import { createNexusClientWithSpawner, NexusClient, NexusClientError } from "../src/nexus_client.js";
+import { createNexusClientWithSpawner, NexusClient, NexusClientError, type TurnEvent } from "../src/nexus_client.js";
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-function fixture(initialized: Record<string, unknown> = {}, hello: Record<string, unknown> = {}) {
+type CommandHook = (command: { type: string; id: string }, raw: (text: string) => void) => void;
+function fixture(initialized: Record<string, unknown> = {}, hello: Record<string, unknown> = {}, onCommand?: CommandHook) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -34,6 +35,7 @@ function fixture(initialized: Record<string, unknown> = {}, hello: Record<string
     commandText += chunk.toString();
     for (const line of commandText.split("\n").slice(0, -1)) {
       const command = JSON.parse(line);
+      onCommand?.(command, (text) => { stdout.write(text); });
       if (command.type === "initialize") void say({ type: "initialized", id: command.id, protocol: 1, capabilities: [], experimental: [], ...initialized });
       if (command.type === "shutdown") setImmediate(() => process_.emit("exit", 0, null));
     }
@@ -47,6 +49,7 @@ function fixture(initialized: Record<string, unknown> = {}, hello: Record<string
     client,
     commands,
     say,
+    raw: (text: string) => { stdout.write(text); },
     sidecar,
     exit: async () => { process_.emit("exit", 1, null); await tick(); },
   };
@@ -322,6 +325,8 @@ test("a stream read to completion frees the turn slot before the loop returns", 
   await f.client.close();
 });
 
+const submitted = (f: ReturnType<typeof fixture>) => f.commands().find((command) => command.type === "prompt.submit");
+const isCode = (code: string) => (error: unknown) => error instanceof NexusClientError && error.code === code;
 const delta = (turnId: string, text: string) => ({ type: "assistant.delta", turn_id: turnId, text });
 const activeStream = async (f: ReturnType<typeof fixture>) => {
   await f.client.connect();
@@ -340,10 +345,12 @@ test("streamTurns yields only the submitted turn: a stale delta and result for a
   await f.say(resultEvent("lib-99"));
   await f.say(delta(turnId, "real"));
   await f.say(resultEvent(turnId, { execution: "COMPLETED", outcome: "VERIFIED" }));
-  const seen: Array<{ type: string; text?: string; turn_id?: string }> = [(await first).value as any];
-  for (let next = await iterator.next(); !next.done; next = await iterator.next()) seen.push(next.value as any);
-  assert.deepEqual(seen.map((event) => [event.type, event.turn_id]), [["assistant.delta", turnId], ["turn.result", turnId]]);
-  assert.equal(seen[0].text, "real");
+  const seen: TurnEvent[] = [];
+  const head = await first;
+  if (!head.done) seen.push(head.value);
+  for (let next = await iterator.next(); !next.done; next = await iterator.next()) seen.push(next.value);
+  assert.deepEqual(seen.map((event) => [event.type, "turn_id" in event ? event.turn_id : undefined]), [["assistant.delta", turnId], ["turn.result", turnId]]);
+  assert.equal(seen[0].type === "assistant.delta" ? seen[0].text : undefined, "real");
   assert.equal(f.commands().some((command) => command.type === "cancel"), false);
   await f.client.close();
 });
@@ -401,7 +408,8 @@ test("gate inspection replies and errors reach only their caller and use no stre
       };
       await inspect(); // before the first delta
       await f.say(delta(turnId, "d0"));
-      assert.deepEqual([(await first).value?.type, ((await first).value as any)?.text], ["assistant.delta", "d0"]);
+      const head = await first;
+      assert.deepEqual([head.value?.type, head.value?.type === "assistant.delta" ? head.value.text : undefined], ["assistant.delta", "d0"]);
       await inspect(); // between deltas
       for (let i = 0; i < 255; i += 1) await f.say(delta(turnId, `d${i + 1}`));
       for (let i = 0; i < 20; i += 1) await inspect();
@@ -414,4 +422,61 @@ test("gate inspection replies and errors reach only their caller and use no stre
       await f.client.close();
     });
   }
+});
+
+const wire = (event: Record<string, unknown>) => `${JSON.stringify({ v: 1, ...event })}\n`;
+const cancelCount = (f: ReturnType<typeof fixture>) => f.commands().filter((command) => command.type === "cancel").length;
+
+test("a stream sees events a transport delivers while the prompt is still being written", async () => {
+  const f = fixture({}, {}, (command, raw) => {
+    if (command.type === "prompt.submit") raw(wire(delta(command.id, "early")) + wire(resultEvent(command.id, { execution: "COMPLETED", outcome: "VERIFIED" })));
+  });
+  await f.client.connect();
+  const seen: string[] = [];
+  for await (const event of f.client.streamTurns("do work")) seen.push(event.type);
+  assert.deepEqual(seen, ["assistant.delta", "turn.result"]);
+  assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
+test("a checkpoint request for another turn does not cancel the active turn, and a refused BUSY stream sends no cancel", async () => {
+  const f = fixture();
+  const { iterator, first, turnId } = await activeStream(f);
+  await f.say({ type: "checkpoint.choice.request", id: "cp-stale", turn_id: "lib-99", message: "stale" });
+  assert.equal(cancelCount(f), 0, "a foreign checkpoint request is not this turn's");
+  await assert.rejects(f.client.streamTurns("second")[Symbol.asyncIterator]().next(), isCode("BUSY"));
+  assert.equal(cancelCount(f), 0, "a stream that never owned a turn cancels nothing");
+  await f.say({ type: "checkpoint.choice.request", id: "cp-own", turn_id: turnId, message: "own" });
+  assert.equal(cancelCount(f), 1, "the turn's own checkpoint request is still cancelled");
+  await f.say(delta(turnId, "x"));
+  void first; void iterator;
+  await f.say(resultEvent(turnId));
+  await f.client.close();
+});
+
+test("an error answering the prompt stays terminal when a result follows in the same chunk", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  const rejected = (async () => {
+    const seen: string[] = [];
+    try {
+      for (let next = await first; !next.done; next = await iterator.next()) seen.push(next.value.type);
+      return { seen, error: undefined as unknown };
+    } catch (error) { return { seen, error }; }
+  })();
+  await tick();
+  const prompt = submitted(f);
+  f.raw(wire({ type: "error", id: prompt.id, code: "INTERNAL", message: "boom" }) + wire(resultEvent(prompt.id, { execution: "COMPLETED", outcome: "VERIFIED" })));
+  const outcome = await rejected;
+  assert.ok(outcome.error instanceof NexusClientError && outcome.error.code === "INTERNAL", "the prompt's error is the outcome");
+  assert.equal(outcome.seen.includes("turn.result"), false);
+  const next = f.client.runTask("after");
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  assert.equal(submits.length, 2);
+  await f.say(resultEvent(submits[1].id, { execution: "COMPLETED", outcome: "VERIFIED" }));
+  assert.equal((await next).execution, "COMPLETED");
+  await f.client.close();
 });
