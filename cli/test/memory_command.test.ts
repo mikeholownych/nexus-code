@@ -1019,6 +1019,36 @@ test("add and prune previews require a fresh matching confirmation and reject st
   }
 });
 
+test("prune previews report candidate sizes and retained pins in text and JSON", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const stale = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "build_env", statement: "npm test builds cli/package.json", now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    const pinned = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "PINNED-RETAINED-PRUNE-FACT", pinned: true, now: NOW,
+    });
+    const textRun = executeMemoryCommand("prune --dry-run", options);
+    assert.equal(textRun.success, true, textRun.output);
+    assert.match(textRun.output, new RegExp(`${stale.fact.id}.*\\d+ bytes`));
+    assert.match(textRun.output, new RegExp(`Retained pinned[\\s\\S]*${pinned.fact.id}[\\s\\S]*pinned[\\s\\S]*\\d+ bytes[\\s\\S]*PINNED-RETAINED-PRUNE-FACT`));
+    const jsonRun = executeMemoryCommand("prune --dry-run --json", options);
+    assert.equal(jsonRun.success, true, jsonRun.output);
+    const report = JSON.parse(jsonRun.output);
+    assert.deepEqual(report.candidates, [stale.fact.id]);
+    assert.equal(report.candidate_details[0].id, stale.fact.id);
+    assert.ok(report.candidate_details[0].bytes > 0);
+    assert.equal(report.retained_pins[0].id, pinned.fact.id);
+    assert.ok(report.retained_pins[0].bytes > 0);
+    assert.equal(report.retained_pins[0].pinned, true);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("memory list and show surface slot admission and estimate/omission indicators", () => {
   const f = fixture();
   try {

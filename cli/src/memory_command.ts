@@ -37,6 +37,10 @@ export interface MemoryCommandResult {
 
 const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--confirm <digest>] [--dry-run] [--json] | unpin <id> [--confirm <digest>] [--dry-run] [--json] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]";
 
+function factSizeBytes(fact: { id: string }): number {
+  return Buffer.byteLength(JSON.stringify(fact), "utf8") + 1;
+}
+
 function safeText(value: string): string {
   return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
 }
@@ -544,29 +548,36 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
         workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, tier,
         dryRun: previewOnly, ...(confirm ? { expectedRevision: confirm } : {}), ...(options.now ? { now: options.now } : {}),
       });
+      const candidateDetails = result.candidates.map((fact) => ({
+        id: fact.id, category: fact.category, statement: safeText(fact.statement), bytes: factSizeBytes(fact), pinned: fact.pinned,
+      }));
+      const retainedPins = result.retainedPins.map((fact) => ({
+        id: fact.id, category: fact.category, statement: safeText(fact.statement), bytes: factSizeBytes(fact), pinned: true,
+      }));
+      const candidateRows = result.candidates.map((fact) => `- ${fact.id}  ${fact.category}  ${factSizeBytes(fact)} bytes  ${safeText(fact.statement)}`);
+      const pinRows = result.retainedPins.map((fact) => `- ${fact.id}  pinned  ${fact.category}  ${factSizeBytes(fact)} bytes  ${safeText(fact.statement)}`);
+      const pinSection = pinRows.length ? ["", `Retained pinned ${tier} memory record(s):`, ...pinRows] : [];
       if (previewOnly) {
         if (json) {
           return {
             success: true, mutated: false,
-            output: JSON.stringify({ schemaVersion: 1, tier, dry_run: dryRun, preview: true, confirmed: false, candidates: result.candidates.map((fact) => fact.id), removed: [], warnings: result.warnings, revision: result.revision }, null, 2),
+            output: JSON.stringify({ schemaVersion: 1, tier, dry_run: dryRun, preview: true, confirmed: false, candidates: result.candidates.map((fact) => fact.id), candidate_details: candidateDetails, retained_pins: retainedPins, removed: [], warnings: result.warnings, revision: result.revision }, null, 2),
           };
         }
-        const rows = result.candidates.map((fact) => `- ${fact.id}  ${fact.category}  ${safeText(fact.statement)}`);
         return {
           success: true, mutated: false,
-          output: [rows.length ? `${dryRun ? "Prunable" : "Prune preview"} ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...rows, `Digest: ${result.revision}`, dryRun ? `Dry run: no memory was changed.` : `Confirmation required: rerun with --confirm ${result.revision}`].join("\n"),
+          output: [candidateRows.length ? `${dryRun ? "Prunable" : "Prune preview"} ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...candidateRows, ...pinSection, `Digest: ${result.revision}`, dryRun ? `Dry run: no memory was changed.` : `Confirmation required: rerun with --confirm ${result.revision}`].join("\n"),
         };
       }
       if (json) {
         return {
           success: true, mutated: result.removed.length > 0,
-          output: JSON.stringify({ schemaVersion: 1, tier, dry_run: false, preview: false, confirmed: true, candidates: result.candidates.map((fact) => fact.id), removed: result.removed.map((fact) => fact.id), warnings: result.warnings, revision: result.revision }, null, 2),
+          output: JSON.stringify({ schemaVersion: 1, tier, dry_run: false, preview: false, confirmed: true, candidates: result.candidates.map((fact) => fact.id), candidate_details: candidateDetails, retained_pins: retainedPins, removed: result.removed.map((fact) => fact.id), warnings: result.warnings, revision: result.revision }, null, 2),
         };
       }
-      const rows = result.candidates.map((fact) => `- ${fact.id}  ${fact.category}  ${safeText(fact.statement)}`);
       return {
         success: true, mutated: result.removed.length > 0,
-        output: [rows.length ? `Pruned ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...rows].join("\n"),
+        output: [candidateRows.length ? `Pruned ${result.candidates.length} ${tier} memory record(s):` : `No prune candidates in ${tier} memory.`, ...candidateRows, ...pinSection].join("\n"),
       };
     }
     return { success: false, output: USAGE };

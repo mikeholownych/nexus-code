@@ -1700,6 +1700,8 @@ export interface PruneMemoryResult {
   readonly dryRun: boolean;
   readonly candidates: readonly MemoryFact[];
   readonly removed: readonly MemoryFact[];
+  /** Pinned records retained by prune; reported so previews explain why they are not candidates. */
+  readonly retainedPins: readonly MemoryFact[];
   readonly warnings: readonly string[];
   readonly revision: string;
 }
@@ -1718,10 +1720,12 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
       const used = Date.parse(fact.last_used_at);
       return !Number.isFinite(used) || nowMs - used > MEMORY_LIMITS.staleEnvDays * 86_400_000;
     })());
+    const staleIds = new Set(stale.map((fact) => fact.id));
     const seen = new Map<string, MemoryFact[]>();
     const duplicates: MemoryFact[] = [];
+    // Stale records are already scheduled for removal; duplicate survivors must come only from facts that remain.
     for (const fact of [...facts].sort((a, b) => scoreOf(b, nowMs) - scoreOf(a, nowMs) || a.id.localeCompare(b.id))) {
-      if (fact.pinned) continue;
+      if (fact.pinned || staleIds.has(fact.id)) continue;
       const key = `${fact.category}\0${fact.scope_paths.join("\0")}`;
       const group = seen.get(key) ?? [];
       if (group.some((existing) => isDuplicateStatement(fact.statement, existing.statement))) {
@@ -1738,16 +1742,17 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
     createHash("sha256").update(JSON.stringify({
       schemaVersion: 1, tier, facts, candidates: candidates.map((fact) => fact.id),
     })).digest("hex");
-  const read = (): { facts: MemoryFact[]; candidates: MemoryFact[]; revision: string } => {
+  const read = (): { facts: MemoryFact[]; candidates: MemoryFact[]; retainedPins: MemoryFact[]; revision: string } => {
     const diagnostics: MemoryDiagnostic[] = [];
     const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before pruning");
     const facts = [...loaded.facts];
     const candidates = select(facts);
-    return { facts, candidates, revision: revisionOf(facts, candidates) };
+    const retainedPins = facts.filter((fact) => fact.pinned);
+    return { facts, candidates, retainedPins, revision: revisionOf(facts, candidates) };
   };
   const initial = read();
-  if (input.dryRun) return { tier, dryRun: true, candidates: initial.candidates, removed: [], warnings: [], revision: initial.revision };
+  if (input.dryRun) return { tier, dryRun: true, candidates: initial.candidates, removed: [], retainedPins: initial.retainedPins, warnings: [], revision: initial.revision };
   return withMemoryLock(paths, tier, () => {
     if (fs.existsSync(transactionPath(paths, tier))) {
       if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
@@ -1764,7 +1769,7 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
       if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
       writeCanonical(paths, root, target, kind, kept);
     }
-    return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, warnings: [], revision: current.revision };
+    return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, retainedPins: current.retainedPins, warnings: [], revision: current.revision };
   });
 }
 
