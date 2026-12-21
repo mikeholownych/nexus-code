@@ -722,6 +722,11 @@ function criticalTokens(statement: string): string[] {
     if (found.some((item) => index < item.end && end > item.index)) continue;
     found.push({ index, end, token: `neg:${match[0].toLowerCase()}` });
   }
+  // Expression-bearing rules compare the complete normalized condition so nested grouping, negation scope and
+  // boolean connectives cannot collapse into an equivalent token subset.
+  if (/&&|\|\||!|<=|>=|==|!=|[<>]/.test(text)) {
+    found.push({ index: text.length, end: text.length, token: `expr:${text.replace(/\s+/g, " ").trim()}` });
+  }
   return found.sort((a, b) => a.index - b.index || a.end - b.end).map((item) => item.token);
 }
 
