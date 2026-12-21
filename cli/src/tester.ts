@@ -840,11 +840,12 @@ export function runTestSuite(workspace: string, filterPattern?: string): TestRun
 
   const ran = runVerifierShell(command, root, verifierTimeoutSecs() * 1000);
   const rawOutput = ran.exitCode === 127 ? `${ran.output}\n${environmentHint()}` : ran.output;
-  const summary = summarizeTestRun(command, ran.success && !ran.timedOut, rawOutput);
+  const summary = summarizeTestRun(command, ran.success && !ran.timedOut && !ran.cancelled, rawOutput);
   return {
     ...summary,
     ...(typeof ran.exitCode === "number" ? { exitCode: ran.exitCode } : {}),
     ...(ran.timedOut ? { timedOut: true } : {}),
+    ...(ran.cancelled ? { cancelled: true } : {}),
     // No exit status and no deadline: the shell never produced an outcome (spawn failure), not a product failure.
     ...(ran.exitCode === null && !ran.timedOut ? { executorFailed: true } : {}),
   };
