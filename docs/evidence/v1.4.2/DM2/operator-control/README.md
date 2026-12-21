@@ -570,6 +570,18 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   digests plus 1,014 non-canonical aliases), while same-session updates replace in place and remain writable. Tests
   cover preserved aliases, refused new save, and successful same-session update at the bound.
 
+`61b833d39` (review turn at head `a5706dfe6`) addresses comment 7905159903:
+
+- Digest publication checks both bounded scan limits before creating a new destination: the JSON-name limit (1,024) and
+  the total directory-entry limit (2,048, where reading the 2,048th entry marks the scan truncated). A directory with
+  ten canonical digests and 2,037 unrelated non-JSON entries now refuses a new digest with
+  `MEMORY_RETENTION_INCOMPLETE` without writing or changing entry count; a same-session update replaces in place and
+  remains writable. Test covers the total-entry bound, preserved count/aliases, and update.
+- Route-tokenizer combined-overflow fallback now measures the same rendered Prefix text as normal admission
+  (`\n` + `prefix.text` + `\n`, or `\n\n` + `prefix.text` with a frozen Prefix) and rechecks that rendered combination
+  against the combined ceiling, omitting the remaining Prefix if it still exceeds. Tests cover rendered token/byte
+  equality and omission of an over-budget frozen Prefix addition.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -683,4 +695,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   and `context_convergence` tests pass.
 - Follow-up review fixes for `70e9aad31`: same gates exit 0; focused suites including skill injection, capacity and
   sidecar tests 250 passed on Node 24 and 250 passed on Node 22 (sequential file execution); isolated `request_shape`
+  and `context_convergence` tests pass.
+- Follow-up review fixes for `a5706dfe6`: same gates exit 0; focused suites including skill injection, capacity and
+  sidecar tests 252 passed on Node 24 and 252 passed on Node 22 (sequential file execution); isolated `request_shape`
   and `context_convergence` tests pass.
