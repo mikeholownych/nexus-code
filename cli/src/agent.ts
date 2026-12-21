@@ -134,7 +134,9 @@ export type ActiveWorktree = { taskId: string; worktreePath: string; branch: str
 
 const MEMORY_PREFIX_HEADER = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
 const MEMORY_PREFIX_MARKER = `\n${MEMORY_PREFIX_HEADER}\n`;
-const MEMORY_FACT_LINE = /^- \[(?:global|project):[0-9a-f]{32}\] \((?:architecture|build_env|user_correction|invariant|pitfall)(?:, pinned)?\) \S/;
+// Fact ids use the canonical memory_v1 schema alphabet/length, not only generated hex ids.
+const MEMORY_FACT_LINE = /^- \[(?:global|project):[A-Za-z0-9_-]{1,128}\] \((?:architecture|build_env|user_correction|invariant|pitfall)(?:, pinned)?\) .+$/;
+const GENERATED_RULES_HEADER = /\n### (?:Project Instructions \(loaded from |Rules \()/;
 
 function promptDigestOf(content: string): string {
   return createHash("sha256").update(content).digest("hex");
@@ -144,17 +146,21 @@ function isSafeOffset(value: unknown, length: number): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= length;
 }
 
-/** Parse a generated Prefix section starting at `start` (including its leading newline); returns its end or null. */
-function generatedMemorySectionEnd(content: string, start: number, strict: boolean): number | null {
+/**
+ * Parse a generated Prefix section starting at `start` (including its leading newline); returns its end or null.
+ * Strict mode validates every fact line against the canonical schema and rejects a partially valid mixed-ID span.
+ */
+function generatedMemorySectionEnd(content: string, start: number, strict = true): number | null {
   if (start < 0 || content.slice(start, start + MEMORY_PREFIX_MARKER.length) !== MEMORY_PREFIX_MARKER) return null;
   let cursor = start + MEMORY_PREFIX_MARKER.length;
   let lines = 0;
   for (;;) {
     const newline = content.indexOf("\n", cursor);
-    if (newline < 0) break;
+    if (newline < 0) return null;
     const line = content.slice(cursor, newline);
-    const valid = strict ? MEMORY_FACT_LINE.test(line) : line.startsWith("- [global:") || line.startsWith("- [project:");
-    if (!valid) break;
+    const looksLikeFact = line.startsWith("- [global:") || line.startsWith("- [project:");
+    if (!looksLikeFact) break;
+    if (strict ? !MEMORY_FACT_LINE.test(line) : false) return null;
     lines++;
     cursor = newline + 1;
   }
@@ -172,7 +178,7 @@ function validProvenanceOffsets(value: unknown, content: string): MemoryPromptPr
   if (candidate.memoryStart === candidate.memoryEnd) {
     if (candidate.insertAt !== candidate.memoryStart) return null;
   } else {
-    const end = generatedMemorySectionEnd(content, candidate.memoryStart, false);
+    const end = generatedMemorySectionEnd(content, candidate.memoryStart);
     if (end !== candidate.memoryEnd || candidate.insertAt !== candidate.memoryStart) return null;
   }
   return {
@@ -187,20 +193,6 @@ function validatedProvenance(value: unknown, content: string): MemoryPromptProve
   const proven = validProvenanceOffsets(value, content);
   if (!proven || proven.promptDigest !== promptDigestOf(content)) return null;
   return proven;
-}
-
-/** Last generated memory section in a legacy saved prompt, verified by strict fact-line format. */
-function legacyMemorySection(content: string): { start: number; end: number } | null {
-  let last: { start: number; end: number } | null = null;
-  let search = 0;
-  for (;;) {
-    const start = content.indexOf(MEMORY_PREFIX_MARKER, search);
-    if (start < 0) break;
-    const end = generatedMemorySectionEnd(content, start, true);
-    if (end !== null) last = { start, end };
-    search = start + 1;
-  }
-  return last;
 }
 
 function withPromptProvenance(message: ChatMessage, content: string, provenance: MemoryPromptProvenance | undefined): ChatMessage {
@@ -3628,34 +3620,11 @@ export class AutonomousAgent {
       this.applyMemoryPrefixRestore(first, saved.memoryStart, saved.memoryEnd, saved.insertAt, fresh);
       return;
     }
-    const legacy = legacyMemorySection(first.content);
-    if (legacy) {
-      this.applyMemoryPrefixRestore(first, legacy.start, legacy.end, legacy.start, fresh);
-      return;
-    }
-    const insertAt = this.legacyMemoryInsertAt(first.content);
-    if (insertAt !== null) {
-      this.applyMemoryPrefixRestore(first, insertAt, insertAt, insertAt, fresh);
-      return;
-    }
-    if (!fresh) {
-      // No generated or legacy memory section exists and none is wanted; keep the saved bytes untouched.
-      this.memoryPromptProvenance = undefined;
-      this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
-      this.memoryPrefixDigest = "";
-      const { memoryPromptProvenance: _old, ...rest } = first;
-      this.messages[0] = rest;
-      return;
-    }
-    // Unrelated rule/catalog changes can make a legacy boundary ambiguous; rebuild the complete generated prompt so
-    // stale memory cannot survive and the fresh Prefix is placed by the builder itself.
-    const rebuilt = this.buildSystemPrompt();
-    const provenance = this.memoryPromptProvenance;
-    this.messages[0] = withPromptProvenance(first, rebuilt, provenance);
+    this.restoreLegacyMemoryPrefix(first, fresh);
   }
 
-  /** Locate the insertion point for a Prefix in a legacy prompt with no saved memory section. */
-  private legacyMemoryInsertAt(content: string): number | null {
+  /** Build the current rule block and generated tail used to verify or place a legacy Prefix section. */
+  private legacyPromptParts(): { rulesSection: string; generatedTail: string } {
     const limit = this.contextLimit();
     const reserves = this.getContextReserves();
     const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
@@ -3672,16 +3641,63 @@ export class AutonomousAgent {
         projectRules = null;
       }
     }
-    if (projectRules) {
-      const rulesSection = `\n${projectRules}\n`;
-      const at = content.indexOf(rulesSection);
-      if (at >= 0) return at + rulesSection.length;
-    }
+    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
     const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
-    const generatedTail = `${skillsSection}${knowledgeSection}\n\n${NEXUS_RUNTIME_IDENTITY}`;
-    return content.endsWith(generatedTail) ? content.length - generatedTail.length : null;
+    return { rulesSection, generatedTail: `${skillsSection}${knowledgeSection}\n\n${NEXUS_RUNTIME_IDENTITY}` };
+  }
+
+  /**
+   * Legacy records without provenance: verify the Prefix only at the boundary the current rule block or generated
+   * tail proves. Markers inside saved rules are never treated as generated memory; an unverifiable span is rebuilt
+   * from current authorized state so stale bytes cannot survive.
+   */
+  private restoreLegacyMemoryPrefix(
+    first: ChatMessage,
+    fresh: { text: string; factIds: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const content = String(first.content ?? "");
+    const { rulesSection, generatedTail } = this.legacyPromptParts();
+    if (rulesSection) {
+      const rulesAt = content.indexOf(rulesSection);
+      if (rulesAt >= 0) {
+        const boundary = rulesAt + rulesSection.length;
+        if (!content.startsWith(MEMORY_PREFIX_MARKER, boundary)) {
+          this.applyMemoryPrefixRestore(first, boundary, boundary, boundary, fresh);
+          return;
+        }
+        const end = generatedMemorySectionEnd(content, boundary);
+        if (end !== null) {
+          this.applyMemoryPrefixRestore(first, boundary, end, boundary, fresh);
+          return;
+        }
+        this.rebuildRestoredSystemPrompt(first);
+        return;
+      }
+    }
+    const savedHasRules = GENERATED_RULES_HEADER.test(content);
+    if (!savedHasRules && generatedTail && content.endsWith(generatedTail)) {
+      const tailStart = content.length - generatedTail.length;
+      const markerAt = tailStart > 0 ? content.lastIndexOf(MEMORY_PREFIX_MARKER, tailStart - 1) : -1;
+      if (markerAt < 0) {
+        this.applyMemoryPrefixRestore(first, tailStart, tailStart, tailStart, fresh);
+        return;
+      }
+      const end = generatedMemorySectionEnd(content, markerAt);
+      if (end === tailStart) {
+        this.applyMemoryPrefixRestore(first, markerAt, tailStart, markerAt, fresh);
+        return;
+      }
+    }
+    this.rebuildRestoredSystemPrompt(first);
+  }
+
+  /** Rebuild the complete generated prompt from current authorized state and install its provenance. */
+  private rebuildRestoredSystemPrompt(first: ChatMessage): void {
+    const rebuilt = this.buildSystemPrompt();
+    const provenance = this.memoryPromptProvenance;
+    this.messages[0] = withPromptProvenance(first, rebuilt, provenance);
   }
 
   /** Replace, insert or remove the generated Prefix at the verified span and bind the new epoch after verifying bytes. */

@@ -9,7 +9,7 @@ import { executeMemoryCommand } from "../src/memory_command.js";
 import { findSlash, type SlashHost, type SlashReply } from "../src/slash/catalog.js";
 import { routeSlash } from "../src/slash/router.js";
 import { addMemoryFact, loadMemoryState, memoryPaths, saveWorkingState, setMemoryPin } from "../src/core/memory_store.js";
-import { decodeMemory } from "../src/core/memory_schema.js";
+import { decodeMemory, encodeMemory } from "../src/core/memory_schema.js";
 import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
 import type { ChatMessage, ToolDefinition } from "../src/types.js";
@@ -1340,14 +1340,16 @@ test("resume memory spans survive metadata, legacy, changed rules, quoted full m
     const preview = JSON.parse(executeMemoryCommand(`delete ${deleted.fact.id} --json`, options).output);
     assert.equal(executeMemoryCommand(`delete ${deleted.fact.id} --confirm ${preview.revision}`, options).success, true);
 
-    const assertRestored = (agent: AutonomousAgent, label: string) => {
+    const assertRestored = (agent: AutonomousAgent, label: string, expectSavedRules = true) => {
       const prompt = String(agent.getMessages()[0]?.content ?? "");
       assert.ok(!prompt.includes("RESTORE-METADATA-DELETED"), `${label}: deleted fact removed`);
       assert.match(prompt, /RESTORE-METADATA-GLOBAL/);
       assert.match(prompt, /RESTORE-METADATA-KEPT/);
-      assert.ok(prompt.includes("RULE-FULL-SKILLS-QUOTE"));
-      assert.ok(prompt.includes("RULE-FULL-KNOWLEDGE-QUOTE"));
-      assert.ok(prompt.includes("RULE-FULL-MEMORY-QUOTE"));
+      if (expectSavedRules) {
+        assert.ok(prompt.includes("RULE-FULL-SKILLS-QUOTE"));
+        assert.ok(prompt.includes("RULE-FULL-KNOWLEDGE-QUOTE"));
+        assert.ok(prompt.includes("RULE-FULL-MEMORY-QUOTE"));
+      }
       const request = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages(agent.getMessages());
       const system = String(request[0]?.content ?? "");
       assert.equal((system.match(/RESTORE-METADATA-KEPT/g) ?? []).length, 1, `${label}: kept fact appears once`);
@@ -1363,7 +1365,7 @@ test("resume memory spans survive metadata, legacy, changed rules, quoted full m
       if (nextRules === null) fs.rmSync(path.join(f.workspace, "AGENTS.md"));
       else fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), nextRules);
       assertRestored(restoreFrom(config, saved, false), `metadata ${label} rules`);
-      assertRestored(restoreFrom(config, saved, true), `legacy ${label} rules`);
+      assertRestored(restoreFrom(config, saved, true), `legacy ${label} rules`, false);
     }
 
     // Unrelated catalog changes after a prompt without rules or memory do not prevent resume or reintroduce stale facts.
@@ -1390,6 +1392,83 @@ test("resume memory spans survive metadata, legacy, changed rules, quoted full m
       const request = (restored as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages(restored.getMessages());
       assert.equal((String(request[0]?.content ?? "").match(/CATALOG-CHANGE-FRESH-GLOBAL/g) ?? []).length, 1);
     }
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("legacy restore handles schema-shaped ids and never deletes a quoted rule example", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const agents: AutonomousAgent[] = [];
+  const stripProvenance = (saved: ChatMessage[]): ChatMessage[] => saved.map((message, index) => {
+    if (index !== 0) return { ...message };
+    const { memoryPromptProvenance: _provenance, ...rest } = message;
+    return rest;
+  });
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const paths = memoryPaths(f.workspace, f.home);
+    const hexFact = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "LEGACY-MIXED-HEX-FACT", pinned: true, now: NOW,
+    });
+    const customFact = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "LEGACY-CUSTOM-ID-FACT", pinned: true, now: NOW,
+    });
+    const facts = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id === customFact.fact.id
+      ? { ...fact, id: "orchard-rule_1" }
+      : fact);
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", facts));
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const original = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(original);
+    const saved = stripProvenance(original.getMessages().map((message) => ({ ...message })));
+    const savedPrompt = String(saved[0]?.content ?? "");
+    assert.match(savedPrompt, /LEGACY-CUSTOM-ID-FACT/);
+    assert.match(savedPrompt, /LEGACY-MIXED-HEX-FACT/);
+    for (const id of ["orchard-rule_1", hexFact.fact.id]) {
+      const preview = JSON.parse(executeMemoryCommand(`delete ${id} --json`, options).output);
+      assert.equal(executeMemoryCommand(`delete ${id} --confirm ${preview.revision}`, options).success, true);
+    }
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true,
+      category: "invariant", statement: "LEGACY-MIXED-FRESH-GLOBAL", now: NOW,
+    });
+    const resumed = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(resumed);
+    resumed.restoreSession(saved, false);
+    const request = (resumed as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages(resumed.getMessages());
+    const sent = JSON.stringify(request);
+    assert.ok(!sent.includes("LEGACY-CUSTOM-ID-FACT"), "non-hex canonical id stale fact never reaches a request");
+    assert.ok(!sent.includes("LEGACY-MIXED-HEX-FACT"), "mixed-id stale fact never reaches a request");
+    assert.equal((sent.match(/LEGACY-MIXED-FRESH-GLOBAL/g) ?? []).length, 1);
+
+    // A rule that quotes a complete schema-shaped Prefix while no generated Prefix exists must stay byte-identical.
+    const quote = "# Rules\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- [global:orchard-rule_1] (invariant) QUOTED-RULE-EXAMPLE\n";
+    const quoteWorkspace = path.join(f.root, "quote-workspace");
+    const quoteHome = path.join(f.root, "quote-home");
+    fs.mkdirSync(quoteWorkspace, { recursive: true });
+    fs.mkdirSync(quoteHome, { recursive: true });
+    fs.writeFileSync(path.join(quoteWorkspace, "AGENTS.md"), quote);
+    process.env.HOME = quoteHome;
+    const quoteConfig = buildConfig({ workspace: quoteWorkspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    const quoteSource = new AutonomousAgent(quoteConfig, 0, { durable: false });
+    agents.push(quoteSource);
+    const quotedSaved = stripProvenance(quoteSource.getMessages().map((message) => ({ ...message })));
+    const quotedPrompt = String(quotedSaved[0]?.content ?? "");
+    assert.ok(quotedPrompt.includes("QUOTED-RULE-EXAMPLE"));
+    const quoteResumed = new AutonomousAgent(quoteConfig, 0, { durable: false });
+    agents.push(quoteResumed);
+    quoteResumed.restoreSession(quotedSaved, false);
+    assert.equal(String(quoteResumed.getMessages()[0]?.content ?? ""), quotedPrompt, "quoted rule example is preserved byte-for-byte when no Prefix exists");
   } finally {
     for (const item of agents) item.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
