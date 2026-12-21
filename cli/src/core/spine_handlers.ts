@@ -9,7 +9,7 @@ import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { MAX_SKILL_MATCHES, oneLine } from "../skills.js";
 import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
-import { runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
+import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
 import { TOOL_GROUPS } from "./tool_groups.js";
 import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
 import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
@@ -42,17 +42,38 @@ import {
   recordValidationFailureAndPlanCorrection,
 } from "./task_contract.js";
 
-/** What the reusable attempt records when the tests passed but a mandatory type-check did not: the failing component, never a pass. */
-function typecheckAttemptFailure(typecheck?: TypecheckEvidence): { timedOut: boolean; evidence: { failedCheck: string; classification?: "ENVIRONMENT" | "CANDIDATE_FAILED" } } {
-  const failing = typecheck?.projects?.find((p) => p.status === "FAILED" || p.status === "TIMED_OUT") ?? typecheck;
-  const timedOut = failing?.status === "TIMED_OUT";
-  return {
-    timedOut,
-    evidence: {
-      failedCheck: (failing?.firstDiagnostics?.[0] ?? `mandatory type-check ${failing?.status ?? "did not pass"}`).slice(0, 240),
-      ...(timedOut ? {} : { classification: failing?.status === "FAILED" ? "CANDIDATE_FAILED" as const : "ENVIRONMENT" as const }),
-    },
+/**
+ * The newest general passing attempt on the current workspace state, unless a mandatory type-check is still failing for
+ * that same candidate. The runtime attempt keeps its own PASSED status (component results stay visible), but it is not
+ * reusable as acceptance while the mandatory check fails: a later runtime-only run of the same inputs, or a reloaded
+ * ledger, must not restore it. The ledger is the source (it survives reload); the last in-process evidence adds checks
+ * that never ran (unavailable tool, exhausted budget, denied approval) and so left no attempt. A check that is only
+ * recorded (not enforced) never blocks.
+ */
+export function reusablePassingAttempt(this: AutonomousAgent): ReturnType<typeof priorAttempt> {
+  const self = this as unknown as {
+    currentPassingAttempt(): ReturnType<typeof priorAttempt>;
+    verifierState(): { inputs: string; epoch: string; mutationSeq: number; external: string } | undefined;
+    objective?: Parameters<typeof priorAttempt>[0];
+    config: { workspace: string; typecheck?: Parameters<typeof typecheckMode>[0]; authoritativeVerifierCommand?: string };
+    lastTypecheck?: TypecheckEvidence;
   };
+  const pass = self.currentPassingAttempt();
+  const state = self.verifierState();
+  if (!pass || !state || !self.objective) return pass;
+  const last = self.lastTypecheck;
+  if (last?.candidateId === state.inputs) {
+    const blocking = new Set<TypecheckEvidence["status"]>(["FAILED", "TIMED_OUT", "UNAVAILABLE", "NOT_APPLICABLE"]);
+    if ((last.projects ?? [last]).some((p) => p.enforced === true && blocking.has(p.status))) return undefined;
+  }
+  if (typecheckMode(self.config.typecheck, Boolean(self.config.authoritativeVerifierCommand?.trim())) !== "enforce") return pass;
+  const ledger = self.objective;
+  const failing = discoverTypechecks(self.config.workspace).some((check) => {
+    if (check.skipReason || check.missingTool) return false;
+    const status = priorAttempt(ledger, check.command, state)?.status;
+    return status === "FAILED" || status === "TIMED_OUT";
+  });
+  return failing ? undefined : pass;
 }
 
 function sha256Digest(value: unknown): value is string {
@@ -451,7 +472,6 @@ export function setupSpineHandlersImpl(this: any): void {
             candidateId,
             at: new Date().toISOString(),
           };
-          const typecheckFailure = testRes.success && !testsAndTypesPass ? typecheckAttemptFailure(typecheck) : undefined;
           this.verificationEvidence = evidence;
           this.verificationEvidenceRawOutput = testRes.rawOutput || "";
           this.turnVerifierRuns.push({ command: verifierCommand, phase: "completion", passed: testsAndTypesPass });
@@ -464,15 +484,11 @@ export function setupSpineHandlersImpl(this: any): void {
               // Read after the run: the verifier's own command is not a change to its inputs.
               mutationSeq: this.mutationSeq,
               external: externalInputsFingerprint(this.config.workspace),
-              // Component results stay visible on the evidence and validation records, but this attempt is the reusable
-              // verdict: a run with an outstanding mandatory type-check failure is never a PASSED attempt.
-              status: testsAndTypesPass ? "PASSED" : testRes.timedOut || typecheckFailure?.timedOut ? "TIMED_OUT" : "FAILED",
+              status: testRes.success ? "PASSED" : testRes.timedOut ? "TIMED_OUT" : "FAILED",
               isDeliverableBound,
               ...(independence ? { independent: independence.independent } : {}),
               filtered: isFilteredVerifierCommand(verifierCommand),
-              ...(testRes.success
-                ? typecheckFailure ? typecheckFailure.evidence : {}
-                : { failedCheck: failedCheckFrom(testRes.rawOutput || ""), ...attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed }) }),
+              ...(testRes.success ? {} : { failedCheck: failedCheckFrom(testRes.rawOutput || ""), ...attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed }) }),
             }, undefined, testRes.rawOutput || "");
             try {
               const endFp = computeValidationFingerprint(this.config.workspace, undefined, this.candidateTracker);
@@ -1165,7 +1181,7 @@ export function setupSpineHandlersImpl(this: any): void {
       updates,
       typeof args?.next_action === "string" ? args.next_action : undefined,
       undefined,
-      wantsVerified ? this.currentPassingAttempt() : undefined,
+      wantsVerified ? reusablePassingAttempt.call(this) : undefined,
       (command, id) => (state ? priorAttempt(ledger, command, state, id) : undefined),
     );
     result.errors.push(...refused);
