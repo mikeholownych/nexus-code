@@ -243,27 +243,39 @@ test("prune keeps a fresh duplicate when a stale equivalent has a higher score",
 test("opposite signed literals and comparison/negation operators conflict and survive prune", () => {
   const f = fixture();
   try {
-    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
     const pairs = [
       ["Set retry offset to -1", "Set retry offset to 1"],
       ["Require attempts < 10", "Require attempts > 10"],
       ["Continue if isReady()", "Continue if !isReady()"],
+      ["Require rows > 0 and errors == 0", "Require rows == 0 and errors > 0"],
+      ["Set x to 1 and y to -1", "Set x to -1 and y to 1"],
+      ["Continue if canProceed()", "Continue if ! canProceed()"],
+      ["Continue if isActive()", "Continue if !(isActive())"],
+      ["Do not edit src/.", "Do not edit src/.."],
+      ["Read src/report. only", "Read src/report only"],
     ];
     for (const [first, second] of pairs) {
-      const added = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: first });
-      assert.equal(added.status, "added", `control added: ${first}`);
-      assert.throws(() => addMemoryFact({ ...options, tier: "project", category: "invariant", statement: second }), /MEMORY_CONFLICT/, `${first} vs ${second}`);
+      const probe = fixture();
+      try {
+        const probeOptions = { workspace: probe.workspace, homeDir: probe.home, trusted: true, now: NOW };
+        const added = addMemoryFact({ ...probeOptions, tier: "project", category: "invariant", statement: first });
+        assert.equal(added.status, "added", `control added: ${first}`);
+        assert.throws(() => addMemoryFact({ ...probeOptions, tier: "project", category: "invariant", statement: second }), /MEMORY_CONFLICT/, `${first} vs ${second}`);
+      } finally {
+        probe.cleanup();
+      }
     }
     const paths = memoryPaths(f.workspace, f.home);
-    const stored = decodeMemory("project", fs.readFileSync(paths.projectFacts));
-    const make = (statement: string, id: string): MemoryFact => ({ ...stored[0]!, id, statement });
+    const template = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Template control fact", now: NOW }).fact;
+    const make = (statement: string, id: string): MemoryFact => ({ ...template, id, statement });
     const ambiguous = pairs.flatMap(([first, second], index) => [
       make(first, `${index}`.padStart(32, "a")),
       make(second, `${index}`.padStart(32, "b")),
     ]);
     const dupA = make("Run make build always", "c".repeat(32));
     const dupB = make("run make build always", "d".repeat(32));
-    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [...ambiguous, dupA, dupB]));
+    fs.mkdirSync(path.dirname(paths.projectFacts), { recursive: true });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [...ambiguous, dupA, dupB]), { mode: 0o600 });
     const preview = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
     const candidateIds = preview.candidates.map((fact) => fact.id);
     for (const fact of ambiguous) assert.ok(!candidateIds.includes(fact.id), `opposite statement survives prune preview: ${fact.statement}`);

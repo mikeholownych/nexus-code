@@ -701,30 +701,31 @@ function similarity(a: string, b: string): number {
   return intersection / (left.size + right.size - intersection);
 }
 
-function criticalTokens(statement: string): Set<string> {
+function criticalTokens(statement: string): string[] {
   const text = statement.normalize("NFKC");
-  const out = new Set<string>();
-  // Literals, paths, root filenames, dotted/functions symbols and command arguments stay case-sensitive:
-  // on Linux src/App.ts, App.ts, Store.load and make WarmCache differ from their lowercase spellings.
+  const found: Array<{ index: number; end: number; token: string }> = [];
+  // Ordered, multiplicity-preserving protected tokens: signed literals, paired comparisons (left operator right),
+  // paths/root names (punctuation intact), dotted/function/type symbols, unary negation and full command tails.
   for (const match of text.matchAll(
-    /["'`][^"'`]+["'`]|(?:<=|>=|==|!=|<|>)\s*[^\s,;]+|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|\b(?:Makefile|Dockerfile|Procfile|Gemfile|Rakefile|Vagrantfile|Justfile|Brewfile|Podfile|Fastfile|LICENSE|README|CHANGELOG)\b|!+[A-Za-z_][\w-]*(?:\(\))?|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+)*/gu,
+    /["'`][^"'`]+["'`]|(\S+\s*(?:<=|>=|==|!=|<|>)\s*\S+)|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|\b(?:Makefile|Dockerfile|Procfile|Gemfile|Rakefile|Vagrantfile|Justfile|Brewfile|Podfile|Fastfile|LICENSE|README|CHANGELOG)\b|!|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+)*/gu,
   )) {
-    const token = match[0].trim();
-    // Canonicalize operator spacing and trailing punctuation, while preserving sign/operator and operand case.
-    out.add(/^(?:<=|>=|==|!=|<|>)/.test(token) ? `cmp:${token.replace(/\s+/g, "").replace(/[.,;:]+$/u, "")}` : token.replace(/[.,;:]+$/u, ""));
+    const raw = match[0];
+    const index = match.index ?? 0;
+    found.push({ index, end: index + raw.length, token: match[1] !== undefined ? match[1].replace(/\s+/g, "") : raw.trim() });
   }
-  for (const word of ["not", "never", "no", "without", "avoid", "must", "only"]) {
-    if (tokensForStatement(text).includes(word)) out.add(`neg:${word}`);
+  for (const match of text.matchAll(/\b(?:not|never|no|without|avoid|must|only)\b/giu)) {
+    const index = match.index ?? 0;
+    const end = index + match[0].length;
+    if (found.some((item) => index < item.end && end > item.index)) continue;
+    found.push({ index, end, token: `neg:${match[0].toLowerCase()}` });
   }
-  return out;
+  return found.sort((a, b) => a.index - b.index || a.end - b.end).map((item) => item.token);
 }
 
 function sameCritical(a: string, b: string): boolean {
   const left = criticalTokens(a);
   const right = criticalTokens(b);
-  if (left.size !== right.size) return false;
-  for (const item of left) if (!right.has(item)) return false;
-  return true;
+  return left.length === right.length && left.every((item, index) => item === right[index]);
 }
 
 function sameScope(a: readonly string[], b: readonly string[]): boolean {
