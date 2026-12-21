@@ -16,6 +16,7 @@ import {
   loadMemoryState,
   memoryPaths,
   previewMemoryDelete,
+  previewMemoryPin,
   pruneMemoryFacts,
   saveSessionDigest,
   saveWorkingState,
@@ -451,6 +452,38 @@ test("saving a session digest refuses to overwrite a destination holding a diffe
   }
 });
 
+test("store fact mutation APIs reject ambiguous bare IDs across tiers and accept qualified targets", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true, category: "invariant", statement: "STORE-AMBIGUOUS-GLOBAL", now: NOW });
+    addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "STORE-AMBIGUOUS-PROJECT", now: NOW });
+    const globalFact = decodeMemory("user", fs.readFileSync(paths.userFacts)).map((fact) => ({ ...fact, id: "shared-target" }));
+    const projectFact = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => ({ ...fact, id: "shared-target" }));
+    fs.writeFileSync(paths.userFacts, encodeMemory("user", globalFact), { mode: 0o600 });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", projectFact), { mode: 0o600 });
+    assert.throws(() => previewMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "shared-target", pinned: true }), /MEMORY_TARGET_AMBIGUOUS/);
+    assert.throws(() => setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "shared-target", pinned: true }), /MEMORY_TARGET_AMBIGUOUS/);
+    assert.throws(() => previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "shared-target" }), /MEMORY_TARGET_AMBIGUOUS/);
+    assert.throws(() => deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "shared-target" }), /MEMORY_TARGET_AMBIGUOUS/);
+    const preview = previewMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, tier: "project", id: "shared-target", pinned: true });
+    assert.equal(preview.tier, "project");
+    setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, tier: "project", id: "shared-target", pinned: true, expectedRevision: preview.revision });
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(loaded.userFacts[0]?.pinned, false, "qualified project pin leaves the global fact untouched");
+    assert.equal(loaded.projectFacts[0]?.pinned, true);
+    const deletion = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, tier: "project", id: "shared-target" });
+    assert.equal(deletion.tier, "project");
+    deleteMemoryFactDetailed({ workspace: f.workspace, homeDir: f.home, trusted: true, tier: "project", id: "shared-target", expectedRevision: deletion.revision });
+    const remaining = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(remaining.userFacts.length, 1, "qualified project deletion leaves the global fact in place");
+    assert.equal(remaining.projectFacts.length, 0);
+    assert.equal(deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: "shared-target" }).id, "shared-target");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("Git workspaces require a verified ignore policy before publishing project facts", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;
@@ -615,11 +648,11 @@ test("session digest reads and pruning use the same bounded scan and report over
       }
       const truncated = loadMemoryState({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true });
       assert.ok(truncated.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), "incomplete digest scan is visible in diagnostics");
-      const overflowRetention = saveSessionDigest({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true, digest: make(9999, "2026-12-20T00:00:00.000Z") });
-      assert.equal(overflowRetention.incomplete, true, "incomplete retention scan is surfaced to the writer");
-      assert.equal(overflowRetention.pruned, 0);
+      assert.throws(() => saveSessionDigest({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true, digest: make(9999, "2026-12-20T00:00:00.000Z") }), /MEMORY_RETENTION_INCOMPLETE/, "a truncated retention scan refuses new writes instead of growing past the limit");
+      assert.throws(() => saveSessionDigest({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true, digest: make(9998, "2026-12-20T00:00:01.000Z") }), /MEMORY_RETENTION_INCOMPLETE/);
       const overflowFiles = fs.readdirSync(overflowPaths.sessionsDir).filter((name) => name.endsWith(".json"));
-      assert.equal(overflowFiles.length, 1027, "incomplete scans skip destructive pruning instead of deleting a digest outside the scanned subset");
+      assert.equal(overflowFiles.length, 1026, "refused writes leave the existing bounded directory unchanged");
+      assert.ok(!overflowFiles.includes("session-9999.json") && !overflowFiles.includes("session-9998.json"));
     } finally {
       overflow.cleanup();
     }

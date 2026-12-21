@@ -35,7 +35,26 @@ export interface MemoryCommandResult {
   readonly mutated?: boolean;
 }
 
-const USAGE = "Usage: /memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--confirm <digest>] [--dry-run] [--json] | unpin <id> [--confirm <digest>] [--dry-run] [--json] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]";
+const USAGE = "Usage: /memory [list [global|project|session] [--json] | show [<global|project>:]<id> [--tier global|project] [--json] | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json] | unpin [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json] | delete [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]";
+
+function parseTargetSpec(raw: string, explicit?: MemoryTier): { tier?: MemoryTier; id: string } | string {
+  if (!raw) return "a fact id is required";
+  let tier = explicit;
+  let id = raw;
+  const match = /^(global|project):(.*)$/.exec(raw);
+  if (match) {
+    const qualified = match[1] as MemoryTier;
+    if (tier && tier !== qualified) return `conflicting tier qualifiers for fact id ${safeText(raw)}`;
+    tier = qualified;
+    id = match[2] ?? "";
+  }
+  if (!id) return "fact id must not be empty";
+  return tier ? { tier, id } : { id };
+}
+
+function targetLabel(tier: MemoryTier, id: string): string {
+  return `${tier}:${id}`;
+}
 
 function factSizeBytes(fact: { id: string }): number {
   return Buffer.byteLength(JSON.stringify(fact), "utf8") + 1;
@@ -86,7 +105,7 @@ function factSummary(fact: MemoryFact, tier: MemoryTier, admission?: FactAdmissi
 
 function factReport(fact: MemoryFact, tier: MemoryTier, admission?: FactAdmissionStatus): Record<string, unknown> {
   return {
-    id: fact.id, tier, category: fact.category, source: fact.source, confidence: fact.confidence,
+    id: fact.id, tier, target: targetLabel(tier, fact.id), category: fact.category, source: fact.source, confidence: fact.confidence,
     pinned: fact.pinned, scope_paths: fact.scope_paths, statement: safeText(fact.statement),
     tokens: fact.tokens, created_at: fact.created_at, last_used_at: fact.last_used_at,
     use_count: fact.use_count, supersedes: fact.supersedes,
@@ -219,22 +238,28 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
   return { success: true, output: lines.join("\n") };
 }
 
-function showMemory(options: MemoryCommandOptions, id: string, json: boolean): MemoryCommandResult {
-  if (!id) return { success: false, output: "Usage: /memory show <id>" };
+function showMemory(options: MemoryCommandOptions, id: string, explicitTier: MemoryTier | undefined, json: boolean): MemoryCommandResult {
   const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true });
   const projection = projectMemory({
     workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
     ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
   });
   const admissionByFact = admissionStatuses(projection, loaded);
-  for (const [tier, facts] of [["global", loaded.userFacts], ["project", loaded.projectFacts]] as const) {
-    const fact = facts.find((item) => item.id === id);
-    if (!fact) continue;
+  const candidates: Array<{ tier: MemoryTier; fact: MemoryFact }> = [
+    ...loaded.userFacts.filter((fact) => fact.id === id).map((fact) => ({ tier: "global" as const, fact })),
+    ...(loaded.trusted ? loaded.projectFacts.filter((fact) => fact.id === id).map((fact) => ({ tier: "project" as const, fact })) : []),
+  ].filter((candidate) => explicitTier === undefined || candidate.tier === explicitTier);
+  if (candidates.length > 1) {
+    return { success: false, output: `MEMORY_TARGET_AMBIGUOUS: fact id exists in both global and project memory; use /memory show global:${safeText(id)} or project:${safeText(id)}` };
+  }
+  if (candidates.length === 1) {
+    const { tier, fact } = candidates[0]!;
     const admission: FactAdmissionStatus = admissionByFact.get(`${tier}:${fact.id}`) ?? { slot: null };
     if (json) return { success: true, output: JSON.stringify({ schemaVersion: 1, ...factReport(fact, tier, admission), estimated: projection.estimated, admission_reasons: projection.omissions.filter((item) => item.id === fact.id && (item.tier === undefined || item.tier === tier)), limits: MEMORY_LIMITS }, null, 2) };
     const lines = [
       `Memory ${fact.id}`,
       `Tier: ${tier}`,
+      `Target: ${targetLabel(tier, fact.id)}`,
       `Category: ${fact.category}`,
       `Source: ${fact.source} · confidence ${fact.confidence} · uses ${fact.use_count}`,
       `Pinned: ${fact.pinned ? "yes" : "no"}`,
@@ -246,10 +271,10 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
     ];
     return { success: true, output: lines.join("\n") };
   }
-  if (options.trusted === true && loaded.working && loaded.working.session_id === id) {
+  if (explicitTier === undefined && options.trusted === true && loaded.working && loaded.working.session_id === id) {
     return { success: true, output: JSON.stringify({ schemaVersion: 1, kind: "working", ...loaded.working }, null, 2) };
   }
-  const digest = options.trusted === true ? loaded.digests.find((item) => item.session_id === id) : undefined;
+  const digest = explicitTier === undefined && options.trusted === true ? loaded.digests.find((item) => item.session_id === id) : undefined;
   if (digest) return { success: true, output: JSON.stringify({ schemaVersion: 1, kind: "digest", ...digest }, null, 2) };
   const suffix = options.trusted === true ? "" : " (project memory requires a trusted workspace)";
   return { success: false, output: `Memory record not found: ${safeText(id)}${suffix}` };
@@ -299,8 +324,9 @@ function parseAdd(args: readonly MemoryToken[]): { category: MemoryCategory; sta
   return { category, statement, tier, scopePaths, ...(supersedes ? { supersedes } : {}), ...(pinned !== undefined ? { pinned } : {}), ...(confirm ? { confirm } : {}), json, dryRun };
 }
 
-function parseDelete(args: readonly MemoryToken[]): { id: string; confirm?: string; dryRun: boolean; json: boolean } | string {
+function parseDelete(args: readonly MemoryToken[]): { id: string; tier?: MemoryTier; confirm?: string; dryRun: boolean; json: boolean } | string {
   let id = "";
+  let explicitTier: MemoryTier | undefined;
   let confirm: string | undefined;
   let dryRun = false;
   let json = false;
@@ -309,17 +335,25 @@ function parseDelete(args: readonly MemoryToken[]): { id: string; confirm?: stri
     const arg = token.value;
     if (!token.quoted && arg === "--dry-run") { dryRun = true; continue; }
     if (!token.quoted && arg === "--json") { json = true; continue; }
+    if (!token.quoted && arg === "--tier") {
+      const value = args[++i]?.value;
+      if (value !== "global" && value !== "project") return "--tier requires global or project";
+      explicitTier = value;
+      continue;
+    }
     if (!token.quoted && arg === "--confirm") {
       const value = args[++i]?.value;
       if (!value) return "--confirm requires the fresh preview digest";
       confirm = value;
       continue;
     }
-    if ((!token.quoted && arg.startsWith("--")) || id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
+    if ((!token.quoted && arg.startsWith("--")) || id) return "Usage: /memory delete [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json]";
     id = arg;
   }
-  if (!id) return "Usage: /memory delete <id> [--confirm <digest>] [--dry-run] [--json]";
-  return { id, ...(confirm ? { confirm } : {}), dryRun, json };
+  if (!id) return "Usage: /memory delete [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json]";
+  const target = parseTargetSpec(id, explicitTier);
+  if (typeof target === "string") return target;
+  return { id: target.id, ...(target.tier ? { tier: target.tier } : {}), ...(confirm ? { confirm } : {}), dryRun, json };
 }
 
 
@@ -335,11 +369,26 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
   try {
     if (command === "list") return listMemory(options, plainTokens(tokens.slice(1)));
     if (command === "show") {
-      const rest = plainTokens(tokens.slice(1));
-      const json = rest.includes("--json");
-      const id = rest.find((item) => item !== "--json") ?? "";
-      if (rest.some((item) => item !== "--json" && item !== id)) return { success: false, output: "Usage: /memory show <id>" };
-      return showMemory(options, id, json);
+      let id = "";
+      let json = false;
+      let explicitTier: MemoryTier | undefined;
+      for (let i = 1; i < tokens.length; i++) {
+        const token = tokens[i]!;
+        const arg = token.value;
+        if (!token.quoted && arg === "--json") { json = true; continue; }
+        if (!token.quoted && arg === "--tier") {
+          const value = tokens[++i]?.value;
+          if (value !== "global" && value !== "project") return { success: false, output: "--tier requires global or project" };
+          explicitTier = value;
+          continue;
+        }
+        if ((!token.quoted && arg.startsWith("--")) || id) return { success: false, output: "Usage: /memory show [<global|project>:]<id> [--tier global|project] [--json]" };
+        id = arg;
+      }
+      if (!id) return { success: false, output: "Usage: /memory show [<global|project>:]<id> [--tier global|project] [--json]" };
+      const target = parseTargetSpec(id, explicitTier);
+      if (typeof target === "string") return { success: false, output: target };
+      return showMemory(options, target.id, target.tier, json);
     }
     if (command === "add") {
       const parsed = parseAdd(tokens.slice(1));
@@ -422,78 +471,98 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
     }
     if (command === "pin" || command === "unpin") {
       let id = "";
+      let explicitTier: MemoryTier | undefined;
       let dryRun = options.dryRun === true;
       let json = false;
       let confirm: string | undefined;
-      for (let i = 0; i < tokens.slice(1).length; i++) {
-        const token = tokens.slice(1)[i]!;
+      for (let i = 1; i < tokens.length; i++) {
+        const token = tokens[i]!;
         const arg = token.value;
         if (!token.quoted && arg === "--dry-run") { dryRun = true; continue; }
         if (!token.quoted && arg === "--json") { json = true; continue; }
+        if (!token.quoted && arg === "--tier") {
+          const value = tokens[++i]?.value;
+          if (value !== "global" && value !== "project") return { success: false, output: "--tier requires global or project" };
+          explicitTier = value;
+          continue;
+        }
         if (!token.quoted && arg === "--confirm") {
-          const value = tokens.slice(1)[++i]?.value;
+          const value = tokens[++i]?.value;
           if (!value) return { success: false, output: "--confirm requires the fresh preview digest" };
           confirm = value;
           continue;
         }
-        if ((!token.quoted && arg.startsWith("--")) || id) return { success: false, output: `Usage: /memory ${command} <id> [--confirm <digest>] [--dry-run] [--json]` };
+        if ((!token.quoted && arg.startsWith("--")) || id) return { success: false, output: `Usage: /memory ${command} [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json]` };
         id = arg;
       }
-      if (!id) return { success: false, output: `Usage: /memory ${command} <id> [--confirm <digest>] [--dry-run] [--json]` };
+      if (!id) return { success: false, output: `Usage: /memory ${command} [<global|project>:]<id> [--tier global|project] [--confirm <digest>] [--dry-run] [--json]` };
+      const target = parseTargetSpec(id, explicitTier);
+      if (typeof target === "string") return { success: false, output: target };
       const blocked = mutationAllowed(options, dryRun);
       if (blocked) return { success: false, output: blocked };
-      const preview = previewMemoryPin({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id, pinned: command === "pin" });
+      const preview = previewMemoryPin({
+        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+        id: target.id, ...(target.tier ? { tier: target.tier } : {}), pinned: command === "pin",
+      });
+      const previewLabel = targetLabel(preview.tier, preview.fact.id);
       const previewOnly = dryRun || confirm === undefined;
       if (previewOnly) {
         const report = {
           schemaVersion: 1, preview: true, confirmed: false, dry_run: dryRun, action: command,
-          id: preview.fact.id, tier: preview.tier, current_pinned: preview.fact.pinned, requested_pinned: preview.pinned,
+          id: preview.fact.id, tier: preview.tier, target: previewLabel, current_pinned: preview.fact.pinned, requested_pinned: preview.pinned,
           fact: factReport(preview.fact, preview.tier), revision: preview.revision,
         };
         if (json) return { success: true, mutated: false, output: JSON.stringify(report, null, 2) };
         const label = command === "pin" ? "pin" : "unpin";
         const lines = [
           dryRun
-            ? `Would ${label} memory ${preview.fact.id} (${preview.tier}, ${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})${options.dryRun === true ? " [launch dry-run]" : ""}`
-            : `${command === "pin" ? "Pin" : "Unpin"} preview: memory ${preview.fact.id} (${preview.tier}, ${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`,
+            ? `Would ${label} memory ${previewLabel} (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})${options.dryRun === true ? " [launch dry-run]" : ""}`
+            : `${command === "pin" ? "Pin" : "Unpin"} preview: memory ${previewLabel} (${preview.fact.category}${preview.fact.pinned ? ", pinned" : ""})`,
           ...(dryRun ? [] : [`Current pin: ${preview.fact.pinned ? "yes" : "no"} -> requested: ${preview.pinned ? "yes" : "no"}`]),
           `Digest: ${preview.revision}`,
-          ...(dryRun ? [] : [`Confirmation required: rerun with --confirm ${preview.revision}`]),
+          ...(dryRun ? [] : [`Confirmation required: rerun with --confirm ${preview.revision} (target ${previewLabel})`]),
         ];
         return { success: true, mutated: false, output: lines.join("\n") };
       }
       if (confirm !== preview.revision) {
         throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory fact or pin state changed since preview; run the command again for a fresh digest");
       }
-      const fact = setMemoryPin({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id, pinned: command === "pin", expectedRevision: confirm });
+      const fact = setMemoryPin({
+        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+        tier: preview.tier, id: preview.fact.id, pinned: command === "pin", expectedRevision: confirm,
+      });
       if (json) {
         return {
           success: true, mutated: true,
-          output: JSON.stringify({ schemaVersion: 1, preview: false, confirmed: true, action: command, fact: factReport(fact, preview.tier), revision: preview.revision }, null, 2),
+          output: JSON.stringify({ schemaVersion: 1, preview: false, confirmed: true, action: command, tier: preview.tier, target: previewLabel, fact: factReport(fact, preview.tier), revision: preview.revision }, null, 2),
         };
       }
-      return { success: true, mutated: true, output: `${command === "pin" ? "Pinned" : "Unpinned"} memory ${fact.id}` };
+      return { success: true, mutated: true, output: `${command === "pin" ? "Pinned" : "Unpinned"} memory ${previewLabel}` };
     }
     if (command === "delete") {
       const parsed = parseDelete(tokens.slice(1));
       if (typeof parsed === "string") return { success: false, output: parsed };
-      const preview = previewMemoryDelete({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id: parsed.id });
+      const preview = previewMemoryDelete({
+        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+        id: parsed.id, ...(parsed.tier ? { tier: parsed.tier } : {}),
+      });
+      const previewLabel = targetLabel(preview.tier, preview.id);
       const dryRun = parsed.dryRun || options.dryRun === true;
       const statement = safeText(preview.fact.statement);
       const previewReport = {
-        schemaVersion: 1, dry_run: dryRun, deleted: false, id: preview.id, tier: preview.tier,
+        schemaVersion: 1, dry_run: dryRun, deleted: false, id: preview.id, tier: preview.tier, target: previewLabel,
         category: preview.fact.category, pinned: preview.pinned, statement,
         archive_matches: preview.archiveMatches, revision: preview.revision,
       };
       if (!parsed.confirm || dryRun) {
         const lines = [
-          `Delete preview: ${preview.id} (${preview.tier}, ${preview.fact.category}${preview.pinned ? ", pinned" : ""})`,
+          `Delete preview: ${previewLabel} (${preview.fact.category}${preview.pinned ? ", pinned" : ""})`,
           `Statement: ${statement ?? "(redacted)"}`,
           `Archive matches: ${preview.archiveMatches}`,
           `Digest: ${preview.revision}`,
           dryRun
-            ? `Dry run: no memory was changed.${parsed.confirm ? "" : ` Run /memory delete ${preview.id} --confirm ${preview.revision} to apply.`}`
-            : `Confirmation required: run /memory delete ${preview.id} --confirm ${preview.revision}`,
+            ? `Dry run: no memory was changed.${parsed.confirm ? "" : ` Run /memory delete ${previewLabel} --confirm ${preview.revision} to apply.`}`
+            : `Confirmation required: run /memory delete ${previewLabel} --confirm ${preview.revision}`,
         ];
         return { success: true, mutated: false, output: parsed.json ? JSON.stringify(previewReport, null, 2) : lines.join("\n") };
       }
@@ -503,7 +572,8 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
         throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run /memory delete again for a fresh digest");
       }
       const result = deleteMemoryFactDetailed({
-        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, id: parsed.id,
+        workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+        tier: preview.tier, id: preview.id,
         expectedRevision: parsed.confirm, ...(options.now ? { now: options.now } : {}),
       });
       const warnings = [...result.warnings];
@@ -512,7 +582,7 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
         return {
           success: true, mutated: true,
           output: JSON.stringify({
-            schemaVersion: 1, deleted: true, id: result.fact.id, tier: result.tier,
+            schemaVersion: 1, deleted: true, id: result.fact.id, tier: result.tier, target: targetLabel(result.tier, result.fact.id),
             category: result.fact.category, pinned: result.fact.pinned,
             archive_matches: result.archiveMatches, archive_purged: result.archivePurged,
             warnings: warnings.map(safeText),
@@ -522,7 +592,7 @@ export function executeMemoryCommand(args: string, options: MemoryCommandOptions
       const extras = warnings.length ? ["", ...warnings.map((warning) => `! ${safeText(warning)}`)] : [];
       return {
         success: true, mutated: true,
-        output: [`Deleted memory ${result.fact.id} (${result.fact.category}, ${result.tier}${result.fact.pinned ? ", pinned" : ""})`, `Archive records purged: ${result.archivePurged}`, ...extras].join("\n"),
+        output: [`Deleted memory ${targetLabel(result.tier, result.fact.id)} (${result.fact.category}${result.fact.pinned ? ", pinned" : ""})`, `Archive records purged: ${result.archivePurged}`, ...extras].join("\n"),
       };
     }
     if (command === "prune") {

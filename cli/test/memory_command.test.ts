@@ -1361,6 +1361,97 @@ test("list admission labels are tier-qualified when global and project stores sh
   }
 });
 
+test("shared fact IDs require tier-qualified selection, preview and confirmation", () => {
+  const f = fixture();
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    addConfirmed(options, 'add invariant "GLOBAL-SHARED-TARGET-FACT" --global');
+    addConfirmed(options, 'add invariant "PROJECT-SHARED-TARGET-FACT"');
+    const globalFact = decodeMemory("user", fs.readFileSync(paths.userFacts)).map((fact) => ({ ...fact, id: "shared-target" }));
+    const projectFact = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => ({ ...fact, id: "shared-target" }));
+    fs.writeFileSync(paths.userFacts, encodeMemory("user", globalFact), { mode: 0o600 });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", projectFact), { mode: 0o600 });
+
+    const bareShow = executeMemoryCommand("show shared-target", options);
+    assert.equal(bareShow.success, false);
+    assert.match(bareShow.output, /MEMORY_TARGET_AMBIGUOUS/);
+    const globalShow = executeMemoryCommand("show global:shared-target", options);
+    assert.equal(globalShow.success, true, globalShow.output);
+    assert.match(globalShow.output, /Tier: global/);
+    assert.match(globalShow.output, /GLOBAL-SHARED-TARGET-FACT/);
+    assert.doesNotMatch(globalShow.output, /PROJECT-SHARED-TARGET-FACT/);
+    const projectShow = executeMemoryCommand("show shared-target --tier project", options);
+    assert.equal(projectShow.success, true, projectShow.output);
+    assert.match(projectShow.output, /Tier: project/);
+    assert.match(projectShow.output, /PROJECT-SHARED-TARGET-FACT/);
+
+    const barePin = executeMemoryCommand("pin shared-target", options);
+    assert.equal(barePin.success, false);
+    assert.match(barePin.output, /MEMORY_TARGET_AMBIGUOUS/);
+    const pinPreviewRun = executeMemoryCommand("pin project:shared-target --json", options);
+    assert.equal(pinPreviewRun.success, true, pinPreviewRun.output);
+    const pinPreview = JSON.parse(pinPreviewRun.output);
+    assert.equal(pinPreview.tier, "project");
+    assert.equal(pinPreview.target, "project:shared-target");
+    assert.equal(pinPreview.fact.statement, "PROJECT-SHARED-TARGET-FACT");
+    const pinned = executeMemoryCommand(`pin project:shared-target --confirm ${pinPreview.revision}`, options);
+    assert.equal(pinned.success, true, pinned.output);
+    const afterPin = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(afterPin.userFacts[0]?.pinned, false, "qualified project pin does not touch the global fact");
+    assert.equal(afterPin.projectFacts[0]?.pinned, true);
+
+    const bareDelete = executeMemoryCommand("delete shared-target", options);
+    assert.equal(bareDelete.success, false);
+    assert.match(bareDelete.output, /MEMORY_TARGET_AMBIGUOUS/);
+    const deletePreviewRun = executeMemoryCommand("delete project:shared-target --json", options);
+    assert.equal(deletePreviewRun.success, true, deletePreviewRun.output);
+    const deletePreview = JSON.parse(deletePreviewRun.output);
+    assert.equal(deletePreview.tier, "project");
+    assert.equal(deletePreview.target, "project:shared-target");
+    assert.equal(deletePreview.statement, "PROJECT-SHARED-TARGET-FACT");
+    const deleted = executeMemoryCommand(`delete project:shared-target --confirm ${deletePreview.revision}`, options);
+    assert.equal(deleted.success, true, deleted.output);
+    assert.match(deleted.output, /project:shared-target/);
+    const remaining = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(remaining.userFacts.length, 1, "qualified project deletion leaves the global fact in place");
+    assert.equal(remaining.projectFacts.length, 0);
+    const globalNow = executeMemoryCommand("show shared-target", options);
+    assert.equal(globalNow.success, true, globalNow.output);
+    assert.match(globalNow.output, /Tier: global/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("confirmation stays bound to the previewed tier when the same ID appears in the other store", () => {
+  const f = fixture();
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const globalAdded = addConfirmed(options, 'add invariant "BOUND-GLOBAL-FACT" --global --json');
+    const globalId = JSON.parse(globalAdded.output).fact.id;
+    const preview = JSON.parse(executeMemoryCommand(`pin ${globalId} --json`, options).output);
+    assert.equal(preview.tier, "global");
+    addConfirmed(options, 'add invariant "BOUND-PROJECT-FACT" --json');
+    const projectFact = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => ({ ...fact, id: globalId }));
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", projectFact), { mode: 0o600 });
+    const ambiguousConfirm = executeMemoryCommand(`pin ${globalId} --confirm ${preview.revision}`, options);
+    assert.equal(ambiguousConfirm.success, false);
+    assert.match(ambiguousConfirm.output, /MEMORY_TARGET_AMBIGUOUS/);
+    let state = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(state.userFacts[0]?.pinned, false, "ambiguous confirmation leaves both tiers unchanged");
+    assert.equal(state.projectFacts[0]?.pinned, false);
+    const qualifiedConfirm = executeMemoryCommand(`pin global:${globalId} --confirm ${preview.revision}`, options);
+    assert.equal(qualifiedConfirm.success, true, qualifiedConfirm.output);
+    state = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(state.userFacts[0]?.pinned, true, "qualified confirmation applies only to the previewed tier");
+    assert.equal(state.projectFacts[0]?.pinned, false);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("prune previews report candidate sizes and retained pins in text and JSON", () => {
   const f = fixture();
   try {
