@@ -309,3 +309,23 @@ test("a refusal part beats an output-limit status, and a stream refusal beats co
   assert.equal(r.finish, "refusal");
   assert.equal(r.message.tool_calls, undefined);
 });
+||||||| ea62dd018
+
+
+test("a refusal in a completed content part or message item latches without any delta, against a tool-only final (DR21 review)", () => {
+  const call = { type: "function_call", call_id: "c1", name: "run_command", arguments: "{}", status: "completed" };
+  const events: Array<[string, unknown[]]> = [
+    ["content part", [{ type: "response.content_part.done", part: { type: "refusal", refusal: "no way" } }]],
+    ["message item", [{ type: "response.output_item.done", output_index: 0, item: { type: "message", content: [{ type: "refusal", refusal: "no way" }] } }]],
+  ];
+  for (const [label, before] of events) {
+    const p = responsesStreamParser("openai", false);
+    for (const ev of before) p.event("", ev);
+    p.event("", { type: "response.completed", response: { status: "completed", output: [call] } });
+    const r = p.result();
+    assert.equal(r.finish, "refusal", label);
+    assert.equal(r.message.tool_calls, undefined, label);
+    assert.equal(r.text, "no way", label);
+    assert.equal(p.text(), "", label);
+  }
+});

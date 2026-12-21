@@ -192,7 +192,7 @@ describe("gemini: through the client", () => {
           res.end(stream ? sse(body) : JSON.stringify(body));
         });
       });
-      const e: any = await ask(new LocalLlmClient(config()), stream).then(() => assert.fail("expected a refusal"), (err) => err);
+      const e = await ask(new LocalLlmClient(config()), stream).then(() => assert.fail("expected a refusal"), (err: { kind?: string; message: string; partialText?: string }) => err);
       assert.equal(e.kind, "protocol_error");
       assert.match(e.message, /I cannot use/);
       assert.doesNotMatch(JSON.stringify([e.message, e.partialText, UsageLedger.global().all()]), /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/);
@@ -222,7 +222,7 @@ describe("gemini: through the client", () => {
           });
         });
         const client = new LocalLlmClient(config());
-        if (kind) await assert.rejects(ask(client, stream), (e: any) => e.kind === kind, name);
+        if (kind) await assert.rejects(ask(client, stream), (e: { kind?: string }) => e.kind === kind, name);
         else assert.equal((await ask(client, stream)).content, "partial", name);
         assert.deepEqual(UsageLedger.global().all().map((r) => r.outcome), [kind ? "failed" : "completed"], name);
       }
