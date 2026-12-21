@@ -556,6 +556,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - `/memory list` and `show` admission projections now use the exact loaded memory snapshot shown by inspection instead
   of rereading stores, so displayed records and admission totals cannot combine two revisions.
 
+`c071cf093` (review turn at head `70e9aad31`) addresses comment 7904673220:
+
+- Structured observation paths are scoped to the active turn and exact successful result:
+  - The map is cleared on `resetConversation`, `restoreSession`, `restoreMemoryPrefix` (recovery/restore), at each new
+    non-delegated turn, and at dispatch entry before any early duplicate/refusal return; failures also remove the entry.
+  - Target extraction skips error/refused tool messages before consulting cached structured paths.
+  - Regression test runs a two-turn provider fixture: first turn reads apple+pear with call IDs `call_0`/`call_1`,
+    resets conversation, second turn reads apple twice with the same pair of IDs (second blocked as duplicate), and
+    verifies the next provider payload contains only apple's scoped fact; step-notice coverage is retained.
+- Digest saves recheck scan room before creating a new file: after pre-pruning, an absent destination is refused with
+  `MEMORY_RETENTION_INCOMPLETE` when the directory is already at the 1,024-entry bound (for example ten canonical
+  digests plus 1,014 non-canonical aliases), while same-session updates replace in place and remain writable. Tests
+  cover preserved aliases, refused new save, and successful same-session update at the bound.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -666,4 +680,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   and `context_convergence` tests pass.
 - Follow-up review fixes for `d999f4042`: same gates exit 0; focused suites including skill injection, capacity and
   sidecar tests 248 passed on Node 24 and 248 passed on Node 22 (sequential file execution); isolated `request_shape`
+  and `context_convergence` tests pass.
+- Follow-up review fixes for `70e9aad31`: same gates exit 0; focused suites including skill injection, capacity and
+  sidecar tests 250 passed on Node 24 and 250 passed on Node 22 (sequential file execution); isolated `request_shape`
   and `context_convergence` tests pass.
