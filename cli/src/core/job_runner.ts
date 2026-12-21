@@ -215,12 +215,14 @@ const stillBlockedAs = (job: JobRecord, ack: ResumeAck): boolean => job.state ==
 export type ResumeOutcome = { accepted: JobRecord } | { refused: string } | undefined;
 
 export function resumeOutcome(paths: RunnerPaths, requestId: string, jobId: string): ResumeOutcome {
-  const refused = requestRefusal(paths, requestId);
-  if (refused !== undefined) return { refused };
+  // A request the runner carried out is accepted whatever else was written about it: its answer is its own acknowledgement.
   const ack = readResumeAck(paths, requestId);
-  if (!ack || ack.jobId !== jobId || ack.phase !== "committed") return undefined;
-  const current = readJob(paths, jobId);
-  return current ? { accepted: current } : undefined;
+  if (ack && ack.jobId === jobId && ack.phase === "committed") {
+    const current = readJob(paths, jobId);
+    if (current) return { accepted: current };
+  }
+  const refused = requestRefusal(paths, requestId);
+  return refused === undefined ? undefined : { refused };
 }
 
 const euidOf = (): number | undefined => (typeof process.geteuid === "function" ? process.geteuid() : undefined);
@@ -251,16 +253,13 @@ function readPrivateRegular(file: string, limit: number): Buffer | undefined {
 
 /**
  * Makes an independent, durable copy of the BLOCKED receipt under its archive name and checks it. The receipt must be
- * a private, bounded regular file; an archive that is a link, shares the receipt, or holds other bytes is refused. A
- * receipt already gone is accepted only when its archive is already in place (a resume the runner had begun).
+ * a private, bounded regular file, present while the job is BLOCKED; an archive that is a link, shares the receipt, or
+ * holds other bytes is refused, and an archive is never evidence on its own.
  */
 function archiveReceipt(receipt: string, archive: string): void {
   const bytes = readPrivateRegular(receipt, RECEIPT_JSON_LIMIT);
   const archived = readPrivateRegular(archive, RECEIPT_JSON_LIMIT);
-  if (bytes === undefined) {
-    if (archived === undefined) throw new RunnerStoreError("the BLOCKED job has no receipt to archive");
-    return;
-  }
+  if (bytes === undefined) throw new RunnerStoreError("the BLOCKED job has no receipt to archive");
   if (archived !== undefined) {
     if (!archived.equals(bytes)) throw new RunnerStoreError(`${path.basename(archive)} already holds a different receipt`);
     return;
@@ -341,6 +340,8 @@ export class JobRunner {
   private readonly settled = new Set<string>();
   private keyOf?: (job: JobRecord) => string | undefined;
   private holders = new Map<string, Set<string>>();
+  /** Resumes whose QUEUED record is written but whose acknowledgement is still `prepared`. */
+  private readonly unfinished = new Set<string>();
   private wake: (() => void) | undefined;
   private readonly scheduler: ScheduleEngine | undefined;
   private readonly firer: TriggerFirer | undefined;
@@ -427,12 +428,21 @@ export class JobRunner {
     }
   }
 
+  private retryAcknowledgements(): void {
+    for (const id of [...this.unfinished]) {
+      const ack = readResumeAck(this.paths, id);
+      if (!ack || ack.phase === "committed") { this.unfinished.delete(id); continue; }
+      try { this.markCommitted(ack); this.unfinished.delete(id); } catch { /* tried again on the next pass */ }
+    }
+  }
+
   private markCommitted(ack: ResumeAck): void {
     writePrivateJson(path.join(this.paths.accepted, `${ack.requestId}.json`), { ...ack, phase: "committed" });
   }
 
   /** One pass: read requests, settle workers that ended, enforce deadlines, start queued jobs. */
   tick(): void {
+    this.retryAcknowledgements();
     this.readInbox();
     if (!this.stopping) this.scheduler?.tick();
     if (!this.stopping) this.firer?.tick();
@@ -662,7 +672,11 @@ export class JobRunner {
     archiveReceipt(this.paths.receipt(job.id), this.receiptArchive(job));
     writeJob(this.paths, transition(job, "QUEUED", this.now()));
     this.settled.delete(job.id);
-    this.markCommitted(ack);
+    // QUEUED is durable: from here the resume happened. Finalising its acknowledgement is retried, never refused.
+    try { this.markCommitted(ack); } catch (error) {
+      this.unfinished.add(ack.requestId);
+      this.log(`resume ${ack.requestId}: the acknowledgement is not finalised yet (${error instanceof Error ? error.message : String(error)})`);
+    }
     // Nothing below changes the answer: the archive holds the receipt and the next ending overwrites this one.
     try { fs.rmSync(this.paths.receipt(job.id), { force: true }); } catch { /* left in place */ }
   }

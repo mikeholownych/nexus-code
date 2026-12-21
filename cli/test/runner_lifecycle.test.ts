@@ -480,3 +480,45 @@ test("an inbox request that cannot be removed after it was carried out is not re
     assert.equal(w.b.job(w.id).attempts.length, attempts + 1);
   } finally { await w.done(); }
 });
+
+// DR42 review cycle 2.
+test("a failure to finalise the acknowledgement after QUEUED is written is not a refusal, and the answer is accepted", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    let ackFile = "";
+    // The clock is read just before the QUEUED record is written, after `prepared` exists: from then on the
+    // acknowledgement directory refuses writes, so `committed` cannot be written.
+    const runner = restart(w, { now: () => { if (ackFile && fs.existsSync(ackFile)) fs.chmodSync(w.b.paths.accepted, 0o500); return new Date(); } });
+    const id = submitRequest(w.b.paths, { kind: "resume", jobId: w.id });
+    ackFile = path.join(w.b.paths.accepted, `${id}.json`);
+    try { runner.tick(); } finally { fs.chmodSync(w.b.paths.accepted, 0o700); }
+    ackFile = "";
+    assert.equal(requestRefusal(w.b.paths, id), undefined, "QUEUED was written: no refusal");
+    runner.tick(); // the unfinished acknowledgement is finalised on a later pass
+    const outcome = resumeOutcome(w.b.paths, id, w.id);
+    assert.ok(outcome && "accepted" in outcome, JSON.stringify(outcome));
+    await w.b.drive(runner, () => w.b.job(w.id).attempts.length === attempts + 1);
+    // A restart changes nothing about the answer, and nothing runs twice.
+    runner.abandon();
+    const again = restart(w);
+    again.tick();
+    assert.ok(resumeOutcome(w.b.paths, id, w.id) && "accepted" in resumeOutcome(w.b.paths, id, w.id)!);
+    assert.equal(w.b.job(w.id).attempts.length, attempts + 1);
+  } finally { fs.chmodSync(w.b.paths.accepted, 0o700); await w.done(); }
+});
+
+test("an unrelated private file at the archive name is not evidence: a resume with no receipt is refused", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    const runner = restart(w);
+    fs.rmSync(w.b.paths.receipt(w.id));
+    fs.writeFileSync(path.join(w.b.paths.jobDir(w.id), `receipt.blocked-${attempts}.json`), "{}\n", { mode: 0o600 });
+    const id = submitRequest(w.b.paths, { kind: "resume", jobId: w.id });
+    runner.tick();
+    assert.ok(requestRefusal(w.b.paths, id));
+    assert.equal(w.b.job(w.id).state, "BLOCKED");
+    assert.equal(w.b.job(w.id).attempts.length, attempts);
+  } finally { await w.done(); }
+});
