@@ -2032,7 +2032,14 @@ export class OperationRunner {
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, signal?: AbortSignal): Promise<UnitRunResult> {
-    const covered = this.qualityGateRequired() ? this.git!.reviewCandidate(frozenCandidate) : undefined;
+    let covered: FrozenOperationCandidate | undefined;
+    if (this.qualityGateRequired()) {
+      try {
+        covered = this.git!.reviewCandidate(frozenCandidate);
+      } catch (error: unknown) {
+        return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
     if (covered && covered.changedPaths.length > 0) {
       const record = this.state.qualityChanges.find((change) =>
         change.binding.sourceUnitId === unit.id && change.binding.candidateRevision === frozenCandidate.candidateRevision);

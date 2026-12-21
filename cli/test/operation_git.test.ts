@@ -1960,3 +1960,56 @@ test("DR225 D449: evidence that covers only the last commit is not accepted afte
   assert.equal(resumed.integrations?.length ?? 0, 0);
   assert.match(JSON.stringify(resumed.units[0].blocked), /covers only part of the unit's commits/);
 });
+
+test("DR225 D449: a unit worktree that vanished before a resumed integration is a decision, not a crash", async () => {
+  const { state, executor } = precommittingRun();
+  type Internals = { git: { integrate(...args: unknown[]): unknown } };
+  const first = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  (first as unknown as Internals).git.integrate = () => { throw new Error("process ended"); };
+  await first.run().catch(() => {});
+  const resumed = JSON.parse(JSON.stringify(state)) as DurableOperationState;
+  resumed.units[0].status = "RUNNING";
+  delete resumed.units[0].blocked;
+  resumed.status = "RUNNING";
+  fs.rmSync(resumed.git!.units.u1.worktree, { recursive: true, force: true });
+  await new OperationRunner(resumed, { executor, clock: clock(), persist: () => {} }).run();
+  assert.equal(resumed.integrations?.length ?? 0, 0);
+  assert.match(JSON.stringify(resumed.units[0].blocked ?? resumed.blocked), /frozen review packet could not be materialized/);
+});
+
+test("DR225 D449: a unit whose commits net to nothing is integrated without a review", async () => {
+  const root = repo();
+  const state = isolatedState([{ id: "u1" }], root);
+  const reviewed: string[][] = [];
+  const inner = assuranceExecutor({
+    async run(_unit, _resource, ctx) {
+      commitIn(ctx.workspace!, "scratch.txt", "temporary\n");
+      git(ctx.workspace!, ["rm", "-q", "scratch.txt"]);
+      git(ctx.workspace!, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "undo"]);
+      return completed();
+    },
+  });
+  const executor: WorkUnitExecutor = {
+    integrationPolicy: inner.integrationPolicy,
+    run(current, selected, ctx) {
+      if (ctx.qualityReviewDiff) reviewed.push(ctx.qualityReviewDiff.changedPaths);
+      return inner.run(current, selected, ctx);
+    },
+  };
+  await new OperationRunner(state, { executor, clock: clock(), persist: () => {} }).run();
+  assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
+  assert.deepEqual(reviewed, []);
+});
+
+test("DR225 D449: a unit branch that merged the integration branch is not reviewed from its base, which would include other units' files", () => {
+  const { p, ops } = freshOps("dr225-merged-in");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(p.integrationWorktree, "extra.txt"), "another unit\n");
+  git(p.integrationWorktree, ["add", "extra.txt"]);
+  git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "another unit"]);
+  commitIn(prep.workspace, "mine.txt", "mine\n");
+  git(prep.workspace, ["-c", "user.name=N", "-c", "user.email=n@l", "merge", "-q", "--no-edit", p.integrationBranch]);
+  fs.writeFileSync(path.join(prep.workspace, "pending.txt"), "pending\n");
+  const frozen = ops.freezeCandidate("u1");
+  assert.throws(() => ops.reviewCandidate(frozen), /merge commits.*another unit's work/);
+});

@@ -317,7 +317,16 @@ export class OperationGit {
     const entry = this.unitState(frozen.unitId);
     if (!entry) throw new Error(`unit ${frozen.unitId} has no worktree recorded for quality review`);
     if (entry.baseCommit === frozen.baseRevision) return frozen;
-    return this.candidateRange(frozen.unitId, trustedGitArgs(entry.worktree), entry.baseCommit, frozen.candidateRevision);
+    const pin = trustedGitArgs(entry.worktree);
+    const merges = execFileSync("git", [...pin, ...GIT_SAFE, "rev-list", "--merges", "--count", `${entry.baseCommit}..${frozen.candidateRevision}`], {
+      cwd: entry.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS, env: safeGitEnv(undefined),
+    }).trim();
+    // A unit that merged the integration branch (the documented conflict recovery) would be reviewed with every earlier
+    // unit's files from its base: a different, larger change than it submits. Refused by name rather than guessed at.
+    if (merges !== "0") {
+      throw new Error(`unit ${frozen.unitId}'s branch contains merge commits, so its delta from the unit base would include another unit's work; stop the operation and rerun the unit from the current integration tip`);
+    }
+    return this.candidateRange(frozen.unitId, pin, entry.baseCommit, frozen.candidateRevision);
   }
 
   private candidateRange(unitId: string, pin: string[], baseRevision: string, candidateRevision: string): FrozenOperationCandidate {
