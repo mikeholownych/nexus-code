@@ -18,6 +18,8 @@ export interface TestRunResult {
   exitCode?: number;
   /** The executor itself failed (it returned failure, threw, or gave no exit status): the command may never have run. */
   executorFailed?: boolean;
+  /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
+  cancelled?: boolean;
   rawOutput: string;
   failures: string[];
   diagnostics: Diagnostic[];
@@ -838,39 +840,60 @@ export function runTestSuite(workspace: string, filterPattern?: string): TestRun
 
   const ran = runVerifierShell(command, root, verifierTimeoutSecs() * 1000);
   const rawOutput = ran.exitCode === 127 ? `${ran.output}\n${environmentHint()}` : ran.output;
-  const success = ran.success;
-
-  return summarizeTestRun(command, success, rawOutput);
+  const summary = summarizeTestRun(command, ran.success && !ran.timedOut, rawOutput);
+  return {
+    ...summary,
+    ...(typeof ran.exitCode === "number" ? { exitCode: ran.exitCode } : {}),
+    ...(ran.timedOut ? { timedOut: true } : {}),
+    // No exit status and no deadline: the shell never produced an outcome (spawn failure), not a product failure.
+    ...(ran.exitCode === null && !ran.timedOut ? { executorFailed: true } : {}),
+  };
 }
 
 export interface ParsedExecution {
   succeeded: boolean;
   timedOut: boolean;
+  /** The run was cancelled; carried separately from timedOut and never a success. */
+  cancelled?: boolean;
+  /** The executor returned no usable execution evidence (malformed output, or an exit-less result that was neither a timeout nor a cancellation). */
+  evidenceMissing?: boolean;
   /** Undefined when the runner returned no execution envelope (the command's exit status is then unknown). */
   exitCode?: number | null;
   rawOutput: string;
 }
 
-/** Unwrap the runner's envelope; a killed or timed-out command has `exit_code: null`. */
-export function parseExecution(result: { success: boolean; output: string; error?: string; timedOut?: boolean }): ParsedExecution {
+/**
+ * Unwrap the runner's envelope; a killed or timed-out command has `exit_code: null`. A timeout or cancellation reported
+ * by either layer (the transport result or the envelope) is kept: a zero exit in the other layer cannot turn it into success.
+ */
+export function parseExecution(result: { success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }): ParsedExecution {
   let succeeded = false;
   let timedOut = result.timedOut === true;
+  let cancelled = result.cancelled === true;
+  let evidenceMissing = false;
   let exitCode: number | null | undefined;
   let rawOutput = [result.output, result.error].filter(Boolean).join("\n");
   if (result.success) {
+    evidenceMissing = true;
     try {
       const execution = JSON.parse(result.output);
       if (execution && typeof execution === "object" && "exit_code" in execution) {
-        timedOut = execution.timed_out === true;
+        timedOut = timedOut || execution.timed_out === true;
+        cancelled = cancelled || execution.cancelled === true;
         exitCode = typeof execution.exit_code === "number" ? execution.exit_code : null;
-        succeeded = exitCode === 0 && !timedOut;
+        succeeded = exitCode === 0 && !timedOut && !cancelled;
+        evidenceMissing = exitCode === null && !timedOut && !cancelled;
         rawOutput = [execution.stdout, execution.stderr, result.error].filter(Boolean).join("\n");
       }
     } catch {
       // Unknown executor output is not proof that the command exited successfully.
     }
   }
-  return { succeeded, timedOut, exitCode, rawOutput };
+  return {
+    succeeded, timedOut, exitCode, rawOutput,
+    ...(cancelled ? { cancelled } : {}),
+    ...(evidenceMissing ? { evidenceMissing } : {}),
+  };
 }
 
 /** Execute test discovery or an explicit verifier through the caller's mutation boundary. */
@@ -883,13 +906,15 @@ export async function runTestSuiteWithExecutor(
   if (command === "none") return summarizeTestRun("none", false, "no verifier: no verification command is configured or discovered in this workspace.");
   try {
     const result = await execute(command);
-    const { succeeded: commandSucceeded, timedOut, exitCode: parsedExit, rawOutput } = parseExecution(result);
-    const exitCode = typeof parsedExit === "number" ? parsedExit : undefined;
+    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, exitCode: parsedExit, rawOutput } = parseExecution(result);
+    // A cancelled run's exit status describes the interrupted process, not the candidate: it is not carried.
+    const exitCode = typeof parsedExit === "number" && !cancelled ? parsedExit : undefined;
     const summary = summarizeTestRun(command, commandSucceeded, rawOutput);
     const withExit = {
       ...summary,
       ...(exitCode === undefined ? {} : { exitCode }),
-      ...(!result.success ? { executorFailed: true } : {}),
+      ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {
