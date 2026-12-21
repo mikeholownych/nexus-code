@@ -503,8 +503,10 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 `62a3762d1` addresses the runtime review of `a1f3aa6b4`:
 
 - `saveSessionDigest` now checks an existing canonical destination under the writer lock; a destination holding a valid
-  digest for a different session (or unreadable bytes) raises `MEMORY_DIGEST_CONFLICT` and preserves the bytes. Tests
-  cover the refusal and preservation.
+  digest for a different session (or unreadable bytes) raises `MEMORY_DIGEST_CONFLICT` and preserves the bytes, while
+  creating at an absent path and replacing the same session ID remain allowed. Tests cover refusal/preservation and
+  positive same-ID replacement. Retention test now makes the newest session lexically last to distinguish timestamps
+  from ascending filename order.
 - Aggregate projection totals now measure the rendered Prefix span including its leading/trailing LF delimiters (and
   slot separators), matching single-Prefix and Prefix+Recall byte sums; tests cover both. README wording corrected to
   two bytes smaller.
