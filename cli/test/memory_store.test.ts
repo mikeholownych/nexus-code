@@ -985,19 +985,39 @@ test("case-sensitive identifiers remain distinct for deduplication and prune", (
   const f = fixture();
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    const first = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: "Keep src/App.ts stable" });
-    assert.throws(() => addMemoryFact({ ...options, tier: "project", category: "invariant", statement: "Keep src/app.ts stable" }), /MEMORY_CONFLICT/);
+    const pairs = [
+      ["Keep src/App.ts stable", "Keep src/app.ts stable"],
+      ["Edit App.ts carefully", "Edit app.ts carefully"],
+      ["Call Store.load during startup", "Call store.load during startup"],
+      ["Run make WarmCache before release", "Run make warmcache before release"],
+    ];
+    for (const [first, second] of pairs) {
+      const added = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: first });
+      assert.equal(added.status, "added", `control added: ${first}`);
+      assert.throws(() => addMemoryFact({ ...options, tier: "project", category: "invariant", statement: second }), /MEMORY_CONFLICT/, `${first} vs ${second}`);
+    }
+    // Ordinary sentence capitalization still coalesces.
+    const sentence = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: "Keep the build reproducible" });
+    assert.equal(sentence.status, "added");
+    const sentenceDup = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: "keep the build reproducible" });
+    assert.equal(sentenceDup.status, "duplicate");
+    assert.equal(sentenceDup.fact.id, sentence.fact.id);
+
     const paths = memoryPaths(f.workspace, f.home);
-    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1);
-    const base = first.fact;
-    const second: MemoryFact = { ...base, id: "b".repeat(32), statement: "Keep src/app.ts stable" };
-    const third: MemoryFact = { ...base, id: "c".repeat(32), statement: "Run make build always" };
-    const fourth: MemoryFact = { ...base, id: "d".repeat(32), statement: "run make build always" };
-    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [base, second, third, fourth]));
+    const stored = decodeMemory("project", fs.readFileSync(paths.projectFacts));
+    const originals = pairs.map(([statement], index) => stored.find((fact) => fact.statement === statement) ?? {
+      ...stored[0]!, id: `${index}`.padStart(32, "a"), statement,
+    });
+    const conflicts = pairs.map(([, statement], index) => ({ ...originals[index]!, id: `${index}`.padStart(32, "b"), statement }));
+    const proseA: MemoryFact = { ...originals[0]!, id: "c".repeat(32), statement: "Run make build always" };
+    const proseB: MemoryFact = { ...originals[0]!, id: "d".repeat(32), statement: "run make build always" };
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [...originals, ...conflicts, proseA, proseB]));
     const pruned = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
     const ids = pruned.candidates.map((fact) => fact.id);
-    assert.ok(!ids.includes(base.id) && !ids.includes(second.id), "path-case conflict is not treated as a redundant duplicate");
-    assert.equal(ids.filter((id) => id === third.id || id === fourth.id).length, 1, "case-folded non-identifier duplicate is still prunable");
+    for (const pair of [...originals, ...conflicts]) {
+      assert.ok(!ids.includes(pair.id), `protected identifier record ${pair.id} is not pruned as a duplicate`);
+    }
+    assert.equal(ids.filter((id) => id === proseA.id || id === proseB.id).length, 1, "case-folded prose duplicate is still prunable");
   } finally {
     f.cleanup();
   }

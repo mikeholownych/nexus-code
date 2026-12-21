@@ -704,8 +704,11 @@ function similarity(a: string, b: string): number {
 function criticalTokens(statement: string): Set<string> {
   const text = statement.normalize("NFKC");
   const out = new Set<string>();
-  // Literals, paths, symbols and commands stay case-sensitive: on Linux src/App.ts and src/app.ts differ.
-  for (const match of text.matchAll(/["'`][^"'`]+["'`]|\d+(?:\.\d+)?|[\w.-]*\/[\w./-]*|[\w-]+\(\)?|[\w-]+::[\w-]+/gu)) out.add(match[0]);
+  // Literals, paths, root filenames, dotted/functions symbols and command arguments stay case-sensitive:
+  // on Linux src/App.ts, App.ts, Store.load and make WarmCache differ from their lowercase spellings.
+  for (const match of text.matchAll(
+    /["'`][^"'`]+["'`]|\d+(?:\.\d+)?|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+){0,2}/gu,
+  )) out.add(match[0].trim());
   for (const word of ["not", "never", "no", "without", "avoid", "must", "only"]) {
     if (tokensForStatement(text).includes(word)) out.add(`neg:${word}`);
   }

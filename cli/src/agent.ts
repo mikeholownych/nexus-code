@@ -246,30 +246,35 @@ function parseJsonObject(text: string): Record<string, unknown> | undefined {
   }
 }
 
-/** Paths proven by a successful tool receipt: read_file/batch_read bind to successful per-file results. */
+/** Paths proven by a successful tool receipt; requested paths never activate scoped memory on their own. */
 function verifiedToolObservationPaths(name: string, args: Record<string, unknown>, result: string): string[] {
   if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) return [];
-  if (name === "read_file") {
-    const requested = typeof args.path === "string" ? args.path : undefined;
-    const parsed = parseJsonObject(result);
-    return requested && parsed?.path === requested && typeof parsed.content === "string" ? [requested] : [];
-  }
+  const requested = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : typeof args.file === "string" ? args.file : undefined;
   if (name === "batch_read") {
     const parsed = parseJsonObject(result);
     if (!parsed || !Array.isArray(parsed.files) || !Array.isArray(args.paths)) return [];
-    const requested = new Set(args.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0));
+    const requestedPaths = new Set(args.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0));
     const observed: string[] = [];
     for (const entry of parsed.files) {
       if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
       const record = entry as Record<string, unknown>;
-      if (record.success === true && typeof record.path === "string" && requested.has(record.path) && typeof record.content === "string") {
+      if (record.success === true && typeof record.path === "string" && requestedPaths.has(record.path) && typeof record.content === "string") {
         observed.push(record.path);
       }
     }
     return observed;
   }
-  const generic = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : args.file;
-  return typeof generic === "string" ? [generic] : [];
+  if (!requested) return [];
+  const parsed = parseJsonObject(result);
+  if (!parsed || parsed.path !== requested) return [];
+  if (name === "read_file") return typeof parsed.content === "string" ? [requested] : [];
+  if (name === "file_info") return parsed.exists === true ? [requested] : [];
+  if (name === "outline_file") return typeof parsed.outline === "string" ? [requested] : [];
+  if (name === "write_file") return typeof parsed.status === "string" && typeof parsed.bytes_written === "number" ? [requested] : [];
+  if (name === "edit_file") return typeof parsed.replacements === "number" ? [requested] : [];
+  if (name === "delete_file") return parsed.status === "deleted" ? [requested] : [];
+  if (name === "patch_file") return typeof parsed.applied_hunks === "number" && typeof parsed.total_hunks === "number" ? [requested] : [];
+  return [];
 }
 
 export class AutonomousAgent {

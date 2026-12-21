@@ -715,6 +715,20 @@ test("failed and mixed-batch reads never activate scoped memory", async () => {
       await gw2.close();
     }
 
+    // file_info only activates scoped memory for a verified existing file; absent or mismatched receipts do not.
+    const infoAgent = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
+    agents.push(infoAgent);
+    const infoSource = (path: string, result: unknown): ChatMessage[] => [
+      { role: "system", content: String(infoAgent.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "continue" },
+      { role: "assistant", content: "", tool_calls: [{ id: "info-1", type: "function", function: { name: "file_info", arguments: JSON.stringify({ path }) } }] },
+      { role: "tool", tool_call_id: "info-1", name: "file_info", content: JSON.stringify(result) },
+    ];
+    const infoRequest = (source: ChatMessage[]): ChatMessage[] => (infoAgent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(infoAgent, source);
+    assert.equal(infoRequest(infoSource("src/missing.ts", { path: "src/missing.ts", exists: false })).some((message) => String(message.content).includes("MISSING-READ-SCOPED")), false, "file_info absence does not activate scoped memory");
+    assert.equal(infoRequest(infoSource("src/a.ts", { path: "src/a.ts", exists: true })).some((message) => String(message.content).includes("BATCH-OK-SCOPED")), true, "existing file_info activates scoped memory");
+    assert.equal(infoRequest(infoSource("src/a.ts", { path: "src/other.ts", exists: true })).some((message) => String(message.content).includes("BATCH-OK-SCOPED")), false, "mismatched receipt path is unverifiable");
+
     // Explicit request paths normalize trailing sentence punctuation before scope matching.
     const punctuationConfig = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" });
     const punctuationAgent = new AutonomousAgent(punctuationConfig, 0, { durable: false });
@@ -914,7 +928,7 @@ test("full-request memory pressure sheds Recall then compacts and omits Working 
         verified_invariants: ["v"], failed_attempts: [`f${"a".repeat(200)}`], next_step: `next ${"n".repeat(200)}`, tokens: 50,
       },
     });
-    console.log = (...args: any[]) => {
+    console.log = (...args: unknown[]) => {
       const line = String(args[0]);
       if (line.startsWith("[context_memory]") && line.includes("state=memory_shed")) shedLogs.push(line);
       if (!line.startsWith("[context_admission]") && !line.startsWith("[context_memory]")) originalLog(...args);

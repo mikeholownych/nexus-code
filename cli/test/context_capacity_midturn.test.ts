@@ -3,6 +3,9 @@ import { test, describe, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { AutonomousAgent, ContextBudgetError } from "../src/agent.js";
+import type { HarnessConfig } from "../src/types.js";
+import { DEFAULT_RECOVERY_POLICY } from "../src/core/provider_recovery.js";
+import { fakeClock, startGateway } from "./helpers/provider_fixture.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { exitCodeForTurn } from "../src/core/turn.js";
 import { gateway, repo, mute, roles } from "./helpers/capacity_fixture.js";
@@ -16,7 +19,7 @@ describe("D4 context capacity after earlier steps ran", () => {
     // the budget is refused fail-closed before any inference, and retries stay idempotent.
     const gw = await gateway((n) => (n === 1 ? { tool: { name: "read_file", args: { path: "notes.txt" } } } : { text: "unexpected" }));
     const ws = repo({ "notes.txt": "ordinary notes ".repeat(800) });
-    const agent = mute(new AutonomousAgent({ endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, workspace: ws, shell: "bash", contextLimit: 30000 } as any));
+    const agent = mute(new AutonomousAgent({ endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, workspace: ws, shell: "bash", contextLimit: 30000 } as unknown as HarnessConfig));
     try {
       const r1 = await quiet(() => agent.runTurn("read the notes file"));
       assert.equal(r1.execution, "COMPLETED");
@@ -41,7 +44,7 @@ describe("D4 context capacity after earlier steps ran", () => {
   test("recovery admission refusal returns the structured capacity result and keeps prior tool evidence", async () => {
     const gw = await gateway((n) => (n === 1 ? { tool: { name: "read_file", args: { path: "notes.txt" } } } : { text: "unexpected" }));
     const ws = repo({ "notes.txt": "ordinary notes" });
-    const agent = mute(new AutonomousAgent({ endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, workspace: ws, shell: "bash", contextLimit: 30000 } as any));
+    const agent = mute(new AutonomousAgent({ endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, workspace: ws, shell: "bash", contextLimit: 30000 } as unknown as HarnessConfig));
     try {
       const internals = agent as unknown as {
         refreshAdmittedRequestForRecovery: (...args: unknown[]) => Promise<unknown>;
@@ -64,6 +67,42 @@ describe("D4 context capacity after earlier steps ran", () => {
       assert.equal(gw.requests, 1, "the refused recovery submission was not sent");
     } finally {
       agent.shutdown(); await gw.close(); fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
+
+  test("capacity refusal after an in-step provider send retains the submission and reports the prior call", async () => {
+    for (const [label, reply] of [
+      ["partial stream", { kind: "error_frame" as const, partialText: "partial answer before the outage", message: "temporary upstream failure" }],
+      ["503", { kind: "http" as const, status: 503, headers: { "retry-after": "1" }, body: JSON.stringify({ error: { code: "capacity_exhausted" } }) }],
+    ]) {
+      const gw = await startGateway(() => reply);
+      const ws = repo();
+      const agent = mute(new AutonomousAgent({ endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, workspace: ws, shell: "bash", approvalMode: "auto", fullAccess: true } as unknown as HarnessConfig));
+      try {
+        const internals = agent as unknown as {
+          recoveryClock: unknown;
+          recoveryPolicy: unknown;
+          refreshAdmittedRequestForRecovery: (...args: unknown[]) => Promise<unknown>;
+        };
+        internals.recoveryClock = fakeClock();
+        internals.recoveryPolicy = { ...DEFAULT_RECOVERY_POLICY };
+        const original = internals.refreshAdmittedRequestForRecovery.bind(agent);
+        let refreshCalls = 0;
+        internals.refreshAdmittedRequestForRecovery = async (...args: unknown[]) => {
+          refreshCalls++;
+          if (refreshCalls >= 2) throw new ContextBudgetError(29000, 1000, 1000, 30000, { source: "client_estimate" });
+          return original(...args);
+        };
+        const result = await quiet(() => agent.runTurn("do the work"));
+        assert.equal(result.execution, "BLOCKED", `${label}: bounded block`);
+        assert.equal(result.reason, "CONTEXT_CAPACITY_EXCEEDED", `${label}: capacity reason`);
+        assert.equal(result.capacity?.modelCalled, true, `${label}: prior dispatch is reported`);
+        assert.equal(result.capacity?.pendingMessageRetained, true, `${label}: submission retained after send`);
+        assert.ok(roles(agent).includes("u"), `${label}: operator message stays in history`);
+        assert.equal(gw.requests.length, 1, `${label}: only the first attempt reached the provider`);
+      } finally {
+        agent.shutdown(); await gw.close(); fs.rmSync(ws, { recursive: true, force: true });
+      }
     }
   });
 });

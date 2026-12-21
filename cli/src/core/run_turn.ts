@@ -367,12 +367,13 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     const pendingMessageChars = typeof effectiveUserContent === "string" ? effectiveUserContent.length : JSON.stringify(effectiveUserContent).length;
 
     let capacityBlock: CapacityRecord | null = null;
+    let stepRequestDispatched = false;
     const recordCapacityRefusal = (err: ContextBudgetError): void => {
       // Fail-closed admission refused the request before any inference call. A refusal is a bounded
       // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
       // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
       // the conversation and tool evidence are kept untouched.
-      const modelCalled = stepsUsed > 0;
+      const modelCalled = stepsUsed > 0 || stepRequestDispatched;
       let retained = true;
       if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
         this.messages.length = historyBeforeSubmission;
@@ -531,6 +532,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     let loopedCall: { name: string; count: number; arguments: string; history: NonNullable<TurnResult["repeatedCall"]>["history"] } | undefined;
 
     while (modelStop === "NONE" && !interruption && !inferenceFailure && !persistenceFailure) {
+      stepRequestDispatched = false;
       const convergence = this.turnConvergence as TurnResult["convergence"];
       if (convergence && !stopReason) {
         stopReason = "VERIFIER_NOT_CONVERGING";
@@ -900,22 +902,26 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             return this.submitGuardingLength(
               lengthGuard,
               admittedMessages,
-              (request: ChatMessage[]) => activeClient.chatCompletionStream(
-                request,
-                admittedTools,
-                (token: string) => {
-                  if (!streamedTokens) {
-                    this.ui.stopSpinner(true);
-                    process.stdout.write(pc.bold(pc.magenta("\n💭 Assistant: ")));
-                    streamedTokens = true;
-                    anyStreamedTokens = true;
-                  }
-                  process.stdout.write(safeTerminal(token));
-                  this.observer?.onAssistantDelta?.(token);
-                },
-                s.requestId,
-                signal,
-              ),
+              (request: ChatMessage[]) => {
+                // A dispatch attempt in this step counts once the send starts, even if it later fails or retries.
+                stepRequestDispatched = true;
+                return activeClient.chatCompletionStream(
+                  request,
+                  admittedTools,
+                  (token: string) => {
+                    if (!streamedTokens) {
+                      this.ui.stopSpinner(true);
+                      process.stdout.write(pc.bold(pc.magenta("\n💭 Assistant: ")));
+                      streamedTokens = true;
+                      anyStreamedTokens = true;
+                    }
+                    process.stdout.write(safeTerminal(token));
+                    this.observer?.onAssistantDelta?.(token);
+                  },
+                  s.requestId,
+                  signal,
+                );
+              },
               async (amended: ChatMessage[]) => {
                 const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
                 admittedMessages = this.admittedSubmissionMessages();
