@@ -401,8 +401,9 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 `7d4abec9e` addresses the review of `23c36e709`:
 
 - Prune duplicate selection excludes stale records already scheduled for removal, so a high-score stale `build_env`
-  fact can no longer cause a fresh equivalent to be marked redundant and both removed; test seeds the stale/fresh pair
-  and verifies only the stale candidate is removed while the fresh record survives.
+  fact can no longer cause a fresh equivalent to be marked redundant and both removed; test (`f37687b62` extends it)
+  seeds both rankings (old 30 uses and old zero uses), a fresh equivalent and a pinned control, then verifies preview,
+  confirmed removal and reload for each.
 - `/memory prune` previews now report candidate byte sizes and retained pinned records (IDs, categories, bytes and
   statements) in both text and JSON (`candidate_details` and `retained_pins` added while preserving existing `candidates`
   ID arrays); test covers text and JSON previews.
