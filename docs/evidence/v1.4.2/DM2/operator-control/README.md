@@ -527,6 +527,19 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   directory containment) under the lock before publishing and throws `MEMORY_RETENTION_INCOMPLETE` without writing when
   retention cannot be verified. The overflow test asserts repeated refused writes leave the directory unchanged.
 
+`cee03ffbc` (review turn at head `86f83a17b`) addresses comment 7902939334:
+
+- Shared IDs across tiers no longer hide a matching project pin from requests: slots now carry a separate
+  tier-qualified `factTargets` identity (`global:<id>` / `project:<id>`) alongside the public bare `factIds` shape.
+  Startup, restore, Prefix revalidation and request admission propagate this identity; frozen Prefix deduplication
+  compares tier-qualified targets, so an unscoped global fact no longer suppresses a scoped pinned project fact with the
+  same ID. `projectMemory` tests cover the direct admission path and an end-to-end provider fixture verifies both facts
+  reach the provider exactly once on the matching path while the stored Prefix remains unchanged.
+- Digest retention accounts for the incoming digest before publication: under the lock a complete bounded scan is
+  pre-pruned before writing, so saving at exactly 1,024 existing digests prunes and keeps the directory at ten, and a
+  later same-session update stays writable. Overflow beyond the scan bound still refuses with
+  `MEMORY_RETENTION_INCOMPLETE` without writing. Tests cover the 1,024-entry bound and repeated overflow refusal.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -631,4 +644,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `context_convergence` tests pass.
 - Follow-up review fixes for `5d304a580`: same gates exit 0; focused suites including skill injection, capacity and
   sidecar tests 242 passed on Node 24 and 242 passed on Node 22 (sequential file execution); isolated `request_shape`
+  and `context_convergence` tests pass.
+- Follow-up review fixes for `86f83a17b`: same gates exit 0; focused suites including skill injection, capacity and
+  sidecar tests 245 passed on Node 24 and 245 passed on Node 22 (sequential file execution); isolated `request_shape`
   and `context_convergence` tests pass.
