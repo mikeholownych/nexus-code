@@ -588,6 +588,23 @@ describe("OpenAI Responses adapter", () => {
     } finally { await m.close(); }
   });
 
+  test("partial text on a truncated or unfinished Responses stream never carries a secret (DR22 review)", async () => {
+    const SECRET = "partial sk-ant-api03-AAAABBBBCCCCDDDDEEEE and Bearer abcdefghijklmnop1234567890";
+    const leaky = (v: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(v));
+    const m = await mock((_s, res, n) => sendSse(res, n === 1
+      ? r.text(SECRET) + r.completed([{ type: "message", content: [{ type: "output_text", text: SECRET }] }], "incomplete", { incomplete_details: { reason: "max_output_tokens" } })
+      : r.text(SECRET)));
+    try {
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const a = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(a.kind, "output_truncated");
+      assert.equal(leaky(a.partialText) || leaky(a.message), false, "truncated: partial text redacted");
+      const b = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(b.kind, "stream_incomplete");
+      assert.equal(leaky(b.partialText) || leaky(b.message), false, "unfinished: partial text redacted");
+    } finally { await m.close(); }
+  });
+
   test("encrypted reasoning items are owner-scoped: replayed to the same model, never to another provider", async () => {
     const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "ENC-abc", summary: [] };
     const call = { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}", status: "completed" };
@@ -966,6 +983,22 @@ describe("provider refusals are never an ordinary completion (DR21/D37)", () => 
     }
   });
 
+  test("a Responses refusal delta never reaches the stream callback, only the sanitized error", async () => {
+    const m = await mock((_s, res) => sendSse(res,
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(0, 20) }) +
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(20) }) +
+      r.completed([{ type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" }])));
+    try {
+      const tokens: string[] = [];
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const e = await rejects(client.chatCompletionStream(msgs, TOOLS, (t) => tokens.push(t)));
+      assert.equal(e.kind, "protocol_error");
+      assert.deepEqual(tokens, [], "no refusal text is forwarded to the stdout/assistant-delta callback");
+      assert.equal(leaks(e.message) || leaks(e.partialText), false);
+      assert.match(e.message, /I cannot use/);
+    } finally { await m.close(); }
+  });
+
   test("a refusal's provider-controlled text cannot move the operator's terminal", async () => {
     const m = await mock((_s, res) => json(res, 200, { id: "m1", content: [{ type: "text", text: `\u001b[2J${"x".repeat(5000)}` }], stop_reason: "refusal", usage: {} }));
     try {
@@ -1224,6 +1257,51 @@ describe("every sent attempt stays accounted (DR178/D358)", () => {
       } finally { await m.close(); }
     });
   }
+
+  test("a re-request after an empty stream is admitted on top of what the first send used (DR178 review)", async () => {
+    const m = await mock((_s, res, n) => (n === 1 ? sendSse(res, emptyStream({ prompt_tokens: 5_000_000, completion_tokens: 0, cost: 0 })) : json(res, 200, chatAnswer({ prompt_tokens: 1, completion_tokens: 1, cost: 0 }))));
+    try {
+      UsageLedger.global().limits = { maxTokens: 5_000_100 };
+      const e = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+      assert.equal(e.kind, "policy_denied", "5M tokens already used leave no room for another estimated send");
+      assert.equal(m.seen.length, 1, "the re-request was never sent");
+    } finally { await m.close(); }
+  });
+
+  test("a re-request's earlier send stays reserved, in tokens and cost, for concurrent callers (DR178 review)", () => {
+    const l = new UsageLedger();
+    l.limits = { maxTokens: 5_150, maxCostUsd: 1 };
+    assert.equal(l.admit("a", 100, true, undefined, undefined, 0), undefined);
+    assert.equal(l.admit("a", 100, true, undefined, undefined, 1, { tokens: 5_000, costUsd: 0.4 }), undefined, "its own retry fits");
+    assert.match(l.admit("b", 100, true) ?? "", /token limit would be exceeded/, "the earlier 5000 tokens plus the retry's 100 are held");
+    l.release("a");
+    assert.equal(l.admit("b", 100, true), undefined);
+
+    // An earlier send that reported nothing keeps the estimate it was admitted with.
+    const u = new UsageLedger();
+    u.limits = { maxTokens: 250 };
+    assert.equal(u.admit("a", 100, true), undefined);
+    assert.equal(u.admit("a", 100, true, undefined, undefined, 1, {}), undefined, "100 held + 100 new fits 250");
+    assert.match(u.admit("b", 100, true) ?? "", /token limit would be exceeded/, "200 held + 100 asked passes 250");
+
+    const c = new UsageLedger();
+    c.limits = { maxCostUsd: 1 };
+    assert.equal(c.admit("a", 1, true, undefined, undefined, 1, { tokens: 10, costUsd: 0.6 }), undefined);
+    assert.match(c.admit("b", 1, true, undefined, undefined, 1, { tokens: 10, costUsd: 0.6 }) ?? "", /cost limit reached/, "0.6 held for a plus 0.6 for b reaches the 1 USD cap");
+    assert.match(c.admit("a2", 1, true, undefined, undefined, 1, { tokens: 10 }) ?? "", /cannot be enforced/, "an earlier send of unknown cost blocks a cost cap");
+  });
+
+  test("a partially reported uncertain receipt is unpriced for a provider cap, not priced from its partial tokens (DR178 review)", () => {
+    const l = new UsageLedger();
+    l.limits = {};
+    l.providerLimits = { "302ai": { maxCostUsd: 1 } };
+    l.record({
+      at: new Date().toISOString(), requestId: "r1", role: "main", providerId: "302ai", selectedModel: "MiniMax-M1", endpointOrigin: "https://x", protocol: "openai-chat",
+      disclosure: "cloud", outcome: "failed", failureKind: "http_error", executions: 2, usage: { inputTokens: 700, outputTokens: 0 }, usageConfidence: "uncertain", costConfidence: "unknown",
+    } as InferenceReceipt);
+    assert.equal(l.cloudTotals("302ai").unpricedRequests, 1);
+    assert.match(l.admit("r2", 1, false, "302ai", "MiniMax-M1") ?? "", /cannot be enforced/);
+  });
 
   for (const cost of [0, undefined]) {
     test(`an empty stream keeps its ${cost === 0 ? "reported zero cost" : "unknown cost"} when the re-request is refused`, async () => {

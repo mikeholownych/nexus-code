@@ -126,6 +126,21 @@ function chargedInputTokens(r: InferenceReceipt): number {
   return apart ? input + tokenCount(r.usage?.cachedInputTokens) + tokenCount(r.usage?.cacheWriteTokens) : input;
 }
 
+/** What the earlier, accepted sends of a request that is being sent again are known to have used. */
+export interface EarlierSend {
+  /** Tokens the provider reported for them; absent when it reported none (the request's own reservation then stands in). */
+  tokens?: number;
+  /** Cost the provider reported for them; absent when unknown, which a cost cap cannot enforce around. */
+  costUsd?: number;
+}
+
+/** Tokens a report counts against a token limit, or undefined when it carries no token counts. */
+export function reportedTokens(protocol: string | undefined, usage: UsageReport | undefined): number | undefined {
+  if (usage?.inputTokens === undefined && usage?.outputTokens === undefined) return undefined;
+  const apart = protocol === "anthropic-messages" || protocol === "bedrock-converse";
+  return tokenCount(usage.inputTokens) + (apart ? tokenCount(usage.cachedInputTokens) + tokenCount(usage.cacheWriteTokens) : 0) + tokenCount(usage.outputTokens);
+}
+
 /** A provider-reported token count; a negative or non-finite value must never shift a budget, so it counts as 0. */
 function tokenCount(n: number | undefined): number {
   return n !== undefined && Number.isFinite(n) && n > 0 ? n : 0;
@@ -154,7 +169,8 @@ function addReceiptToTotals(t: UsageTotals, r: InferenceReceipt, priceForProvide
   else if (priceForProvider !== undefined) {
     // Per-provider limits count a request the provider did not price at the snapshot's price for the model that ran.
     const estimate = snapshotCost(r.providerId, r.effectiveModel ?? r.selectedModel, r.usage);
-    if (estimate === undefined) t.unpricedRequests++;
+    // A partly reported receipt (a send that may have been billed with nothing reported) is not priced from what was reported.
+    if (estimate === undefined || r.usageConfidence === "uncertain") t.unpricedRequests++;
     else {
       t.costUsd += estimate;
       t.estimatedRequests++;
@@ -183,7 +199,7 @@ export class UsageLedger {
   /** Aggregate-only accounting for cloud requests whose detailed receipts were opted out. */
   private readonly suppressedTotals = emptyUsageTotals();
   private readonly suppressedProviderTotals = new Map<string, UsageTotals>();
-  private reserved = new Map<string, { tokens: number; requests: number }>();
+  private reserved = new Map<string, { tokens: number; requests: number; costUsd: number; unpriced: number }>();
   private reservedBy = new Map<string, string>();
   /** Workspaces whose `.nexus/.gitignore` has been verified by this process. */
   private readonly selfIgnored = new Set<string>();
@@ -199,17 +215,21 @@ export class UsageLedger {
   /**
    * Admit one cloud request under the limits, reserving `estimatedTokens` until it is recorded. Concurrent callers
    * (scheduled work units, subagents) see each other's reservations. Returns a refusal reason, or undefined.
-   * A resend passes the number already `sent` under the same id: each still counts, beside the one asked for.
+   * A resend passes the number already `sent` under the same id: each still counts, beside the one asked for. When
+   * those sends were accepted (`earlier`), their tokens and cost stay committed beside the new estimate, for this
+   * request and for concurrent callers, until the request is recorded.
    */
-  admit(requestId: string, estimatedTokens: number, costReported: boolean, providerId?: string, model?: string, sent = 0): string | undefined {
+  admit(requestId: string, estimatedTokens: number, costReported: boolean, providerId?: string, model?: string, sent = 0, earlier?: EarlierSend): string | undefined {
     if (this.providerLimitsConfig.error) return this.providerLimitsConfig.error;
+    const committed = this.committedBy(requestId, earlier);
     const own = providerId ? this.providerLimitsConfig.limits[providerId] : undefined;
     if (own && providerId) {
-      const refusal = this.admitProvider(providerId, own, requestId, sent, estimatedTokens, costReported, model);
+      const refusal = this.admitProvider(providerId, own, requestId, sent, estimatedTokens, costReported, model, committed);
       if (refusal) return refusal;
     }
     const t = this.admissionTotals();
-    const { pendingTokens, inFlight } = this.pendingFor(requestId, sent);
+    const { pendingTokens: heldTokens, inFlight, costUsd: heldCost, unpriced: heldUnpriced } = this.pendingFor(requestId, sent);
+    const pendingTokens = heldTokens + committed.tokens;
     const { maxRequests, maxTokens, maxCostUsd } = this.limits;
     if (maxRequests !== undefined && t.requests + inFlight + 1 > maxRequests) {
       return `cloud request limit reached (NEXUS_CLOUD_MAX_REQUESTS=${maxRequests}; ${t.requests} recorded, ${inFlight} in flight)`;
@@ -219,29 +239,44 @@ export class UsageLedger {
     }
     if (maxCostUsd !== undefined) {
       if (!costReported) return `NEXUS_CLOUD_MAX_COST_USD is set but this provider does not report cost, so the limit cannot be enforced; use NEXUS_CLOUD_MAX_TOKENS instead`;
-      if (t.unpricedRequests > 0) return `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: ${t.unpricedRequests} earlier cloud request(s) have no known cost; restart the process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`;
-      if (t.costUsd >= maxCostUsd) return `cloud cost limit reached (NEXUS_CLOUD_MAX_COST_USD=${maxCostUsd}; $${t.costUsd.toFixed(4)} reported)`;
+      const unpriced = t.unpricedRequests + heldUnpriced + committed.unpriced;
+      if (unpriced > 0) return `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: ${unpriced} earlier cloud request(s) have no known cost; restart the process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`;
+      const spent = t.costUsd + heldCost + committed.costUsd;
+      if (spent >= maxCostUsd) return `cloud cost limit reached (NEXUS_CLOUD_MAX_COST_USD=${maxCostUsd}; $${spent.toFixed(4)} reported)`;
     }
-    this.reserved.set(requestId, { tokens: estimatedTokens, requests: sent + 1 });
+    this.reserved.set(requestId, { tokens: committed.tokens + estimatedTokens, requests: sent + 1, costUsd: committed.costUsd, unpriced: committed.unpriced });
     if (providerId) this.reservedBy.set(requestId, providerId);
     return undefined;
   }
 
+  /** Tokens and cost the accepted earlier sends of `requestId` keep committed; unreported tokens fall back to the estimate it held. */
+  private committedBy(requestId: string, earlier?: EarlierSend): { tokens: number; costUsd: number; unpriced: number } {
+    if (!earlier) return { tokens: 0, costUsd: 0, unpriced: 0 };
+    const tokens = earlier.tokens ?? this.reserved.get(requestId)?.tokens ?? 0;
+    const known = earlier.costUsd !== undefined && Number.isFinite(earlier.costUsd) && earlier.costUsd >= 0;
+    return { tokens, costUsd: known ? earlier.costUsd! : 0, unpriced: known ? 0 : 1 };
+  }
+
   /** What is reserved besides the next send of `requestId`: its own earlier sends count, their token estimate is superseded. */
-  private pendingFor(requestId: string, sent: number, providerId?: string): { pendingTokens: number; inFlight: number } {
+  private pendingFor(requestId: string, sent: number, providerId?: string): { pendingTokens: number; inFlight: number; costUsd: number; unpriced: number } {
     let pendingTokens = 0;
     let inFlight = sent;
+    let costUsd = 0;
+    let unpriced = 0;
     for (const [id, held] of this.reserved) {
       if (id === requestId || (providerId !== undefined && this.reservedBy.get(id) !== providerId)) continue;
       pendingTokens += held.tokens;
       inFlight += held.requests;
+      costUsd += held.costUsd;
+      unpriced += held.unpriced;
     }
-    return { pendingTokens, inFlight };
+    return { pendingTokens, inFlight, costUsd, unpriced };
   }
 
-  private admitProvider(providerId: string, limits: SpendingLimits, requestId: string, sent: number, estimatedTokens: number, costReported: boolean, model?: string): string | undefined {
+  private admitProvider(providerId: string, limits: SpendingLimits, requestId: string, sent: number, estimatedTokens: number, costReported: boolean, model: string | undefined, committed: { tokens: number; costUsd: number; unpriced: number }): string | undefined {
     const t = this.admissionTotals(providerId);
-    const { pendingTokens, inFlight } = this.pendingFor(requestId, sent, providerId);
+    const { pendingTokens: heldTokens, inFlight, costUsd: heldCost, unpriced: heldUnpriced } = this.pendingFor(requestId, sent, providerId);
+    const pendingTokens = heldTokens + committed.tokens;
     const name = `NEXUS_CLOUD_LIMITS[${providerId}]`;
     if (limits.maxRequests !== undefined && t.requests + inFlight + 1 > limits.maxRequests) {
       return `${providerId} request limit reached (${name}.maxRequests=${limits.maxRequests}; ${t.requests} recorded, ${inFlight} in flight)`;
@@ -252,8 +287,10 @@ export class UsageLedger {
     if (limits.maxCostUsd !== undefined) {
       const priced = costReported || (model !== undefined && snapshotModel(providerId, model)?.price !== undefined);
       if (!priced) return `${name}.maxCostUsd is set but ${providerId} does not report cost and the model snapshot has no price for ${model ?? "this model"}, so the limit cannot be enforced; use maxTokens instead`;
-      if (t.unpricedRequests > 0) return `${name}.maxCostUsd cannot be enforced: ${t.unpricedRequests} earlier ${providerId} request(s) have no known cost`;
-      if (t.costUsd >= limits.maxCostUsd) return `${providerId} cost limit reached (${name}.maxCostUsd=${limits.maxCostUsd}; $${t.costUsd.toFixed(4)} spent${t.estimatedRequests ? `, ${t.estimatedRequests} request(s) estimated from snapshot prices` : ""})`;
+      const unpriced = t.unpricedRequests + heldUnpriced + committed.unpriced;
+      if (unpriced > 0) return `${name}.maxCostUsd cannot be enforced: ${unpriced} earlier ${providerId} request(s) have no known cost`;
+      const spent = t.costUsd + heldCost + committed.costUsd;
+      if (spent >= limits.maxCostUsd) return `${providerId} cost limit reached (${name}.maxCostUsd=${limits.maxCostUsd}; $${spent.toFixed(4)} spent${t.estimatedRequests ? `, ${t.estimatedRequests} request(s) estimated from snapshot prices` : ""})`;
     }
     return undefined;
   }

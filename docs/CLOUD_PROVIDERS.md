@@ -213,7 +213,7 @@ Provider failures are typed: `AUTH_FAILURE` (401/403), `QUOTA_EXHAUSTED` (402, `
 existing bounded recovery loop for the same target; auth, quota and request errors stop the turn. A response is used
 only when the provider's terminal event arrives: an incomplete stream, `max_tokens` truncation or an error frame
 discards the partial output and no tool call from it runs. A refusal or provider filter also fails the request (its text is shown with the
-error), and a reply with no finish reason counts as incomplete, streamed or not. Explicit selections are strict — there is no automatic
+error), and a Gemini reply with no finish reason counts as incomplete, streamed or not (Anthropic and Bedrock replies without a stop reason are tracked in #1571). Explicit selections are strict — there is no automatic
 switch to another provider or model, including after a refusal.
 
 ## Usage, cost and limits
@@ -242,6 +242,7 @@ Each request sent counts toward the request limits, including a resend after a r
 an empty stream, even when a later attempt is refused. A receipt covering more than one send, or a send followed by a
 refusal, records the number as `executions`. When an empty stream is followed by a successful re-request, the receipt adds the
 usage of both sends (a cost is shown only if both reported one), while the answer's own usage alone sizes the context.
+The re-request is admitted on top of the first send: the tokens and cost the first send reported (its admitted estimate when it reported none, and an unknown cost as one a cost cap cannot enforce) stay committed beside the new estimate, for this request and for concurrent ones. A receipt that may include a send with nothing reported is never priced from its partial tokens for a per-provider cost cap.
 
 Token limits count the input the provider charged, once per protocol. Anthropic and Bedrock report input apart from cache reads
 and cache writes, so base input, cache reads and cache writes are all counted (writes count even when no reads were reported);

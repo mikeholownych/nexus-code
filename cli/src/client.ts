@@ -38,7 +38,7 @@ import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResul
 import { serializedOutputTokenLimit, wireProtocol } from "./protocols/index.js";
 import { GcpAuthError, gcpTokenSource, resolveVertexTarget, vertexPath } from "./protocols/gcp_adc.js";
 import { buildChatRequest, chatStreamParser, chatUsage, ChatErrorFrame, parseChatResponse, readChatStream } from "./protocols/openai_chat.js";
-import { UsageLedger, type UsageReport } from "./usage.js";
+import { UsageLedger, reportedTokens, type EarlierSend, type UsageReport } from "./usage.js";
 import { hasAnyUnavailableLocalEndpointCredential, hasUnavailableLocalEndpointCredential, localEndpointCredential, localEndpointCredentials, resolveCredential, type StoredCredential } from "./credentials.js";
 import { COPILOT_HEADERS, copilotToken } from "./oauth.js";
 import { refreshStoredSignIn } from "./oauth_shared_refresh.js";
@@ -322,8 +322,6 @@ interface RequestScope {
   billable: boolean;
   /** What an accepted earlier send reported (an empty stream), added to the answering send's usage on the receipt. */
   earlierUsage?: UsageReport;
-  /** Estimated tokens already admitted for earlier sends of this logical request (fallback/resend), so the next admission does not double-count them. */
-  admittedEstimatedTokens?: number;
 }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
@@ -976,9 +974,11 @@ export class LocalLlmClient {
     // Spending limits cover provider connections, whose requests are recorded; the legacy endpoint path has no receipts.
     if (this.conn.providerId) {
       const scope = this.scope.getStore();
-      const alreadyAdmitted = scope?.admittedEstimatedTokens ?? 0;
-      const estimatedTokens = Math.max(0, Math.ceil(payloadChars / 4) + this.maxOutputTokens - alreadyAdmitted);
-      const reason = UsageLedger.global().admit(scope?.reservation ?? requestId, estimatedTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model, scope?.submissions);
+      // An accepted earlier send (an empty stream) stays committed beside this send's estimate.
+      const earlier: EarlierSend | undefined = scope?.earlierUsage
+        ? { tokens: reportedTokens(this.conn.protocol, scope.earlierUsage), costUsd: scope.earlierUsage.costUsd }
+        : undefined;
+      const reason = UsageLedger.global().admit(scope?.reservation ?? requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model, scope?.submissions, earlier);
       if (reason) throw new InferenceError("policy_denied", "client", `Cloud spending limit: ${reason}.`, { requestId, failoverEligible: false });
     }
     const origin = originOf(url) ?? url;
@@ -1013,17 +1013,7 @@ export class LocalLlmClient {
       const latest = p?.usage !== scope.earlierUsage ? p?.usage : undefined;
       const lastUnreported = scope.earlierUsage !== undefined && scope.submissions > 1 && latest === undefined;
       const usage = receiptUsage(scope.earlierUsage, latest, lastUnreported);
-      // reported is true when every send in this logical request reported provider usage.
-      // A single send reports if either its latest usage or its earlier (fallback) usage is present.
-      // A fallback (submissions > 1) reports only when both sends reported; if the earlier send reported
-      // but the answering send was refused before sending, earlier data still counts.
-      reported =
-        scope.submissions === 1
-          ? latest !== undefined || (scope.earlierUsage !== undefined && Object.keys(scope.earlierUsage).length > 0)
-          : scope.earlierUsage !== undefined &&
-            Object.keys(scope.earlierUsage).length > 0 &&
-            latest !== undefined &&
-            !lastUnreported;
+      reported = latest !== undefined || (scope.earlierUsage !== undefined && !lastUnreported);
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);
       return {
@@ -2405,7 +2395,6 @@ export class LocalLlmClient {
           if (attempt) {
             attempt.billable = true;
             attempt.earlierUsage = result.usage ?? {};
-            attempt.admittedEstimatedTokens = Math.ceil(JSON.stringify(messages).length / 4) + Math.ceil(JSON.stringify(tools).length / 4) + this.maxOutputTokens;
           }
           this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
           return await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
@@ -2657,9 +2646,9 @@ export class LocalLlmClient {
         }
         this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel };
         if (result.finish === "incomplete") {
-          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
+          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended without a completed response from the provider (no terminal event, or an unfinished status); response is incomplete and no tool call from it runs.", {
             requestId,
-            partialText: result.text,
+            partialText: redactSecrets(result.text),
           });
         }
         if (result.finish === "length") {
@@ -2669,7 +2658,7 @@ export class LocalLlmClient {
             result.message.tool_calls?.length
               ? "Model output was truncated (max output tokens) inside a tool call; refusing to run partial arguments."
               : "Model output was truncated (max output tokens); refusing to treat it as a complete answer.",
-            { requestId, partialText: result.text, failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
+            { requestId, partialText: redactSecrets(result.text), failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
           );
         }
         if (result.finish === "refusal") {
