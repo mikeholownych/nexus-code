@@ -489,6 +489,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   budget; a boundary test proves an unwrapped 2,000-byte Prefix is rejected (`2,002` stored bytes) and one byte smaller
   fits with bytes equal to rendered text plus two delimiters.
 
+`a4e67d53d` addresses the review of `a1f3aa6b4`:
+
+- Digest reading and retention now treat a session file as owned only when its basename equals the canonical filename
+  derived from the decoded session ID; non-canonical backups are neither recalled nor counted/pruned. Retention tests use
+  canonical names with reversed lexical order and assert a non-canonical backup survives reads and pruning; overflow
+  scan tests use canonical names.
+- `/memory list`/`show` admission labels and omission reporting are tier-qualified: slot lines are parsed as
+  `tier:id`, fact omissions carry their tier, and labels use `global|project:id`, so same-ID facts across stores cannot
+  share an admitted/omitted state. Tests cover global admitted vs scoped project excluded with the same ID.
+- Removed the unused `findPinTarget` helper so preview pin resolution stays in the store.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -584,4 +595,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `context_convergence` tests pass.
 - Follow-up `3b56576a6`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 236
   passed on Node 24 and 236 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
+- Follow-up `a4e67d53d`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 237
+  passed on Node 24 and 237 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
