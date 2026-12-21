@@ -245,9 +245,11 @@ export class SidecarClient {
       signal: options.signal,
       approvalTail: Promise.resolve(),
       turnEnd: new AbortController(),
+      cancelled: false,
     };
     this.activePrompt = active;
     const onAbort = (): void => {
+      if (this.activePrompt?.cancelled) return;
       if (active.pendingApproval && !active.pendingApproval.settled) {
         active.pendingApproval.settled = true;
         this.write({ type: "deny", id: active.pendingApproval.id });
@@ -293,7 +295,25 @@ export class SidecarClient {
 
   /** Cancels the running turn, if any; its `prompt` promise then resolves with the interrupted result. */
   cancel(): void {
+    const prompt = this.activePrompt;
+    if (!prompt || prompt.cancelled) return;
+    prompt.cancelled = true;
     this.write({ type: "cancel" });
+  }
+
+  /** Deny any outstanding approval for the active prompt so a late approval cannot invoke its handler after cancellation. */
+  rejectPendingApprovals(): void {
+    const prompt = this.activePrompt;
+    if (!prompt) return;
+    if (prompt.pendingApproval && !prompt.pendingApproval.settled) {
+      prompt.pendingApproval.settled = true;
+      if (!this.exited && !this.shutdownPromise) this.write({ type: "deny", id: prompt.pendingApproval.id });
+    }
+  }
+
+  /** Abort the active prompt's turnEnd so answerApproval rejects late approval requests after cancellation. */
+  abortTurnEnd(): void {
+    this.activePrompt?.turnEnd.abort();
   }
 
   /**

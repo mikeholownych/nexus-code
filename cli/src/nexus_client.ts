@@ -171,7 +171,14 @@ export class NexusClient implements AsyncDisposable {
     let resultSeen = false;
     let cancelled = false;
     let stopped = false;
-    const cancelOnce = (): void => { if (!cancelled) { cancelled = true; sidecar.cancel(); } };
+    const cancelOnce = (): void => {
+      if (!cancelled) {
+        cancelled = true;
+        sidecar.cancel();       // writes cancel once (idempotent per prompt)
+        sidecar.rejectPendingApprovals();  // deny any outstanding approval
+        sidecar.abortTurnEnd(); // prevent late approvals after cancellation
+      }
+    };
     const signal = (): void => { wake?.(); wake = undefined; };
     // A discarded line may have been this turn's own event: fail it, once, and stop collecting. Listening starts
     // before the prompt is written, so a line discarded straight after it is not missed.
@@ -214,8 +221,8 @@ export class NexusClient implements AsyncDisposable {
     void promptPromise;
     try {
       while (true) {
-        if (stopped) return;
         if (overflow) throw new NexusClientError("PROTOCOL_ERROR", "the turn event buffer exceeded its limit; the turn was cancelled");
+        if (stopped) return;
         if (queue.length) {
           const event = queue.shift() as TurnEvent;
           yield event;
