@@ -191,6 +191,56 @@ test("a Responses stream's terminal event is not overridden or contradicted by i
   assert.throws(() => run("response.incomplete", { output, status: "failed", error: { message: "boom" } }), /Response failed: boom/);
 });
 
+test("Responses stream refusal delta is not forwarded as a token and ends as refusal", () => {
+  const forwarded: string[] = [];
+  const p = responsesStreamParser("openai", false, (t) => forwarded.push(t));
+  p.event(undefined, { type: "response.output_text.delta", delta: "partial answer" });
+  p.event(undefined, { type: "response.refusal.delta", delta: "I cannot do that" });
+  assert.equal(p.text(), "partial answerI cannot do that");
+  assert.deepEqual(forwarded, ["partial answer"], "refusal delta must not be forwarded via onToken");
+  const r = p.result();
+  assert.equal(r.finish, "refusal");
+  assert.equal(r.text, "partial answerI cannot do that");
+});
+
+test("Responses stream refusal delta overrides completed function-call payload", () => {
+  const forwarded: string[] = [];
+  const p = responsesStreamParser("openai", false, (t) => forwarded.push(t));
+  p.event(undefined, { type: "response.refusal.delta", delta: "refused" });
+  p.event(undefined, {
+    type: "response.completed",
+    response: {
+      id: "resp_1",
+      model: "m",
+      status: "completed",
+      output: [{ type: "function_call", call_id: "call_1", name: "run_command", arguments: "ls", status: "completed" }],
+    },
+  });
+  const r = p.result();
+  assert.equal(r.finish, "refusal");
+  assert.equal(r.text, "refused");
+  assert.equal(r.message.refusal, "refused");
+  assert.equal(r.message.tool_calls, undefined, "no tool call may be returned after refusal");
+  assert.deepEqual(forwarded, [], "refusal delta must not be forwarded via onToken");
+});
+
+test("Responses refusal takes precedence over max_output_tokens status override", () => {
+  const p = responsesStreamParser("openai", false);
+  p.event(undefined, { type: "response.refusal.delta", delta: "refused" });
+  p.event(undefined, {
+    type: "response.incomplete",
+    response: {
+      id: "resp_1",
+      model: "m",
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output: [{ type: "message", content: [{ type: "output_text", text: "partial" }] }],
+    },
+  });
+  const r = p.result();
+  assert.equal(r.finish, "refusal", "refusal must not be overridden to length by max_output_tokens");
+});
+
 test("a Responses reply without completion evidence yields no successful receipt (DR22/D38)", async () => {
   const srv = await server((_req, _body, res) => {
     res.writeHead(200, { "content-type": "application/json" });
