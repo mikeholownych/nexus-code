@@ -478,6 +478,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   scoped facts and Working immediately before the new operator/autonomous boundary), and add an idle-compaction case
   with prior multi-turn history confirming historical scoped facts stay out and Working precedes the new prompt.
 
+`3b56576a6` addresses the review of `57cd0402c`:
+
+- Prefix freshness is now checked against the actual first message being shaped (validating its stored memory span digest
+  against the live Prefix digest), and request shaping refreshes that source message before `labelSummaryBlocks` copies
+  the array; compaction commit also refreshes the committed candidate. A Prefix fact deleted while an LLM-assisted manual
+  summary is in flight is absent from the committed first message and the next provider request; test covers deletion
+  during compaction and follow-up dispatch.
+- The Prefix slot builder now counts the stored leading/trailing LF delimiters in its token/byte ceiling and combined
+  budget; a boundary test proves an unwrapped 2,000-byte Prefix is rejected (`2,002` stored bytes) and one byte smaller
+  fits with bytes equal to rendered text plus two delimiters.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -570,4 +581,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `context_convergence` tests pass.
 - Follow-up `8f11fbfe7`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 234
   passed on Node 24 and 234 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
+- Follow-up `3b56576a6`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 236
+  passed on Node 24 and 236 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
