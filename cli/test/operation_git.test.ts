@@ -1742,10 +1742,8 @@ test("DR222 D443: a recorded unit path that now holds another repository's check
   const { root, ops } = freshOps("dr222-foreign");
   const prep = ops.prepareUnit(unit("u1"));
   const other = repo();
-  const foreign = `${prep.workspace}.foreign`;
-  git(other, ["worktree", "add", "-q", "-b", prep.branch, foreign]); // a linked checkout of another repository, same branch name
   fs.renameSync(prep.workspace, `${prep.workspace}.moved`);
-  fs.renameSync(foreign, prep.workspace);
+  git(other, ["worktree", "add", "-q", "-b", prep.branch, prep.workspace]); // a genuine linked checkout of another repository, same branch name
   assert.notEqual(
     fs.realpathSync(git(prep.workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
     fs.realpathSync(git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
