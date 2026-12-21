@@ -145,6 +145,12 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
   // abort/partial-text path or progress observer ever sees it unredacted. Only the sanitized terminal error carries it.
   let refused = false;
   let refusal = "";
+  // Any completed refusal evidence (delta, done, content part, message item) latches; the longest text wins as the same
+  // refusal is reported by several events.
+  const latch = (said: unknown): void => {
+    refused = true;
+    if (typeof said === "string" && said.length >= refusal.length) refusal = said;
+  };
   return {
     text: () => text,
     event(_name, ev) {
@@ -159,11 +165,16 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
           refusal += ev.delta ?? "";
           return;
         case "response.refusal.done":
-          refused = true;
-          if (typeof ev.refusal === "string" && ev.refusal.length >= refusal.length) refusal = ev.refusal;
+          latch(ev.refusal);
+          return;
+        case "response.content_part.done":
+          if (ev.part?.type === "refusal") latch(ev.part.refusal);
           return;
         case "response.output_item.done":
-          if (ev.item) done[ev.output_index ?? done.length] = ev.item;
+          if (ev.item) {
+            done[ev.output_index ?? done.length] = ev.item;
+            if (ev.item.type === "message") for (const part of ev.item.content ?? []) if (part?.type === "refusal") latch(part.refusal);
+          }
           return;
         case "response.completed":
         case "response.incomplete": {
