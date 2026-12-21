@@ -45,6 +45,21 @@ function testAgent(agent: AutonomousAgent): TestAgentAdapter {
   return agent as unknown as TestAgentAdapter;
 }
 
+function payloadMessageText(messages: unknown): string {
+  if (!Array.isArray(messages)) return "";
+  return messages.map((message) => {
+    if (!message || typeof message !== "object") return "";
+    const content = (message as { content?: unknown }).content;
+    if (typeof content === "string") return content;
+    if (!Array.isArray(content)) return "";
+    return content.map((part) => {
+      if (!part || typeof part !== "object") return "";
+      const text = (part as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    }).join("\n");
+  }).join("\n");
+}
+
 type MemoryOptions = Parameters<typeof executeMemoryCommand>[1];
 
 /** Explicit preview then confirmation for command tests that intend to persist a fact. */
@@ -303,7 +318,7 @@ test("request-time Recall receives active file targets and the current branch", 
       { role: "system", content: String(agent.getMessages()[0]?.content ?? "") },
       { role: "user", content: "continue" },
       { role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/a.ts" }) } }] },
-      { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fixture content" },
+      { role: "tool", tool_call_id: "call-1", name: "read_file", content: JSON.stringify({ path: "src/a.ts", content: "fixture content", start_line: 1, end_line: 1, total_lines: 1 }) },
     ];
     const shaped = requestMessages.call(agent, source);
     const recall = shaped.find((message) => message.role === "system" && String(message.content).includes("Memory Recall"));
@@ -474,7 +489,7 @@ test("request path admits scoped global and pinned project facts only for matchi
       { role: "system", content: String(active.getMessages()[0]?.content ?? "") },
       { role: "user", content: "continue" },
       { role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: target }) } }] },
-      { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fixture content" },
+      { role: "tool", tool_call_id: "call-1", name: "read_file", content: JSON.stringify({ path: "src/a.ts", content: "fixture content", start_line: 1, end_line: 1, total_lines: 1 }) },
     ];
     const matching = requestMessages.call(agent, sourceFor(agent, "src/a.ts"));
     const addition = matching.find((message) => message.role === "system" && String(message.content).includes("SCOPED-GLOBAL-REQUEST"));
@@ -538,12 +553,7 @@ test("end-to-end provider payload carries scoped global and pinned project facts
     const result = await agent.runTurn("Read src/a.ts and then complete the task.");
     assert.notEqual(result.execution, "BLOCKED", `turn should complete, got ${result.reason ?? result.execution}`);
     assert.ok(gw.requests.length >= 2, `provider should receive the follow-up request after read_file, saw ${gw.requests.length}`);
-    const payloadText = (index: number): string => {
-      const messages = Array.isArray(gw.requests[index]?.body?.messages) ? gw.requests[index]!.body.messages : [];
-      return messages.map((message: any) => typeof message?.content === "string"
-        ? message.content
-        : Array.isArray(message?.content) ? message.content.map((part: any) => typeof part?.text === "string" ? part.text : "").join("\n") : "").join("\n");
-    };
+    const payloadText = (index: number): string => payloadMessageText(gw.requests[index]?.body?.messages);
     const firstPayload = payloadText(0);
     assert.match(firstPayload, /E2E-SCOPED-GLOBAL-MATCH/, "first provider call receives scoped guidance named in the request");
     assert.match(firstPayload, /E2E-SCOPED-PROJECT-MATCH/, "first provider call receives scoped project guidance named in the request");
@@ -636,12 +646,7 @@ test("scoped memory follows the current turn's explicit paths and drops earlier 
       approvalMode: "auto", fullAccess: true,
     });
     agent = new AutonomousAgent(config, 0, { durable: false });
-    const payloadText = (index: number): string => {
-      const messages = Array.isArray(gw.requests[index]?.body?.messages) ? gw.requests[index]!.body.messages : [];
-      return messages.map((message: any) => typeof message?.content === "string"
-        ? message.content
-        : Array.isArray(message?.content) ? message.content.map((part: any) => typeof part?.text === "string" ? part.text : "").join("\n") : "").join("\n");
-    };
+    const payloadText = (index: number): string => payloadMessageText(gw.requests[index]?.body?.messages);
     await agent.runTurn("Please inspect src/a.ts and complete the task.");
     assert.ok(gw.requests.length >= 2);
     assert.match(payloadText(0), /TURN1-SCOPED-GLOBAL/, "first provider call uses explicit path from the current request");
@@ -658,6 +663,70 @@ test("scoped memory follows the current turn's explicit paths and drops earlier 
   } finally {
     agent?.shutdown();
     await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("failed and mixed-batch reads never activate scoped memory", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "a.ts"), "export const value = 1;\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const agents: AutonomousAgent[] = [];
+  try {
+    addConfirmed(options, 'add invariant "MISSING-READ-SCOPED" --global --path "src/missing.ts"');
+    const gw1 = await startGateway((n) => n === 1
+      ? { kind: "tools", calls: [{ name: "read_file", args: { path: "src/missing.ts" } }] }
+      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Missing read refused." } }] });
+    try {
+      const config = buildConfig({ workspace: f.workspace, endpoint: gw1.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+      const agent = new AutonomousAgent(config, 0, { durable: false });
+      agents.push(agent);
+      await agent.runTurn("Read the target file and complete the task.");
+      assert.ok(gw1.requests.length >= 2);
+      const first = payloadMessageText(gw1.requests[0]?.body?.messages);
+      const second = payloadMessageText(gw1.requests[1]?.body?.messages);
+      assert.doesNotMatch(first, /MISSING-READ-SCOPED/, "no explicit target on the first request");
+      assert.doesNotMatch(second, /MISSING-READ-SCOPED/, "failed read_file cannot activate scoped memory");
+    } finally {
+      await gw1.close();
+    }
+
+    addConfirmed(options, 'add invariant "BATCH-OK-SCOPED" --global --path "src/a.ts"');
+    const gw2 = await startGateway((n) => n === 1
+      ? { kind: "tools", calls: [{ name: "batch_read", args: { paths: ["src/a.ts", "src/missing.ts"] } }] }
+      : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Mixed batch checked." } }] });
+    try {
+      const config = buildConfig({ workspace: f.workspace, endpoint: gw2.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+      const agent = new AutonomousAgent(config, 0, { durable: false });
+      agents.push(agent);
+      await agent.runTurn("Read the files and complete the task.");
+      assert.ok(gw2.requests.length >= 2);
+      const second = payloadMessageText(gw2.requests[1]?.body?.messages);
+      assert.match(second, /BATCH-OK-SCOPED/, "successful batch entry activates its scoped fact");
+      assert.doesNotMatch(second, /MISSING-READ-SCOPED/, "failed batch entry does not activate its scoped fact");
+    } finally {
+      await gw2.close();
+    }
+
+    // Explicit request paths normalize trailing sentence punctuation before scope matching.
+    const punctuationConfig = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" });
+    const punctuationAgent = new AutonomousAgent(punctuationConfig, 0, { durable: false });
+    agents.push(punctuationAgent);
+    const source: ChatMessage[] = [
+      { role: "system", content: String(punctuationAgent.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "Please review src/a.ts." },
+    ];
+    const shaped = (punctuationAgent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(punctuationAgent, source);
+    assert.equal(shaped.filter((message) => String(message.content).includes("BATCH-OK-SCOPED")).length, 1, "sentence-final punctuation still matches an exact scoped path");
+  } finally {
+    for (const agent of agents) agent.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();

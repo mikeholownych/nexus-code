@@ -213,28 +213,63 @@ function targetMessageText(content: unknown): string {
     .join("\n");
 }
 
-/** Whether a prompt token is an explicit workspace-relative or in-workspace absolute file path reference. */
-function looksLikeExplicitWorkspacePath(raw: string): boolean {
+/** Normalize a prompt token to a workspace-relative/absolute file path, or null when it is not a path reference. */
+function normalizeExplicitWorkspacePath(raw: string): string | null {
   let value = raw.replace(/[.,;:!?]+$/u, "");
-  if (!value || value.startsWith("~") || value.includes("://")) return false;
+  if (!value || value.startsWith("~") || value.includes("://")) return null;
   while (value.startsWith("./")) value = value.slice(2);
   if (value.endsWith("/")) value = value.slice(0, -1);
-  if (!value || value.startsWith("//")) return false;
+  if (!value || value.startsWith("//")) return null;
   const body = value.startsWith("/") ? value.slice(1) : value;
-  if (!body) return false;
+  if (!body) return null;
   const parts = body.split("/");
-  if (parts.length > 32 || parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) return false;
-  if (parts.length > 1) return true;
-  return /^\.[A-Za-z0-9_-]+$/.test(body) || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(body);
+  if (parts.length > 32 || parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) return null;
+  if (parts.length > 1) return value;
+  return /^\.[A-Za-z0-9_-]+$/.test(body) || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(body) ? value : null;
 }
 
 function explicitPathTokens(text: string): string[] {
   const out: string[] = [];
   for (const match of text.matchAll(/[A-Za-z0-9_./~-]+/g)) {
-    const token = match[0];
-    if (looksLikeExplicitWorkspacePath(token)) out.push(token);
+    const normalized = normalizeExplicitWorkspacePath(match[0]);
+    if (normalized) out.push(normalized);
   }
   return out;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Paths proven by a successful tool receipt: read_file/batch_read bind to successful per-file results. */
+function verifiedToolObservationPaths(name: string, args: Record<string, unknown>, result: string): string[] {
+  if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) return [];
+  if (name === "read_file") {
+    const requested = typeof args.path === "string" ? args.path : undefined;
+    const parsed = parseJsonObject(result);
+    return requested && parsed?.path === requested && typeof parsed.content === "string" ? [requested] : [];
+  }
+  if (name === "batch_read") {
+    const parsed = parseJsonObject(result);
+    if (!parsed || !Array.isArray(parsed.files) || !Array.isArray(args.paths)) return [];
+    const requested = new Set(args.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0));
+    const observed: string[] = [];
+    for (const entry of parsed.files) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      if (record.success === true && typeof record.path === "string" && requested.has(record.path) && typeof record.content === "string") {
+        observed.push(record.path);
+      }
+    }
+    return observed;
+  }
+  const generic = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : args.file;
+  return typeof generic === "string" ? [generic] : [];
 }
 
 export class AutonomousAgent {
@@ -3541,10 +3576,9 @@ export class AutonomousAgent {
       for (const call of message.tool_calls) {
         const name = call.function?.name;
         if (!name || !fileTools.has(name)) continue;
-        if (typeof call.id === "string") {
-          const result = results.get(call.id);
-          if (result === undefined || /^(?:Tool Error|Error:|DENIED|Not executed|Cancelled)/i.test(result)) continue;
-        }
+        if (typeof call.id !== "string") continue;
+        const result = results.get(call.id);
+        if (result === undefined) continue;
         let args: Record<string, unknown>;
         try {
           const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
@@ -3553,11 +3587,7 @@ export class AutonomousAgent {
         } catch {
           continue;
         }
-        if (name === "batch_read" && Array.isArray(args.paths)) {
-          for (const item of args.paths) addTarget(item);
-        } else {
-          addTarget(args.path ?? args.file_path ?? args.file);
-        }
+        for (const path of verifiedToolObservationPaths(name, args, result)) addTarget(path);
       }
     }
     return [...targets].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 64);
