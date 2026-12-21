@@ -722,6 +722,11 @@ export class OperationGit {
         );
       }
       // Refused before the executor gets the path: integration would only notice after edits landed on the other branch.
+      let linked = false;
+      try { linked = isLinkedCheckoutOf(this.plan.repoRoot, worktree); } catch { /* unreadable counts as foreign */ }
+      if (!linked) {
+        throw new Error(`unit ${unit.id}'s worktree at ${worktree} is not a linked checkout of the operation's repository; inspect it, remove it with git worktree remove, then retry`);
+      }
       const head = gitResult(worktree, [...trustedGitArgs(worktree), "symbolic-ref", "--quiet", "HEAD"]);
       if (head.stdout.trim() !== `refs/heads/${existing.branch}`) {
         throw new Error(`unit ${unit.id}'s worktree at ${worktree} is not on its recorded branch ${existing.branch}; check that branch out there again`);

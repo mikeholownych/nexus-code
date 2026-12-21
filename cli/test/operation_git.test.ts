@@ -1737,3 +1737,19 @@ test("DR221 D443: a merge that lands on another branch than the integration bran
   assert.equal(result.kind, "failed");
   assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
 });
+
+test("DR222 D443: a recorded unit path that now holds another repository's checkout of the same branch is not reused", () => {
+  const { root, ops } = freshOps("dr222-foreign");
+  const prep = ops.prepareUnit(unit("u1"));
+  const other = repo();
+  const foreign = `${prep.workspace}.foreign`;
+  git(other, ["worktree", "add", "-q", "-b", prep.branch, foreign]); // a linked checkout of another repository, same branch name
+  fs.renameSync(prep.workspace, `${prep.workspace}.moved`);
+  fs.renameSync(foreign, prep.workspace);
+  assert.notEqual(
+    fs.realpathSync(git(prep.workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+    fs.realpathSync(git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+    "the stand-in really belongs to another repository",
+  );
+  assert.throws(() => ops.prepareUnit(unit("u1")), /not a linked checkout of the operation's repository/);
+});
