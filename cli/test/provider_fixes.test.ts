@@ -7,7 +7,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
-import { parseResponsesResponse } from "../src/protocols/openai_responses.js";
+import { parseResponsesResponse, responsesStreamParser } from "../src/protocols/openai_responses.js";
 import { connectionOf } from "../src/model_catalog.js";
 import { LocalLlmClient } from "../src/client.js";
 
@@ -150,4 +150,54 @@ test("stream parser captures delta.reasoning_content and delta.reasoning (REQ-PR
   } finally {
     await srv.close();
   }
+});
+
+test("Responses stream refusal delta is not forwarded as a token and ends as refusal", () => {
+  const forwarded: string[] = [];
+  const p = responsesStreamParser("openai", false, (t) => forwarded.push(t));
+  p.event("", { type: "response.output_text.delta", delta: "partial answer" });
+  p.event("", { type: "response.refusal.delta", delta: "I cannot do that" });
+  assert.equal(p.text(), "partial answerI cannot do that");
+  assert.deepEqual(forwarded, ["partial answer"], "refusal delta must not be forwarded via onToken");
+  const r = p.result();
+  assert.equal(r.finish, "refusal");
+  assert.equal(r.text, "partial answerI cannot do that");
+});
+
+test("Responses stream refusal delta overrides completed function-call payload", () => {
+  const forwarded: string[] = [];
+  const p = responsesStreamParser("openai", false, (t) => forwarded.push(t));
+  p.event("", { type: "response.refusal.delta", delta: "refused" });
+  p.event("", {
+    type: "response.completed",
+    response: {
+      id: "resp_1",
+      model: "m",
+      status: "completed",
+      output: [{ type: "function_call", call_id: "call_1", name: "run_command", arguments: "ls", status: "completed" }],
+    },
+  });
+  const r = p.result();
+  assert.equal(r.finish, "refusal");
+  assert.equal(r.text, "refused");
+  assert.equal(r.message.refusal, "refused");
+  assert.equal(r.message.tool_calls, undefined, "no tool call may be returned after refusal");
+  assert.deepEqual(forwarded, [], "refusal delta must not be forwarded via onToken");
+});
+
+test("Responses refusal takes precedence over max_output_tokens status override", () => {
+  const p = responsesStreamParser("openai", false);
+  p.event("", { type: "response.refusal.delta", delta: "refused" });
+  p.event("", {
+    type: "response.incomplete",
+    response: {
+      id: "resp_1",
+      model: "m",
+      status: "incomplete",
+      incomplete_details: { reason: "max_output_tokens" },
+      output: [{ type: "message", content: [{ type: "output_text", text: "partial" }] }],
+    },
+  });
+  const r = p.result();
+  assert.equal(r.finish, "refusal", "refusal must not be overridden to length by max_output_tokens");
 });

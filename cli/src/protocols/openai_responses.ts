@@ -106,7 +106,8 @@ function assemble(output: any[], status: string | undefined, incompleteReason: s
   }
   let finish: NativeFinish = refused ? "refusal" : toolCalls.length ? "tool_calls" : "stop";
   // A content filter stopping the response is a refusal, not an interrupted stream to retry (PRV-16).
-  if (status === "incomplete") finish = incompleteReason === "max_output_tokens" ? "length" : incompleteReason === "content_filter" ? "refusal" : "incomplete";
+  // A refusal already decided takes precedence over a status-based finish override.
+  if (status === "incomplete" && !refused) finish = incompleteReason === "max_output_tokens" ? "length" : incompleteReason === "content_filter" ? "refusal" : "incomplete";
   const message: ChatMessage = {
     role: "assistant",
     content: text || null,
@@ -126,15 +127,19 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
   const done: any[] = [];
   let final: any;
   let text = "";
+  let refused = false;
   return {
     text: () => text,
     event(_name, ev) {
       if (final) throw new ProviderStreamError("Received stream event after the response terminal event", undefined, text, true);
       switch (ev?.type) {
         case "response.output_text.delta":
-        case "response.refusal.delta": // user-facing text too; the request still ends as a refusal
           text += ev.delta ?? "";
           if (ev.delta) onToken?.(ev.delta);
+          return;
+        case "response.refusal.delta": // refusal evidence: not user-facing text, never forwarded as a token
+          refused = true;
+          text += ev.delta ?? "";
           return;
         case "response.output_item.done":
           if (ev.item) done[ev.output_index ?? done.length] = ev.item;
@@ -152,6 +157,15 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
       }
     },
     result() {
+      // A refusal delta during streaming means the response is refused: no tool call, retry or completed receipt
+      // may be returned from it, regardless of what the terminal payload contains.
+      if (refused) {
+        return {
+          message: { role: "assistant", content: text || null, refusal: text || undefined },
+          finish: "refusal",
+          text,
+        };
+      }
       if (!final) return { message: { role: "assistant", content: text || null }, finish: "incomplete", text };
       const output = Array.isArray(final.output) && final.output.length ? final.output : done.filter(Boolean);
       return assemble(output, final.status, final.incomplete_details?.reason, owner, keepReasoning, usageOf(final.usage), final.id, final.model);
