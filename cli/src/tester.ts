@@ -473,9 +473,11 @@ export interface TypecheckRun {
   introducedCount?: number;
   /** Every located error, as `file<NL>message` signatures; what a baseline stores. */
   signatures?: string[];
+  /** The run was cancelled: its partial output was not classified against the candidate. */
+  cancelled?: boolean;
 }
 
-export type TimedExecutor = (command: string, timeoutSecs: number) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean }>;
+export type TimedExecutor = (command: string, timeoutSecs: number) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }>;
 
 /** A located error's identity across runs: the file relative to the workspace and the message, never the line (edits move it). */
 export function typecheckSignatures(check: Pick<DiscoveredTypecheck, "configPath">, output: string, workspace: string): string[] {
@@ -556,6 +558,8 @@ export async function runTypecheck(
   }
   const base = { exitCode: run.exitCode ?? null, version, output: run.rawOutput };
   if (run.timedOut) return { ...base, status: "TIMED_OUT" };
+  // An interrupted run's partial output says nothing about the candidate: stop before diagnostics or baseline capture.
+  if (run.cancelled) return { ...base, status: "ENVIRONMENT", cancelled: true };
   if (run.succeeded) return { ...base, status: "PASSED" };
   if (run.exitCode === undefined || run.exitCode === null || run.exitCode === 126 || run.exitCode === 127) return { ...base, status: "ENVIRONMENT" };
   const { status, diagnostics, introducedCount, signatures } = classifyTypecheck(check, run.rawOutput, workspace, modified, baseline);
@@ -840,12 +844,11 @@ export function runTestSuite(workspace: string, filterPattern?: string): TestRun
 
   const ran = runVerifierShell(command, root, verifierTimeoutSecs() * 1000);
   const rawOutput = ran.exitCode === 127 ? `${ran.output}\n${environmentHint()}` : ran.output;
-  const summary = summarizeTestRun(command, ran.success && !ran.timedOut && !ran.cancelled, rawOutput);
+  const summary = summarizeTestRun(command, ran.success && !ran.timedOut, rawOutput);
   return {
     ...summary,
     ...(typeof ran.exitCode === "number" ? { exitCode: ran.exitCode } : {}),
     ...(ran.timedOut ? { timedOut: true } : {}),
-    ...(ran.cancelled ? { cancelled: true } : {}),
     // No exit status and no deadline: the shell never produced an outcome (spawn failure), not a product failure.
     ...(ran.exitCode === null && !ran.timedOut ? { executorFailed: true } : {}),
   };
@@ -878,12 +881,17 @@ export function parseExecution(result: { success: boolean; output: string; error
     evidenceMissing = true;
     try {
       const execution = JSON.parse(result.output);
-      if (execution && typeof execution === "object" && "exit_code" in execution) {
+      if (execution && typeof execution === "object" && ("exit_code" in execution || "timed_out" in execution || "cancelled" in execution)) {
+        // Interruption signals are kept whatever else the envelope says. A flag that is present but not a boolean, or an
+        // exit that is not an integer (or null), is malformed evidence: it can never be success.
+        const flagValid = (v: unknown) => v === undefined || typeof v === "boolean";
+        const exitValid = execution.exit_code === null || Number.isSafeInteger(execution.exit_code);
+        const valid = flagValid(execution.timed_out) && flagValid(execution.cancelled) && exitValid;
         timedOut = timedOut || execution.timed_out === true;
         cancelled = cancelled || execution.cancelled === true;
-        exitCode = typeof execution.exit_code === "number" ? execution.exit_code : null;
-        succeeded = exitCode === 0 && !timedOut && !cancelled;
-        evidenceMissing = exitCode === null && !timedOut && !cancelled;
+        exitCode = Number.isSafeInteger(execution.exit_code) ? execution.exit_code : execution.exit_code === null || timedOut || cancelled ? null : undefined;
+        succeeded = valid && exitCode === 0 && !timedOut && !cancelled;
+        evidenceMissing = !timedOut && !cancelled && (!valid || exitCode === null || exitCode === undefined);
         rawOutput = [execution.stdout, execution.stderr, result.error].filter(Boolean).join("\n");
       }
     } catch {
