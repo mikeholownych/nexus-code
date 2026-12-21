@@ -15,6 +15,7 @@ import { AutonomousAgent } from "../src/agent.js";
 import type { ChatMessage, ToolCall, ToolDefinition } from "../src/types.js";
 import { startGateway } from "./helpers/provider_fixture.js";
 import { calculateContextBudget } from "../src/tokens.js";
+import { buildChatRequest } from "../src/protocols/openai_chat.js";
 
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
   // Canonical root so the macOS seatbelt worker can access the fixture through its granted workspace path.
@@ -1080,6 +1081,53 @@ test("Working projection stays before the operator message with a generated skil
     assert.ok(workingIndex > 0 && operatorIndex > workingIndex, `Working (${workingIndex}) is before the operator message (${operatorIndex})`);
     assert.ok(preludeIndex > 0 && preludeIndex < workingIndex, "Working follows the ephemeral memory prelude");
     assert.equal(shaped.filter((message) => message.harness === "skill-note").length, 1, "generated skill note remains present");
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("serialized Chat Completions request keeps Working memory at the turn boundary after prior history", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: {
+        session_id: agent.getTaskId(), active_goal: "SERIALIZED-WORKING-ACTIVE-GOAL", modified_files: ["src/a.ts"],
+        verified_invariants: [], failed_attempts: [], next_step: "SERIALIZED-WORKING-NEXT-STEP", tokens: 12,
+      },
+    });
+    const source: ChatMessage[] = [
+      { role: "system", content: String(agent.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "EARLIER-TURN-USER" },
+      { role: "assistant", content: "EARLIER-TURN-ASSISTANT" },
+      { role: "user", content: "CURRENT-TURN-USER" },
+    ];
+    const shaped = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(agent, source);
+    const body = buildChatRequest({
+      model: "fixture-model", messages: shaped, tools: [], maxOutputTokens: 100, stream: false, owner: "openai:fixture-model",
+    }).body as { messages: Array<{ role: string; content: unknown }> };
+    const contentText = (message: { content: unknown }): string =>
+      typeof message.content === "string" ? message.content : JSON.stringify(message.content ?? "");
+    const earlierUser = body.messages.findIndex((message) => contentText(message).includes("EARLIER-TURN-USER"));
+    const earlierAssistant = body.messages.findIndex((message) => contentText(message).includes("EARLIER-TURN-ASSISTANT"));
+    const working = body.messages.findIndex((message) => contentText(message).includes("SERIALIZED-WORKING-ACTIVE-GOAL"));
+    const currentUser = body.messages.findIndex((message) => contentText(message).includes("CURRENT-TURN-USER"));
+    assert.ok(earlierUser >= 0 && earlierAssistant > earlierUser && working > earlierAssistant && currentUser > working, `roles=${body.messages.map((message) => message.role).join(",")}`);
+    assert.equal(body.messages[0]?.role, "system");
+    assert.doesNotMatch(contentText(body.messages[0]!), /SERIALIZED-WORKING-ACTIVE-GOAL/, "Working is not hoisted into the leading system instructions");
+    assert.equal(body.messages[working]?.role, "user");
+    assert.match(contentText(body.messages[working]!), /^\[System notice\]\n/);
+    assert.equal(currentUser, body.messages.length - 1, "current user instruction follows Working and remains last");
   } finally {
     agent?.shutdown();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;

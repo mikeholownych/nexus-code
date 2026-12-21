@@ -779,6 +779,53 @@ test("saving a new digest refuses when non-JSON entries fill the total scan boun
   }
 });
 
+test("operator-home workspace keeps global and project atomic metadata distinct", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-homews-")));
+  try {
+    const paths = memoryPaths(root, root);
+    assert.notEqual(paths.projectArchive, paths.operatorArchive);
+    assert.notEqual(paths.projectDeleteState, paths.operatorDeleteState);
+    assert.notEqual(paths.projectTransaction, paths.operatorTransaction);
+    const projectFact = addMemoryFact({
+      workspace: root, homeDir: root, tier: "project", trusted: true,
+      category: "invariant", statement: "HOME-SHARED-ROOT-PROJECT-FACT", pinned: true, now: NOW,
+    });
+    const oldActive = fs.readFileSync(paths.projectFacts);
+    const oldRecord = decodeMemory("project", oldActive)[0]!;
+    const successor = { ...oldRecord, id: "f".repeat(32), statement: "HOME-SHARED-ROOT-PROJECT-SUCCESSOR", supersedes: oldRecord.id };
+    writePendingAddJournal(paths, oldActive, encodeMemory("project", [successor]), null, Buffer.from(JSON.stringify(oldRecord) + "\n", "utf8"));
+    const globalFact = addMemoryFact({
+      workspace: root, homeDir: root, tier: "global", trusted: true,
+      category: "invariant", statement: "HOME-SHARED-ROOT-GLOBAL-FACT", now: NOW,
+    });
+    assert.equal(globalFact.status, "added", "global write does not reconcile the pending project transaction");
+    assert.ok(fs.existsSync(paths.projectTransaction), "project transaction journal stays pending for project recovery");
+    assert.equal(fs.existsSync(paths.operatorTransaction), false);
+    const pinned = setMemoryPin({ workspace: root, homeDir: root, trusted: true, tier: "project", id: successor.id, pinned: false });
+    assert.equal(pinned.id, successor.id);
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(oldRecord.id), "project recovery archived into the project archive");
+    assert.equal(fs.existsSync(paths.operatorArchive), false, "global archive remains untouched");
+    assert.equal(fs.existsSync(paths.projectTransaction), false);
+
+    const sharedId = "home-shared-delete-id";
+    const globalFacts = decodeMemory("user", fs.readFileSync(paths.userFacts)).map((fact) => ({ ...fact, id: sharedId }));
+    const projectFacts = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => ({ ...fact, id: sharedId }));
+    fs.writeFileSync(paths.userFacts, encodeMemory("user", globalFacts), { mode: 0o600 });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", projectFacts), { mode: 0o600 });
+    const preview = previewMemoryDelete({ workspace: root, homeDir: root, trusted: true, tier: "global", id: sharedId });
+    const deleted = deleteMemoryFactDetailed({ workspace: root, homeDir: root, trusted: true, tier: "global", id: sharedId, expectedRevision: preview.revision });
+    assert.equal(deleted.tier, "global");
+    const loaded = loadMemoryState({ workspace: root, homeDir: root, trusted: true });
+    assert.equal(loaded.userFacts.some((fact) => fact.id === sharedId), false);
+    assert.equal(loaded.projectFacts.some((fact) => fact.id === sharedId), true, "global tombstone does not suppress a same-ID project fact");
+    assert.ok(fs.existsSync(paths.operatorDeleteState));
+    assert.equal(fs.existsSync(paths.projectDeleteState), false);
+    assert.ok(projectFact.fact.id);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("project runtime files require a verified ignore policy before publication", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;

@@ -76,6 +76,9 @@ export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
   const home = path.resolve(homeDir);
   const memory = path.join(home, ".nexus", "memory");
   const project = path.join(ws, ".nexus", "memory");
+  // When the workspace is the operator home the two roots coincide: keep project atomic metadata distinct from the
+  // private operator journal/archive/transaction so the tier locks cannot race on one file or reject each other.
+  const sharedRoot = memory === project;
   return {
     home,
     workspace: ws,
@@ -83,11 +86,11 @@ export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
     projectFacts: path.join(project, "facts.jsonl"),
     working: path.join(project, "working_state.json"),
     sessionsDir: path.join(project, "sessions"),
-    projectArchive: path.join(project, "archive", "evicted.jsonl"),
+    projectArchive: sharedRoot ? path.join(project, "archive", "project-evicted.jsonl") : path.join(project, "archive", "evicted.jsonl"),
     operatorArchive: path.join(memory, "archive", "evicted.jsonl"),
-    projectDeleteState: path.join(project, "delete_state.json"),
+    projectDeleteState: sharedRoot ? path.join(project, "delete_state.project.json") : path.join(project, "delete_state.json"),
     operatorDeleteState: path.join(memory, "delete_state.json"),
-    projectTransaction: path.join(project, "transaction.json"),
+    projectTransaction: sharedRoot ? path.join(project, "transaction.project.json") : path.join(project, "transaction.json"),
     operatorTransaction: path.join(memory, "transaction.json"),
     locksDir: path.join(memory, "locks"),
   };
@@ -815,46 +818,6 @@ function writeCanonical<T extends MemoryKind>(paths: MemoryPaths, root: string, 
     try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {}
     if (error instanceof MemoryStoreError) throw error;
     throw new MemoryStoreError("MEMORY_WRITE_FAILED", "memory record could not be written");
-  }
-}
-
-function appendArchive(paths: MemoryPaths, root: string, archive: string, facts: readonly MemoryFact[]): void {
-  if (!facts.length) return;
-  const dir = path.dirname(archive);
-  ensureContainedDirectory(root, dir);
-  if (!contained(root, archive)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "archive escapes its authorized root");
-  const newFacts = facts.map((fact) => redactForPersistence(fact));
-  const newIds = new Set(newFacts.map((fact) => fact.id));
-  const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
-  if (existing.status === "invalid") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable");
-  const oldLines = existing.status === "ok" ? existing.bytes!.toString("utf8").split("\n").filter((line) => line.length > 0) : [];
-  const records: string[] = [];
-  for (const line of oldLines) {
-    try {
-      const parsed = JSON.parse(line) as { id?: unknown };
-      if (typeof parsed.id === "string" && newIds.has(parsed.id)) continue;
-    } catch {}
-    records.push(line);
-  }
-  for (const fact of newFacts) records.push(JSON.stringify(fact));
-  while (records.length > 0 && Buffer.byteLength(records.join("\n") + "\n", "utf8") > MEMORY_LIMITS.archiveBytes) records.shift();
-  const content = records.length ? records.join("\n") + "\n" : "";
-  const temp = path.join(dir, `.evicted.${randomUUID()}.tmp`);
-  let renamed = false;
-  try {
-    const fd = fs.openSync(temp, "wx", 0o600);
-    try {
-      writeFully(fd, Buffer.from(content, "utf8"), "Could not write memory archive");
-      fs.fsyncSync(fd);
-    } finally {
-      fs.closeSync(fd);
-    }
-    fs.renameSync(temp, archive);
-    renamed = true;
-    fsyncDirectoryDurably(dir);
-  } catch {
-    if (!renamed) { try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
-    throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be published");
   }
 }
 
