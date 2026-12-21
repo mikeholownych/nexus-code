@@ -251,6 +251,8 @@ test("opposite signed literals and comparison/negation operators conflict and su
       ["Set x to 1 and y to -1", "Set x to -1 and y to 1"],
       ["Continue if canProceed()", "Continue if ! canProceed()"],
       ["Continue if isActive()", "Continue if !(isActive())"],
+      ["Continue if !ready && healthy", "Continue if ready && !healthy"],
+      ["Continue if !loaded && valid", "Continue if !(loaded && valid)"],
       ["Do not edit src/.", "Do not edit src/.."],
       ["Read src/report. only", "Read src/report only"],
     ];
@@ -260,6 +262,9 @@ test("opposite signed literals and comparison/negation operators conflict and su
         const probeOptions = { workspace: probe.workspace, homeDir: probe.home, trusted: true, now: NOW };
         const added = addMemoryFact({ ...probeOptions, tier: "project", category: "invariant", statement: first });
         assert.equal(added.status, "added", `control added: ${first}`);
+        const exact = addMemoryFact({ ...probeOptions, tier: "project", category: "invariant", statement: first });
+        assert.equal(exact.status, "duplicate", `identical rule deduplicates: ${first}`);
+        assert.equal(exact.fact.id, added.fact.id);
         assert.throws(() => addMemoryFact({ ...probeOptions, tier: "project", category: "invariant", statement: second }), /MEMORY_CONFLICT/, `${first} vs ${second}`);
       } finally {
         probe.cleanup();
@@ -274,16 +279,20 @@ test("opposite signed literals and comparison/negation operators conflict and su
     ]);
     const dupA = make("Run make build always", "c".repeat(32));
     const dupB = make("run make build always", "d".repeat(32));
+    const negA = make("Continue if !enabled && stable", "e".repeat(32));
+    const negB = make("Continue if !enabled && stable", "f".repeat(32));
     fs.mkdirSync(path.dirname(paths.projectFacts), { recursive: true });
-    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [...ambiguous, dupA, dupB]), { mode: 0o600 });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [...ambiguous, dupA, dupB, negA, negB]), { mode: 0o600 });
     const preview = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
     const candidateIds = preview.candidates.map((fact) => fact.id);
     for (const fact of ambiguous) assert.ok(!candidateIds.includes(fact.id), `opposite statement survives prune preview: ${fact.statement}`);
     assert.equal(candidateIds.filter((id) => id === dupA.id || id === dupB.id).length, 1, "true prose duplicate remains a prune candidate");
+    assert.equal(candidateIds.filter((id) => id === negA.id || id === negB.id).length, 1, "identical negated rule duplicate remains a prune candidate");
     const applied = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
     const remainingIds = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id);
     for (const fact of ambiguous) assert.ok(remainingIds.includes(fact.id), `opposite statement survives confirmed prune: ${fact.statement}`);
     assert.equal(remainingIds.filter((id) => id === dupA.id || id === dupB.id).length, 1, "one prose duplicate survives confirmed prune");
+    assert.equal(remainingIds.filter((id) => id === negA.id || id === negB.id).length, 1, "one identical negated rule survives confirmed prune");
     assert.deepEqual(applied.removed.map((fact) => fact.id), candidateIds);
   } finally {
     f.cleanup();
