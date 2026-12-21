@@ -309,7 +309,6 @@ test("a refusal part beats an output-limit status, and a stream refusal beats co
   assert.equal(r.finish, "refusal");
   assert.equal(r.message.tool_calls, undefined);
 });
-||||||| ea62dd018
 
 
 test("a refusal in a completed content part or message item latches without any delta, against a tool-only final (DR21 review)", () => {
