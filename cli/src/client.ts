@@ -277,6 +277,14 @@ const DEFAULT_CLASSIFICATION: Record<InferenceFailureKind, ProviderClassificatio
   configuration_error: { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" },
 };
 
+/** One receipt's usage over several sends: a cost counts as known only when every send that reported usage also reported one. */
+function receiptUsage(earlier: UsageReport | undefined, answering: UsageReport | undefined): UsageReport | undefined {
+  if (!earlier || !answering || earlier === answering) return earlier ?? answering;
+  const total = sumUsage([earlier, answering]);
+  if (total && (earlier.costUsd === undefined || answering.costUsd === undefined)) delete total.costUsd;
+  return total;
+}
+
 /** The sum of what several requests of one logical call reported; a field none of them reported stays absent. */
 function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport | undefined {
   const total: UsageReport = {};
@@ -303,6 +311,8 @@ interface RequestScope {
   submissions: number;
   /** A sent POST was accepted, so it may be billed whatever happens to the request afterwards. */
   billable: boolean;
+  /** What an accepted earlier send reported (an empty stream), added to the answering send's usage on the receipt. */
+  earlierUsage?: UsageReport;
 }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
@@ -985,6 +995,7 @@ export class LocalLlmClient {
     const base = (afterRefusal = false) => {
       this.lastEffectiveModel = pending()?.effectiveModel;
       const p = pending();
+      const usage = receiptUsage(scope.earlierUsage, p?.usage);
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);
       return {
@@ -1001,8 +1012,8 @@ export class LocalLlmClient {
         // Recorded when one send is not what the outcome implies: resends, or a refusal that followed a send.
         ...(scope.submissions > 1 || (afterRefusal && scope.submissions) ? { executions: scope.submissions } : {}),
         ...(p?.providerRequestId ? { providerRequestId: p.providerRequestId } : {}),
-        ...(p?.usage ? { usage: p.usage } : {}),
-        costConfidence: p?.usage?.costUsd !== undefined ? ("provider-reported" as const) : ("unknown" as const),
+        ...(usage ? { usage } : {}),
+        costConfidence: usage?.costUsd !== undefined ? ("provider-reported" as const) : ("unknown" as const),
       };
     };
     const releaseAll = () => UsageLedger.global().release(scope.reservation);
@@ -1011,7 +1022,7 @@ export class LocalLlmClient {
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
-      UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage ? "provider" : "uncertain" }, this.workspace);
+      UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage || scope.earlierUsage ? "provider" : "uncertain" }, this.workspace);
       return result;
     } catch (err: any) {
       releaseAll();
@@ -1022,7 +1033,7 @@ export class LocalLlmClient {
         ...base(refused(err)),
         outcome: err instanceof InferenceError && err.kind === "aborted" ? "aborted" : "failed",
         failureKind: err instanceof InferenceError ? err.kind : "error",
-        usageConfidence: pending()?.usage ? "provider" : scope.billable || (!notSent && maybeBilled) ? "uncertain" : "none",
+        usageConfidence: pending()?.usage || scope.earlierUsage ? "provider" : scope.billable || (!notSent && maybeBilled) ? "uncertain" : "none",
       }, notSent ? undefined : this.workspace);
       throw err;
     }
@@ -2306,7 +2317,7 @@ export class LocalLlmClient {
             const failure = this.httpError(res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
-          } catch (err: any) {
+          } catch (err: unknown) {
             if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
             const classified = classifyTransportError(err, signal, requestId, "stream");
             settleLease(failureAdmissionOutcome(classified, dispatchMarked));
@@ -2363,7 +2374,10 @@ export class LocalLlmClient {
         // X-Request-ID so the provider's records never show two executions under one request ID.
         if (!result.text && !(result.message as any).reasoning_content && !result.message.tool_calls?.length) {
           const attempt = this.scope.getStore();
-          if (attempt) attempt.billable = true;
+          if (attempt) {
+            attempt.billable = true;
+            attempt.earlierUsage = this.pending?.usage;
+          }
           this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
           return await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
         }

@@ -1119,13 +1119,14 @@ describe("every sent attempt stays accounted (DR178/D358)", () => {
           const saved = process.env.NEXUS_RECEIPTS;
           if (!receipts) process.env.NEXUS_RECEIPTS = "0";
           const m = await mock(rejectTemperature);
+          const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-dr178-ws-")));
           try {
             apply(cap);
-            const client = openai(m.url);
+            const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`, { model: "acme-reasoner-2", workspace }));
             const first = client.chatCompletionStream(msgs, [], undefined, "first");
             if (cap === 1) assert.equal((await rejects(first)).kind, "policy_denied");
             else assert.equal((await first).content, "ok");
-            const next = await rejects(openai(m.url).chatCompletionStream(msgs, [], undefined, "next"));
+            const next = await rejects(new LocalLlmClient(cfg("openai", `${m.url}/v1`, { model: "acme-reasoner-2", workspace })).chatCompletionStream(msgs, [], undefined, "next"));
             assert.equal(next.kind, "policy_denied");
             assert.equal(m.seen.length, cap);
             if (receipts) {
@@ -1134,9 +1135,14 @@ describe("every sent attempt stays accounted (DR178/D358)", () => {
               assert.equal(sent.usageConfidence, cap === 1 ? "none" : "provider", "a rejected attempt is not a charge");
               assert.equal(refused.executions, undefined, "a refusal before any send is not a request");
               assert.equal(UsageLedger.global().cloudTotals().requests, cap);
+
+              // The send is on disk even when its request ended in a refusal; the refusal that sent nothing is not.
+              const lines = fs.readFileSync(path.join(workspace, ".nexus", "inference_receipts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+              assert.deepEqual(lines.map((l) => l.requestId), ["first"]);
             }
           } finally {
             await m.close();
+            fs.rmSync(workspace, { recursive: true, force: true });
             if (saved === undefined) delete process.env.NEXUS_RECEIPTS;
             else process.env.NEXUS_RECEIPTS = saved;
           }
@@ -1162,6 +1168,30 @@ describe("every sent attempt stays accounted (DR178/D358)", () => {
       assert.equal(m.seen.length, 2);
     } finally { await m.close(); }
   });
+
+  const emptyStream = (usage: object) => `data: ${JSON.stringify({ id: "gen-1", model: "m1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage })}\n\ndata: [DONE]\n\n`;
+  const chatAnswer = (usage: object) => ({ id: "gen-2", model: "m1", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage });
+  for (const [name, first, second, cost] of [
+    ["both report cost", { prompt_tokens: 700, completion_tokens: 0, cost: 0.01 }, { prompt_tokens: 5, completion_tokens: 2, cost: 0.02 }, 0.03],
+    ["only the answer reports cost", { prompt_tokens: 700, completion_tokens: 0 }, { prompt_tokens: 5, completion_tokens: 2, cost: 0.02 }, undefined],
+  ] as const) {
+    test(`an empty stream and its successful re-request are both on the receipt (${name})`, async () => {
+      const m = await mock((_s, res, n) => (n === 1 ? sendSse(res, emptyStream(first)) : json(res, 200, chatAnswer(second))));
+      try {
+        const client = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`));
+        assert.equal((await client.chatCompletionStream(msgs, [], undefined)).content, "ok");
+        assert.equal(m.seen.length, 2);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.executions, 2);
+        assert.equal(receipt.usage?.inputTokens, 705);
+        assert.equal(receipt.usage?.outputTokens, 2);
+        assert.equal(receipt.usage?.costUsd, cost, "a cost is known only when every send reported one");
+        assert.equal(receipt.costConfidence, cost === undefined ? "unknown" : "provider-reported");
+        assert.equal(UsageLedger.global().cloudTotals().inputTokens, 705, "token limits see both sends");
+        assert.equal(client.getLastUsage()?.inputTokens, 5, "the answering request alone sizes the context");
+      } finally { await m.close(); }
+    });
+  }
 
   for (const cost of [0, undefined]) {
     test(`an empty stream keeps its ${cost === 0 ? "reported zero cost" : "unknown cost"} when the re-request is refused`, async () => {
