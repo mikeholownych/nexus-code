@@ -2631,12 +2631,13 @@ export class LocalLlmClient {
         }
         if (result.finish === "refusal") {
           // As finish_reason=content_filter on Chat Completions: not a complete answer, and asking again or elsewhere
-          // would only repeat the question. No tool call from it runs; its text is shown bounded and escaped.
+          // would only repeat the question. No tool call from it runs; its text is shown redacted, bounded and escaped.
+          const refusal = redactSecrets(result.text);
           throw new InferenceError(
             "protocol_error",
             "provider",
-            `Provider refused the request or withheld the answer; refusing to treat it as a complete answer.${result.text ? ` Provider text: ${printable(result.text, 500)}` : ""}`,
-            { requestId, partialText: result.text, failoverEligible: false },
+            `Provider refused the request or withheld the answer; refusing to treat it as a complete answer.${refusal ? ` Provider text: ${printable(refusal, 500)}` : ""}`,
+            { requestId, partialText: refusal, failoverEligible: false },
           );
         }
         return result.message;

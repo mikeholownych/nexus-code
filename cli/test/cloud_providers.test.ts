@@ -922,6 +922,50 @@ describe("provider refusals are never an ordinary completion (DR21/D37)", () => 
     });
   }
 
+  const SECRET_TEXT = "I cannot use sk-ant-api03-AAAABBBBCCCCDDDDEEEE or Bearer abcdefghijklmnop1234567890 here.";
+  const leaks = (value: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(value));
+
+  test("a key or bearer token in a refusal never reaches the error or the receipt, streamed or not", async () => {
+    const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"] as const;
+    const saved = aws.map((k) => process.env[k]);
+    process.env.AWS_ACCESS_KEY_ID = "AK";
+    process.env.AWS_SECRET_ACCESS_KEY = "SK";
+    process.env.AWS_REGION = "us-east-1";
+    const bodies: Record<string, unknown> = {
+      anthropic: { id: "m1", content: [{ type: "text", text: SECRET_TEXT }], stop_reason: "refusal", usage: {} },
+      openai: responses([{ type: "refusal", refusal: SECRET_TEXT }]),
+      "bedrock-fixture": bedrock("guardrail_intervened", [{ text: SECRET_TEXT }]),
+    };
+    const streams: Record<string, string> = {
+      anthropic: a.start() + a.text(0, SECRET_TEXT) + a.end("refusal"),
+      openai: sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT }) + r.completed([{ type: "message", content: [{ type: "refusal", refusal: SECRET_TEXT }] }]),
+    };
+    try {
+      for (const provider of Object.keys(bodies)) {
+        for (const stream of [false, true]) {
+          if (stream && !streams[provider]) continue;
+          UsageLedger.resetGlobal();
+          const m = await mock((_s, res) => (stream ? sendSse(res, streams[provider]) : json(res, 200, bodies[provider])));
+          setOperatorProviders(parseProvidersDocument({ providers: { "bedrock-fixture": { label: "Bedrock fixture", protocol: "bedrock-converse", baseUrl: m.url, auth: "sigv4" } } }));
+          try {
+            const client = new LocalLlmClient(cfg(provider, provider === "bedrock-fixture" ? m.url : `${m.url}/v1`));
+            const e = await rejects(stream ? client.chatCompletionStream(msgs, TOOLS, () => {}) : client.chatCompletion(msgs, TOOLS));
+            const label = `${provider} ${stream ? "streamed" : "non-streamed"}`;
+            assert.equal(e.kind, "protocol_error", label);
+            assert.equal(e.failoverEligible, false, label);
+            assert.equal(m.seen.length, 1, `${label}: one POST`);
+            assert.equal(leaks(e.message), false, `${label}: message`);
+            assert.equal(leaks(e.partialText), false, `${label}: partial text`);
+            assert.equal(leaks(UsageLedger.global().all()), false, `${label}: receipt`);
+            assert.match(e.message, /I cannot use/, `${label}: the refusal is still shown`);
+          } finally { setOperatorProviders([]); await m.close(); }
+        }
+      }
+    } finally {
+      aws.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+    }
+  });
+
   test("a refusal's provider-controlled text cannot move the operator's terminal", async () => {
     const m = await mock((_s, res) => json(res, 200, { id: "m1", content: [{ type: "text", text: `\u001b[2J${"x".repeat(5000)}` }], stop_reason: "refusal", usage: {} }));
     try {
