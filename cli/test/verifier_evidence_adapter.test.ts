@@ -69,6 +69,13 @@ describe("D140 cancellation", () => {
     assert.equal(r.executorFailed, true);
     assert.match(r.rawOutput, /partial out/);
   });
+  test("the production shape: top-level cancelled:true on a successful transport is not a pass", async () => {
+    const r = await run({ success: true, cancelled: true, output: envelope({}) });
+    assert.equal(r.success, false);
+    assert.equal(r.cancelled, true);
+    assert.equal(r.timedOut, undefined);
+    assert.equal(parseExecution({ success: true, cancelled: true, output: envelope({}) }).succeeded, false);
+  });
   test("an interrupted run with no exit code is cancelled, not a timeout", async () => {
     const r = await run({ success: true, output: envelope({ cancelled: true, exit_code: null }) });
     assert.equal(r.cancelled, true);

@@ -25,7 +25,7 @@ export interface TestRunResult {
   diagnostics: Diagnostic[];
 }
 
-export type TestCommandExecutor = (command: string) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean }>;
+export type TestCommandExecutor = (command: string) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }>;
 
 export const DEFAULT_VERIFIER_TIMEOUT_SECS = 300;
 
