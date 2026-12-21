@@ -386,6 +386,18 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   existing-file and mismatched-path receipts.
 - Remaining test-only explicit `any` annotations were narrowed to typed config/unknown fixtures.
 
+`72dafe098` addresses the final findings of the `4e8c4cb41` review:
+
+- The resume wire-shape test strips both `harness` and `memoryPromptProvenance` from expected provider messages, asserts
+  both private fields are absent from the provider request, and preserves the saved provenance, note and exact content
+  assertions; the OpenAI chat serializer is unchanged. Both Node versions pass the test.
+- Command critical tokens preserve the complete case-sensitive command tail, and extensionless root file anchors such as
+  `Makefile` keep case, so `git -C . switch Birch`/`birch`, `Makefile`/`makefile`, `App.ts`/`app.ts`, `Store.load`/`store.load`
+  and `make WarmCache`/`make warmcache` remain conflicts and survive prune while prose capitalization coalesces; tests
+  cover each pair and the prose control.
+- The memory-command fixture root is canonical (`fs.realpathSync`) so macOS seatbelt workers can access it, and the mixed
+  batch test asserts the actual worker receipt (one successful, one failed) before checking the next provider request.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -449,3 +461,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   Node 22; isolated `request_shape` and `context_convergence` tests pass.
 - Follow-up `f02d8489d`: same gates exit 0; focused suites including capacity tests 144 passed on Node 24 and 144 on
   Node 22; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up `72dafe098`: same gates exit 0; focused suites including skill injection and capacity tests 159 passed on
+  Node 24 and 159 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
+  tests pass.
