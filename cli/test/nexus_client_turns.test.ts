@@ -589,3 +589,131 @@ test("a discarded line rejects a pending gate inspection or receipt request", as
   assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
   await f.client.close();
 });
+
+const cancels = (f: ReturnType<typeof fixture>) => f.commands().filter((command) => command.type === "cancel").length;
+const burst = (f: ReturnType<typeof fixture>, events: Array<Record<string, unknown>>) => f.raw(events.map((event) => `${JSON.stringify({ v: 1, ...event })}\n`).join(""));
+const settledWithin = async (promise: Promise<unknown>, ticks = 5): Promise<boolean> => {
+  let settled = false;
+  void promise.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; i < ticks && !settled; i += 1) await tick();
+  return settled;
+};
+const busy = (f: ReturnType<typeof fixture>) => f.client.runTask("busy?").then(() => "ran", (error: unknown) => (error instanceof NexusClientError ? error.code : "other"));
+
+test("return() interrupts a pending first read, cancels once and keeps the client busy until the sidecar settles", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  const returned = iterator.return?.();
+  assert.equal(await settledWithin(read), true, "the pending read settles without a frame from the sidecar");
+  assert.equal((await read).done, true);
+  assert.equal(await settledWithin(returned as Promise<unknown>), true);
+  assert.equal(cancels(f), 1);
+  assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+  assert.equal(await busy(f), "BUSY");
+  await f.say(resultEvent(prompt.id));
+  await tick();
+  const next = f.client.runTask("after");
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  assert.equal(submits.length, 2);
+  await f.say(goodResult(submits[1].id));
+  await next;
+  assert.equal(cancels(f), 1);
+  await f.client.close();
+});
+
+test("return() while a second read stalls cancels once", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await f.say(delta(prompt.id, "one"));
+  assert.equal((await first).value?.type, "assistant.delta");
+  const second = iterator.next();
+  await tick();
+  const returned = iterator.return?.();
+  assert.equal(await settledWithin(second), true);
+  assert.equal(await settledWithin(returned as Promise<unknown>), true);
+  assert.equal(cancels(f), 1);
+  await f.say(resultEvent(prompt.id));
+  await f.client.close();
+});
+
+test("break after a delta cancels once and a return after completion cancels nothing", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const stream = (async () => { for await (const event of f.client.streamTurns("one")) { void event; break; } })();
+  await tick();
+  const prompt = submitted(f);
+  await f.say(delta(prompt.id, "one"));
+  await stream;
+  assert.equal(cancels(f), 1);
+  await f.say(resultEvent(prompt.id));
+  await tick();
+
+  const iterator = f.client.streamTurns("two")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  await tick();
+  const second = f.commands().filter((command) => command.type === "prompt.submit")[1];
+  await f.say(goodResult(second.id));
+  assert.equal((await read).value?.type, "turn.result");
+  await iterator.return?.();
+  assert.equal(cancels(f), 1, "no cancel for a turn that already ended");
+  await f.client.close();
+});
+
+test("a burst past the buffer limit sends one cancel and one PROTOCOL_ERROR and the next turn is clean", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  const rejected = assert.rejects(read, isCode("PROTOCOL_ERROR"));
+  await tick();
+  const prompt = submitted(f);
+  burst(f, [...Array.from({ length: 1100 }, (_, i) => delta(prompt.id, String(i))), goodResult(prompt.id)]);
+  await rejected;
+  assert.equal(cancels(f), 1);
+  assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+  await f.say(goodResult(prompt.id));
+  await tick();
+  const next = f.client.runTask("after");
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  assert.equal(submits.length, 2);
+  await f.say(goodResult(submits[1].id));
+  assert.equal((await next).turnId, submits[1].id);
+  assert.equal(cancels(f), 1);
+  await f.client.close();
+});
+
+test("exactly 256 buffered events are delivered; the 257th overflows", async (t) => {
+  for (const [count, overflows] of [[256, false], [257, true]] as const) {
+    await t.test(`${count} events in one burst`, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+      const read = iterator.next();
+      await tick();
+      const prompt = submitted(f);
+      burst(f, Array.from({ length: count }, (_, i) => delta(prompt.id, String(i))));
+      if (overflows) {
+        await assert.rejects(read, isCode("PROTOCOL_ERROR"));
+        assert.equal(cancels(f), 1);
+      } else {
+        let seen = (await read).done ? 0 : 1;
+        while (seen < count && !(await iterator.next()).done) seen += 1;
+        assert.equal(seen, count);
+        assert.equal(cancels(f), 0);
+        await iterator.return?.();
+      }
+      await f.say(goodResult(prompt.id));
+      await f.client.close();
+    });
+  }
+});

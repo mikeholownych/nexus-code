@@ -148,7 +148,20 @@ export class NexusClient implements AsyncDisposable {
   }
 
   /** Streams the ordered protocol events for one turn. Returning early cancels that turn. */
-  async *streamTurns(prompt: string, options: PromptOptions = {}): AsyncIterable<TurnEvent> {
+  streamTurns(prompt: string, options: PromptOptions = {}): AsyncIterable<TurnEvent> {
+    const control = { stop: (): void => undefined };
+    const stream = this.runStream(prompt, options, control);
+    return {
+      [Symbol.asyncIterator]: () => ({
+        next: () => stream.next(),
+        // A generator queues return() behind a read that is still waiting; stop the wait first.
+        return: () => { control.stop(); return stream.return(); },
+        throw: (error?: unknown) => stream.throw(error),
+      }),
+    };
+  }
+
+  private async *runStream(prompt: string, options: PromptOptions, control: { stop: () => void }): AsyncGenerator<TurnEvent, void, undefined> {
     const sidecar = this.beginTurn(options.signal);
     const queue: TurnEvent[] = [];
     let wake: (() => void) | undefined;
@@ -157,6 +170,7 @@ export class NexusClient implements AsyncDisposable {
     let overflow = false;
     let resultSeen = false;
     let cancelled = false;
+    let stopped = false;
     const cancelOnce = (): void => { if (!cancelled) { cancelled = true; sidecar.cancel(); } };
     const signal = (): void => { wake?.(); wake = undefined; };
     // A discarded line may have been this turn's own event: fail it, once, and stop collecting. Listening starts
@@ -177,10 +191,11 @@ export class NexusClient implements AsyncDisposable {
     const turnId = busyBefore ? undefined : activeTurnIdOf(sidecar);
     const onEvent = (event: SidecarEvent): void => {
       if (!belongsToTurn(event, turnId)) return;
-      if (resultSeen || failure) return;
+      // After the first overflow later frames are discarded: the turn is already cancelled.
+      if (resultSeen || failure || overflow) return;
       if (queue.length >= STREAM_BUFFER_LIMIT) {
         overflow = true;
-        sidecar.cancel();
+        cancelOnce();
         signal();
         return;
       }
@@ -189,10 +204,17 @@ export class NexusClient implements AsyncDisposable {
       signal();
     };
     sidecar.on("event", onEvent);
+    // return() while a read waits: end the wait and cancel the turn, unless it already ended.
+    control.stop = () => {
+      stopped = true;
+      if (!resultSeen && !done) cancelOnce();
+      signal();
+    };
     // Prevent a rejected promise from becoming unhandled if the consumer exits before the sidecar answers.
     void promptPromise;
     try {
       while (true) {
+        if (stopped) return;
         if (overflow) throw new NexusClientError("PROTOCOL_ERROR", "the turn event buffer exceeded its limit; the turn was cancelled");
         if (queue.length) {
           const event = queue.shift() as TurnEvent;
@@ -207,7 +229,7 @@ export class NexusClient implements AsyncDisposable {
     } finally {
       sidecar.off("event", onEvent);
       sidecar.off("protocol-error", onProtocolError);
-      if (!resultSeen) cancelOnce();
+      if (!resultSeen && !done) cancelOnce();
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
       // After a completed turn, wait for that settlement so `for await (...) {}` followed by runTask() is not BUSY.
       // promptPromise never rejects: both outcomes are handled where it is created.
