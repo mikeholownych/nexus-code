@@ -749,6 +749,27 @@ test("promptless resume preserves the autonomous boundary through queued compact
       const newToolIndex = bound.findIndex((message) => message.role === "tool" && String(message.content).includes("src/new.ts"));
       assert.ok(workingIndex >= 0 && workingIndex < newAssistantIndex && workingIndex < newToolIndex, `longHistory=${longHistory}: Working precedes the surviving current-turn exchange after compaction`);
       assert.equal(agent.getMessages().some((message) => String(message.content).includes("COMPACT-NEW-FACT")), false, `longHistory=${longHistory}: ephemeral Recall stays out of transcript history`);
+
+      // A later unrelated prompt after the queued compaction must expire the mapped boundary and use its own user marker.
+      const nextRequestIndex = gw.requests.length;
+      await agent.runTurn("Now handle an unrelated follow-up prompt.");
+      const nextPayload = payloadMessageText(gw.requests[nextRequestIndex]?.body?.messages);
+      assert.doesNotMatch(nextPayload, /COMPACT-OLD-PROMPT-FACT|COMPACT-OLD-READ-FACT|COMPACT-OLD-PINNED-FACT|COMPACT-NEW-FACT/, `longHistory=${longHistory}: later unrelated turn gets no historical scoped facts`);
+      const nextBound = testAgent(agent).admittedRequest?.messages;
+      assert.ok(nextBound, `longHistory=${longHistory}: later unrelated request was bound`);
+      const nextWorkingIndex = nextBound.findIndex((message) => message.role === "system" && String(message.content).includes("COMPACT-WORKING"));
+      const nextUserIndex = nextBound.findIndex((message) => message.role === "user" && String(message.content).startsWith("Now handle an unrelated follow-up prompt."));
+      assert.ok(nextWorkingIndex >= 0 && nextUserIndex === nextWorkingIndex + 1, `longHistory=${longHistory}: Working immediately precedes the new operator message after compaction`);
+
+      // A promptless step after the queued compaction also expires the mapped boundary.
+      const stepRequestIndex = gw.requests.length;
+      await agent.runTurn("", undefined, { step: true });
+      const stepPayload = payloadMessageText(gw.requests[stepRequestIndex]?.body?.messages);
+      assert.doesNotMatch(stepPayload, /COMPACT-OLD-PROMPT-FACT|COMPACT-OLD-READ-FACT|COMPACT-OLD-PINNED-FACT|COMPACT-NEW-FACT/, `longHistory=${longHistory}: promptless step after compaction reuses no prior scoped targets`);
+      const stepBound = testAgent(agent).admittedRequest?.messages;
+      assert.ok(stepBound, `longHistory=${longHistory}: promptless step request was bound`);
+      const stepWorkingIndex = stepBound.findIndex((message) => message.role === "system" && String(message.content).includes("COMPACT-WORKING"));
+      assert.equal(stepWorkingIndex, stepBound.length - 1, `longHistory=${longHistory}: promptless step Working sits at the new autonomous boundary`);
     } finally {
       for (const item of agents) item.shutdown();
       if (gw) await gw.close();
@@ -756,6 +777,63 @@ test("promptless resume preserves the autonomous boundary through queued compact
       if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
       f.cleanup();
     }
+  }
+});
+
+test("idle compaction does not leak a mapped turn boundary into the next prompt", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "old-read.ts"), "export const oldValue = 1;\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const gw = await startGateway(() => ({ kind: "text", content: "done" }));
+  const agents: AutonomousAgent[] = [];
+  try {
+    addConfirmed(options, 'add invariant "IDLE-COMPACT-OLD-PROMPT-FACT" --global --path "src/old-prompt.ts"');
+    addConfirmed(options, 'add invariant "IDLE-COMPACT-OLD-READ-FACT" --global --path "src/old-read.ts"');
+    addConfirmed(options, 'add invariant "IDLE-COMPACT-OLD-PINNED-FACT" --pinned --path "src/old-read.ts"');
+    const probe = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
+    agents.push(probe);
+    const history: ChatMessage[] = [
+      { role: "system", content: String(probe.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "Earlier request about docs/old.md." },
+      { role: "assistant", content: "Earlier answer." },
+      { role: "user", content: "Please inspect src/old-prompt.ts and complete the task." },
+      { role: "assistant", content: "", tool_calls: [{ id: "old-read-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/old-read.ts" }) } }] },
+      { role: "tool", tool_call_id: "old-read-1", name: "read_file", content: JSON.stringify({ path: "src/old-read.ts", content: "export const oldValue = 1;\n", start_line: 1, end_line: 1, total_lines: 1 }) },
+      { role: "assistant", content: "old turn done" },
+    ];
+    const config = buildConfig({ workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+    const agent = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(agent);
+    agent.restoreSession(history, false);
+    saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: {
+        session_id: agent.getTaskId(), active_goal: "IDLE-COMPACT-WORKING", modified_files: [],
+        verified_invariants: [], failed_attempts: [], next_step: "IDLE-COMPACT-NEXT", tokens: 12,
+      },
+    });
+    await agent.compactNow(false, undefined, 0);
+    assert.ok(agent.getMessages().some((message) => message.role === "system" && String(message.content).includes("[Structured Context Memory - durable task state]")), "idle compaction committed");
+    await agent.runTurn("Now handle a fresh unrelated request.");
+    assert.ok(gw.requests.length >= 1);
+    const payload = payloadMessageText(gw.requests[0]?.body?.messages);
+    assert.doesNotMatch(payload, /IDLE-COMPACT-OLD-PROMPT-FACT|IDLE-COMPACT-OLD-READ-FACT|IDLE-COMPACT-OLD-PINNED-FACT/, "fresh prompt after idle compaction excludes historical scoped facts");
+    const bound = testAgent(agent).admittedRequest?.messages;
+    assert.ok(bound, "fresh prompt request was bound");
+    const workingIndex = bound.findIndex((message) => message.role === "system" && String(message.content).includes("IDLE-COMPACT-WORKING"));
+    const userIndex = bound.findIndex((message) => message.role === "user" && String(message.content).startsWith("Now handle a fresh unrelated request."));
+    assert.ok(workingIndex >= 0 && userIndex === workingIndex + 1, "Working immediately precedes the new operator message after idle compaction");
+  } finally {
+    for (const item of agents) item.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
   }
 });
 
