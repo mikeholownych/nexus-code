@@ -415,6 +415,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   trailing punctuation canonicalized. Add reports `MEMORY_CONFLICT` and both IDs survive prune for each opposite pair,
   while a true prose duplicate remains conflict-free/prunable; test covers add preview and confirmed prune/reload.
 
+`b17570922` addresses the review of `88ff48ed4`:
+
+- Critical-token comparison is now an ordered, multiplicity-preserving sequence. Comparison expressions keep their
+  left operand, operator and right operand paired, signed numeric literals keep order and signs, unary negation tokens
+  keep spaced/grouped forms, and negation words keep positions; swapping operators/operands or signs now conflicts on
+  add and keeps both records through prune. Tests cover both paired-comparison and sign-swap cases plus spaced/grouped
+  negation.
+- Protected tokens no longer strip trailing punctuation, so path anchors such as `src/.` vs `src/..` and
+  `src/report.` vs `src/report` remain distinct through add and prune; tests cover both pairs and confirmed reload.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -485,5 +495,8 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   Node 24 and 161 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
 - Follow-up `2fc6fe3c8`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
+  Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
+  tests pass.
+- Follow-up `b17570922`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
   Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
