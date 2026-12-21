@@ -11,12 +11,15 @@ export interface StartupSessionOptions {
  * Test-only input: widens the start-up pass budget so a starved runner (coverage instrumentation, a loaded host) cannot
  * turn a correct bounded pass into a false failure. It is not an operator setting: only whole milliseconds from the
  * default budget up to two minutes are honoured, and anything else is ignored, so it can neither disable the bound
- * nor shorten it below the product default.
+ * nor shorten it below the product default, and it is ignored unless NODE_ENV is exactly "test".
  */
 export const STARTUP_BUDGET_ENV = "NEXUS_GC_STARTUP_BUDGET_MS";
 const MAX_STARTUP_BUDGET_MS = 120_000;
 
 export function startupBudgetMs(env: NodeJS.ProcessEnv = process.env): number | undefined {
+  // Honoured only inside a test run (`NODE_ENV=test`, which the test helpers set): an inherited value in a production
+  // or unset environment must never change how long a launch can wait on collection.
+  if (env.NODE_ENV !== "test") return undefined;
   const raw = env[STARTUP_BUDGET_ENV];
   if (raw === undefined || !/^\d{1,7}$/.test(raw)) return undefined;
   const value = Number(raw);
