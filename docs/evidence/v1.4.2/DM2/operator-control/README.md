@@ -334,6 +334,19 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Provenance offset documentation now states UTF-16 code-unit offsets (JavaScript string lengths/slices), matching the
   implementation for non-ASCII prompts.
 
+`fca60627f` addresses the twenty-fifth independent review round of `3ac8a640e`:
+
+- Scoped memory targets are bound to the current turn: explicit workspace file paths in the current operator request
+  are extracted before the first provider call, and only current-turn user messages plus successful current-turn file
+  tool calls contribute targets. The operator message marker/index is tracked per turn and earlier turns' paths/tool
+  observations are excluded. Tests cover first-call scoped guidance and a second turn switching targets.
+- Branch lookup is gated to trusted Recall-eligible projections (skipped when untrusted or Recall is shed) and cached
+  for the turn/admission pass until workspace mutation, so synchronous candidate sizing reuses one Git branch lookup.
+- Legacy Prefix restore now verifies the complete suffix after the matched rule block: it accepts only exact generated
+  tail bytes or one schema-validated memory section followed by exact generated tail; otherwise it rebuilds from current
+  authorized state. A line-boundary rule truncation test with deleted and retained facts asserts the serialized request
+  excludes stale facts, and test labels/assertions now state the legacy rebuild rule-text behavior.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -388,4 +401,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `d9c72ab15`: same gates exit 0; focused suites 134 passed on Node 24 and 134 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
 - Follow-up `25379507d`: same gates exit 0; focused suites 135 passed on Node 24 and 135 on Node 22; isolated
+  `request_shape` and `context_convergence` tests pass.
+- Follow-up `fca60627f`: same gates exit 0; focused suites 136 passed on Node 24 and 136 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
