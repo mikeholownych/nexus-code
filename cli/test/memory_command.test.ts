@@ -837,6 +837,65 @@ test("idle compaction does not leak a mapped turn boundary into the next prompt"
   }
 });
 
+test("manual compaction refreshes a Prefix deleted while the LLM summary is in flight", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const agents: AutonomousAgent[] = [];
+  let gw: Awaited<ReturnType<typeof startGateway>> | undefined;
+  try {
+    const deletedFact = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true,
+      category: "invariant", statement: "MANUAL-COMPACT-DELETED-PREFIX-FACT", now: NOW,
+    });
+    const probe = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
+    agents.push(probe);
+    const history: ChatMessage[] = [
+      { role: "system", content: String(probe.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "Earlier request about docs/old.md." },
+      { role: "assistant", content: "Earlier answer." },
+      { role: "user", content: "Please inspect src/old-prompt.ts and complete the task." },
+      { role: "assistant", content: "", tool_calls: [{ id: "old-read-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/old-read.ts" }) } }] },
+      { role: "tool", tool_call_id: "old-read-1", name: "read_file", content: JSON.stringify({ path: "src/old-read.ts", content: "old content", start_line: 1, end_line: 1, total_lines: 1 }) },
+      { role: "assistant", content: "old turn done" },
+    ];
+    assert.match(history[0].content as string, /MANUAL-COMPACT-DELETED-PREFIX-FACT/);
+    let deletedDuringSummary = false;
+    gw = await startGateway((n) => {
+      if (n === 1) {
+        const preview = JSON.parse(executeMemoryCommand(`delete ${deletedFact.fact.id} --json`, options).output);
+        assert.equal(executeMemoryCommand(`delete ${deletedFact.fact.id} --confirm ${preview.revision}`, options).success, true);
+        deletedDuringSummary = true;
+        return { kind: "text", content: "LLM summary while deletion completes." };
+      }
+      return { kind: "text", content: "follow-up done" };
+    });
+    const config = buildConfig({ workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+    const agent = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(agent);
+    agent.restoreSession(history, false);
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /MANUAL-COMPACT-DELETED-PREFIX-FACT/);
+    const outcome = await agent.compactNow(true, undefined, 0);
+    assert.equal(deletedDuringSummary, true, "deletion completed while the summary request was in flight");
+    assert.equal(outcome.ok, true, outcome.message);
+    assert.ok(agent.getMessages().some((message) => message.role === "system" && String(message.content).includes("[Structured Context Memory - durable task state]")), "LLM-assisted compaction committed a summary block");
+    assert.doesNotMatch(String(agent.getMessages()[0]?.content ?? ""), /MANUAL-COMPACT-DELETED-PREFIX-FACT/, "committed first message is refreshed after deletion during compaction");
+    await agent.runTurn("Now handle a follow-up request.");
+    assert.ok(gw.requests.length >= 2);
+    const followUp = payloadMessageText(gw.requests[1]?.body?.messages);
+    assert.doesNotMatch(followUp, /MANUAL-COMPACT-DELETED-PREFIX-FACT/, "next provider request after compaction never sends the deleted Prefix fact");
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (gw) await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("Working projection stays before the operator message with a generated skill note and prelude", () => {
   const f = fixture();
   const savedHome = process.env.HOME;

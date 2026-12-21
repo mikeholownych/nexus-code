@@ -142,11 +142,16 @@ class SlotBuilder {
     private readonly tokenLimit: number,
     private readonly byteLimit: number,
     private readonly tokenizer?: (text: string) => number,
+    private readonly delimiters = "",
   ) {}
-  /** Fit is decided on the complete rendered candidate slot, including header and separators. */
+  private rendered(lines: readonly string[]): string {
+    const text = `${this.header}\n${lines.join("\n")}`;
+    return `${this.delimiters}${text}${this.delimiters}`;
+  }
+  /** Fit is decided on the complete rendered candidate slot, including header, separators and stored delimiters. */
   tryAdd(line: string): boolean {
     const candidate = [...this.lines, line];
-    const measured = measure(`${this.header}\n${candidate.join("\n")}`, this.tokenizer);
+    const measured = measure(this.rendered(candidate), this.tokenizer);
     if (measured.tokens > this.tokenLimit || measured.bytes > this.byteLimit) return false;
     this.lines = candidate;
     return true;
@@ -154,7 +159,7 @@ class SlotBuilder {
   build(kind: MemorySlot["kind"]): BuiltSlot | null {
     if (!this.lines.length) return null;
     const text = `${this.header}\n${this.lines.join("\n")}`;
-    const measured = measure(text, this.tokenizer);
+    const measured = measure(this.rendered(this.lines), this.tokenizer);
     if (measured.tokens > this.tokenLimit || measured.bytes > this.byteLimit) return null;
     return { kind, text, tokens: measured.tokens, bytes: measured.bytes, factIds: [...this.factIds], digestIds: [...this.digestIds] };
   }
@@ -174,7 +179,8 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
     : "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
   const tokenLimit = frozen ? Math.max(0, MEMORY_ADMISSION_LIMITS.prefixTokens - frozen.tokens) : MEMORY_ADMISSION_LIMITS.prefixTokens;
   const byteLimit = frozen ? Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - frozen.bytes) : MEMORY_ADMISSION_LIMITS.totalBytes;
-  const builder = new SlotBuilder(header, tokenLimit, byteLimit, tokenizer);
+  // The stored Prefix is rendered with a leading and trailing LF in messages[0]; reserve both delimiters in its span.
+  const builder = new SlotBuilder(header, tokenLimit, byteLimit, tokenizer, "\n");
   const global = [...load.userFacts].sort((a, b) => a.id.localeCompare(b.id));
   const pinnedProject = load.trusted ? [...load.projectFacts].filter((fact) => fact.pinned).sort((a, b) => a.id.localeCompare(b.id)) : [];
   const candidates: Array<{ tier: MemoryTier; fact: MemoryFact }> = [

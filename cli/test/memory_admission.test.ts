@@ -36,7 +36,27 @@ test("prefix selects global then pinned project facts in stable ID order and exc
   assert.ok((projection.recall?.text ?? "").includes(unpinned.id), "unscoped unpinned project facts are recall-eligible");
   assert.equal(projection.estimated, true);
   assert.ok(projection.tokens <= MEMORY_ADMISSION_LIMITS.prefixTokens);
-  assert.equal(projection.prefix?.bytes, Buffer.byteLength(text, "utf8"));
+  assert.equal(projection.prefix?.bytes, Buffer.byteLength(text, "utf8") + 2, "stored Prefix span includes leading/trailing LF delimiters");
+});
+
+test("prefix byte budget includes the stored leading and trailing newline delimiters", () => {
+  const header = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+  const linePrefix = "- [global:fit] (invariant) ";
+  const targetUnwrappedBytes = MEMORY_ADMISSION_LIMITS.prefixTokens;
+  const fitStatementLength = targetUnwrappedBytes - Buffer.byteLength(`${header}\n${linePrefix}`, "utf8");
+  const rejected = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [fact("fit", { statement: "x".repeat(fitStatementLength) })], project: [], working: null, digests: [] },
+  });
+  assert.equal(rejected.prefix, null, "a Prefix whose stored span adds 2 bytes over the ceiling is rejected");
+  assert.ok(rejected.omissions.some((item) => item.id === "fit" && item.reason === "slot_budget"));
+  const accepted = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [fact("fit", { statement: "x".repeat(fitStatementLength - 2) })], project: [], working: null, digests: [] },
+  });
+  assert.ok(accepted.prefix);
+  assert.equal(accepted.prefix!.bytes, Buffer.byteLength(accepted.prefix!.text, "utf8") + 2);
+  assert.ok(accepted.prefix!.bytes <= MEMORY_ADMISSION_LIMITS.prefixTokens);
 });
 
 test("recall selects scoped unpinned project facts by match count/score/id and includes up to two relevant digests", () => {
@@ -274,7 +294,7 @@ test("route tokenizer slot fit is checked on the complete rendered slot, not sum
   });
   assert.ok(projection.prefix);
   assert.ok(projection.prefix!.tokens <= MEMORY_ADMISSION_LIMITS.prefixTokens, `prefix tokens ${projection.prefix!.tokens} must fit the slot ceiling`);
-  assert.ok(projection.prefix!.tokens === boundaryTokenizer(projection.prefix!.text));
+  assert.ok(projection.prefix!.tokens === boundaryTokenizer(`\n${projection.prefix!.text}\n`));
   assert.ok(projection.prefix!.factIds.length < facts.length, "items that would push the complete rendered slot over the ceiling are omitted whole");
   assert.ok(projection.omissions.some((item) => item.reason === "slot_budget"));
 });

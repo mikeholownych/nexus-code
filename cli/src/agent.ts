@@ -3468,8 +3468,9 @@ export class AutonomousAgent {
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
     // Resolve the turn boundary on the source array before labelSummaryBlocks may clone it.
     const sourceTurnStartIndex = this.memoryTurnStartFor(source);
+    // Refresh the actual source first message before summary labelling copies the array.
+    this.revalidateMemoryPrefixForRequest(source);
     let messages = labelSummaryBlocks(source);
-    this.revalidateMemoryPrefixForRequest(messages);
     let memoryDigest = this.memoryPrefixDigest || "none";
     const memoryEligible = messages.length > 0 && this.depth === 0 && !this.isolatedReviewer && this.isolatedSystemPrompt === undefined;
     // Extract targets and the Working anchor before generated projections are inserted: indices refer to the source.
@@ -3661,7 +3662,15 @@ export class AutonomousAgent {
         !first.content.includes("### Operating Rules:")) return;
     const fresh = this.currentMemoryPrefix();
     const freshDigest = fresh?.digest ?? "";
-    if (freshDigest === this.memoryPrefixDigest) return;
+    // Check the actual message being shaped, not only the agent-wide digest: a compaction candidate may still hold an
+    // older system message after another session refreshed the live conversation's Prefix.
+    const existingProvenance = validatedProvenance(first.memoryPromptProvenance, first.content);
+    if (existingProvenance) {
+      const current = existingProvenance.memoryStart === existingProvenance.memoryEnd
+        ? ""
+        : createHash("sha256").update(first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)).digest("hex");
+      if (current === freshDigest) return;
+    } else if (freshDigest === this.memoryPrefixDigest) return;
     const content = this.buildSystemPrompt();
     const provenance = this.memoryPromptProvenance;
     messages[0] = withPromptProvenance(first, content, provenance);
@@ -5457,6 +5466,7 @@ export class AutonomousAgent {
     compacted: ChatMessage[],
     meta: { trigger: "auto" | "manual" | "manual_llm"; step: number; beforeTokens: number; afterTokens: number; pressureOnly: boolean; summary?: string },
   ): CompactionOutcome {
+    this.revalidateMemoryPrefixForRequest(compacted);
     const kept = new Set(compacted);
     const replaced = original.filter((message, index) => index > 0 && !kept.has(message) && message.role !== "system");
     const id = `c${this.compactions + 1}-${randomUUID().slice(0, 8)}`;
