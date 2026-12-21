@@ -743,6 +743,42 @@ test("saving a new digest refuses when aliases fill the scan bound while same-se
   }
 });
 
+test("saving a new digest refuses when non-JSON entries fill the total scan bound while updates remain writable", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, timestamp: string, summary = `summary-${sessionId}`): SessionDigest => ({
+      session_id: sessionId, timestamp, branch: "main", summary,
+      touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    for (let i = 0; i < 10; i++) {
+      const digest = make(`entry-owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    for (let i = 0; i < 2037; i++) {
+      fs.writeFileSync(path.join(paths.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
+    }
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-new-session", "2026-12-20T00:00:00.000Z"),
+    }), /MEMORY_RETENTION_INCOMPLETE/, "a new entry is refused before publication would reach the total-entry scan bound");
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
+    assert.equal(fs.existsSync(path.join(paths.sessionsDir, "entry-new-session.json")), false);
+    const updated = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-owned-9", "2026-12-21T00:00:00.000Z", "updated-entry-owned-9"),
+    });
+    assert.equal(updated.incomplete, false, "same-session update does not add a directory entry and remains writable");
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
+    assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "entry-owned-9.json"))).summary, "updated-entry-owned-9");
+    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).digests.length, 10);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("project runtime files require a verified ignore policy before publication", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;

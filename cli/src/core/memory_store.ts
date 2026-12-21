@@ -528,11 +528,11 @@ function deletedIds(file: string, root: string): DeletedIdsView {
 }
 
 const SESSION_SCAN_LIMIT = 1024;
+const SESSION_ENTRY_SCAN_LIMIT = SESSION_SCAN_LIMIT * 2;
 
 /** The same deterministic bounded digest scan is used for reads and pruning; overflow is reported, never silent. */
-function sessionDigestScan(dir: string): { names: string[]; truncated: boolean } {
+function sessionDigestScan(dir: string): { names: string[]; truncated: boolean; entriesRead: number } {
   const names: string[] = [];
-  const entryReadLimit = SESSION_SCAN_LIMIT * 2;
   let entriesRead = 0;
   let truncated = false;
   const handle = fs.opendirSync(dir);
@@ -545,13 +545,13 @@ function sessionDigestScan(dir: string): { names: string[]; truncated: boolean }
         if (names.length < SESSION_SCAN_LIMIT) names.push(entry.name);
         else { truncated = true; break; }
       }
-      if (entriesRead >= entryReadLimit) { truncated = true; break; }
+      if (entriesRead >= SESSION_ENTRY_SCAN_LIMIT) { truncated = true; break; }
     }
   } finally {
     handle.closeSync();
   }
   names.sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b)));
-  return { names, truncated };
+  return { names, truncated, entriesRead };
 }
 
 export interface MemoryLoadInput {
@@ -1915,10 +1915,10 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
         throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
       }
     }
-    // Recheck room after pre-pruning: creating a new entry at the scan bound would make retention unverifiable.
+    // Recheck room after pre-pruning: creating a new entry must stay within both the JSON-name and total-entry scan bounds.
     if (!destinationExists && sessionsState === "ok") {
       const remaining = sessionDigestScan(paths.sessionsDir);
-      if (remaining.truncated || remaining.names.length >= SESSION_SCAN_LIMIT) {
+      if (remaining.truncated || remaining.names.length >= SESSION_SCAN_LIMIT || remaining.entriesRead + 1 >= SESSION_ENTRY_SCAN_LIMIT) {
         throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory has no room within the bounded retention scan; no new digest was written");
       }
     }

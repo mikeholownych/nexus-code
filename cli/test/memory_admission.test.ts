@@ -308,6 +308,37 @@ test("frozen Prefix skips only the tier-qualified identity so a scoped project p
   assert.ok(unmatched.omissions.some((item) => item.tier === "project" && item.id === sharedId && item.reason === "scope"));
 });
 
+test("route tokenizer fallback preserves rendered Prefix measurement and omits an over-budget remaining Prefix", () => {
+  const penalty = (text: string): number => text.length + (text.includes("\n\n") ? 10_000 : 0);
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", targets: ["src/a.ts"], now: NOW,
+    routeTokenizer: penalty,
+    facts: {
+      user: [fact("prefix-fallback", { statement: "PREFIX-FALLBACK-STATEMENT" })],
+      project: [fact("recall-fallback", { scope_paths: ["src/**"], statement: "RECALL-FALLBACK-STATEMENT" })],
+      working: null, digests: [],
+    },
+  });
+  assert.ok(projection.prefix, "the Prefix remains after dropping Recall from an over-budget combination");
+  assert.equal(projection.recall, null);
+  assert.equal(projection.working, null);
+  const rendered = `\n${projection.prefix!.text}\n`;
+  assert.equal(projection.tokens, penalty(rendered), "fallback tokens equal the rendered Prefix measurement");
+  assert.equal(projection.bytes, Buffer.byteLength(rendered, "utf8"), "fallback bytes include the rendered Prefix delimiters");
+
+  const overflowTokenizer = (text: string): number =>
+    text.includes("\n\n") ? MEMORY_ADMISSION_LIMITS.totalTokens + 1000 : text.length;
+  const frozen = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    routeTokenizer: overflowTokenizer,
+    frozenPrefix: { factIds: [], factTargets: [], tokens: 10, bytes: 10 },
+    facts: { user: [fact("new-prefix-addition", { statement: "NEW-PREFIX-ADDITION-STATEMENT" })], project: [], working: null, digests: [] },
+  });
+  assert.equal(frozen.prefix, null, "remaining Prefix is omitted when its rendered combination exceeds the ceiling");
+  assert.equal(frozen.tokens, 10, "only the stored Prefix reservation remains accounted");
+  assert.equal(frozen.bytes, 10);
+});
+
 test("memory pressure policy drops Recall, compacts/omits Working and omits Prefix additively", () => {
   const working: WorkingState = {
     session_id: "s1", active_goal: "Goal text", modified_files: ["a.ts"], verified_invariants: ["check-1"],

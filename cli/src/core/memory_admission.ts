@@ -442,20 +442,29 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
 
 function finalize(prefix: BuiltSlot | null, omissions: MemoryOmission[], warnings: string[], tokenizer?: (text: string) => number, frozen?: { tokens: number; bytes: number }): MemoryProjection {
   const text = prefix?.text ?? "";
-  const measured = measure(text, tokenizer);
   const frozenTokens = frozen?.tokens ?? 0;
   const frozenBytes = frozen?.bytes ?? 0;
-  const sep = frozen && text ? measure("\n\n", tokenizer) : { tokens: 0, bytes: 0 };
+  // Mirror the normal combined rendering: stored Prefix plus additions use a separator, an unfrozen Prefix keeps its delimiters.
+  const rendered = text ? (frozen ? `\n\n${text}` : `\n${text}\n`) : "";
+  const measured = measure(rendered, tokenizer);
+  let tokens = measured.tokens + frozenTokens;
+  let bytes = measured.bytes + frozenBytes;
+  let retained = prefix;
+  if (tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
+    retained = null;
+    tokens = frozenTokens;
+    bytes = frozenBytes;
+  }
   return Object.freeze({
-    prefix: prefix ? Object.freeze(prefix) : null,
+    prefix: retained ? Object.freeze(retained) : null,
     recall: null,
     working: null,
-    tokens: measured.tokens + frozenTokens + sep.tokens,
-    bytes: measured.bytes + frozenBytes + sep.bytes,
+    tokens,
+    bytes,
     limits: MEMORY_ADMISSION_LIMITS,
     estimated: tokenizer === undefined,
     warnings: Object.freeze(warnings),
     omissions: Object.freeze(omissions.map((item) => Object.freeze({ ...item }))),
-    digest: `memory-${createHash("sha256").update(JSON.stringify({ frozenPrefix: frozen ?? null, prefix: prefix?.text ?? null, recall: null, working: null })).digest("hex").slice(0, 16)}`,
+    digest: `memory-${createHash("sha256").update(JSON.stringify({ frozenPrefix: frozen ?? null, prefix: retained?.text ?? null, recall: null, working: null })).digest("hex").slice(0, 16)}`,
   });
 }
