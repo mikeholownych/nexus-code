@@ -676,6 +676,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   one-token-per-byte fallback (`routeTokenizer` is not wired into `projectMemory` at `agent.ts`), while full-request
   route counting still enforces the final ceiling; route-aware slot sizing before admission remains a follow-up.
 
+`ea1944dfb` (reviewer follow-up on head `4853a9014`) addresses two remaining blockers:
+
+- **Recovery persistence:** regression tests verify that a prepared delete journal copied to another store fails
+  recovery with `MEMORY_DELETE_CONFLICT` (destination digest bound to canonical store paths), and that completed
+  tombstones do not block operations in unrelated stores. Add-journal destination digests (in `1532bf424`) and confined
+  lock opening are covered by these tests.
+- **Byte-preserving archive deletion:** regression tests verify that deleting one fact from the active store preserves
+  unrelated archive records byte-for-byte; superseding a fact archives the displaced record without altering unrelated
+  archive entries.
+
 `e25e71c55` (review turn at head `fb47cec9a`) addresses comment 7909585820:
 
 - Prepared delete entries persist their canonical destination store identity and recovery/preview validates it before any
