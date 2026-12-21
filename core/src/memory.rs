@@ -136,8 +136,22 @@ fn session_id(s: &str) -> bool {
         )
 }
 
+fn hidden_format(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}'
+            | '\u{200B}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{FEFF}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{E0000}'..='\u{E007F}'
+    )
+}
+
 fn text(s: &str) -> bool {
-    !s.trim().is_empty() && !s.chars().any(char::is_control)
+    !s.trim().is_empty() && !s.chars().any(|c| c.is_control() || hidden_format(c))
 }
 
 fn timestamp(s: &str) -> bool {
@@ -373,6 +387,15 @@ mod tests {
         assert!(!id(&"a".repeat(129)));
         assert!(session_id("com10"));
         assert!(!session_id("CoM9"));
+    }
+
+    #[test]
+    fn hidden_format_policy_allows_joiners() {
+        assert!(text("Family 👨\u{200D}👩\u{200D}👧 guidance"));
+        assert!(text("خواندن\u{200C}نوشتن"));
+        assert!(!text("bidi \u{202E}override"));
+        assert!(!text("tag \u{E0041}character"));
+        assert!(!text("zero \u{200B}space"));
     }
 
     #[test]

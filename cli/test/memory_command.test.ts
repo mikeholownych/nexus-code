@@ -137,14 +137,16 @@ test("/memory rejects hidden formatting on write and escapes unsafe display text
     assert.equal(missing.success, false);
     assert.equal(missing.output.includes("\u202e"), false);
     assert.match(missing.output, /\\u202e|Usage: \/memory/);
-    const added = executeMemoryCommand('add invariant "Café 中文 🚀 guidance" --global --json', options);
+    const accepted = 'Café 中文 🚀 guidance 👨‍👩‍👧 خواندن\u200Cنوشتن';
+    const added = executeMemoryCommand(`add invariant "${accepted}" --global --json`, options);
     assert.equal(added.success, true, added.output);
     const preview = JSON.parse(added.output);
-    const confirmed = executeMemoryCommand(`add invariant "Café 中文 🚀 guidance" --global --json --confirm ${preview.revision}`, options);
+    const confirmed = executeMemoryCommand(`add invariant "${accepted}" --global --json --confirm ${preview.revision}`, options);
     assert.equal(confirmed.success, true, confirmed.output);
     const listed = executeMemoryCommand("list global", options);
     assert.equal(listed.success, true, listed.output);
     assert.match(listed.output, /Café 中文 🚀 guidance/);
+    assert.ok(listed.output.includes("\u200D") && listed.output.includes("\u200C"), "joiners in legitimate text are preserved");
   } finally {
     f.cleanup();
   }
@@ -1066,6 +1068,10 @@ test("manual compaction refreshes a Prefix deleted while the LLM summary is in f
       workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true,
       category: "invariant", statement: "MANUAL-COMPACT-DELETED-PREFIX-FACT", now: NOW,
     });
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true,
+      category: "invariant", statement: "MANUAL-COMPACT-SURVIVING-PREFIX-FACT", now: NOW,
+    });
     const probe = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
     agents.push(probe);
     const history: ChatMessage[] = [
@@ -1078,6 +1084,7 @@ test("manual compaction refreshes a Prefix deleted while the LLM summary is in f
       { role: "assistant", content: "old turn done" },
     ];
     assert.match(history[0].content as string, /MANUAL-COMPACT-DELETED-PREFIX-FACT/);
+    assert.match(history[0].content as string, /MANUAL-COMPACT-SURVIVING-PREFIX-FACT/);
     let deletedDuringSummary = false;
     gw = await startGateway((n) => {
       if (n === 1) {
@@ -1098,10 +1105,84 @@ test("manual compaction refreshes a Prefix deleted while the LLM summary is in f
     assert.equal(outcome.ok, true, outcome.message);
     assert.ok(agent.getMessages().some((message) => message.role === "system" && String(message.content).includes("[Structured Context Memory - durable task state]")), "LLM-assisted compaction committed a summary block");
     assert.doesNotMatch(String(agent.getMessages()[0]?.content ?? ""), /MANUAL-COMPACT-DELETED-PREFIX-FACT/, "committed first message is refreshed after deletion during compaction");
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /MANUAL-COMPACT-SURVIVING-PREFIX-FACT/, "unrelated Prefix facts survive compaction verbatim");
     await agent.runTurn("Now handle a follow-up request.");
     assert.ok(gw.requests.length >= 2);
     const followUp = payloadMessageText(gw.requests[1]?.body?.messages);
     assert.doesNotMatch(followUp, /MANUAL-COMPACT-DELETED-PREFIX-FACT/, "next provider request after compaction never sends the deleted Prefix fact");
+    assert.match(followUp, /MANUAL-COMPACT-SURVIVING-PREFIX-FACT/, "next provider request keeps the surviving Prefix fact");
+  } finally {
+    for (const item of agents) item.shutdown();
+    if (gw) await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("manual compaction refreshes a same-ID Prefix correction without rebuilding unrelated rules", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const agents: AutonomousAgent[] = [];
+  let gw: Awaited<ReturnType<typeof startGateway>> | undefined;
+  try {
+    const original = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "MANUAL-COMPACT-ORIGINAL-PREFIX-FACT", pinned: true, now: NOW,
+    });
+    addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true,
+      category: "invariant", statement: "MANUAL-COMPACT-KEPT-GLOBAL-FACT", now: NOW,
+    });
+    const probe = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
+    agents.push(probe);
+    const history: ChatMessage[] = [
+      { role: "system", content: String(probe.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "Earlier request about docs/old.md." },
+      { role: "assistant", content: "Earlier answer." },
+      { role: "user", content: "Please inspect src/old-prompt.ts and complete the task." },
+      { role: "assistant", content: "", tool_calls: [{ id: "old-read-2", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/old-read.ts" }) } }] },
+      { role: "tool", tool_call_id: "old-read-2", name: "read_file", content: JSON.stringify({ path: "src/old-read.ts", content: "old content", start_line: 1, end_line: 1, total_lines: 1 }) },
+      { role: "assistant", content: "old turn done" },
+    ];
+    assert.match(history[0].content as string, /MANUAL-COMPACT-ORIGINAL-PREFIX-FACT/);
+    let correctedDuringSummary = false;
+    gw = await startGateway((n) => {
+      if (n === 1) {
+        const paths = memoryPaths(f.workspace, f.home);
+        const state = loadMemoryState({ ...options, prefixOnly: true });
+        const facts = state.projectFacts.map((fact) => fact.id === original.fact.id
+          ? { ...fact, statement: "MANUAL-COMPACT-CORRECTED-PREFIX-FACT" }
+          : { ...fact });
+        fs.writeFileSync(paths.projectFacts, encodeMemory("project", facts), { mode: 0o600 });
+        correctedDuringSummary = true;
+        return { kind: "text", content: "LLM summary while correction completes." };
+      }
+      return { kind: "text", content: "follow-up done" };
+    });
+    const config = buildConfig({ workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+    const agent = new AutonomousAgent(config, 0, { durable: false });
+    agents.push(agent);
+    agent.restoreSession(history, false);
+    assert.match(String(agent.getMessages()[0]?.content ?? ""), /MANUAL-COMPACT-ORIGINAL-PREFIX-FACT/);
+    const outcome = await agent.compactNow(true, undefined, 0);
+    assert.equal(correctedDuringSummary, true, "same-ID correction completed while the summary request was in flight");
+    assert.equal(outcome.ok, true, outcome.message);
+    const committed = String(agent.getMessages()[0]?.content ?? "");
+    assert.match(committed, /MANUAL-COMPACT-CORRECTED-PREFIX-FACT/, "committed first message carries the corrected row");
+    assert.doesNotMatch(committed, /MANUAL-COMPACT-ORIGINAL-PREFIX-FACT/, "committed first message drops the stale row");
+    assert.match(committed, /MANUAL-COMPACT-KEPT-GLOBAL-FACT/, "unrelated Prefix fact survives verbatim");
+    assert.match(committed, /### Operating Rules:/, "rules outside the verified Prefix span stay byte-stable");
+    await agent.runTurn("Now handle a follow-up request.");
+    assert.ok(gw.requests.length >= 2);
+    const followUp = payloadMessageText(gw.requests[1]?.body?.messages);
+    assert.match(followUp, /MANUAL-COMPACT-CORRECTED-PREFIX-FACT/, "next provider request carries the corrected row");
+    assert.doesNotMatch(followUp, /MANUAL-COMPACT-ORIGINAL-PREFIX-FACT/, "next provider request never sends the stale row");
+    assert.match(followUp, /MANUAL-COMPACT-KEPT-GLOBAL-FACT/, "next provider request keeps unrelated Prefix facts");
   } finally {
     for (const item of agents) item.shutdown();
     if (gw) await gw.close();

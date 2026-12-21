@@ -200,6 +200,17 @@ function withPromptProvenance(message: ChatMessage, content: string, provenance:
   return provenance ? { ...rest, content, memoryPromptProvenance: provenance } : { ...rest, content };
 }
 
+/** Tier-qualified fact rows rendered in a memory span, keyed by their canonical target. */
+function memoryFactRows(text: string): Map<string, string> {
+  const rows = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    const match = /^- \[((?:global|project):[^\]]+)\] /.exec(line);
+    const target = match?.[1];
+    if (target) rows.set(target, line);
+  }
+  return rows;
+}
+
 /** Text of a message content value (string or structured text parts) for explicit target extraction. */
 function targetMessageText(content: unknown): string {
   if (typeof content === "string") return content;
@@ -3703,20 +3714,24 @@ export class AutonomousAgent {
     // Check the actual message being shaped, not only the agent-wide digest: a compaction candidate may still hold an
     // older system message after another session refreshed the live conversation's Prefix.
     const existingProvenance = validatedProvenance(first.memoryPromptProvenance, first.content);
+    const spanText = existingProvenance && existingProvenance.memoryStart < existingProvenance.memoryEnd
+      ? first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)
+      : "";
     if (existingProvenance) {
-      const current = existingProvenance.memoryStart === existingProvenance.memoryEnd
-        ? ""
-        : createHash("sha256").update(first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)).digest("hex");
+      const current = createHash("sha256").update(spanText).digest("hex");
       if (current === freshDigest) return;
     } else if (freshDigest === this.memoryPrefixDigest) return;
 
     const freshTargets = new Set<string>([...(fresh?.factIds ?? []), ...(fresh?.factTargets ? [...fresh.factTargets] : [])]);
     const removed = [...this.memoryPrefixEpoch.factIds, ...(this.memoryPrefixEpoch.factTargets ? [...this.memoryPrefixEpoch.factTargets] : [])].filter((id) => !freshTargets.has(id));
-    // A candidate may still carry an old generated section after the live message was already refreshed (for example
-    // while a compaction summary was in flight). Its epoch no longer lists the revoked fact, so detect the stale span
-    // from the verified offsets and clear it too; stale Prefix bytes must never be committed or sent to the provider.
-    const staleSection = Boolean(existingProvenance && existingProvenance.memoryStart < existingProvenance.memoryEnd && !fresh);
-    if (removed.length > 0 || staleSection) {
+    // Compare the candidate's verified rows, not the shared epoch: the live message may have advanced that epoch
+    // while a compaction summary was in flight. A deleted row or a same-ID correction is destructive; a genuine
+    // addition leaves the frozen bytes untouched. Stale Prefix bytes must never be committed or sent to the provider.
+    const freshRows = fresh ? memoryFactRows(fresh.text) : new Map<string, string>();
+    const destructive = existingProvenance
+      ? [...memoryFactRows(spanText)].some(([target, row]) => freshRows.get(target) !== row)
+      : removed.length > 0 || !fresh;
+    if (destructive) {
       if (existingProvenance) {
         // Patch the candidate's verified memory span too: a compaction candidate may not be the live first message.
         // Never rebuild the whole prompt here: rules, skills and knowledge must stay byte-stable for the epoch.
@@ -3735,7 +3750,7 @@ export class AutonomousAgent {
       }
     }
     if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
-      console.log(`[context_memory] state=memory_prefix_drift destructive=${removed.length > 0 || staleSection ? 1 : 0} stored=${this.memoryPrefixDigest || "none"} current=${freshDigest || "none"}`);
+      console.log(`[context_memory] state=memory_prefix_drift destructive=${destructive ? 1 : 0} stored=${this.memoryPrefixDigest || "none"} current=${freshDigest || "none"}`);
     }
   }
 

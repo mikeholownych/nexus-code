@@ -5,9 +5,9 @@ export type MemoryKind = keyof typeof limits;
 function check(condition: unknown): asserts condition {
   if (!condition) throw new Error("invalid memory record");
 }
-/** Format/bidi controls and Unicode tag characters are never legitimate memory text. */
+/** Bidi overrides, invisible spacing and Unicode tag characters are never legitimate memory text. ZWJ/ZWNJ are allowed. */
 export function containsHiddenFormat(value: string): boolean {
-  return /[\p{Cf}\u{E0000}-\u{E007F}]/u.test(value);
+  return /[\u061C\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/u.test(value);
 }
 function text(value: unknown): string {
   // Match Rust str::trim and char::is_control, including C1. Reject lone UTF-16 surrogates and hidden formatting.
