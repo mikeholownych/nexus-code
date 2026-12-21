@@ -707,8 +707,12 @@ function criticalTokens(statement: string): Set<string> {
   // Literals, paths, root filenames, dotted/functions symbols and command arguments stay case-sensitive:
   // on Linux src/App.ts, App.ts, Store.load and make WarmCache differ from their lowercase spellings.
   for (const match of text.matchAll(
-    /["'`][^"'`]+["'`]|\d+(?:\.\d+)?|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|\b(?:Makefile|Dockerfile|Procfile|Gemfile|Rakefile|Vagrantfile|Justfile|Brewfile|Podfile|Fastfile|LICENSE|README|CHANGELOG)\b|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+)*/gu,
-  )) out.add(match[0].trim());
+    /["'`][^"'`]+["'`]|(?:<=|>=|==|!=|<|>)\s*[^\s,;]+|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|\b(?:Makefile|Dockerfile|Procfile|Gemfile|Rakefile|Vagrantfile|Justfile|Brewfile|Podfile|Fastfile|LICENSE|README|CHANGELOG)\b|!+[A-Za-z_][\w-]*(?:\(\))?|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+)*/gu,
+  )) {
+    const token = match[0].trim();
+    // Canonicalize operator spacing and trailing punctuation, while preserving sign/operator and operand case.
+    out.add(/^(?:<=|>=|==|!=|<|>)/.test(token) ? `cmp:${token.replace(/\s+/g, "").replace(/[.,;:]+$/u, "")}` : token.replace(/[.,;:]+$/u, ""));
+  }
   for (const word of ["not", "never", "no", "without", "avoid", "must", "only"]) {
     if (tokensForStatement(text).includes(word)) out.add(`neg:${word}`);
   }

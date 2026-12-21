@@ -240,6 +240,44 @@ test("prune keeps a fresh duplicate when a stale equivalent has a higher score",
   }
 });
 
+test("opposite signed literals and comparison/negation operators conflict and survive prune", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const pairs = [
+      ["Set retry offset to -1", "Set retry offset to 1"],
+      ["Require attempts < 10", "Require attempts > 10"],
+      ["Continue if isReady()", "Continue if !isReady()"],
+    ];
+    for (const [first, second] of pairs) {
+      const added = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: first });
+      assert.equal(added.status, "added", `control added: ${first}`);
+      assert.throws(() => addMemoryFact({ ...options, tier: "project", category: "invariant", statement: second }), /MEMORY_CONFLICT/, `${first} vs ${second}`);
+    }
+    const paths = memoryPaths(f.workspace, f.home);
+    const stored = decodeMemory("project", fs.readFileSync(paths.projectFacts));
+    const make = (statement: string, id: string): MemoryFact => ({ ...stored[0]!, id, statement });
+    const ambiguous = pairs.flatMap(([first, second], index) => [
+      make(first, `${index}`.padStart(32, "a")),
+      make(second, `${index}`.padStart(32, "b")),
+    ]);
+    const dupA = make("Run make build always", "c".repeat(32));
+    const dupB = make("run make build always", "d".repeat(32));
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [...ambiguous, dupA, dupB]));
+    const preview = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
+    const candidateIds = preview.candidates.map((fact) => fact.id);
+    for (const fact of ambiguous) assert.ok(!candidateIds.includes(fact.id), `opposite statement survives prune preview: ${fact.statement}`);
+    assert.equal(candidateIds.filter((id) => id === dupA.id || id === dupB.id).length, 1, "true prose duplicate remains a prune candidate");
+    const applied = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    const remainingIds = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id);
+    for (const fact of ambiguous) assert.ok(remainingIds.includes(fact.id), `opposite statement survives confirmed prune: ${fact.statement}`);
+    assert.equal(remainingIds.filter((id) => id === dupA.id || id === dupB.id).length, 1, "one prose duplicate survives confirmed prune");
+    assert.deepEqual(applied.removed.map((fact) => fact.id), candidateIds);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("working state and session digests use the strict bounded codec and redaction gate", () => {
   const f = fixture();
   try {
