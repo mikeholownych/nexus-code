@@ -62,7 +62,7 @@ export function submissionFor(record: ScheduleRecord, dueAt: string): { job: Job
     deliverableFiles: record.deliverables.length ? record.deliverables : undefined,
     provider: record.provider,
     budgets: record.budgets,
-    origin: { kind: "schedule", scheduleId: record.id, dueAt },
+    origin: { kind: "schedule", scheduleId: record.id, dueAt, ...(record.instanceId === undefined ? {} : { instanceId: record.instanceId }) },
   });
 }
 

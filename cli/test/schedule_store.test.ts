@@ -12,7 +12,7 @@ import path from "node:path";
 import { SecurityManager } from "../src/security.js";
 import { DEFAULT_JOB_BUDGETS, runnerPaths, RunnerStoreError } from "../src/core/runner_store.js";
 import {
-  ensureScheduleDir, listSchedules, MAX_MISSED_GAPS, MAX_SCHEDULES, newScheduleState, parseScheduleRecord, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_RECEIPTS,
+  ensureScheduleDir, listSchedules, MAX_MISSED_GAPS, MAX_SCHEDULES, newScheduleState, parseScheduleRecord, pruneMissedReceipts, readSchedule, sameScheduleInstance, scheduleSiblingKey, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_RECEIPTS,
   type ScheduleRecord,
 } from "../src/core/schedule_store.js";
 
@@ -226,5 +226,29 @@ test("the agent's file tools refuse every schedule path, absolute or relative, e
     // An ordinary path with a similar name is not caught: repositories may have a `schedules` directory of their own.
     assert.equal(security.isPathProtected(path.join(w.root, "docs", "schedules", "notes.md")).protected, false);
     assert.equal(security.isPathProtected(path.join(w.root, "nexus-schedule-notes.md")).protected, false);
+  } finally { w.cleanup(); }
+});
+
+// DR45 review: a schedule has a durable identity that no clock decides.
+test("the instance id is optional, strict, and what tells a replaced schedule from the one that was read", () => {
+  const w = world();
+  try {
+    const first = record("nightly", { instanceId: "a".repeat(16) });
+    assert.deepEqual(parseScheduleRecord(raw(first)), first);
+    assert.deepEqual(parseScheduleRecord(raw(record())), record(), "a record from before instance ids still reads");
+    for (const bad of ["", "A".repeat(16), "a".repeat(15), "a".repeat(17), 7]) assert.throws(() => parseScheduleRecord({ ...raw(first), instanceId: bad }), RunnerStoreError, JSON.stringify(bad));
+
+    writeSchedule(w.paths, first);
+    assert.equal(sameScheduleInstance(w.paths, first), true);
+    writeSchedule(w.paths, record("nightly", { instanceId: "b".repeat(16), createdAt: first.createdAt }));
+    assert.equal(sameScheduleInstance(w.paths, first), false, "replaced with the very same creation time");
+    fs.rmSync(w.paths.record("nightly"));
+    assert.equal(sameScheduleInstance(w.paths, first), false, "removed");
+
+    const job = (instanceId?: string) => ({ workspace: "/work/repo", origin: { kind: "schedule" as const, scheduleId: "nightly", dueAt: "2026-11-25T03:00:00.000Z", ...(instanceId ? { instanceId } : {}) } });
+    assert.equal(scheduleSiblingKey(job("a".repeat(16)), first), scheduleSiblingKey(job("a".repeat(16)), first));
+    assert.notEqual(scheduleSiblingKey(job("b".repeat(16)), first), scheduleSiblingKey(job("a".repeat(16)), first));
+    assert.notEqual(scheduleSiblingKey(job(), first), scheduleSiblingKey(job("a".repeat(16)), first), "a job without an instance is an earlier schedule's");
+    assert.equal(scheduleSiblingKey(job(), record()), scheduleSiblingKey(job(), record()), "records and jobs from before instance ids share one");
   } finally { w.cleanup(); }
 });

@@ -8,5 +8,10 @@
     "schema_version": 2,
     "schemaSha256": "5ab7c3d61d4ff73c3d485e67975b1df9689564cc58294dd88ec3c21830fa9221",
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "577e6865896ff83924170c72e6f4b9623faba512a7b449f3e6fd35a1771eed69",
+    "note": "DR45: a schedule record gains the optional `instanceId`, its durable identity, written when the schedule is added; records made before it have none. Version stays 2 because v2 is first published by v1.4.2, which is unreleased."
   }
 ]

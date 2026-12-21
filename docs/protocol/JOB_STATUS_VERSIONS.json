@@ -23,5 +23,10 @@
     "schema_version": 2,
     "schemaSha256": "38223dcdae06d80fc884bff0300f1cd87c73068bec3e8b14df7bae1d8098a17b",
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "c6a710b2a3116d7c29cb37e0f723fa0fda1eca48b1811b9e032df46b42e7d31b",
+    "note": "DR45: the job record inside a status document gains the optional origin member `instanceId` (see JOB_VERSIONS.json). An added optional member keeps the version."
   }
 ]

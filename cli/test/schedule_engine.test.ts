@@ -12,6 +12,8 @@ import path from "node:path";
 import { readReceipt, requestRefusal, resumeOutcome } from "../src/core/job_runner.js";
 import { DEFAULT_JOB_BUDGETS, isTerminal, listJobs, type JobRecord } from "../src/core/runner_store.js";
 import { MAX_SLOT_SCAN } from "../src/core/schedule.js";
+import { submissionFor } from "../src/core/schedule_engine.js";
+import { transition, writeJob } from "../src/core/runner_store.js";
 import { ensureScheduleDir, newScheduleState, readSchedule, readSchedulePointer, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
 import { submitRequest } from "../src/core/job_runner.js";
@@ -556,7 +558,7 @@ test("a schedule recreated under a removed name does not inherit the old schedul
 
     // The same name, added later with another task.
     w.clock.ms = T0 + 5 * HOUR;
-    w.put({ createdAt: iso(w.clock.ms), task: { prompt: "something else" }, state: newScheduleState(iso(w.clock.ms + HOUR)) });
+    w.put({ instanceId: "c".repeat(16), createdAt: iso(w.clock.ms), task: { prompt: "something else" }, state: newScheduleState(iso(w.clock.ms + HOUR)) });
     w.runner.tick();
     assert.equal(w.schedule().state.lastOutcome ?? null, null, "no inherited outcome");
     assert.equal(readSchedulePointer(w.paths, "hourly"), undefined, "no inherited pointer");
@@ -586,4 +588,66 @@ test("a schedule recreated in another workspace does not take the old workspace'
     await w.cleanup();
     fs.rmSync(elsewhere, { recursive: true, force: true });
   }
+});
+
+// DR45 review cycle 1. Spec: docs/SCHEDULES.md "Overlap" (two jobs of one schedule never run at once) and "Schedule instance".
+test("a manual run made while the clock was behind the record's creation still counts as the schedule's active job", async () => {
+  const w = world();
+  try {
+    const record = w.put();
+    w.stand.current = STAYS;
+    // run-now submits this under the lock, tagged by the schedule's own durable identity, whatever the clock says.
+    w.clock.ms = T0 - 60_000;
+    const manual = submissionFor(record, iso(w.clock.ms));
+    submitRequest(w.b.paths, { kind: "start", job: manual.job, spec: manual.spec }, new Date(w.clock.ms));
+    w.runner.tick();
+    assert.equal(w.b.job(manual.job.id).state, "STARTING");
+    w.clock.ms = T0 + HOUR + 1_000;
+    w.runner.tick();
+    assert.equal(active(w).length, 1, "the next slot does not start a second worker");
+    assert.equal(w.schedule().state.lastOutcome, "SKIPPED_OVERLAP");
+    assert.equal(w.b.workers.length, 1);
+  } finally { await w.cleanup(); }
+});
+
+test("a schedule recreated with the very same creation time is a different schedule: it inherits nothing, even a pointer", async () => {
+  const w = world();
+  try {
+    const old = w.put({ instanceId: "a".repeat(16) });
+    w.clock.ms = T0 + HOUR + 1_000;
+    w.runner.tick();
+    await settle(w, ended(w));
+    w.runner.tick();
+    const first = w.jobs()[0];
+    assert.equal(first.origin.kind === "schedule" && first.origin.instanceId, old.instanceId, "the job carries its schedule's instance");
+    for (const name of fs.readdirSync(w.paths.dir)) if (name.startsWith("hourly")) fs.rmSync(path.join(w.paths.dir, name), { force: true });
+    w.put({ instanceId: "b".repeat(16), createdAt: old.createdAt, task: { prompt: "something else" } });
+    w.runner.tick();
+    assert.equal(w.schedule().state.lastOutcome ?? null, null);
+    assert.equal(readSchedulePointer(w.paths, "hourly"), undefined);
+  } finally { await w.cleanup(); }
+});
+
+test("a restart does not start two jobs of one schedule that were both STARTING when the runner died", async () => {
+  const w = world({ maxJobs: 2 });
+  try {
+    w.stand.current = STAYS;
+    w.put();
+    const slot = (n: number) => ({ origin: { kind: "schedule" as const, scheduleId: "hourly", dueAt: iso(T0 + n * HOUR) } });
+    const one = w.b.submit(slot(1), new Date(T0));
+    const two = w.b.submit(slot(2), new Date(T0));
+    w.runner.tick();
+    // The earlier build let both start: put the second in STARTING as that build left it, then the runner dies.
+    const queued = w.b.job([one, two].find((id) => w.b.job(id).state === "QUEUED")!);
+    const attempt = { n: 1, startedAt: new Date(T0).toISOString(), pid: 2_000_000, startTicks: "1", bootId: "dead-boot" };
+    writeJob(w.b.paths, transition(queued, "STARTING", new Date(T0), { attempts: [attempt] }));
+    w.runner.abandon();
+    const before = [w.b.job(one), w.b.job(two)].map((job) => job.attempts.length);
+    const again = w.b.runner({ now: () => new Date(w.clock.ms), standIn: STAYS, schedules: false, maxJobs: 2 });
+    again.start();
+    again.tick();
+    again.tick();
+    const after = [w.b.job(one), w.b.job(two)].map((job) => job.attempts.length);
+    assert.equal(after[0] - before[0] + (after[1] - before[1]), 1, `one new attempt per schedule after a restart: ${JSON.stringify({ before, after })}`);
+  } finally { await w.cleanup(); }
 });

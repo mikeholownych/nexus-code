@@ -13,5 +13,10 @@
     "schema_version": 2,
     "schemaSha256": "7a3282c82897352241a5843d45c56b90deebc74d3e5de403cfbf46fb0991aa22",
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "7e8e040a4508ca3597cd0e4bcb49b33cdab718f37e3aa70ead528a0f505e0304",
+    "note": "DR45: a schedule job's `origin` gains the optional member `instanceId`, the durable identity of the schedule record that made it, so a schedule removed and added again under one name is not given the old jobs. Version stays 2: v2 is first published by v1.4.2, which is unreleased, and no published reader meets the member."
   }
 ]
