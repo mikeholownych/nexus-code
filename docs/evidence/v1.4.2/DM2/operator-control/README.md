@@ -620,6 +620,15 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   interrupted global-supersession/project-write transactions are covered by regression tests (see above).
 - `appendArchive` remains removed; archive publication uses only the transactional path.
 
+`1e9d7492b` (review turn at head `5f9bcb26d`) addresses comment 7906833799:
+
+- Working notice-label accounting was fixed in `d4c32b426` across admission and all four notice adapters (covered by
+  the 1,500-byte boundary test asserted through Chat Completions, Responses, Anthropic, Gemini and Bedrock).
+- Untrusted loads and `/memory list` no longer resolve project memory paths: `loadMemoryState` reads operator paths
+  directly from home and calls `memoryPaths` only inside the trusted branch, so workspace `.nexus` symlink canonical
+  resolution is deferred until trust. Test spies `realpathSync` over full load, Prefix-only load and untrusted list and
+  asserts zero workspace/project path lookups, while the external directory contains no project file access.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -748,4 +757,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   isolated `request_shape` and `context_convergence` tests pass.
 - Follow-up Working notice-label fixes for `a9e3c0818`: same gates exit 0; focused suites including skill injection,
   capacity, sidecar and OpenAI chat protocol tests 276 passed on Node 24 and 276 passed on Node 22 (sequential files);
+  provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up untrusted path-resolution fix for `5f9bcb26d`: same gates exit 0; focused suites including skill injection,
+  capacity, sidecar and OpenAI chat protocol tests 277 passed on Node 24 and 277 passed on Node 22 (sequential files);
   provider wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
