@@ -77,5 +77,10 @@ test("DR224: validate refuses the unit ID '__proto__' and accepts IDs with dots"
     });
   };
   assert.match(validate([".docs", "ui..panel", "app.v2", "constructor"]), /Operation spec is valid/);
-  assert.throws(() => validate(["__proto__"]), (error: any) => /'__proto__' is not supported/.test(String(error.stderr)));
+  const stderrOf = (error: unknown) => String((error as { stderr?: unknown }).stderr);
+  assert.throws(() => validate(["__proto__"]), (error: unknown) => /'__proto__' is not supported/.test(stderrOf(error)));
+  // Two different lone surrogates hash and slug alike (UTF-8 turns both into U+FFFD), so they would share one branch and worktree.
+  assert.throws(() => validate(["\ud800", "\ud801"]), (error: unknown) => /not well-formed Unicode/.test(stderrOf(error)));
+  assert.throws(() => validate(["ok", "a\udc00b"]), (error: unknown) => /not well-formed Unicode/.test(stderrOf(error)));
+  assert.match(validate(["naïve", "日本語", "😀"]), /Operation spec is valid/);
 });
