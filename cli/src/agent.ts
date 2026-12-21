@@ -561,6 +561,8 @@ export class AutonomousAgent {
   private memoryTurnBoundaries = new WeakMap<ChatMessage[], number>();
   /** Branch lookup reused across request projections within one turn/admission pass until workspace mutation. */
   private memoryBranchCache?: { workspace: string; mutationSeq: number; branch: string | null };
+  /** Verified file-observation paths from structured tool receipts, keyed by call ID (never the notice-wrapped text). */
+  private memoryToolObservationPaths = new Map<string, readonly string[]>();
   /** Digest of the memory projection used by the latest request shaping; changes invalidate admission. */
   private lastRequestMemoryDigest = "none";
   /** Exact shaped request bound by counting/admission and reused for dispatch and provider recovery retries. */
@@ -3592,6 +3594,11 @@ export class AutonomousAgent {
         if (typeof call.id !== "string") continue;
         const result = results.get(call.id);
         if (result === undefined) continue;
+        const observed = this.memoryToolObservationPaths.get(call.id);
+        if (observed !== undefined) {
+          for (const target of observed) addTarget(target);
+          continue;
+        }
         let args: Record<string, unknown>;
         try {
           const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
@@ -3604,6 +3611,26 @@ export class AutonomousAgent {
       }
     }
     return [...targets].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 64);
+  }
+
+  /** Record verified observation paths from the structured success receipt before presentation notes wrap it. */
+  private rememberToolObservationPaths(call: ToolCall, receipt: ExecutionReceipt): void {
+    this.memoryToolObservationPaths.delete(call.id);
+    if (!receipt.success) return;
+    let args: Record<string, unknown> | undefined;
+    try {
+      const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+    } catch {
+      args = undefined;
+    }
+    const paths = args ? verifiedToolObservationPaths(call.function.name, args, receipt.output) : [];
+    this.memoryToolObservationPaths.set(call.id, paths);
+    while (this.memoryToolObservationPaths.size > 256) {
+      const oldest = this.memoryToolObservationPaths.keys().next().value;
+      if (oldest === undefined) break;
+      this.memoryToolObservationPaths.delete(oldest);
+    }
   }
 
   /** Current branch for scoped digest recall; detached/unavailable is null and never guessed from task state. */
@@ -6038,6 +6065,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
+      this.rememberToolObservationPaths(call, result.receipt);
       if (result.receipt.candidateMutated) this.duplicateReads?.reset();
       else if (actor === "agent" && !result.receipt.success) this.duplicateReads?.failed(call);
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {

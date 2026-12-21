@@ -151,6 +151,15 @@ function slotOf(status: FactAdmissionStatus | undefined): "prefix" | "recall" | 
   return status?.slot ?? null;
 }
 
+/** Project admission from the exact loaded snapshot displayed by inspection (no second store read). */
+function projectLoadedMemory(options: MemoryCommandOptions, loaded: ReturnType<typeof loadMemoryState>) {
+  return projectMemory({
+    workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
+    ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
+    facts: { user: loaded.userFacts, project: loaded.projectFacts, working: loaded.working, digests: loaded.digests },
+  });
+}
+
 function listMemory(options: MemoryCommandOptions, args: string[]): MemoryCommandResult {
   let tier: "all" | MemoryTier | "session" = "all";
   let json = false;
@@ -161,10 +170,7 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
     return { success: false, output: USAGE };
   }
   const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, ...(options.sessionId ? { sessionId: options.sessionId } : {}) });
-  const projection = projectMemory({
-    workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
-    ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
-  });
+  const projection = projectLoadedMemory(options, loaded);
   const admissionByFact = admissionStatuses(projection, loaded);
   const admissionOf = (fact: MemoryFact, tier: MemoryTier): FactAdmissionStatus => admissionByFact.get(`${tier}:${fact.id}`) ?? { slot: null };
   const showGlobal = tier === "all" || tier === "global";
@@ -239,11 +245,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
 }
 
 function showMemory(options: MemoryCommandOptions, id: string, explicitTier: MemoryTier | undefined, json: boolean): MemoryCommandResult {
-  const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true });
-  const projection = projectMemory({
-    workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
-    ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
-  });
+  const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true, ...(options.sessionId ? { sessionId: options.sessionId } : {}) });
+  const projection = projectLoadedMemory(options, loaded);
   const admissionByFact = admissionStatuses(projection, loaded);
   const candidates: Array<{ tier: MemoryTier; fact: MemoryFact }> = [
     ...loaded.userFacts.filter((fact) => fact.id === id).map((fact) => ({ tier: "global" as const, fact })),

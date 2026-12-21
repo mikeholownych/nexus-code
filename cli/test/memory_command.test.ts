@@ -632,6 +632,44 @@ test("end-to-end provider receives global and matching scoped project pin once e
   }
 });
 
+test("successful file read with a harness step notice still activates its scoped memory on the next request", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "scoped-read.ts"), "export const scoped = 1;\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const gw = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "read_file", args: { path: "src/scoped-read.ts" } }] }
+    : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Read the scoped file." } }] });
+  let agent: AutonomousAgent | undefined;
+  try {
+    addConfirmed(options, 'add invariant "NOTICED-READ-SCOPED-FACT" --path "src/scoped-read.ts"');
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 3, continuation: false, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const result = await agent.runTurn("Inspect the workspace and complete the task.");
+    assert.notEqual(result.execution, "BLOCKED", `turn should complete, got ${result.reason ?? result.execution}`);
+    assert.ok(gw.requests.length >= 2, `provider should receive the follow-up request, saw ${gw.requests.length}`);
+    const payloadText = (index: number): string => payloadMessageText(gw.requests[index]?.body?.messages);
+    assert.doesNotMatch(payloadText(0), /NOTICED-READ-SCOPED-FACT/, "path absent from the operator prompt is not a target on the first request");
+    const toolMessage = agent.getMessages().find((message) => message.role === "tool" && message.name === "read_file");
+    assert.ok(toolMessage, "successful read tool message exists");
+    assert.match(String(toolMessage?.content ?? ""), /^\[Nexus: this is step 1 of 3;/, "bounded turn wraps the successful read result with a harness step notice");
+    assert.match(payloadText(1), /NOTICED-READ-SCOPED-FACT/, "structured success receipt activates scoped memory despite the presentation notice");
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("promptless step and resume exclude historical scoped targets and include new observations", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;

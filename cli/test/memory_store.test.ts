@@ -23,7 +23,7 @@ import {
   setMemoryPin,
 } from "../src/core/memory_store.js";
 
-type MutableFs = { renameSync: typeof fs.renameSync; unlinkSync: typeof fs.unlinkSync };
+type MutableFs = { renameSync: typeof fs.renameSync; unlinkSync: typeof fs.unlinkSync; openSync: typeof fs.openSync; fsyncSync: typeof fs.fsyncSync };
 const mutableFs = fs as unknown as MutableFs;
 function digestOf(bytes: Buffer | null): string {
   return bytes === null ? "absent" : createHash("sha256").update(bytes).digest("hex");
@@ -965,6 +965,119 @@ test("delete interrupted between active removal and completion recovers from pre
     fs.renameSync = originalRename;
     syncBuiltinESMExports();
     if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("delete recovery syncs the archive directory before settling a visible purge post-image", () => {
+  const f = fixture();
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const originalOpen = fs.openSync;
+  const originalFsync = fs.fsyncSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const archiveDir = path.resolve(path.dirname(paths.projectArchive));
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "PURGE-SYNC-ARCHIVE-FACT", pinned: true, now: NOW });
+    fs.mkdirSync(archiveDir, { recursive: true });
+    fs.writeFileSync(paths.projectArchive, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
+    const preview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id });
+    const fdPaths = new Map<number, string>();
+    const syncedDirs: string[] = [];
+    let failArchiveSync = true;
+    mutableFs.openSync = ((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+      const fd = mode === undefined ? originalOpen(file, flags) : originalOpen(file, flags, mode);
+      if (typeof file === "string") fdPaths.set(fd, path.resolve(file));
+      return fd;
+    }) as typeof fs.openSync;
+    mutableFs.fsyncSync = ((fd: number): void => {
+      const target = fdPaths.get(fd);
+      if (target) syncedDirs.push(target);
+      if (failArchiveSync && target === archiveDir) {
+        failArchiveSync = false;
+        throw new Error("injected archive directory sync interruption");
+      }
+      originalFsync(fd);
+    }) as typeof fs.fsyncSync;
+    syncBuiltinESMExports();
+    assert.throws(() => deleteMemoryFactDetailed({
+      workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, expectedRevision: preview.revision,
+    }), /MEMORY_ARCHIVE_FAILED/);
+    assert.equal(fs.readFileSync(paths.projectArchive, "utf8"), "", "archive purge post-image is visible");
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1, "active record remains before recovery");
+    const pending = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ stage: string }> };
+    assert.equal(pending.entries.at(-1)?.stage, "prepared");
+
+    syncedDirs.length = 0;
+    const resumedPreview = previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id });
+    const recovered = deleteMemoryFactDetailed({
+      workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id, expectedRevision: resumedPreview.revision,
+    });
+    assert.equal(recovered.fact.id, added.fact.id);
+    assert.ok(syncedDirs.includes(archiveDir), "recovery synced the archive directory before settling the visible post-image");
+    const settled = JSON.parse(fs.readFileSync(paths.projectDeleteState, "utf8")) as { entries: Array<{ stage: string }> };
+    assert.equal(settled.entries.at(-1)?.stage, "complete");
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 0);
+  } finally {
+    mutableFs.openSync = originalOpen;
+    mutableFs.fsyncSync = originalFsync;
+    syncBuiltinESMExports();
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("add recovery syncs both post-image directories before clearing a journal interrupted after archive rename", () => {
+  const f = fixture();
+  const originalOpen = fs.openSync;
+  const originalFsync = fs.fsyncSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const activeDir = path.resolve(path.dirname(paths.projectFacts));
+    const archiveDir = path.resolve(path.dirname(paths.projectArchive));
+    const first = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "TXN-SYNC-ORIGINAL-FACT", pinned: true, now: NOW });
+    const fdPaths = new Map<number, string>();
+    const syncedDirs: string[] = [];
+    let failArchiveSync = true;
+    mutableFs.openSync = ((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+      const fd = mode === undefined ? originalOpen(file, flags) : originalOpen(file, flags, mode);
+      if (typeof file === "string") fdPaths.set(fd, path.resolve(file));
+      return fd;
+    }) as typeof fs.openSync;
+    mutableFs.fsyncSync = ((fd: number): void => {
+      const target = fdPaths.get(fd);
+      if (target) syncedDirs.push(target);
+      if (failArchiveSync && target === archiveDir) {
+        failArchiveSync = false;
+        throw new Error("injected archive directory sync interruption");
+      }
+      originalFsync(fd);
+    }) as typeof fs.fsyncSync;
+    syncBuiltinESMExports();
+    assert.throws(() => addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: "invariant", statement: "TXN-SYNC-SUCCESSOR-FACT", supersedes: first.fact.id, now: NOW,
+    }), /MEMORY_WRITE_FAILED/);
+    assert.ok(fs.existsSync(paths.projectTransaction), "transaction journal remains after archive-directory sync interruption");
+    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id), "archive post-image is visible");
+    const activeNew = decodeMemory("project", fs.readFileSync(paths.projectFacts));
+    assert.equal(activeNew.length, 1);
+    assert.notEqual(activeNew[0]!.id, first.fact.id, "active post-image is visible");
+    assert.equal(activeNew[0]!.statement, "TXN-SYNC-SUCCESSOR-FACT");
+
+    syncedDirs.length = 0;
+    const duplicate = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true,
+      category: activeNew[0]!.category, statement: activeNew[0]!.statement, scopePaths: activeNew[0]!.scope_paths, now: NOW,
+    });
+    assert.equal(duplicate.status, "duplicate");
+    assert.ok(syncedDirs.includes(activeDir), "recovery synced the active directory before settling the visible post-image");
+    assert.ok(syncedDirs.includes(archiveDir), "recovery synced the archive directory before settling the visible post-image");
+    assert.equal(fs.existsSync(paths.projectTransaction), false, "settled transaction journal is cleared");
+  } finally {
+    mutableFs.openSync = originalOpen;
+    mutableFs.fsyncSync = originalFsync;
+    syncBuiltinESMExports();
     f.cleanup();
   }
 });

@@ -478,6 +478,14 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
     if (archiveDigest !== entry.oldArchiveDigest && archiveDigest !== entry.newArchiveDigest) {
       throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "memory archive changed after deletion was prepared; refusing to recover over a conflicting revision");
     }
+    // An observed post-image may have been renamed but not yet made durable by the interrupted operation: sync its
+    // directory before settling the prepared entry as complete, so a later crash cannot revert the visible file.
+    if (activeDigest === entry.newActiveDigest && entry.newActiveDigest !== entry.oldActiveDigest) {
+      fsyncDirectoryDurably(path.dirname(target));
+    }
+    if (archiveDigest === entry.newArchiveDigest && entry.newArchiveDigest !== entry.oldArchiveDigest) {
+      fsyncDirectoryDurably(path.dirname(archive));
+    }
     if (activeDigest === entry.oldActiveDigest && entry.oldActiveDigest !== entry.newActiveDigest) {
       const next = kept.filter((fact) => fact.id !== entry.id);
       if (bytesDigest(encodeMemory(kind, next)) !== entry.newActiveDigest) {
@@ -961,6 +969,9 @@ function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: str
   const activeDigest = bytesDigest(active);
   const archiveDigest = bytesDigest(archive);
   if (activeDigest === journal.newActiveDigest && archiveDigest === journal.newArchiveDigest) {
+    // The renames are visible but their directories may not have been synced before the interruption.
+    fsyncDirectoryDurably(path.dirname(activePath));
+    fsyncDirectoryDurably(path.dirname(archivePath));
     clearTransaction(journalPath, root);
     return;
   }
@@ -976,6 +987,9 @@ function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: str
   if (bytesDigest(newActive) !== journal.newActiveDigest || bytesDigest(newArchive) !== journal.newArchiveDigest) {
     throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal content does not match its digest");
   }
+  // A visible post-image from the interrupted publication must be durable before completion is recorded.
+  if (activeDigest === journal.newActiveDigest) fsyncDirectoryDurably(path.dirname(activePath));
+  if (archiveDigest === journal.newArchiveDigest) fsyncDirectoryDurably(path.dirname(archivePath));
   if (activeDigest === journal.oldActiveDigest) writeBytesAtomic(root, activePath, newActive, "MEMORY_WRITE_FAILED");
   writeBytesAtomic(root, archivePath, newArchive, "MEMORY_ARCHIVE_FAILED");
   clearTransaction(journalPath, root);
