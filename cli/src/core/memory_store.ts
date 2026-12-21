@@ -111,6 +111,13 @@ export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
   };
 }
 
+/** Canonical destination store path bound into preview revisions so confirmation cannot move between worktrees. */
+function storeDestinationIdentity(paths: MemoryPaths, tier: MemoryTier): string {
+  const root = tier === "global" ? paths.home : paths.workspace;
+  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
+  return path.join(realRoot(root), path.relative(root, target));
+}
+
 export interface MemoryLoadResult {
   readonly userFacts: readonly MemoryFact[];
   readonly projectFacts: readonly MemoryFact[];
@@ -1221,7 +1228,7 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
     const revisionFor = (supersededId: string | null, evictedIds: readonly string[], duplicateId: string | null = null): string =>
       createHash("sha256").update(JSON.stringify({
-        schemaVersion: 1, tier, facts: loaded.facts, category, statement,
+        schemaVersion: 1, tier, destination: storeDestinationIdentity(paths, tier), facts: loaded.facts, category, statement,
         scopePaths: scopes, supersedes: input.supersedes ?? null, pinned: input.pinned ?? null,
         plannedSuperseded: supersededId, plannedEvicted: evictedIds, duplicateId,
       })).digest("hex");
@@ -1492,8 +1499,11 @@ export interface MemoryDeletePreview {
   readonly revision: string;
 }
 
-function deleteRevision(tier: MemoryTier, fact: MemoryFact, snapshot: ArchiveSnapshot): string {
-  return createHash("sha256").update(JSON.stringify({ schemaVersion: 1, tier, fact, archiveMatches: snapshot.matches, archiveDigest: snapshot.digest })).digest("hex");
+function deleteRevision(paths: MemoryPaths, tier: MemoryTier, fact: MemoryFact, snapshot: ArchiveSnapshot): string {
+  return createHash("sha256").update(JSON.stringify({
+    schemaVersion: 1, tier, destination: storeDestinationIdentity(paths, tier), fact,
+    archiveMatches: snapshot.matches, archiveDigest: snapshot.digest,
+  })).digest("hex");
 }
 
 function locateDeleteTarget(input: FactMutationInput, tier: MemoryTier): { tier: MemoryTier; fact: MemoryFact; snapshot: ArchiveSnapshot; revision: string } | null {
@@ -1505,7 +1515,7 @@ function locateDeleteTarget(input: FactMutationInput, tier: MemoryTier): { tier:
   const fact = loaded.facts.find((item) => item.id === input.id);
   if (!fact) return null;
   const snapshot = readArchiveSnapshot(root, archive, input.id);
-  return { tier, fact, snapshot, revision: deleteRevision(tier, fact, snapshot) };
+  return { tier, fact, snapshot, revision: deleteRevision(paths, tier, fact, snapshot) };
 }
 
 /** Read-only preview of an explicit deletion: exact tier, fact, pin, archive matches and fresh target digest. */
@@ -1553,7 +1563,7 @@ export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePrevi
         fact: archived.fact,
         pinned: archived.fact.pinned,
         archiveMatches: archived.snapshot.matches,
-        revision: deleteRevision(tier, archived.fact, archived.snapshot),
+        revision: deleteRevision(paths, tier, archived.fact, archived.snapshot),
       });
     }
   }
@@ -1618,7 +1628,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       if (index < 0 && !archived) return "not_found" as const;
       const targetFact = index >= 0 ? loaded.facts[index]! : archived!.fact;
       const snapshot = index >= 0 ? readArchiveSnapshot(root, archive, input.id) : archived!.snapshot;
-      const revision = deleteRevision(tier, targetFact, snapshot);
+      const revision = deleteRevision(paths, tier, targetFact, snapshot);
       if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
         throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory target changed since preview; run the command again for a fresh digest");
       }
@@ -1670,9 +1680,10 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
   return result;
 }
 
-function pinRevision(tier: MemoryTier, fact: MemoryFact, requestedPinned: boolean): string {
+function pinRevision(paths: MemoryPaths, tier: MemoryTier, fact: MemoryFact, requestedPinned: boolean): string {
   return createHash("sha256").update(JSON.stringify({
-    schemaVersion: 1, tier, fact, currentPinned: fact.pinned, requestedPinned,
+    schemaVersion: 1, tier, destination: storeDestinationIdentity(paths, tier), fact,
+    currentPinned: fact.pinned, requestedPinned,
   })).digest("hex");
 }
 
@@ -1697,7 +1708,7 @@ export function previewMemoryPin(input: FactMutationInput & { readonly pinned: b
   if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
   const fact = loaded.facts.find((item) => item.id === input.id);
   if (!fact) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
-  return Object.freeze({ tier: targetTier, fact, pinned: input.pinned, revision: pinRevision(targetTier, fact, input.pinned) });
+  return Object.freeze({ tier: targetTier, fact, pinned: input.pinned, revision: pinRevision(paths, targetTier, fact, input.pinned) });
 }
 
 export function setMemoryPin(input: FactMutationInput & { readonly pinned: boolean; readonly expectedRevision?: string }): MemoryFact {
@@ -1720,7 +1731,7 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
     if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before writing");
     const index = loaded.facts.findIndex((fact) => fact.id === input.id);
     if (index < 0) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
-    const revision = pinRevision(targetTier, loaded.facts[index]!, input.pinned);
+    const revision = pinRevision(paths, targetTier, loaded.facts[index]!, input.pinned);
     if (input.expectedRevision !== undefined && input.expectedRevision !== revision) {
       throw new MemoryStoreError("MEMORY_REVISION_CONFLICT", "memory fact or pin state changed since preview; run the command again for a fresh digest");
     }
@@ -1791,7 +1802,7 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
   };
   const revisionOf = (facts: readonly MemoryFact[], candidates: readonly MemoryFact[]): string =>
     createHash("sha256").update(JSON.stringify({
-      schemaVersion: 1, tier, facts, candidates: candidates.map((fact) => fact.id),
+      schemaVersion: 1, tier, destination: storeDestinationIdentity(paths, tier), facts, candidates: candidates.map((fact) => fact.id),
     })).digest("hex");
   const read = (): { facts: MemoryFact[]; candidates: MemoryFact[]; retainedPins: MemoryFact[]; revision: string } => {
     const diagnostics: MemoryDiagnostic[] = [];

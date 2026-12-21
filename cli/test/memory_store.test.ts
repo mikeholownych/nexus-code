@@ -484,6 +484,71 @@ test("store fact mutation APIs reject ambiguous bare IDs across tiers and accept
   }
 });
 
+test("preview revisions bind the canonical destination across distinct stores with identical contents", () => {
+  const a = fixture();
+  const b = fixture();
+  try {
+    const addPreviewA = addMemoryFact({
+      workspace: a.workspace, homeDir: a.home, tier: "project", trusted: true,
+      category: "invariant", statement: "DESTINATION-BOUND-PROJECT-FACT", now: NOW, dryRun: true,
+    });
+    const addPreviewB = addMemoryFact({
+      workspace: b.workspace, homeDir: b.home, tier: "project", trusted: true,
+      category: "invariant", statement: "DESTINATION-BOUND-PROJECT-FACT", now: NOW, dryRun: true,
+    });
+    assert.notEqual(addPreviewA.revision, addPreviewB.revision, "empty project stores in distinct worktrees have distinct add revisions");
+    assert.throws(() => addMemoryFact({
+      workspace: b.workspace, homeDir: b.home, tier: "project", trusted: true,
+      category: "invariant", statement: "DESTINATION-BOUND-PROJECT-FACT", now: NOW, expectedRevision: addPreviewA.revision,
+    }), /MEMORY_REVISION_CONFLICT/);
+    assert.equal(fs.existsSync(memoryPaths(b.workspace, b.home).projectFacts), false, "cross-store confirmation leaves the other store unchanged");
+
+    const added = addMemoryFact({
+      workspace: a.workspace, homeDir: a.home, tier: "project", trusted: true,
+      category: "invariant", statement: "DESTINATION-BOUND-PROJECT-FACT", now: NOW,
+    });
+    const pathsA = memoryPaths(a.workspace, a.home);
+    const pathsB = memoryPaths(b.workspace, b.home);
+    const copyProjectStore = (): void => {
+      fs.mkdirSync(path.dirname(pathsB.projectFacts), { recursive: true });
+      fs.writeFileSync(pathsB.projectFacts, fs.readFileSync(pathsA.projectFacts), { mode: 0o600 });
+    };
+    copyProjectStore();
+
+    const pinA = previewMemoryPin({ workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", id: added.fact.id, pinned: true });
+    const pinB = previewMemoryPin({ workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", id: added.fact.id, pinned: true });
+    assert.notEqual(pinA.revision, pinB.revision, "identical fact bytes in distinct stores have distinct pin revisions");
+    assert.throws(() => setMemoryPin({
+      workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", id: added.fact.id, pinned: true, expectedRevision: pinA.revision,
+    }), /MEMORY_REVISION_CONFLICT/);
+    assert.equal(decodeMemory("project", fs.readFileSync(pathsB.projectFacts))[0]?.pinned, false);
+
+    const deleteA = previewMemoryDelete({ workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", id: added.fact.id });
+    const deleteB = previewMemoryDelete({ workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", id: added.fact.id });
+    assert.notEqual(deleteA.revision, deleteB.revision, "identical fact bytes in distinct stores have distinct delete revisions");
+    assert.throws(() => deleteMemoryFactDetailed({
+      workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", id: added.fact.id, expectedRevision: deleteA.revision,
+    }), /MEMORY_REVISION_CONFLICT/);
+    assert.equal(decodeMemory("project", fs.readFileSync(pathsB.projectFacts)).length, 1);
+
+    addMemoryFact({
+      workspace: a.workspace, homeDir: a.home, tier: "project", trusted: true,
+      category: "build_env", statement: "npm test builds cli/package.json", now: new Date("2026-01-01T00:00:00.000Z"),
+    });
+    copyProjectStore();
+    const pruneA = pruneMemoryFacts({ workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", dryRun: true, now: NOW });
+    const pruneB = pruneMemoryFacts({ workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", dryRun: true, now: NOW });
+    assert.notEqual(pruneA.revision, pruneB.revision, "identical stores in distinct worktrees have distinct prune revisions");
+    assert.throws(() => pruneMemoryFacts({
+      workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", now: NOW, expectedRevision: pruneA.revision,
+    }), /MEMORY_REVISION_CONFLICT/);
+    assert.equal(decodeMemory("project", fs.readFileSync(pathsB.projectFacts)).length, 2);
+  } finally {
+    a.cleanup();
+    b.cleanup();
+  }
+});
+
 test("Git workspaces require a verified ignore policy before publishing project facts", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;

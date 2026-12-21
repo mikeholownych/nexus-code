@@ -3500,6 +3500,8 @@ export class AutonomousAgent {
     try {
       const trusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
       const branch = trusted && !this.memoryShedding.recall ? this.memoryBranchContext() : undefined;
+      // Slot sizing uses the conservative one-token-per-byte fallback here; route-aware slot sizing before admission
+      // remains a documented follow-up (full-request route counting still enforces the final ceiling).
       const projection = projectMemory({
         workspace: this.config.workspace,
         homeDir: operatorConfigHome(),
