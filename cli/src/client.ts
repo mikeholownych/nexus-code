@@ -793,7 +793,17 @@ export class LocalLlmClient {
   private readonly askedAgain = new WeakSet<ChatMessage>();
   /** A bounded warning when this connection keeps returning tool-call-shaped text after a required-call request. */
   private warnedToolCallTextOnly = false;
-  private pending?: PendingRequest;
+  /** Stack of pending request states, one per concurrent withReceipt invocation. Receipts from concurrent requests must never observe each other's state. */
+  private readonly pendingStack: PendingRequest[] = [];
+  /** Pending state from the innermost withReceipt, or undefined when called outside one. */
+  private get currentPending(): PendingRequest | undefined {
+    return this.pendingStack.length > 0 ? this.pendingStack[this.pendingStack.length - 1] : undefined;
+  }
+  private setCurrentPending(v: PendingRequest | undefined): void {
+    if (this.pendingStack.length > 0) {
+      this.pendingStack[this.pendingStack.length - 1] = v;
+    }
+  }
   private readonly scope = new AsyncLocalStorage<RequestScope>();
 
   constructor(
@@ -880,7 +890,7 @@ export class LocalLlmClient {
 
   /** Model identifier reported by the provider for the most recent request, when supplied. */
   public getLastEffectiveModel(): string | undefined {
-    return this.pending?.effectiveModel;
+    return this.currentPending?.effectiveModel;
   }
 
   /** Whether the connection supports native tool calling (Responses, Anthropic, or OpenAI-compatible accepting tools). */
@@ -957,9 +967,9 @@ export class LocalLlmClient {
 
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
-    this.pending = undefined;
+    this.pendingStack.push(undefined);
     const scope: RequestScope = { reservation: randomUUID() };
-    const pending = (): PendingRequest | undefined => this.pending;
+    const pending = (): PendingRequest | undefined => this.currentPending;
     const base = () => {
       const p = pending();
       const ep = p?.endpoint ?? this.endpoint;
@@ -1000,6 +1010,8 @@ export class LocalLlmClient {
         usageConfidence: pending()?.usage ? "provider" : notSent || !maybeBilled ? "none" : "uncertain",
       }, notSent ? undefined : this.workspace);
       throw err;
+    } finally {
+      this.pendingStack.pop();
     }
   }
 
@@ -2070,14 +2082,14 @@ export class LocalLlmClient {
           await this.reverifyExpiredKind(signal);
           return this.chatCompletionOnce(messages, tools, requestId, signal, toolChoice);
         }
-        const executions = this.pending?.executions;
-        this.pending = {
+        const executions = this.currentPending?.executions;
+        this.setCurrentPending({
           usage: chatUsage(data.usage),
           providerRequestId: data.id,
           effectiveModel: (data as any).model,
           endpoint: currentEp,
           ...(executions !== undefined ? { executions } : {}),
-        };
+        });
         if (!data.choices || data.choices.length === 0) {
           throw new InferenceError("protocol_error", "provider", "Model returned empty choices array", { requestId, failoverEligible: false });
         }
@@ -2292,15 +2304,16 @@ export class LocalLlmClient {
         }
 
         this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
-        this.pending = { endpoint: currentEp, executions: this.pending?.executions };
+        this.setCurrentPending({ endpoint: currentEp, executions: this.currentPending?.executions });
         let parser!: ReturnType<typeof chatStreamParser>;
         parser = chatStreamParser(guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
         const syncReported = () => {
           const r = parser.reported();
-          if (this.pending) {
-            if (r.usage) this.pending.usage = r.usage;
-            if (r.id) this.pending.providerRequestId ??= r.id;
-            if (r.model) this.pending.effectiveModel ??= r.model;
+          const p = this.currentPending;
+          if (p) {
+            if (r.usage) p.usage = r.usage;
+            if (r.id) p.providerRequestId ??= r.id;
+            if (r.model) p.effectiveModel ??= r.model;
           }
         };
 
@@ -2337,12 +2350,14 @@ export class LocalLlmClient {
         // The stream completed with nothing in it; the non-streaming re-request is a new operation with its own
         // X-Request-ID so the provider's records never show two executions under one request ID.
         if (!result.text && !(result.message as any).reasoning_content && !result.message.tool_calls?.length) {
-          if (this.pending) this.pending.executions = 2;
-          else this.pending = { endpoint: currentEp, executions: 2 };
+          const p = this.currentPending;
+          if (p) p.executions = 2;
+          else this.setCurrentPending({ endpoint: currentEp, executions: 2 });
           this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
           const res = await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
-          if (this.pending) this.pending.executions = 2;
-          else this.pending = { endpoint: currentEp, executions: 2 };
+          const p2 = this.currentPending;
+          if (p2) p2.executions = 2;
+          else this.setCurrentPending({ endpoint: currentEp, executions: 2 });
           return res;
         }
 
@@ -2484,7 +2499,7 @@ export class LocalLlmClient {
           }
         }
         const url = this.endpointUrl(currentEp, req.path);
-        this.pending = { endpoint: currentEp };
+        this.setCurrentPending({ endpoint: currentEp });
         let watchdog: StreamWatchdog | undefined;
         let res: Response;
         const payload = JSON.stringify(req.body);
@@ -2589,7 +2604,7 @@ export class LocalLlmClient {
             throw e instanceof ProviderStreamError ? this.fromStreamError(e, requestId) : e;
           }
         }
-        this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.pending?.executions };
+        this.setCurrentPending({ endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.currentPending?.executions });
         if (result.finish === "incomplete") {
           throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
             requestId,
