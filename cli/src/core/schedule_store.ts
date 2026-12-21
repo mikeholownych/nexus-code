@@ -17,7 +17,7 @@ import { ensurePrivateDir } from "./durable_file.js";
 import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard.js";
 import {
   assertPrivateDir, integer, JOB_POLICIES, oneOf, parseJobBudgets, readPrivateJson, RunnerStoreError, strictObject, text, timestamp, writePrivateJson,
-  type JobBudgets, type JobPolicy, type JobProvider, type RunnerPaths,
+  type JobBudgets, type JobPolicy, type JobProvider, type JobRecord, type RunnerPaths,
 } from "./runner_store.js";
 import { ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "./schedule.js";
 
@@ -358,6 +358,21 @@ export interface ScheduleReadOptions {
   /** The user the files must belong to; tests pass another to stand for a foreign owner. */
   owner?: number;
 }
+
+/**
+ * What makes jobs siblings: the schedule's id, its workspace, and the incarnation of the record. A removed schedule
+ * leaves its jobs behind under its id, and a schedule added later under that name is a different schedule: its jobs
+ * were created after its own record was. Undefined for a job that no schedule made.
+ */
+export function scheduleSiblingKey(job: Pick<JobRecord, "origin" | "workspace" | "createdAt">, record: Pick<ScheduleRecord, "createdAt"> | undefined): string | undefined {
+  if (job.origin.kind !== "schedule") return undefined;
+  const current = record !== undefined && Date.parse(job.createdAt) >= Date.parse(record.createdAt);
+  return `${job.origin.scheduleId}\0${job.workspace}\0${current ? "current" : "earlier"}`;
+}
+
+/** True when the job was made by this very schedule record rather than by an earlier one of the same name. */
+export const jobBelongsToSchedule = (job: Pick<JobRecord, "origin" | "workspace" | "createdAt">, record: ScheduleRecord): boolean =>
+  scheduleSiblingKey(job, record) === `${record.id}\0${record.workspace}\0current`;
 
 export function readSchedule(paths: SchedulePaths, id: string, options: ScheduleReadOptions = {}): ScheduleRecord | undefined {
   const value = readPrivateJson(paths.record(id), { label: "Schedule", limit: SCHEDULE_JSON_LIMIT, owner: options.owner });

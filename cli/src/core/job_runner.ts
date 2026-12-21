@@ -30,6 +30,7 @@ import {
 } from "./runner_store.js";
 import { verifierProblem } from "./verifier_check.js";
 import { ScheduleEngine, type ScheduleEngineOptions } from "./schedule_engine.js";
+import { readSchedule, scheduleSiblingKey, schedulePaths } from "./schedule_store.js";
 import { TriggerFirer, type TriggerFirerOptions } from "./trigger_firer.js";
 import { UNATTENDED_ENV_SCRUB } from "./unattended.js";
 import { isWorkspaceListed } from "../workspace_trust.js";
@@ -365,16 +366,26 @@ export class JobRunner {
     if (!this.stopping) this.firer?.tick();
     let running = 0;
     const queued: JobRecord[] = [];
+    const keyOf = this.siblingKeys();
+    // A schedule with a job already past the queue starts no other, whatever put the two there (a resume, a restart).
+    const busy = new Set<string>();
     for (const job of this.activeJobs()) {
       const settled = this.live.has(job.id) ? this.watch(job) : job.state === "QUEUED" ? this.queuedOrExpired(job) : this.recover(job);
       if (!settled || isTerminal(settled.state)) continue;
       if (settled.state === "QUEUED") queued.push(settled);
-      else running++;
+      else {
+        running++;
+        const key = keyOf(settled);
+        if (key !== undefined) busy.add(key);
+      }
     }
     for (const job of queued) {
       if (this.stopping || running >= this.maxJobs) break;
+      const key = keyOf(job);
+      if (key !== undefined && busy.has(key)) continue;
       this.startAttempt(job, false);
       running++;
+      if (key !== undefined) busy.add(key);
     }
   }
 
@@ -527,6 +538,9 @@ export class JobRunner {
     if (job.state !== "BLOCKED") throw new RunnerStoreError(`job ${job.id} is ${job.state}; only a BLOCKED job can be resumed`);
     if (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) throw new RunnerStoreError(`job ${job.id} is past its deadline (${job.deadlineAt})`);
     if (this.queuedCount() >= MAX_QUEUED_JOBS) throw new RunnerStoreError(`the queue is full (${MAX_QUEUED_JOBS} jobs)`);
+    // One active job per schedule: refused before anything is archived, so the BLOCKED job keeps its receipt.
+    const sibling = this.activeSibling(job);
+    if (sibling) throw new RunnerStoreError(`schedule ${job.origin.kind === "schedule" ? job.origin.scheduleId : ""} already has an active job (${sibling.id}, ${sibling.state}); job ${job.id} can be resumed once it ends`);
     // The BLOCKED receipt stays reachable until a durable archive of it exists and the job is QUEUED; the next ending
     // writes a new one. An interruption at any point leaves the record BLOCKED with its receipt, or QUEUED with the archive.
     const receipt = this.paths.receipt(job.id);
@@ -543,6 +557,29 @@ export class JobRunner {
     }
     this.settled.delete(job.id);
     try { fs.rmSync(receipt, { force: true }); } catch { /* the archive holds it; the next ending overwrites this one */ }
+  }
+
+  /** What makes two jobs siblings of one schedule (see `scheduleSiblingKey`); read per call, so a removed schedule is seen as removed. */
+  private siblingKeys(): (job: JobRecord) => string | undefined {
+    const records = new Map<string, ReturnType<typeof readSchedule>>();
+    const paths = schedulePaths(this.paths);
+    return (job) => {
+      if (job.origin.kind !== "schedule") return undefined;
+      const id = job.origin.scheduleId;
+      if (!records.has(id)) {
+        let record: ReturnType<typeof readSchedule>;
+        try { record = readSchedule(paths, id); } catch { record = undefined; }
+        records.set(id, record);
+      }
+      return scheduleSiblingKey(job, records.get(id));
+    };
+  }
+
+  /** Another job of the same schedule that has not ended, if there is one. */
+  private activeSibling(job: JobRecord): JobRecord | undefined {
+    const keyOf = this.siblingKeys();
+    const key = keyOf(job);
+    return key === undefined ? undefined : this.activeJobs().find((other) => other.id !== job.id && keyOf(other) === key);
   }
 
   private queuedCount(): number {

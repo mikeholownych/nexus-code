@@ -20,7 +20,7 @@ import { isTerminal, listJobs, readPrivateJson, RunnerStoreError, writePrivateJs
 import { buildJobSubmission, promptSpec } from "./job_submission.js";
 import { nextAfter, scanSlots } from "./schedule.js";
 import {
-  ensureScheduleDir, listSchedules, parseScheduleMissedReceipt, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_GAPS,
+  ensureScheduleDir, jobBelongsToSchedule, listSchedules, parseScheduleMissedReceipt, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_GAPS,
   type ScheduleMissedGap, type ScheduleMissedSummary, type ScheduleMissReason, type SchedulePaths, type ScheduleRecord,
   SCHEDULE_FILE_VERSION,
 } from "./schedule_store.js";
@@ -129,7 +129,7 @@ export class ScheduleEngine {
   /** The record after this pass, or undefined when nothing changed. */
   private step(original: ScheduleRecord, jobs: JobRecord[], now: number): ScheduleRecord | undefined {
     let record = original;
-    const own = jobs.filter((job) => job.origin.kind === "schedule" && job.origin.scheduleId === record.id);
+    const own = jobs.filter((job) => jobBelongsToSchedule(job, record));
     const newest = own[own.length - 1];
     record = this.deliver(record, newest);
 

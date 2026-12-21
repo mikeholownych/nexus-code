@@ -15,7 +15,7 @@ import { ensureRunnerTree, isTerminal, listJobs, readJob, runnerPaths, RunnerSto
 import { describeTrigger, nextAfter, parseEvery, parseOnceAt, ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "./core/schedule.js";
 import { submissionFor } from "./core/schedule_engine.js";
 import {
-  SCHEDULE_FILE_VERSION, ensureScheduleDir, listSchedules, MAX_REMAINING_RUNS, MAX_SCHEDULES, newScheduleId, newScheduleState, readSchedule, readSchedulePointer, SCHEDULE_ID, SCHEDULE_ON_MISSED, schedulePaths,
+  SCHEDULE_FILE_VERSION, ensureScheduleDir, jobBelongsToSchedule, listSchedules, MAX_REMAINING_RUNS, MAX_SCHEDULES, newScheduleId, newScheduleState, readSchedule, readSchedulePointer, SCHEDULE_ID, SCHEDULE_ON_MISSED, schedulePaths,
   withScheduleLock, withScheduleLockAsync, writeSchedule, type ScheduleOnMissed, type ScheduleRecord,
 } from "./core/schedule_store.js";
 import { OperationSpecError } from "./operation_cli.js";
@@ -182,7 +182,7 @@ export function registerScheduleCommands(program: Command): void {
     .option("-j, --json", "JSON output")
     .action(action((id: string, options: any) => {
       const { record, paths } = readOrFail(id);
-      const jobs = listJobs(runnerPaths()).jobs.filter((job) => job.origin.kind === "schedule" && job.origin.scheduleId === id);
+      const jobs = listJobs(runnerPaths()).jobs.filter((job) => jobBelongsToSchedule(job, record));
       const latestJob = jobs[jobs.length - 1];
       const fired = record.state.lastFire ? jobs.find((job) => job.id === record.state.lastFire!.jobId) : undefined;
       let pointer: ReturnType<typeof readSchedulePointer>;
@@ -259,7 +259,7 @@ export function registerScheduleCommands(program: Command): void {
       // The check for a running job and the runner's acceptance of the new one happen under the schedule lock, so two
       // run-now commands cannot both see "nothing running". The runner's own tick takes the same lock briefly.
       const built = await withScheduleLockAsync(schedulePaths(paths), async () => {
-        if (listJobs(paths).jobs.some((job) => job.origin.kind === "schedule" && job.origin.scheduleId === id && !isTerminal(job.state))) {
+        if (listJobs(paths).jobs.some((job) => jobBelongsToSchedule(job, record) && !isTerminal(job.state))) {
           throw new BackgroundUsageError(`Schedule ${id} still has a running job; wait for it (\`nexus schedule status ${id}\`).`);
         }
         let made: ReturnType<typeof submissionFor>;

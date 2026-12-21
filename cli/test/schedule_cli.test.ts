@@ -7,7 +7,7 @@ import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { listJobs } from "../src/core/runner_store.js";
+import { listJobs, newJobIds, newJobRecord, writeJob, ensureRunnerTree } from "../src/core/runner_store.js";
 import { listSchedules, MAX_SCHEDULES, newScheduleState, readSchedule, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
 import { DEFAULT_JOB_BUDGETS } from "../src/core/runner_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
@@ -231,5 +231,22 @@ test("add warns that a read-only run does not run its verifier", { timeout: 120_
     const fast = await add(world, repo, "--name", "z", "--cron", "*/2 * * * *");
     assert.equal(fast.code, 2);
     assert.match(fast.stderr, /at least 5 minutes apart/);
+  });
+});
+
+// DR45 (D79): a job left by a removed schedule is not the schedule added later under its name.
+test("status and run-now ignore a job made by an earlier schedule of the same name", { timeout: 120_000 }, async () => {
+  await withWorld(async (world, repo, trusted) => {
+    await trusted();
+    const old = newJobRecord({ ...newJobIds(), workspace: repo, baseCommit: "a".repeat(40), specSha256: "b".repeat(64), origin: { kind: "schedule", scheduleId: "nightly", dueAt: "2020-01-01T03:00:00.000Z" }, unattended: true, policy: "read-only", verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS } }, new Date("2020-01-01T03:00:01.000Z"));
+    ensureRunnerTree(world.paths.root);
+    writeJob(world.paths, old);
+    assert.equal((await add(world, repo, "--name", "nightly", "--every", "15m")).code, 0);
+    const status = JSON.parse((await world.run(["schedule", "status", "nightly", "--json"])).stdout);
+    assert.equal(status.latest_job, null, "the earlier schedule's job is not this schedule's latest");
+    // Its queued job is not "still running" for the new schedule: run-now gets as far as asking for a runner.
+    const runNow = await world.run(["schedule", "run-now", "nightly"]);
+    assert.doesNotMatch(runNow.stderr, /still has a running job/);
+    assert.equal(listJobs(world.paths).jobs.length, 1, "the old job is still there");
   });
 });
