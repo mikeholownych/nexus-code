@@ -347,6 +347,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   authorized state. A line-boundary rule truncation test with deleted and retained facts asserts the serialized request
   excludes stale facts, and test labels/assertions now state the legacy rebuild rule-text behavior.
 
+`7de1120f0` addresses the twenty-sixth independent review of `200631856`:
+
+- Assembled facts are validated with the full persistence redaction check in both preview and publication before any fact
+  bytes are written, so secret-bearing scope paths fail with `MEMORY_SECRET` and never quarantine the store; tests
+  cover preview and confirm leaving no project fact file.
+- Recovery-time admission `ContextBudgetError` now records the normal structured capacity block instead of rethrowing:
+  the turn ends `BLOCKED` / `CONTEXT_CAPACITY_EXCEEDED` with capacity evidence, retaining prior conversation and tool
+  evidence; a mid-turn recovery refusal test covers it.
+- Deduplication and prune preserve case-sensitive literals, paths and symbols: exact duplicates still match
+  case-sensitively, similarity remains case-folded for ranking, critical-token comparison keeps identifier case, and
+  prune uses the same duplicate predicate so path-case conflicts are not removed. Tests cover conflict and prune.
+- Working projection is inserted before the tracked turn's first operator message after applying ledger and prelude
+  offsets, so a generated skill note never moves it after the operator submission; test covers prelude plus skill note.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -404,3 +418,5 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `request_shape` and `context_convergence` tests pass.
 - Follow-up `fca60627f`: same gates exit 0; focused suites 136 passed on Node 24 and 136 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
+- Follow-up `7de1120f0`: same gates exit 0; focused suites including capacity tests 142 passed on Node 24 and 142 on
+  Node 22; isolated `request_shape` and `context_convergence` tests pass.
