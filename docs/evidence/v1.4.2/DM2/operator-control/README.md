@@ -699,3 +699,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up review fixes for `a5706dfe6`: same gates exit 0; focused suites including skill injection, capacity and
   sidecar tests 252 passed on Node 24 and 252 passed on Node 22 (sequential file execution); isolated `request_shape`
   and `context_convergence` tests pass.
+- Follow-up `df5f93767`: route-tokenizer fallback now also records dropped Recall/Working slots and an omitted remaining
+  Prefix as `total_budget` omissions; the reset/duplicate regression keeps its two reused call IDs and provider payload
+  assertions while pinning workspace identity and the duplicate guard fingerprint deterministically across platforms.
