@@ -946,7 +946,7 @@ export class OperationGit {
     const target = integrationCheckoutProblem(this.plan) ?? (this.currentTip() === tip ? undefined : "the integration tip moved");
     if (target) return { kind: "failed", reason: `${target}; nothing was merged` };
     // Only a fast-forward honours --no-overwrite-ignore: a true merge silently replaces ignored local files.
-    const forwarded = this.inIntegration([...this.mechanicalGitConfig(), "merge", "--ff-only", "--no-overwrite-ignore", "--no-verify", merge.commit]);
+    const forwarded = this.inIntegration([...this.mechanicalGitConfig(), "merge", "--ff-only", "--no-squash", "--no-overwrite-ignore", "--no-verify", merge.commit]);
     if (!forwarded.ok) {
       const collision = /would be overwritten|would lose untracked/i.test(forwarded.stderr);
       if (waived && !collision) {
@@ -962,7 +962,7 @@ export class OperationGit {
       };
     }
 
-    const advanceProblem = this.integrationAdvanceProblem(tip);
+    const advanceProblem = this.integrationAdvanceProblem(tip, merge.commit);
     if (advanceProblem) return { kind: "failed", reason: advanceProblem };
     const mergedTip = this.currentTip();
     const takeover = this.verificationTakeover(unit, tip, mergedTip, earlier);
@@ -1195,7 +1195,7 @@ export class OperationGit {
     if (!added.ok) return { reason: `could not create a checkout to merge in: ${added.stderr.trim()}` };
     try {
       const run = [...trustedGitArgs(root), "--no-replace-objects"];
-      const merged = gitResult(root, [...run, ...config, "merge", "--no-ff", "--no-verify", "-m", message, commit]);
+      const merged = gitResult(root, [...run, ...config, "merge", "--no-ff", "--no-squash", "--no-verify", "-m", message, commit]);
       if (merged.ok) return { commit: git(root, [...run, "rev-parse", "HEAD"]) };
       const conflicted = gitResult(root, [...run, "diff", "--name-only", "--diff-filter=U"]).stdout
         .split("\n").map((line) => line.trim()).filter(Boolean).sort();
@@ -1248,11 +1248,11 @@ export class OperationGit {
   }
 
   /** After a merge Git called successful: the integration branch itself, not another ref or the index, must hold the new tip. */
-  private integrationAdvanceProblem(before: string): string | undefined {
+  private integrationAdvanceProblem(before: string, expected?: string): string | undefined {
     const problem = integrationCheckoutProblem(this.plan);
     if (problem) return `${problem}; the merge did not land on the integration branch`;
     const branch = gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${this.plan.integrationBranch}^{commit}`]).stdout.trim();
-    if (!branch || branch === before || branch !== this.currentTip()) {
+    if (!branch || branch === before || branch !== this.currentTip() || (expected && branch !== expected)) {
       return "the integration branch did not advance to the merge (a squash or other inherited merge setting, or a concurrent change); inspect the integration worktree";
     }
     return undefined;

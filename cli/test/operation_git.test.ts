@@ -1912,3 +1912,61 @@ test("DR222 D443: a recorded unit path that now holds another repository's check
   );
   assert.throws(() => ops.prepareUnit(unit("u1")), /not a linked checkout of the operation's repository/);
 });
+
+test("DR223 D446: inherited squash merge options cannot turn a fast-forward into a receipt for work that is not on the branch", async () => {
+  const { root, p, ops } = freshOps("dr223-squash");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(root, ["config", `branch.${p.integrationBranch}.mergeOptions`, "--squash"]);
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "integrated");
+  if (result.kind === "integrated") {
+    assert.notEqual(result.receipt.integratedCommit, before);
+    assert.deepEqual(result.receipt.files, ["u1.txt"]);
+  }
+  assert.notEqual(git(root, ["rev-parse", p.integrationBranch]), before, "the branch holds the unit's commit");
+  assert.equal(git(p.integrationWorktree, ["status", "--porcelain"]), "", "nothing is left staged");
+  assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "u1.txt"), "utf8"), "one\n");
+});
+
+test("DR223 D446: a squash setting is still refused as a receipt if Git ignores the explicit option", async () => {
+  const { root, p, ops } = freshOps("dr223-squash-guard");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    // Simulates a merge Git calls successful that moved nothing: the unit's file is only staged.
+    if (args.includes("--ff-only")) {
+      const rest = args.filter((a) => a !== "--ff-only" && a !== "--no-squash");
+      return run([...rest.slice(0, rest.indexOf("merge") + 1), "--squash", ...rest.slice(rest.indexOf("merge") + 1)]);
+    }
+    return run(args);
+  };
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+});
+
+test("DR223 D446: the integration branch must reach exactly the prepared commit, not merely move", async () => {
+  const { root, p, ops } = freshOps("dr223-exact");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    const at = args.indexOf("--ff-only");
+    if (at < 0) return run(args);
+    // Git is asked to advance to a different (empty) child of the tip than the one prepared.
+    const tip = git(p.integrationWorktree, ["rev-parse", "HEAD"]);
+    const other = git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit-tree", `${tip}^{tree}`, "-p", tip, "-m", "other"]);
+    return run([...args.slice(0, -1), other]);
+  };
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+  void before;
+});
