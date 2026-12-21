@@ -396,6 +396,8 @@ test("session digest retention prioritizes timestamps rather than filenames and 
     });
     const backupPath = path.join(paths.sessionsDir, "backup-copy.json");
     fs.writeFileSync(backupPath, encodeMemory("digest", makeDigest("backup-session", "2026-12-30T00:00:00.000Z")), { mode: 0o600 });
+    const duplicateCopyPath = path.join(paths.sessionsDir, "copy-of-new.json");
+    fs.writeFileSync(duplicateCopyPath, encodeMemory("digest", makeDigest("aaaa-new-session", "2026-12-10T00:00:00.000Z")), { mode: 0o600 });
     for (let i = 0; i < 11; i++) {
       const sessionId = i === 0 ? "zzzz-old-session" : i === 10 ? "aaaa-new-session" : `session-${String(i).padStart(2, "0")}`;
       const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString();
@@ -408,12 +410,33 @@ test("session digest retention prioritizes timestamps rather than filenames and 
     assert.equal(loaded.digests[0]?.session_id, "aaaa-new-session", "newest timestamp survives despite lexical name order");
     assert.ok(!loaded.digests.some((item) => item.session_id === "zzzz-old-session"), "oldest timestamp is excluded beyond retention");
     assert.ok(!loaded.digests.some((item) => item.session_id === "backup-session"), "non-canonical backup filename is not recalled");
+    assert.equal(loaded.digests.filter((item) => item.session_id === "aaaa-new-session").length, 1, "duplicate copy with a non-canonical filename does not occupy a recall slot");
     saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: makeDigest("newest-session", "2026-12-20T12:00:00.000Z") });
     const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
-    assert.equal(files.filter((name) => name !== "backup-copy.json").length, 10);
+    assert.equal(files.filter((name) => name !== "backup-copy.json" && name !== "copy-of-new.json").length, 10);
     assert.ok(files.includes("newest-session.json"));
     assert.ok(!files.includes("zzzz-old-session.json"));
     assert.ok(fs.existsSync(backupPath), "non-canonical private backup is preserved by retention");
+    assert.ok(fs.existsSync(duplicateCopyPath), "duplicate non-canonical copy is preserved by retention");
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("saving a session digest refuses to overwrite a destination holding a different session", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const destination = path.join(paths.sessionsDir, "incoming-session.json");
+    const foreign = { session_id: "different-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main", summary: "FOREIGN", touched_paths: [], promoted_fact_ids: [], tokens: 5 };
+    const foreignBytes = encodeMemory("digest", foreign);
+    fs.writeFileSync(destination, foreignBytes, { mode: 0o600 });
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { session_id: "incoming-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main", summary: "INCOMING", touched_paths: [], promoted_fact_ids: [], tokens: 5 },
+    }), /MEMORY_DIGEST_CONFLICT/);
+    assert.deepEqual(fs.readFileSync(destination), foreignBytes, "unrelated session digest bytes are preserved");
   } finally {
     f.cleanup();
   }

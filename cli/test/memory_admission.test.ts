@@ -59,6 +59,22 @@ test("prefix byte budget includes the stored leading and trailing newline delimi
   assert.ok(accepted.prefix!.bytes <= MEMORY_ADMISSION_LIMITS.prefixTokens);
 });
 
+test("combined totals include the stored Prefix delimiters and slot separators", () => {
+  const prefixOnly = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [fact("global-one")], project: [], working: null, digests: [] },
+  });
+  assert.ok(prefixOnly.prefix);
+  assert.equal(prefixOnly.bytes, prefixOnly.prefix!.bytes, "single Prefix total equals its stored span bytes");
+  assert.equal(prefixOnly.bytes, Buffer.byteLength(prefixOnly.prefix!.text, "utf8") + 2);
+  const prefixAndRecall = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [fact("global-one")], project: [fact("project-recall", { statement: "Project recall fact" })], working: null, digests: [] },
+  });
+  assert.ok(prefixAndRecall.prefix && prefixAndRecall.recall);
+  assert.equal(prefixAndRecall.bytes, prefixAndRecall.prefix!.bytes + 2 + prefixAndRecall.recall!.bytes, "two slots add their rendered spans plus a two-byte separator");
+});
+
 test("recall selects scoped unpinned project facts by match count/score/id and includes up to two relevant digests", () => {
   const broad = fact("broad", { scope_paths: ["src/**"] });
   const specific = fact("specific", { scope_paths: ["Cargo.toml", "src/api/**"] });

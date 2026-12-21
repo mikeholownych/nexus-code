@@ -397,9 +397,10 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
       slotCount++;
     }
   }
-  // Combined usage includes the stored frozen Prefix plus separators in display order (prefix, recall, working).
+  // Combined usage includes the rendered Prefix span (stored with LF delimiters) plus separators in display order.
   const ordered = [prefix, recall, working].filter((slot): slot is BuiltSlot => slot !== null);
-  const combinedText = ordered.map((slot) => slot.text).join("\n\n");
+  const renderedText = (slot: BuiltSlot): string => slot.kind === "prefix" && !frozenActive ? `\n${slot.text}\n` : slot.text;
+  const combinedText = ordered.map(renderedText).join("\n\n");
   const combined = measure(frozenActive && combinedText ? `\n\n${combinedText}` : combinedText, tokenizer);
   const totalTokens = combined.tokens + (frozenActive ? frozenTokens : 0);
   const totalBytes = combined.bytes + (frozenActive ? frozenBytes : 0);

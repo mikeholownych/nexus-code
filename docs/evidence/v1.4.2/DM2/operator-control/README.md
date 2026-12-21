@@ -486,7 +486,7 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   summary is in flight is absent from the committed first message and the next provider request; test covers deletion
   during compaction and follow-up dispatch.
 - The Prefix slot builder now counts the stored leading/trailing LF delimiters in its token/byte ceiling and combined
-  budget; a boundary test proves an unwrapped 2,000-byte Prefix is rejected (`2,002` stored bytes) and one byte smaller
+  budget; a boundary test proves an unwrapped 2,000-byte Prefix is rejected (`2,002` stored bytes) and two bytes smaller
   fits with bytes equal to rendered text plus two delimiters.
 
 `a4e67d53d` addresses the review of `a1f3aa6b4`:

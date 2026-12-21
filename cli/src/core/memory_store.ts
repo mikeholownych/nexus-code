@@ -1842,7 +1842,15 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
   let retention: SessionDigestRetention = { pruned: 0, incomplete: true };
   withMemoryLock(paths, "project", () => {
     requireProjectIgnorePolicy(paths.workspace, true);
-    writeCanonical(paths, paths.workspace, path.join(paths.sessionsDir, name), "digest", input.digest);
+    const destination = path.join(paths.sessionsDir, name);
+    if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
+      const diagnostics: MemoryDiagnostic[] = [];
+      const existing = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
+      if (!existing || existing.session_id !== input.digest.session_id) {
+        throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
+      }
+    }
+    writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
     retention = pruneSessionDigests(paths);
   });
   return retention;
