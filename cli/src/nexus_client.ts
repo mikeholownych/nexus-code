@@ -10,6 +10,7 @@ import type { ChainVerdict } from "./core/hash_chain.js";
 import {
   SidecarClient,
   SidecarClientError,
+  activeTurnIdOf,
   spawnSidecar,
   type ApprovalHandler,
   type ApprovalRequest,
@@ -142,8 +143,15 @@ export class NexusClient implements AsyncDisposable {
     let overflow = false;
     let resultSeen = false;
     const signal = (): void => { wake?.(); wake = undefined; };
+    const busyBefore = activeTurnIdOf(sidecar) !== undefined;
+    const promptPromise = sidecar.prompt(prompt, this.promptOptions(options)).then(
+      () => { done = true; signal(); },
+      (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
+    );
+    // prompt() registers the turn synchronously, so its id is known before any event can arrive.
+    const turnId = busyBefore ? undefined : activeTurnIdOf(sidecar);
     const onEvent = (event: SidecarEvent): void => {
-      if (!isTurnEvent(event)) return;
+      if (!belongsToTurn(event, turnId)) return;
       if (resultSeen) return;
       if (queue.length >= STREAM_BUFFER_LIMIT) {
         overflow = true;
@@ -156,10 +164,6 @@ export class NexusClient implements AsyncDisposable {
       signal();
     };
     sidecar.on("event", onEvent);
-    const promptPromise = sidecar.prompt(prompt, this.promptOptions(options)).then(
-      () => { done = true; signal(); },
-      (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
-    );
     // Prevent a rejected promise from becoming unhandled if the consumer exits before the sidecar answers.
     void promptPromise;
     try {
@@ -522,7 +526,21 @@ export function createNexusClientWithSpawner(options: NexusClientOptions, spawne
   return new NexusClient(options, spawner);
 }
 
-function isTurnEvent(event: SidecarEvent): event is TurnEvent {
-  return event.type !== "hello" && event.type !== "initialized" && event.type !== "receipt" &&
-    event.type !== "session.state" && event.type !== "slash.result";
+/**
+ * True for the events one turn owns: those stamped with its id, an error answering its own prompt, and notices (which
+ * carry no id). Replies to other requests (gate status, receipt, resume) and events of any other turn are not its events.
+ */
+function belongsToTurn(event: SidecarEvent, turnId: string | undefined): event is TurnEvent {
+  if (turnId === undefined) return false;
+  switch (event.type) {
+    case "assistant.delta": case "stream.stall": case "activity": case "file.diff": case "tool.start": case "tool.end":
+    case "approval.request": case "checkpoint.choice.request": case "turn.result":
+      return event.turn_id === turnId;
+    case "error":
+      return event.id === turnId;
+    case "notice":
+      return true;
+    default:
+      return false;
+  }
 }

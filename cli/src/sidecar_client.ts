@@ -481,6 +481,14 @@ export class SidecarClient {
   }
 }
 
+/**
+ * The id of the prompt `client` is running, which is also the `turn_id` of every event of that turn. Package-internal
+ * (lib.ts does not export it): the SDK client binds a stream to it without widening SidecarClient's public surface.
+ */
+export function activeTurnIdOf(client: SidecarClient): string | undefined {
+  return client["activePrompt"]?.id;
+}
+
 function sidecarCommand(options: SpawnSidecarOptions): { node: string; args: string[] } {
   // Run from source (tests, a checkout under tsx) the sidecar is the .ts file next to this one and needs the same loader.
   const fromSource = import.meta.url.endsWith(".ts");
