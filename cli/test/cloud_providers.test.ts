@@ -966,6 +966,22 @@ describe("provider refusals are never an ordinary completion (DR21/D37)", () => 
     }
   });
 
+  test("a Responses refusal delta never reaches the stream callback, only the sanitized error", async () => {
+    const m = await mock((_s, res) => sendSse(res,
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(0, 20) }) +
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(20) }) +
+      r.completed([{ type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" }])));
+    try {
+      const tokens: string[] = [];
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const e = await rejects(client.chatCompletionStream(msgs, TOOLS, (t) => tokens.push(t)));
+      assert.equal(e.kind, "protocol_error");
+      assert.deepEqual(tokens, [], "no refusal text is forwarded to the stdout/assistant-delta callback");
+      assert.equal(leaks(e.message) || leaks(e.partialText), false);
+      assert.match(e.message, /I cannot use/);
+    } finally { await m.close(); }
+  });
+
   test("a refusal's provider-controlled text cannot move the operator's terminal", async () => {
     const m = await mock((_s, res) => json(res, 200, { id: "m1", content: [{ type: "text", text: `\u001b[2J${"x".repeat(5000)}` }], stop_reason: "refusal", usage: {} }));
     try {

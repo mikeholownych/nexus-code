@@ -127,7 +127,10 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
   const done: any[] = [];
   let final: any;
   let text = "";
+  // Refusal text is evidence, never user-facing output: it is buffered apart from `text`, so no token callback,
+  // abort/partial-text path or progress observer ever sees it unredacted. Only the sanitized terminal error carries it.
   let refused = false;
+  let refusal = "";
   return {
     text: () => text,
     event(_name, ev) {
@@ -137,9 +140,13 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
           text += ev.delta ?? "";
           if (ev.delta) onToken?.(ev.delta);
           return;
-        case "response.refusal.delta": // refusal evidence: not user-facing text, never forwarded as a token
+        case "response.refusal.delta":
           refused = true;
-          text += ev.delta ?? "";
+          refusal += ev.delta ?? "";
+          return;
+        case "response.refusal.done":
+          refused = true;
+          if (typeof ev.refusal === "string" && ev.refusal.length >= refusal.length) refusal = ev.refusal;
           return;
         case "response.output_item.done":
           if (ev.item) done[ev.output_index ?? done.length] = ev.item;
@@ -157,18 +164,14 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
       }
     },
     result() {
-      // A refusal delta during streaming means the response is refused: no tool call, retry or completed receipt
-      // may be returned from it, regardless of what the terminal payload contains.
-      if (refused) {
-        return {
-          message: { role: "assistant", content: text || null, refusal: text || undefined },
-          finish: "refusal",
-          text,
-        };
-      }
-      if (!final) return { message: { role: "assistant", content: text || null }, finish: "incomplete", text };
-      const output = Array.isArray(final.output) && final.output.length ? final.output : done.filter(Boolean);
-      return assemble(output, final.status, final.incomplete_details?.reason, owner, keepReasoning, usageOf(final.usage), final.id, final.model);
+      const base: NativeResult = final
+        ? assemble(Array.isArray(final.output) && final.output.length ? final.output : done.filter(Boolean), final.status, final.incomplete_details?.reason, owner, keepReasoning, usageOf(final.usage), final.id, final.model)
+        : { message: { role: "assistant", content: text || null }, finish: "incomplete", text };
+      // Refusal seen while streaming wins over whatever the terminal payload says (tool calls, length, stop): no tool
+      // call, retry or completed receipt may come from a refused response.
+      if (!refused) return base;
+      const said = refusal || (base.finish === "refusal" ? base.text : "");
+      return { ...base, message: { role: "assistant", content: said || null, refusal: said || undefined }, finish: "refusal", text: said };
     },
   };
 }

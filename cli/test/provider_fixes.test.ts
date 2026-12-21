@@ -157,11 +157,11 @@ test("Responses stream refusal delta is not forwarded as a token and ends as ref
   const p = responsesStreamParser("openai", false, (t) => forwarded.push(t));
   p.event("", { type: "response.output_text.delta", delta: "partial answer" });
   p.event("", { type: "response.refusal.delta", delta: "I cannot do that" });
-  assert.equal(p.text(), "partial answerI cannot do that");
+  assert.equal(p.text(), "partial answer", "refusal text stays out of the streamed text that abort paths report");
   assert.deepEqual(forwarded, ["partial answer"], "refusal delta must not be forwarded via onToken");
   const r = p.result();
   assert.equal(r.finish, "refusal");
-  assert.equal(r.text, "partial answerI cannot do that");
+  assert.equal(r.text, "I cannot do that");
 });
 
 test("Responses stream refusal delta overrides completed function-call payload", () => {
@@ -200,4 +200,39 @@ test("Responses refusal takes precedence over max_output_tokens status override"
   });
   const r = p.result();
   assert.equal(r.finish, "refusal", "refusal must not be overridden to length by max_output_tokens");
+});
+
+test("Responses stream refusal keeps usage and ids, and refusal.done completes the text", () => {
+  const p = responsesStreamParser("openai", false);
+  p.event("", { type: "response.refusal.delta", delta: "I can" });
+  p.event("", { type: "response.refusal.done", refusal: "I cannot do that" });
+  p.event("", {
+    type: "response.completed",
+    response: { id: "resp_9", model: "m", status: "completed", usage: { input_tokens: 5, output_tokens: 3 }, output: [{ type: "message", content: [{ type: "output_text", text: "all done" }] }] },
+  });
+  assert.equal(p.text(), "");
+  const r = p.result();
+  assert.equal(r.finish, "refusal");
+  assert.equal(r.text, "I cannot do that");
+  assert.equal(r.providerRequestId, "resp_9");
+  assert.equal(r.usage?.inputTokens, 5);
+});
+
+test("Responses stream refusal beats a function call and an incomplete reason, with no refusal part in the final output", () => {
+  for (const status of ["completed", "incomplete"]) {
+    const p = responsesStreamParser("openai", false);
+    p.event("", { type: "response.refusal.delta", delta: "nope" });
+    p.event("", {
+      type: status === "completed" ? "response.completed" : "response.incomplete",
+      response: {
+        status,
+        ...(status === "incomplete" ? { incomplete_details: { reason: "max_output_tokens" } } : {}),
+        output: [{ type: "function_call", call_id: "c1", name: "run_command", arguments: "{}", status: "completed" }, { type: "message", content: [{ type: "output_text", text: "ordinary" }] }],
+      },
+    });
+    const r = p.result();
+    assert.equal(r.finish, "refusal", status);
+    assert.equal(r.message.tool_calls, undefined, status);
+    assert.equal(r.text, "nope", status);
+  }
 });
