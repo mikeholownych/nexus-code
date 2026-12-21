@@ -361,6 +361,16 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Working projection is inserted before the tracked turn's first operator message after applying ledger and prelude
   offsets, so a generated skill note never moves it after the operator submission; test covers prelude plus skill note.
 
+`6da0bb825` addresses the companion review of `200631856`:
+
+- Scoped memory tool targets are bound to successful receipt evidence: `read_file` requires a parsed result whose `path`
+  matches the request and whose `content` is present, and `batch_read` admits only requested entries with
+  `success: true` and content. Failed reads, mixed-batch failures and unexecuted/unparseable results add no target;
+  tests cover a real missing-file read, a mixed successful/failed batch, and excluded failed entries.
+- Explicit request paths pass their normalized token through (trailing sentence punctuation stripped) so an exact
+  `src/a.ts` scope matches both `src/a.ts` and `src/a.ts.`; test covers both spellings.
+- New request-message fixtures use narrowed `unknown` parsing without adding explicit `any` annotations.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -419,4 +429,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `fca60627f`: same gates exit 0; focused suites 136 passed on Node 24 and 136 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
 - Follow-up `7de1120f0`: same gates exit 0; focused suites including capacity tests 142 passed on Node 24 and 142 on
+  Node 22; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up `6da0bb825`: same gates exit 0; focused suites including capacity tests 143 passed on Node 24 and 143 on
   Node 22; isolated `request_shape` and `context_convergence` tests pass.
