@@ -932,8 +932,13 @@ export class OperationGit {
     // Only a fast-forward honours --no-overwrite-ignore: a true merge silently replaces ignored local files.
     const forwarded = this.inIntegration([...this.mechanicalGitConfig(), "merge", "--ff-only", "--no-overwrite-ignore", "--no-verify", merge.commit]);
     if (!forwarded.ok) {
-      if (waived && !/would be overwritten|would lose untracked/i.test(forwarded.stderr)) {
+      const collision = /would be overwritten|would lose untracked/i.test(forwarded.stderr);
+      if (waived && !collision) {
         return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
+      }
+      if (!collision) {
+        // The tip moved (or Git failed) after the merge commit was made: nothing local is at risk and a retry rebuilds it.
+        return { kind: "failed", reason: `the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${printable(forwarded.stderr.trim()).slice(0, 1000)}` };
       }
       return {
         kind: "failed",
@@ -1093,14 +1098,30 @@ export class OperationGit {
     for (const [unitId, entry] of Object.entries(this.state.units)) {
       if (unitIds && !unitIds.includes(unitId)) continue;
       if (!fs.existsSync(entry.worktree)) continue;
-      const status = gitResult(entry.worktree, [...STATUS_UNTRACKED, "--ignored"]);
-      if (!status.ok) out.push({ unitId, worktree: entry.worktree, reason: "dirty" });
-      else if (status.stdout.trim()) {
-        const tracked = gitResult(entry.worktree, STATUS_UNTRACKED);
-        out.push({ unitId, worktree: entry.worktree, reason: !tracked.ok || tracked.stdout.trim() ? "dirty" : "ignored" });
+      const status = this.unitStatus(entry.worktree, ["--ignored"]);
+      if (status === undefined) out.push({ unitId, worktree: entry.worktree, reason: "dirty" });
+      else if (status.trim()) {
+        const tracked = this.unitStatus(entry.worktree);
+        out.push({ unitId, worktree: entry.worktree, reason: tracked === undefined || tracked.trim() ? "dirty" : "ignored" });
       }
     }
     return out;
+  }
+
+  /**
+   * `git status` of a unit's worktree, read the way every other host-side read of it is: against its verified Git
+   * directory, with nothing its model wrote (config, fsmonitor, hooks, attributes) able to run. Undefined when it cannot
+   * be read that way, which callers treat as "keep it": an unreadable checkout is never assumed clean.
+   */
+  private unitStatus(worktree: string, extra: string[] = []): string | undefined {
+    try {
+      return execFileSync("git", [...trustedGitArgs(worktree), ...GIT_SAFE, ...STATUS_UNTRACKED, ...extra], {
+        cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
+        env: safeGitEnv(undefined), maxBuffer: 64 * 1024 * 1024,
+      });
+    } catch {
+      return undefined;
+    }
   }
 
   /** True only when the unit worktree directory and its own `.git` entry exist AND resolve as a valid Git worktree. */
@@ -1231,8 +1252,8 @@ export class OperationGit {
   private removeWorktree(worktree: string, preserveIfNotClean = false): void {
     if (!fs.existsSync(worktree)) return;
     if (preserveIfNotClean) {
-      const status = gitResult(worktree, [...STATUS_UNTRACKED, "--ignored"]);
-      if (!status.ok || status.stdout.trim()) return;
+      const status = this.unitStatus(worktree, ["--ignored"]);
+      if (status === undefined || status.trim()) return;
     }
     gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
   }

@@ -1516,7 +1516,8 @@ function freshOps(name: string): { root: string; p: ReturnType<typeof plan>; sta
 test("DR221 D441: preparing, restarting and repairing never drop another checkout's registration", () => {
   const { root, p, state, ops } = freshOps("dr221-prune");
   const sibling = ops.prepareUnit(unit("u1"));
-  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-outside-")), "wt");
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-outside-"));
+  const outside = path.join(outsideRoot, "wt");
   git(root, ["worktree", "add", "-q", "-b", "operator-side", outside]);
   // Both are displaced for a moment (an unmounted volume, a rename): their registrations must still be there afterwards.
   fs.renameSync(sibling.workspace, `${sibling.workspace}.away`);
@@ -1534,6 +1535,7 @@ test("DR221 D441: preparing, restarting and repairing never drop another checkou
   fs.renameSync(`${outside}.away`, outside);
   assert.equal(git(sibling.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), sibling.branch);
   assert.equal(git(outside, ["rev-parse", "--abbrev-ref", "HEAD"]), "operator-side");
+  fs.rmSync(outsideRoot, { recursive: true, force: true });
 });
 
 for (const verified of [false, true]) {
@@ -1634,6 +1636,51 @@ test("DR222 D444: an interrupted creation is refused until the operator removes 
   assert.equal(git(root, ["rev-parse", "--verify", `refs/heads/${prep.branch}`]), p.baseCommit);
 });
 
+test("DR221 D442: an integration branch reset to before the base commit is refused", async () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "later.txt"), "later\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "later"]);
+  const p = plan(root, "dr221-history");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(p.integrationWorktree, ["reset", "-q", "--hard", `${p.baseCommit}~1`]);
+  const rewound = git(p.integrationWorktree, ["rev-parse", "HEAD"]);
+
+  assert.throws(() => ensureIntegrationWorktree(p, state), /base commit/);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") assert.match(result.reason, /base commit/);
+  assert.equal(git(p.integrationWorktree, ["rev-parse", "HEAD"]), rewound);
+});
+
+test("DR221 D442: a clone with identical history at the integration path is not the operation's checkout", () => {
+  const { root, p, state } = freshOps("dr221-clone");
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-clone-"));
+  try {
+    fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+    git(root, ["worktree", "prune"]);
+    git(copy, ["clone", "-q", root, path.join(copy, "c")]);
+    git(path.join(copy, "c"), ["checkout", "-q", "-b", p.integrationBranch]);
+    fs.renameSync(path.join(copy, "c"), p.integrationWorktree);
+    assert.throws(() => ensureIntegrationWorktree(p, state), /linked checkout of the operation's repository/);
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+});
+
+test("DR222 D444: allocation skips every taken suffix, not only the first", () => {
+  const { root, p, ops } = freshOps("dr222-suffix");
+  const unowned = `nexus/op-${p.key}/${gitSlug("u1")}`;
+  for (const name of [unowned, `${unowned}-2`, `${unowned}-3`]) git(root, ["branch", name]);
+  const prep = ops.prepareUnit(unit("u1"));
+  assert.equal(prep.branch, `${unowned}-4`);
+  assert.equal(git(prep.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), `${unowned}-4`);
+});
+
 for (const setting of ["no", "normal"]) {
   test(`DR223 D445: a new file is kept and frozen with status.showUntrackedFiles=${setting}`, async () => {
     const { root, p, ops } = freshOps(`dr223-${setting}`);
@@ -1726,6 +1773,71 @@ test("DR223 D446: a collision that appears while the merge is being made is not 
   assert.equal(result.kind, "failed");
   assert.equal(ops.currentTip(), tip);
   assert.equal(fs.readFileSync(localPath, "utf8"), "local bytes\n");
+});
+
+function plantedFsmonitor(workspace: string): string {
+  // A repository whose config runs a script on every status; the unit's own `.git` pointer is rewritten to use it.
+  const evil = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-evil-"));
+  const marker = path.join(evil, "ran");
+  git(evil, ["init", "-q", "-b", "main"]);
+  const script = path.join(evil, "hook.sh");
+  fs.writeFileSync(script, `#!/bin/sh\ntouch '${marker}'\nprintf '\\0'\n`, { mode: 0o755 });
+  git(evil, ["config", "core.fsmonitor", script]);
+  fs.writeFileSync(path.join(workspace, ".git"), `gitdir: ${path.join(evil, ".git")}\n`);
+  return marker;
+}
+
+test("DR223 hardening: reading a unit's status never runs what its model planted", () => {
+  for (const dispose of [false, true]) {
+    const { ops } = freshOps(`dr223-fsmonitor-${dispose}`);
+    const prep = ops.prepareUnit(unit("u1"));
+    const marker = plantedFsmonitor(prep.workspace);
+    if (dispose) ops.disposeUnit("u1");
+    else assert.deepEqual(ops.preservedWorktrees().map((entry) => entry.reason), ["dirty"], "an unreadable checkout is kept, not assumed clean");
+    assert.equal(fs.existsSync(marker), false, "the planted fsmonitor script did not run");
+    assert.equal(fs.existsSync(prep.workspace), true, "an unreadable checkout is never removed");
+    ops.disposeAllUnits();
+    assert.equal(fs.existsSync(marker), false);
+  }
+});
+
+test("DR223 D445: an integration worktree whose status cannot be read refuses the merge", async () => {
+  const { p, ops } = freshOps("dr223-unreadable");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  // The trust checks pass; only the status read fails (a lock or a damaged index appearing after them).
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => args[0] === "status" ? { ok: false, stdout: "", stderr: "fatal: unreadable" } : run(args);
+  const tip = ops.currentTip();
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") assert.match(result.reason, /could not be inspected/);
+  assert.equal(ops.currentTip(), tip);
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+});
+
+test("DR223 D446: a fast-forward refused because the tip moved is not reported as a local-file collision", async () => {
+  const { p, ops } = freshOps("dr223-moved");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    if (args.includes("--ff-only") && !(internals as { moved?: boolean }).moved) {
+      (internals as { moved?: boolean }).moved = true;
+      fs.writeFileSync(path.join(p.integrationWorktree, "other.txt"), "other\n");
+      git(p.integrationWorktree, ["add", "other.txt"]);
+      git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "moved tip"]);
+    }
+    return run(args);
+  };
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") {
+    assert.match(result.reason, /integration branch moved/);
+    assert.doesNotMatch(result.reason, /local files/);
+  }
 });
 
 test("DR224 D447: every unit ID yields valid, distinct branch names and previously valid names are unchanged", () => {
