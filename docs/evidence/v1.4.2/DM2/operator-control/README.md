@@ -448,6 +448,18 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Bare `/memory` (empty/whitespace args) is now a busy-safe sidecar slash command because it aliases read-only `list`;
   test drives a running turn and asserts `slash.result` succeeds without `BUSY`.
 
+`7ba171cc2` addresses the review of `aaa9e6e52`:
+
+- Promptless step/resume calls now record the autonomous turn boundary at `historyBeforeSubmission` even when no user
+  message is appended. Request shaping for those turns excludes historical user/tool targets, includes fresh in-turn
+  observations, and anchors Working at the autonomous boundary after the historical exchange. Tests cover both public
+  paths with prior tool history, scoped Recall/pinned facts, a new in-turn observation, Working placement, and
+  transcript isolation.
+- Workspace target containment rejects only the parent segment `..` and descendants (`../...`), preserving ordinary
+  filenames such as `..notes.md`; tests cover both the valid filename and parent-path rejection.
+- Sidecar busy-safe `/memory` now matches empty/whitespace and case-insensitive `list`/`show` prefixes, so bare `/memory`
+  and `/memory LIST` run while a turn is active; test covers both.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -531,4 +543,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   tests pass.
 - Follow-up `77874c93e`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 231
   passed on Node 24 and 231 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
+- Follow-up `7ba171cc2`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 232
+  passed on Node 24 and 232 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
