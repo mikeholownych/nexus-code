@@ -432,6 +432,14 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   Moving `!` between identifiers or changing its scope conflicts on add and keeps both records through prune; identical
   rules still deduplicate through add and confirmed prune. Tests cover each case and the duplicate control.
 
+`9f4ef59a6` addresses the review of `0566bb202`:
+
+- Expression-bearing rules (unary negation, boolean `&&`/`||`, comparisons) now include the complete normalized
+  statement as a critical token in addition to operand-bound tokens, so nested groups containing calls, changed
+  grouping and `&&`/`||` swaps cannot collapse to equivalent subsets. Add conflicts and both records survive prune for
+  grouped-call, boolean-operator and nested-negation cases; identical expression rules still deduplicate through add
+  and confirmed prune; tests cover all.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -508,5 +516,8 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
 - Follow-up `a104b1c4c`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
+  Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
+  tests pass.
+- Follow-up `9f4ef59a6`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
   Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
