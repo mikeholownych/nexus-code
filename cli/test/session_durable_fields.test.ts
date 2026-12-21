@@ -210,3 +210,55 @@ test("interactive progress writes keep creation time and fork lineage (D199)", (
     assert.equal(f.manager.loadSession("source")!.createdAt, createdAt);
   } finally { f.cleanup(); }
 });
+
+function editStored(f: ReturnType<typeof fixture>, id: string, edit: (record: any) => void): void {
+  const file = f.manager.getStateManager().getStateFilePath(id);
+  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  edit(record);
+  fs.writeFileSync(file, JSON.stringify(record));
+}
+
+test("a corrupt stored field never overrides what the writer supplies (D198, D199)", () => {
+  const f = fixture("nexus-session-corrupt-fields-");
+  try {
+    const good = "2025-03-04T05:06:07.000Z";
+    const lineage = { sessionId: "src", atMessage: 2, at: good };
+    const cases: Array<[string, any, any, any]> = [
+      ["garbage date", "garbage", "yes", "x"],
+      ["empty date", "", 1, { sessionId: "src" }],
+      ["numeric date", 12345, null, { sessionId: "src", atMessage: "2", at: good }],
+      ["object date", {}, [], null],
+    ];
+    for (const [name, createdAt, pinned, forkedFrom] of cases) {
+      const id = `corrupt-${name.replace(/ /g, "-")}`;
+      f.manager.saveSession({ id, workspace: f.workspace, createdAt: good, messages: [] });
+      editStored(f, id, (r) => { r.createdAt = createdAt; r.pinned = pinned; r.forkedFrom = forkedFrom; });
+      f.manager.saveSession({ id, workspace: f.workspace, createdAt: good, forkedFrom: lineage, pinned: true, messages: [] });
+      const saved = f.manager.loadSession(id)!;
+      assert.equal(saved.createdAt, good, name);
+      assert.equal(saved.pinned, true, name);
+      assert.deepEqual(saved.forkedFrom, lineage, name);
+
+      // Writers that omit the fields get no corrupt value written back either.
+      editStored(f, id, (r) => { r.createdAt = createdAt; r.pinned = pinned; r.forkedFrom = forkedFrom; });
+      f.manager.saveSession({ id, workspace: f.workspace, createdAt: good, messages: [] });
+      const omitted = f.manager.loadSession(id)!;
+      assert.equal(omitted.createdAt, good, name);
+      assert.equal(Object.hasOwn(omitted, "pinned"), false, name);
+      assert.equal(Object.hasOwn(omitted, "forkedFrom"), false, name);
+      assert.equal(f.manager.listSessions().find((s: any) => s.id === id)?.pinned ?? false, false, name);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("a writer's null pin falls back to the stored pin, and updatedAt strictly advances", () => {
+  const f = fixture("nexus-session-null-pin-");
+  try {
+    f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: true, messages: [] });
+    editStored(f, "np", (r) => { r.updatedAt = "2020-01-01T00:00:00.000Z"; });
+    f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: null as any, messages: [] });
+    const saved = f.manager.loadSession("np")!;
+    assert.equal(saved.pinned, true);
+    assert.ok(Date.parse(saved.updatedAt) > Date.parse("2020-01-01T00:00:00.000Z"));
+  } finally { f.cleanup(); }
+});

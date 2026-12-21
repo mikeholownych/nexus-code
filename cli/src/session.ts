@@ -235,7 +235,7 @@ export class SessionManager {
     const workspace = session.workspace || session.workspacePath || process.cwd();
     // A write replaces the whole record; facts about the session itself outlive writers that do not carry them.
     const previous = this.readPreviousRecord(taskId);
-    const pinned = session.pinned ?? previous?.pinned;
+    const pinned = typeof session.pinned === "boolean" ? session.pinned : previous?.pinned;
     const forkedFrom = session.forkedFrom ?? previous?.forkedFrom;
 
     const fullState: SessionData = {
@@ -303,13 +303,30 @@ export class SessionManager {
     });
   }
 
-  /** The record about to be replaced. An unreadable one is left to saveTaskState, which refuses or quarantines it. */
-  private readPreviousRecord(taskId: string): Partial<SessionData> | undefined {
+  /**
+   * The identity facts of the record about to be replaced. Each is returned only when it is well formed, so a damaged
+   * stored field never outranks a good value from the writer. An unreadable record is left to saveTaskState, which
+   * refuses or quarantines it.
+   */
+  private readPreviousRecord(taskId: string): Partial<Pick<SessionData, "createdAt" | "pinned" | "forkedFrom">> | undefined {
+    let raw: Record<string, unknown> | null;
     try {
-      return JSON.parse(fs.readFileSync(this.stateManager.getStateFilePath(taskId), "utf8")) ?? undefined;
+      raw = JSON.parse(fs.readFileSync(this.stateManager.getStateFilePath(taskId), "utf8"));
     } catch {
       return undefined;
     }
+    if (!raw || typeof raw !== "object") return undefined;
+    const from = raw.forkedFrom as Partial<NonNullable<SessionData["forkedFrom"]>> | null | undefined;
+    const createdAt = raw.createdAt;
+    return {
+      createdAt: typeof createdAt === "string" && !Number.isNaN(Date.parse(createdAt)) ? createdAt : undefined,
+      pinned: typeof raw.pinned === "boolean" ? raw.pinned : undefined,
+      forkedFrom: from && typeof from === "object" && typeof from.sessionId === "string" && from.sessionId
+        && typeof from.atMessage === "number" && Number.isSafeInteger(from.atMessage)
+        && typeof from.at === "string" && !Number.isNaN(Date.parse(from.at))
+        ? { sessionId: from.sessionId, atMessage: from.atMessage, at: from.at }
+        : undefined,
+    };
   }
 
   /**
