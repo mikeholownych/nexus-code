@@ -309,7 +309,7 @@ test("frozen Prefix skips only the tier-qualified identity so a scoped project p
 });
 
 test("route tokenizer fallback preserves rendered Prefix measurement and omits an over-budget remaining Prefix", () => {
-  const penalty = (text: string): number => text.length + (text.includes("\n\n") ? 10_000 : 0);
+  const penalty = (text: string): number => text.length > 240 ? 10_000 : text.length;
   const projection = projectMemory({
     workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", targets: ["src/a.ts"], now: NOW,
     routeTokenizer: penalty,
@@ -325,9 +325,10 @@ test("route tokenizer fallback preserves rendered Prefix measurement and omits a
   const rendered = `\n${projection.prefix!.text}\n`;
   assert.equal(projection.tokens, penalty(rendered), "fallback tokens equal the rendered Prefix measurement");
   assert.equal(projection.bytes, Buffer.byteLength(rendered, "utf8"), "fallback bytes include the rendered Prefix delimiters");
+  assert.ok(projection.omissions.some((item) => item.kind === "fact" && item.id === "recall-fallback" && item.reason === "total_budget"), "dropped Recall fact is recorded");
 
   const overflowTokenizer = (text: string): number =>
-    text.includes("\n\n") ? MEMORY_ADMISSION_LIMITS.totalTokens + 1000 : text.length;
+    text.startsWith("\n\n") ? MEMORY_ADMISSION_LIMITS.totalTokens + 1000 : text.length;
   const frozen = projectMemory({
     workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
     routeTokenizer: overflowTokenizer,
@@ -337,6 +338,7 @@ test("route tokenizer fallback preserves rendered Prefix measurement and omits a
   assert.equal(frozen.prefix, null, "remaining Prefix is omitted when its rendered combination exceeds the ceiling");
   assert.equal(frozen.tokens, 10, "only the stored Prefix reservation remains accounted");
   assert.equal(frozen.bytes, 10);
+  assert.ok(frozen.omissions.some((item) => item.kind === "fact" && item.id === "new-prefix-addition" && item.reason === "total_budget"), "omitted remaining Prefix fact is recorded");
 });
 
 test("memory pressure policy drops Recall, compacts/omits Working and omits Prefix additively", () => {

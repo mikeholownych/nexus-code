@@ -12,7 +12,7 @@ import { addMemoryFact, loadMemoryState, memoryPaths, saveWorkingState, setMemor
 import { decodeMemory, encodeMemory } from "../src/core/memory_schema.js";
 import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
-import type { ChatMessage, ToolDefinition } from "../src/types.js";
+import type { ChatMessage, ToolCall, ToolDefinition } from "../src/types.js";
 import { startGateway } from "./helpers/provider_fixture.js";
 import { calculateContextBudget } from "../src/tokens.js";
 
@@ -642,13 +642,23 @@ test("reused call IDs across a conversation reset cannot admit paths from a bloc
   fs.writeFileSync(path.join(f.workspace, "src", "apple.ts"), "export const apple = 1;\n");
   fs.writeFileSync(path.join(f.workspace, "src", "pear.ts"), "export const pear = 1;\n");
   const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  let agent: AutonomousAgent | undefined;
+  let duplicateGuardPatched = false;
   const gw = await startGateway((n) => {
+    if (n === 3 && agent && !duplicateGuardPatched) {
+      // Deterministic duplicate state on every platform: keep the two reuse IDs but do not depend on file-open fingerprints.
+      const guard = (agent as unknown as { duplicateReads?: { before(call: ToolCall, fingerprint: () => string | undefined): string | undefined } }).duplicateReads;
+      if (guard) {
+        const originalBefore = guard.before.bind(guard);
+        guard.before = (call, _fingerprint) => originalBefore(call, () => "deterministic-duplicate-state");
+        duplicateGuardPatched = true;
+      }
+    }
     if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/apple.ts" } }, { name: "read_file", args: { path: "src/pear.ts" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "First turn complete." } }] };
     if (n === 3) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/apple.ts" } }, { name: "read_file", args: { path: "src/apple.ts" } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Second turn complete." } }] };
   });
-  let agent: AutonomousAgent | undefined;
   try {
     addConfirmed(options, 'add invariant "APPLE-SCOPED-FACT" --path "src/apple.ts"');
     addConfirmed(options, 'add invariant "PEAR-SCOPED-FACT" --path "src/pear.ts"');
@@ -657,6 +667,8 @@ test("reused call IDs across a conversation reset cannot admit paths from a bloc
       approvalMode: "auto", fullAccess: true,
     });
     agent = new AutonomousAgent(config, 0, { durable: false });
+    // Deterministic duplicate suppression across platforms: workspace identity may be unavailable under the macOS seatbelt.
+    (agent as unknown as { workspaceStateIdentity(): string }).workspaceStateIdentity = () => "memory-test-workspace-state";
     const payloadText = (index: number): string => payloadMessageText(gw.requests[index]?.body?.messages);
     const first = await agent.runTurn("Look around and finish the first task.");
     assert.notEqual(first.execution, "BLOCKED", `first turn should complete, got ${first.reason ?? first.execution}`);
@@ -669,8 +681,9 @@ test("reused call IDs across a conversation reset cannot admit paths from a bloc
     assert.notEqual(second.execution, "BLOCKED", `second turn should complete, got ${second.reason ?? second.execution}`);
     assert.ok(gw.requests.length >= 4, `second turn should reach a follow-up request, saw ${gw.requests.length}`);
     const toolMessages = agent.getMessages().filter((message) => message.role === "tool" && message.name === "read_file");
+    assert.equal(duplicateGuardPatched, true, "second turn patched duplicate guard deterministically");
     assert.equal(toolMessages.length, 2, "second turn records both apple reads");
-    assert.ok(toolMessages.some((message) => /Duplicate|already|Error executing/i.test(String(message.content ?? ""))), "second identical apple read is blocked as a duplicate");
+    assert.ok(toolMessages.some((message) => /Duplicate tool call blocked/i.test(String(message.content ?? ""))), "second identical apple read is blocked as a duplicate");
     const afterRead = payloadText(3);
     assert.match(afterRead, /APPLE-SCOPED-FACT/, "successful apple read activates its scoped fact");
     assert.doesNotMatch(afterRead, /PEAR-SCOPED-FACT/, "blocked duplicate cannot admit a path cached under the same call ID before reset");

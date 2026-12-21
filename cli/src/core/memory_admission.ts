@@ -417,6 +417,11 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   const totalBytes = combined.bytes + (frozenActive ? frozenBytes : 0);
   if (totalTokens > MEMORY_ADMISSION_LIMITS.totalTokens || totalBytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
     warnings.push("memory projection exceeded combined budget; slots were omitted");
+    if (recall) {
+      for (const id of recall.factIds) omissions.push({ kind: "fact", id, tier: "project", reason: "total_budget" });
+      for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
+    }
+    if (working) omissions.push({ kind: "working", id: load.working?.session_id ?? "working", reason: "total_budget" });
     return finalize(prefix, omissions, warnings, tokenizer, frozenActive ? { tokens: frozenTokens, bytes: frozenBytes } : undefined);
   }
   const digest = createHash("sha256").update(JSON.stringify({
@@ -451,6 +456,13 @@ function finalize(prefix: BuiltSlot | null, omissions: MemoryOmission[], warning
   let bytes = measured.bytes + frozenBytes;
   let retained = prefix;
   if (tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
+    if (prefix) {
+      for (const target of prefix.factTargets) {
+        const split = target.indexOf(":");
+        const tier = split > 0 ? target.slice(0, split) as MemoryTier : "project";
+        omissions.push({ kind: "fact", id: split > 0 ? target.slice(split + 1) : target, tier, reason: "total_budget" });
+      }
+    }
     retained = null;
     tokens = frozenTokens;
     bytes = frozenBytes;
