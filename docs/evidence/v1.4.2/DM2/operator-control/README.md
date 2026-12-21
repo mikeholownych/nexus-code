@@ -425,6 +425,13 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Protected tokens no longer strip trailing punctuation, so path anchors such as `src/.` vs `src/..` and
   `src/report.` vs `src/report` remain distinct through add and prune; tests cover both pairs and confirmed reload.
 
+`a104b1c4c` addresses the review of `c71903482`:
+
+- Unary negation critical tokens now bind to the following identifier/call or parenthesized group (`!ready`, `!healthy`,
+  `!isReady()`, `!(ready && healthy)`) instead of a bare `!`, preserving which operand is negated and its grouping.
+  Moving `!` between identifiers or changing its scope conflicts on add and keeps both records through prune; identical
+  rules still deduplicate through add and confirmed prune. Tests cover each case and the duplicate control.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -498,5 +505,8 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
 - Follow-up `b17570922`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
+  Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
+  tests pass.
+- Follow-up `a104b1c4c`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
   Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
