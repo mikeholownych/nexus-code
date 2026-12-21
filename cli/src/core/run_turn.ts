@@ -188,6 +188,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     tddRed: options?.tddRed === true,
   };
   this.activeTurn = turn;
+  this.memoryBranchCache = undefined;
+  this.memoryTurnStartMarker = undefined;
+  this.memoryTurnStartIndex = undefined;
   const signal = turn.controller.signal;
   this.bridge.setTurnSignal(signal);
   if (options?.signal) {
@@ -346,11 +349,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       : taskPrompt;
 
     const historyBeforeSubmission = this.messages.length;
+    this.memoryTurnStartIndex = historyBeforeSubmission;
     if (!skipPromptSubmission) {
-      this.messages.push({
+      const operatorMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
-      });
+      };
+      this.messages.push(operatorMessage);
+      this.memoryTurnStartMarker = operatorMessage;
       // Skills whose descriptions fit this message, written once right after it and never moved: every later
       // request extends the earlier ones, so the provider's prefix cache survives each new prompt.
       const skillNote = this.skillNoteFor(taskPrompt);
@@ -1647,6 +1653,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     return result;
   } finally {
     this.activeTurn = undefined;
+    this.memoryTurnStartMarker = undefined;
+    this.memoryTurnStartIndex = undefined;
+    this.memoryBranchCache = undefined;
     this.bridge.setTurnSignal(undefined);
   }
 }

@@ -200,6 +200,43 @@ function withPromptProvenance(message: ChatMessage, content: string, provenance:
   return provenance ? { ...rest, content, memoryPromptProvenance: provenance } : { ...rest, content };
 }
 
+/** Text of a message content value (string or structured text parts) for explicit target extraction. */
+function targetMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (!part || typeof part !== "object") return "";
+      const text = (part as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("\n");
+}
+
+/** Whether a prompt token is an explicit workspace-relative or in-workspace absolute file path reference. */
+function looksLikeExplicitWorkspacePath(raw: string): boolean {
+  let value = raw.replace(/[.,;:!?]+$/u, "");
+  if (!value || value.startsWith("~") || value.includes("://")) return false;
+  while (value.startsWith("./")) value = value.slice(2);
+  if (value.endsWith("/")) value = value.slice(0, -1);
+  if (!value || value.startsWith("//")) return false;
+  const body = value.startsWith("/") ? value.slice(1) : value;
+  if (!body) return false;
+  const parts = body.split("/");
+  if (parts.length > 32 || parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) return false;
+  if (parts.length > 1) return true;
+  return /^\.[A-Za-z0-9_-]+$/.test(body) || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(body);
+}
+
+function explicitPathTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/[A-Za-z0-9_./~-]+/g)) {
+    const token = match[0];
+    if (looksLikeExplicitWorkspacePath(token)) out.push(token);
+  }
+  return out;
+}
+
 export class AutonomousAgent {
   private client: LocalLlmClient;
   private bridge: RustCoreBridge;
@@ -477,6 +514,11 @@ export class AutonomousAgent {
   private memoryPromptProvenance?: MemoryPromptProvenance;
   /** Ordered optional-memory shedding applied on full-request overflow for the current turn. */
   private memoryShedding: { recall: boolean; working: "full" | "compact" | "omit"; prefix: boolean } = { recall: false, working: "full", prefix: false };
+  /** Marker/index of the current turn's operator submission so memory targets ignore earlier turns' messages. */
+  private memoryTurnStartMarker?: ChatMessage;
+  private memoryTurnStartIndex?: number;
+  /** Branch lookup reused across request projections within one turn/admission pass until workspace mutation. */
+  private memoryBranchCache?: { workspace: string; mutationSeq: number; branch: string | null };
   /** Digest of the memory projection used by the latest request shaping; changes invalidate admission. */
   private lastRequestMemoryDigest = "none";
   /** Exact shaped request bound by counting/admission and reused for dispatch and provider recovery retries. */
@@ -3385,6 +3427,9 @@ export class AutonomousAgent {
     let messages = labelSummaryBlocks(source);
     this.revalidateMemoryPrefixForRequest(messages);
     let memoryDigest = this.memoryPrefixDigest || "none";
+    const memoryEligible = messages.length > 0 && this.depth === 0 && !this.isolatedReviewer && this.isolatedSystemPrompt === undefined;
+    // Extract targets before the pinned ledger is inserted: indices refer to the stored/source conversation.
+    const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages) : [];
     const ledger = this.objective;
     if (ledger && this.durable && messages.length > 0) {
       const inContext = this.objectiveInContext(messages);
@@ -3396,18 +3441,20 @@ export class AutonomousAgent {
         messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
       }
     }
-    if (messages.length === 0 || this.depth > 0 || this.isolatedReviewer || this.isolatedSystemPrompt !== undefined) {
+    if (!memoryEligible) {
       this.lastRequestMemoryDigest = memoryDigest;
       return messages;
     }
     try {
+      const trusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
+      const branch = trusted && !this.memoryShedding.recall ? this.memoryBranchContext() : undefined;
       const projection = projectMemory({
         workspace: this.config.workspace,
         homeDir: operatorConfigHome(),
-        trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
+        trusted,
         sessionId: this.currentTaskId,
-        targets: this.memoryTargetsFromMessages(messages),
-        branch: this.memoryBranchContext(),
+        targets: memoryTargets,
+        branch,
         frozenPrefix: this.memoryPrefixEpoch,
         memoryPolicy: {
           omitPrefix: this.memoryShedding.prefix,
@@ -3438,7 +3485,30 @@ export class AutonomousAgent {
     return messages;
   }
 
-  /** Workspace-relative paths from operator deliverables and executed file tool calls, bounded and sorted. */
+  /** Start index of the current turn's operator/tool messages in a request source. */
+  private memoryTurnStartFor(messages: readonly ChatMessage[]): number {
+    const marker = this.memoryTurnStartMarker;
+    if (marker) {
+      const at = messages.indexOf(marker);
+      if (at >= 0) return at;
+    }
+    if (this.activeTurn && this.memoryTurnStartIndex !== undefined && this.memoryTurnStartIndex >= 0 &&
+        this.memoryTurnStartIndex <= messages.length && messages.length === this.messages.length) {
+      return this.memoryTurnStartIndex;
+    }
+    // Outside a tracked turn (direct shaping/tests/resumed history): the latest operator submission starts the
+    // current turn; earlier tool calls and prompts belong to previous turns.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === "user" && message.harness === undefined) return i;
+    }
+    return 0;
+  }
+
+  /**
+   * Workspace-relative paths from operator deliverables, explicit paths in the current operator request, and
+   * successful file tool observations in the current turn; bounded and sorted. Historical turns never contribute.
+   */
   private memoryTargetsFromMessages(messages: readonly ChatMessage[]): string[] {
     const workspace = path.resolve(this.config.workspace);
     const targets = new Set<string>();
@@ -3452,14 +3522,20 @@ export class AutonomousAgent {
       targets.add(normalized);
     };
     for (const target of this.config.trustedDeliverableFiles ?? []) addTarget(target);
+    const turnStart = this.memoryTurnStartFor(messages);
+    const currentTurn = messages.slice(turnStart);
+    for (const message of currentTurn) {
+      if (message.role !== "user" || message.harness !== undefined) continue;
+      for (const token of explicitPathTokens(targetMessageText(message.content))) addTarget(token);
+    }
     const results = new Map<string, string>();
-    for (const message of messages) {
+    for (const message of currentTurn) {
       if (message.role === "tool" && typeof message.tool_call_id === "string" && typeof message.content === "string") {
         results.set(message.tool_call_id, message.content);
       }
     }
     const fileTools = new Set(["read_file", "write_file", "edit_file", "patch_file", "delete_file", "file_info", "outline_file", "batch_read"]);
-    for (const message of messages) {
+    for (const message of currentTurn) {
       if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
       for (const call of message.tool_calls) {
         const name = call.function?.name;
@@ -3488,16 +3564,24 @@ export class AutonomousAgent {
 
   /** Current branch for scoped digest recall; detached/unavailable is null and never guessed from task state. */
   private memoryBranchContext(): string | null {
+    const workspace = path.resolve(this.config.workspace);
+    const cached = this.memoryBranchCache;
+    if (this.activeTurn && cached && cached.workspace === workspace && cached.mutationSeq === this.mutationSeq) return cached.branch;
+    let branch: string | null = null;
     try {
-      const branch = hardenedGit(this.config.workspace, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
-      const name = branch.status === 0 ? branch.stdout.trim() : "";
-      if (name && name !== "HEAD") return name;
-      const symbolic = hardenedGit(this.config.workspace, ["symbolic-ref", "--short", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
-      const short = symbolic.status === 0 ? symbolic.stdout.trim() : "";
-      return short && short !== "HEAD" ? short : null;
+      const result = hardenedGit(this.config.workspace, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+      const name = result.status === 0 ? result.stdout.trim() : "";
+      if (name && name !== "HEAD") branch = name;
+      else {
+        const symbolic = hardenedGit(this.config.workspace, ["symbolic-ref", "--short", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+        const short = symbolic.status === 0 ? symbolic.stdout.trim() : "";
+        branch = short && short !== "HEAD" ? short : null;
+      }
     } catch {
-      return null;
+      branch = null;
     }
+    if (this.activeTurn) this.memoryBranchCache = { workspace, mutationSeq: this.mutationSeq, branch };
+    return branch;
   }
 
   /** Fresh startup-Prefix snapshot from the current stores/authority; used for build, revalidation and restore. */
@@ -3663,14 +3747,16 @@ export class AutonomousAgent {
       const rulesAt = content.indexOf(rulesSection);
       if (rulesAt >= 0) {
         const boundary = rulesAt + rulesSection.length;
-        if (!content.startsWith(MEMORY_PREFIX_MARKER, boundary)) {
+        if (content.slice(boundary) === generatedTail) {
           this.applyMemoryPrefixRestore(first, boundary, boundary, boundary, fresh);
           return;
         }
-        const end = generatedMemorySectionEnd(content, boundary);
-        if (end !== null) {
-          this.applyMemoryPrefixRestore(first, boundary, end, boundary, fresh);
-          return;
+        if (content.startsWith(MEMORY_PREFIX_MARKER, boundary)) {
+          const end = generatedMemorySectionEnd(content, boundary);
+          if (end !== null && content.slice(end) === generatedTail) {
+            this.applyMemoryPrefixRestore(first, boundary, end, boundary, fresh);
+            return;
+          }
         }
         this.rebuildRestoredSystemPrompt(first);
         return;

@@ -301,9 +301,9 @@ test("request-time Recall receives active file targets and the current branch", 
     const requestMessages = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
     const source: ChatMessage[] = [
       { role: "system", content: String(agent.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "continue" },
       { role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/a.ts" }) } }] },
       { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fixture content" },
-      { role: "user", content: "continue" },
     ];
     const shaped = requestMessages.call(agent, source);
     const recall = shaped.find((message) => message.role === "system" && String(message.content).includes("Memory Recall"));
@@ -472,9 +472,9 @@ test("request path admits scoped global and pinned project facts only for matchi
     const requestMessages = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages;
     const sourceFor = (active: AutonomousAgent, target: string): ChatMessage[] => [
       { role: "system", content: String(active.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "continue" },
       { role: "assistant", content: "", tool_calls: [{ id: "call-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: target }) } }] },
       { role: "tool", tool_call_id: "call-1", name: "read_file", content: "fixture content" },
-      { role: "user", content: "continue" },
     ];
     const matching = requestMessages.call(agent, sourceFor(agent, "src/a.ts"));
     const addition = matching.find((message) => message.role === "system" && String(message.content).includes("SCOPED-GLOBAL-REQUEST"));
@@ -544,16 +544,78 @@ test("end-to-end provider payload carries scoped global and pinned project facts
         ? message.content
         : Array.isArray(message?.content) ? message.content.map((part: any) => typeof part?.text === "string" ? part.text : "").join("\n") : "").join("\n");
     };
+    const firstPayload = payloadText(0);
+    assert.match(firstPayload, /E2E-SCOPED-GLOBAL-MATCH/, "first provider call receives scoped guidance named in the request");
+    assert.match(firstPayload, /E2E-SCOPED-PROJECT-MATCH/, "first provider call receives scoped project guidance named in the request");
+    assert.doesNotMatch(firstPayload, /E2E-OUT-OF-SCOPE-GLOBAL/, "first provider call excludes nonmatching scoped global facts");
     const secondPayload = payloadText(1);
     assert.match(secondPayload, /E2E-SCOPED-GLOBAL-MATCH/, "matching target sends scoped global fact to the provider");
     assert.match(secondPayload, /E2E-SCOPED-PROJECT-MATCH/, "matching target sends scoped pinned project fact to the provider");
     assert.doesNotMatch(secondPayload, /E2E-OUT-OF-SCOPE-GLOBAL/, "nonmatching scoped global fact is excluded from the provider payload");
     assert.doesNotMatch(secondPayload, /E2E-OUT-OF-SCOPE-PROJECT/, "nonmatching scoped pinned project fact is excluded from the provider payload");
+    const storedSystem = String(agent.getMessages()[0]?.content ?? "");
     const firstSystem = String(gw.requests[0]?.body?.messages?.[0]?.content ?? "");
     const secondSystem = String(gw.requests[1]?.body?.messages?.[0]?.content ?? "");
-    assert.ok(secondSystem.startsWith(firstSystem), "the stored system prompt remains the byte-identical provider prefix; scoped facts are appended ephemerally after it");
-    assert.ok(secondSystem.slice(firstSystem.length).includes("E2E-SCOPED-GLOBAL-MATCH"), "the provider payload scoped addition lands after the stable prefix boundary");
-    assert.equal(String(agent.getMessages()[0]?.content ?? ""), firstSystem, "the stored conversation system prompt is unchanged by request-time scoped additions");
+    assert.ok(firstSystem.startsWith(storedSystem), "scoped facts are appended ephemerally after the stable prefix on the first call");
+    assert.ok(secondSystem.startsWith(storedSystem), "the stored system prompt stays the byte-identical provider prefix across calls");
+    assert.ok(firstSystem.slice(storedSystem.length).includes("E2E-SCOPED-GLOBAL-MATCH"), "the first-call scoped addition lands after the stable prefix boundary");
+    assert.ok(secondSystem.slice(storedSystem.length).includes("E2E-SCOPED-GLOBAL-MATCH"), "the follow-up scoped addition lands after the stable prefix boundary");
+    assert.equal(String(agent.getMessages()[0]?.content ?? ""), storedSystem, "the stored conversation system prompt is unchanged by request-time scoped additions");
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
+test("scoped memory follows the current turn's explicit paths and drops earlier turns' targets", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.mkdirSync(path.join(f.workspace, "docs"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "a.ts"), "export const value = 1;\n");
+  fs.writeFileSync(path.join(f.workspace, "docs", "b.md"), "docs fixture\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const gw = await startGateway((n) => {
+    if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/a.ts" } }] };
+    if (n === 2) return { kind: "text", content: "src done" };
+    return { kind: "text", content: "docs done" };
+  });
+  let agent: AutonomousAgent | undefined;
+  try {
+    addConfirmed(options, 'add invariant "TURN1-SCOPED-GLOBAL" --global --path "src/**"');
+    addConfirmed(options, 'add invariant "TURN1-SCOPED-PROJECT" --pinned --path "src/**"');
+    addConfirmed(options, 'add invariant "TURN2-SCOPED-GLOBAL" --global --path "docs/**"');
+    addConfirmed(options, 'add invariant "TURN2-SCOPED-PROJECT" --pinned --path "docs/**"');
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const payloadText = (index: number): string => {
+      const messages = Array.isArray(gw.requests[index]?.body?.messages) ? gw.requests[index]!.body.messages : [];
+      return messages.map((message: any) => typeof message?.content === "string"
+        ? message.content
+        : Array.isArray(message?.content) ? message.content.map((part: any) => typeof part?.text === "string" ? part.text : "").join("\n") : "").join("\n");
+    };
+    await agent.runTurn("Please inspect src/a.ts and complete the task.");
+    assert.ok(gw.requests.length >= 2);
+    assert.match(payloadText(0), /TURN1-SCOPED-GLOBAL/, "first provider call uses explicit path from the current request");
+    assert.match(payloadText(0), /TURN1-SCOPED-PROJECT/);
+    assert.doesNotMatch(payloadText(0), /TURN2-SCOPED-GLOBAL/);
+    assert.match(payloadText(1), /TURN1-SCOPED-GLOBAL/, "same-turn authorized read keeps its target active");
+    await agent.runTurn("Now review docs/b.md and complete the task.");
+    assert.ok(gw.requests.length >= 3);
+    const secondTurnPayload = payloadText(2);
+    assert.match(secondTurnPayload, /TURN2-SCOPED-GLOBAL/, "subsequent turn uses its own explicit path");
+    assert.match(secondTurnPayload, /TURN2-SCOPED-PROJECT/);
+    assert.doesNotMatch(secondTurnPayload, /TURN1-SCOPED-GLOBAL/, "earlier explicit path no longer activates scoped memory");
+    assert.doesNotMatch(secondTurnPayload, /TURN1-SCOPED-PROJECT/, "earlier tool read target no longer activates scoped memory");
   } finally {
     agent?.shutdown();
     await gw.close();
@@ -1313,7 +1375,8 @@ test("resume memory spans survive metadata, legacy, changed rules, quoted full m
   };
   try {
     const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
-    const quotedRules = "# Rules\n### Specialized Agent Skills Available:\nYou have access to specialized skills.\n- RULE-FULL-SKILLS-QUOTE\n### Persistent Project Knowledge & Conventions [source: /rule/path] [trust: unverified memory; not evidence]:\n- [NOTE] [validation: current] [freshness: current] **rule-key**: RULE-FULL-KNOWLEDGE-QUOTE\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- [global:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] (invariant) RULE-FULL-MEMORY-QUOTE\n";
+    const firstRuleParagraph = "# Rules\n### Specialized Agent Skills Available:\nYou have access to specialized skills.\n- RULE-FULL-SKILLS-QUOTE\n### Persistent Project Knowledge & Conventions [source: /rule/path] [trust: unverified memory; not evidence]:\n- [NOTE] [validation: current] [freshness: current] **rule-key**: RULE-FULL-KNOWLEDGE-QUOTE\n### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):\n- [global:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa] (invariant) RULE-FULL-MEMORY-QUOTE\n";
+    const quotedRules = `${firstRuleParagraph}# Second Paragraph\nRULE-REMOVED-PARAGRAPH\n`;
     fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), quotedRules);
     addConfirmed(options, 'add invariant "RESTORE-METADATA-GLOBAL" --global');
     const deleted = addMemoryFact({
@@ -1360,12 +1423,22 @@ test("resume memory spans survive metadata, legacy, changed rules, quoted full m
     assertRestored(restoreFrom(config, saved, false), "metadata unchanged rules");
     assertRestored(restoreFrom(config, saved, true), "legacy unchanged rules");
 
-    // Rules edited, shortened and removed after save: saved rule bytes stay untouched in both restore paths.
-    for (const [label, nextRules] of [["changed", "# Changed\nRULE-CHANGED-CURRENT\n"], ["shortened", "# S\n"], ["absent", null]] as const) {
+    // Rules edited, truncated at a line boundary and removed after save: metadata restores preserve the saved bytes;
+    // legacy restores rebuild from current authorized state, so they must exclude stale facts and removed rule text.
+    for (const [label, nextRules, expectedCurrentRule] of [
+      ["changed", "# Changed\nRULE-CHANGED-CURRENT\n", "RULE-CHANGED-CURRENT"],
+      ["shortened", firstRuleParagraph, "RULE-FULL-SKILLS-QUOTE"],
+      ["absent", null, null],
+    ] as const) {
       if (nextRules === null) fs.rmSync(path.join(f.workspace, "AGENTS.md"));
       else fs.writeFileSync(path.join(f.workspace, "AGENTS.md"), nextRules);
       assertRestored(restoreFrom(config, saved, false), `metadata ${label} rules`);
-      assertRestored(restoreFrom(config, saved, true), `legacy ${label} rules`, false);
+      const legacy = restoreFrom(config, saved, true);
+      assertRestored(legacy, `legacy ${label} rules`, false);
+      const legacyPrompt = String(legacy.getMessages()[0]?.content ?? "");
+      assert.ok(!legacyPrompt.includes("RULE-REMOVED-PARAGRAPH"), `legacy ${label} rules: removed paragraph is absent`);
+      if (expectedCurrentRule) assert.ok(legacyPrompt.includes(expectedCurrentRule), `legacy ${label} rules: current rule text is present`);
+      else assert.ok(!legacyPrompt.includes("RULE-FULL-SKILLS-QUOTE"), "legacy absent rules: no saved rule text returns");
     }
 
     // Unrelated catalog changes after a prompt without rules or memory do not prevent resume or reintroduce stale facts.
