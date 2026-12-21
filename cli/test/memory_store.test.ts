@@ -701,7 +701,7 @@ test("saving a digest at exactly the 1,024-entry scan bound prunes and keeps lat
   }
 });
 
-test("saving a new digest refuses when aliases fill the scan bound while same-session updates still write", () => {
+test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical digest and keeps updates writable", () => {
   const f = fixture();
   try {
     const paths = memoryPaths(f.workspace, f.home);
@@ -721,19 +721,22 @@ test("saving a new digest refuses when aliases fill the scan bound while same-se
     const aliasFile = path.join(paths.sessionsDir, "alias-0000.json");
     const aliasBytes = fs.readFileSync(aliasFile);
     assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024);
-    assert.throws(() => saveSessionDigest({
+    const saved = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: make("new-session", "2026-12-20T00:00:00.000Z"),
-    }), /MEMORY_RETENTION_INCOMPLETE/, "a new entry is refused when pre-pruning cannot free scan room");
+    });
+    assert.equal(saved.incomplete, false);
+    assert.ok(saved.pruned >= 1);
     let files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
-    assert.equal(files.length, 1024, "refused save leaves the directory unchanged");
-    assert.ok(!files.includes("new-session.json"));
+    assert.equal(files.length, 1024, "publication then pruning keeps the directory at the scan bound");
+    assert.ok(files.includes("new-session.json"));
+    assert.ok(!files.includes("owned-0.json"), "oldest canonical digest is evicted after publication");
     assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes, "non-canonical alias bytes are preserved");
     const updated = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: make("owned-9", "2026-12-21T00:00:00.000Z", "updated-owned-9"),
     });
-    assert.equal(updated.incomplete, false, "same-session update does not create an entry and remains writable");
+    assert.equal(updated.incomplete, false, "same-session update remains writable");
     files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
     assert.equal(files.length, 1024);
     assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "owned-9.json"))).summary, "updated-owned-9");
@@ -743,15 +746,16 @@ test("saving a new digest refuses when aliases fill the scan bound while same-se
   }
 });
 
-test("saving a new digest refuses when non-JSON entries fill the total scan bound while updates remain writable", () => {
+test("saving a digest at the total scan bound evicts a canonical digest and refuses when no retention victim exists", () => {
   const f = fixture();
+  const f2 = fixture();
   try {
-    const paths = memoryPaths(f.workspace, f.home);
-    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
     const make = (sessionId: string, timestamp: string, summary = `summary-${sessionId}`): SessionDigest => ({
       session_id: sessionId, timestamp, branch: "main", summary,
       touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
     });
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
     for (let i = 0; i < 10; i++) {
       const digest = make(`entry-owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
       fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
@@ -760,21 +764,92 @@ test("saving a new digest refuses when non-JSON entries fill the total scan boun
       fs.writeFileSync(path.join(paths.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
     }
     assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
-    assert.throws(() => saveSessionDigest({
+    const saved = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: make("entry-new-session", "2026-12-20T00:00:00.000Z"),
-    }), /MEMORY_RETENTION_INCOMPLETE/, "a new entry is refused before publication would reach the total-entry scan bound");
-    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
-    assert.equal(fs.existsSync(path.join(paths.sessionsDir, "entry-new-session.json")), false);
+    });
+    assert.equal(saved.incomplete, false);
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047, "publication then pruning keeps entry count below the total scan bound");
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "entry-new-session.json")));
+    assert.equal(fs.existsSync(path.join(paths.sessionsDir, "entry-owned-0.json")), false);
     const updated = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: make("entry-owned-9", "2026-12-21T00:00:00.000Z", "updated-entry-owned-9"),
     });
-    assert.equal(updated.incomplete, false, "same-session update does not add a directory entry and remains writable");
+    assert.equal(updated.incomplete, false, "same-session update remains writable");
     assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
-    assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "entry-owned-9.json"))).summary, "updated-entry-owned-9");
-    assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).digests.length, 10);
+
+    const paths2 = memoryPaths(f2.workspace, f2.home);
+    fs.mkdirSync(paths2.sessionsDir, { recursive: true, mode: 0o700 });
+    for (let i = 0; i < 5; i++) {
+      const digest = make(`small-owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
+      fs.writeFileSync(path.join(paths2.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    for (let i = 0; i < 2042; i++) {
+      fs.writeFileSync(path.join(paths2.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
+    }
+    assert.equal(fs.readdirSync(paths2.sessionsDir).length, 2047);
+    assert.throws(() => saveSessionDigest({
+      workspace: f2.workspace, homeDir: f2.home, trusted: true,
+      digest: make("small-new-session", "2026-12-20T00:00:00.000Z"),
+    }), /MEMORY_RETENTION_INCOMPLETE/, "a new entry is refused when retention leaves the directory at the total scan bound");
+    assert.equal(fs.readdirSync(paths2.sessionsDir).length, 2047);
+    assert.equal(fs.existsSync(path.join(paths2.sessionsDir, "small-new-session.json")), false);
   } finally {
+    f.cleanup();
+    f2.cleanup();
+  }
+});
+
+test("refused digest saves preserve existing records before publication", () => {
+  const f = fixture();
+  const originalRename = fs.renameSync;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, timestamp: string, summary = `summary-${sessionId}`): SessionDigest => ({
+      session_id: sessionId, timestamp, branch: "main", summary,
+      touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    for (let i = 0; i < 12; i++) {
+      const digest = make(`keep-${String(i).padStart(2, "0")}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    const snapshot = (): Record<string, string> => Object.fromEntries(
+      fs.readdirSync(paths.sessionsDir).sort().map((name) => [name, fs.readFileSync(path.join(paths.sessionsDir, name), "utf8")]),
+    );
+    const before = snapshot();
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { ...make("invalid-incoming", "2026-12-20T00:00:00.000Z"), summary: "s".repeat(MEMORY_LIMITS.projectBytes + 1) },
+    }), /memory|oversize|invalid/i);
+    assert.deepEqual(snapshot(), before, "invalid incoming record removes no existing digest");
+
+    const conflictPath = path.join(paths.sessionsDir, "conflict-session.json");
+    fs.writeFileSync(conflictPath, encodeMemory("digest", make("different-session", "2026-12-20T00:00:00.000Z")), { mode: 0o600 });
+    const withConflict = snapshot();
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("conflict-session", "2026-12-21T00:00:00.000Z"),
+    }), /MEMORY_DIGEST_CONFLICT/);
+    assert.deepEqual(snapshot(), withConflict, "destination conflict removes no existing digest");
+
+    const destination = path.join(paths.sessionsDir, "publish-failure-session.json");
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === destination) throw new Error("injected digest publication failure");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("publish-failure-session", "2026-12-22T00:00:00.000Z"),
+    }), /MEMORY_WRITE_FAILED/);
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    assert.deepEqual(snapshot(), withConflict, "failed publication preserves every existing digest beyond the retention target");
+  } finally {
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
     f.cleanup();
   }
 });

@@ -1837,22 +1837,11 @@ export interface SessionDigestRetention {
   readonly incomplete: boolean;
 }
 
-function pruneSessionDigests(paths: MemoryPaths): SessionDigestRetention {
-  if (inspectContainedDirectory(paths.workspace, paths.sessionsDir) !== "ok") return { pruned: 0, incomplete: true };
-  const scan = sessionDigestScan(paths.sessionsDir);
-  if (scan.truncated) return { pruned: 0, incomplete: true };
-  const names = scan.names;
-  const decoded: Array<{ name: string; digest: SessionDigest }> = [];
-  for (const name of names) {
-    const diagnostics: MemoryDiagnostic[] = [];
-    const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-    if (digest && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push({ name, digest });
-  }
-  decoded.sort((a, b) => b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
+function deleteSessionDigestFiles(paths: MemoryPaths, names: readonly string[]): SessionDigestRetention {
   let pruned = 0;
   let incomplete = false;
-  for (const stale of decoded.slice(MEMORY_LIMITS.sessionDigests)) {
-    const file = path.join(paths.sessionsDir, stale.name);
+  for (const stale of names) {
+    const file = path.join(paths.sessionsDir, stale);
     try {
       if (!contained(paths.workspace, file)) { incomplete = true; continue; }
       fs.unlinkSync(file);
@@ -1868,46 +1857,64 @@ function pruneSessionDigests(paths: MemoryPaths): SessionDigestRetention {
 export function saveSessionDigest(input: { workspace: string; homeDir: string; trusted?: boolean; digest: SessionDigest }): SessionDigestRetention {
   if (input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "session digests require a trusted workspace");
   if (!secretFree(JSON.stringify(input.digest))) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored in session digest");
+  // Validate the incoming record before touching the directory or removing any retained record on publication failure.
+  encodeMemory("digest", input.digest);
   const paths = memoryPaths(input.workspace, input.homeDir);
   const name = sessionDigestFileName(input.digest.session_id);
   let retention: SessionDigestRetention = { pruned: 0, incomplete: true };
   withMemoryLock(paths, "project", () => {
     requireProjectIgnorePolicy(paths.workspace, true);
-    // Never extend a digest directory whose retention cannot be verified by the bounded scan. A complete scan is
-    // pruned first so the incoming digest is accounted for before publication (including exactly at the scan bound).
     const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
     if (sessionsState !== "ok" && sessionsState !== "absent") {
       throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory cannot be verified for retention; no new digest was written");
-    }
-    let prunedBefore = 0;
-    let incompleteBefore = false;
-    if (sessionsState === "ok") {
-      if (sessionDigestScan(paths.sessionsDir).truncated) {
-        throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory exceeds the bounded retention scan; no new digest was written");
-      }
-      const pre = pruneSessionDigests(paths);
-      prunedBefore = pre.pruned;
-      incompleteBefore = pre.incomplete;
     }
     const destination = path.join(paths.sessionsDir, name);
     const destinationExists = fs.lstatSync(destination, { throwIfNoEntry: false }) !== undefined;
     if (destinationExists) {
       const diagnostics: MemoryDiagnostic[] = [];
-      const existing = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-      if (!existing || existing.session_id !== input.digest.session_id) {
+      const existingDestination = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
+      if (!existingDestination || existingDestination.session_id !== input.digest.session_id) {
         throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
       }
     }
-    // Recheck room after pre-pruning: creating a new entry must stay within both the JSON-name and total-entry scan bounds.
-    if (!destinationExists && sessionsState === "ok") {
-      const remaining = sessionDigestScan(paths.sessionsDir);
-      if (remaining.truncated || remaining.names.length >= SESSION_SCAN_LIMIT || remaining.entriesRead + 1 >= SESSION_ENTRY_SCAN_LIMIT) {
-        throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory has no room within the bounded retention scan; no new digest was written");
+    if (sessionsState === "absent") {
+      writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
+      retention = { pruned: 0, incomplete: false };
+      return;
+    }
+    // Read the bounded snapshot before publication; pruning uses this snapshot plus the incoming digest after publish.
+    const scan = sessionDigestScan(paths.sessionsDir);
+    if (scan.truncated) {
+      throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory exceeds the bounded retention scan; no new digest was written");
+    }
+    const existing: Array<{ name: string; digest: SessionDigest }> = [];
+    for (const scannedName of scan.names) {
+      const diagnostics: MemoryDiagnostic[] = [];
+      const digest = decodeSingle("digest", path.join(paths.sessionsDir, scannedName), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${scannedName}`, diagnostics);
+      if (digest && path.basename(scannedName) === scannedName && scannedName === sessionDigestFileName(digest.session_id)) {
+        existing.push({ name: scannedName, digest });
       }
     }
+    const candidates = existing.filter((entry) => entry.name !== name).map((entry) => ({ ...entry }));
+    candidates.push({ name, digest: input.digest });
+    candidates.sort((a, b) => b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
+    const retainedNames = new Set(candidates.slice(0, MEMORY_LIMITS.sessionDigests).map((entry) => entry.name));
+    const retainedExistingCount = candidates.slice(0, MEMORY_LIMITS.sessionDigests).filter((entry) => entry.name !== name).length;
+    const retainedIncoming = retainedNames.has(name) ? 1 : 0;
+    const nonOwnedEntries = scan.entriesRead - existing.length;
+    const nonOwnedJsonNames = scan.names.length - existing.length;
+    const finalEntries = nonOwnedEntries + retainedExistingCount + retainedIncoming;
+    const finalJsonNames = nonOwnedJsonNames + retainedExistingCount + retainedIncoming;
+    // Account for the incoming entry and planned prune: post-retention state must remain within both scan bounds.
+    if (finalEntries >= SESSION_ENTRY_SCAN_LIMIT || finalJsonNames > SESSION_SCAN_LIMIT) {
+      throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory has no room within the bounded retention scan; no new digest was written");
+    }
+    // Publish before pruning, retaining the ten newest records; a failed publication leaves every existing record intact.
     writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
-    const post = pruneSessionDigests(paths);
-    retention = { pruned: prunedBefore + post.pruned, incomplete: incompleteBefore || post.incomplete };
+    const toDelete = new Set<string>();
+    for (const entry of existing) if (!retainedNames.has(entry.name)) toDelete.add(entry.name);
+    if (!retainedNames.has(name)) toDelete.add(name);
+    retention = deleteSessionDigestFiles(paths, [...toDelete].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))));
   });
   return retention;
 }

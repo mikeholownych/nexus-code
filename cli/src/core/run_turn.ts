@@ -899,18 +899,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       };
       let admittedMessages = this.admittedSubmissionMessages();
       let admittedTools = this.admittedSubmissionTools();
+      let dispatchedMessages = admittedMessages;
+      let dispatchedTools = admittedTools;
       try {
         assistantMessage = await recovery.run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
             const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
             admittedMessages = refreshed.messages;
             admittedTools = refreshed.tools;
+            dispatchedMessages = admittedMessages;
+            dispatchedTools = admittedTools;
             return this.submitGuardingLength(
               lengthGuard,
               admittedMessages,
               (request: ChatMessage[]) => {
                 // A dispatch attempt in this step counts once the send starts, even if it later fails or retries.
                 stepRequestDispatched = true;
+                dispatchedMessages = request;
+                dispatchedTools = admittedTools;
                 return activeClient.chatCompletionStream(
                   request,
                   admittedTools,
@@ -1171,10 +1177,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       const parsed = this.parseNormalizedResponse(assistantMessage, nativeTools);
       this.addToolCallSyntax(parsed.toolCallSyntax);
 
-      // Update cumulative token usage
+      // Update cumulative token usage from the exact request arrays passed to the successful dispatch.
       const promptEst = calculateContextBudget(
-        this.requestMessages(this.messages),
-        this.getEffectiveTools(),
+        dispatchedMessages,
+        dispatchedTools,
         this.contextLimit()
       ).totalActiveTokens;
       const compContent = typeof assistantMessage.content === "string"

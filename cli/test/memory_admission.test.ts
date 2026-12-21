@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 import type { MemoryFact, SessionDigest, WorkingState } from "../src/core/memory_schema.js";
+import type { ChatMessage } from "../src/types.js";
 import { MEMORY_ADMISSION_LIMITS, projectMemory } from "../src/core/memory_admission.js";
 import { addMemoryFact, saveSessionDigest, saveWorkingState } from "../src/core/memory_store.js";
 import { SYSTEM_NOTICE_PREFIX } from "../src/protocols/common.js";

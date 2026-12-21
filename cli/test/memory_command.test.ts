@@ -1909,6 +1909,53 @@ test("estimate-only admission rejects an over-budget bound projection by sheddin
   }
 });
 
+test("estimated token usage uses the dispatch arrays when a provider reports no usage", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let lateAdded = false;
+  const gw = await startGateway(() => {
+    if (!lateAdded) {
+      lateAdded = true;
+      addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true,
+        category: "invariant", statement: "LATE-DISPATCH-MEMORY-FACT", now: NOW,
+      });
+    }
+    return { kind: "text", content: "done" };
+  });
+  let agent: AutonomousAgent | undefined;
+  try {
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, continuation: false, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const result = await agent.runTurn("Finish the task.");
+    assert.notEqual(result.execution, "BLOCKED", `turn should complete, got ${result.reason ?? result.execution}`);
+    assert.equal(lateAdded, true);
+    const sent = gw.requests[0]!.body.messages as ChatMessage[];
+    assert.doesNotMatch(payloadMessageText(sent), /LATE-DISPATCH-MEMORY-FACT/, "late memory was not part of the dispatched request");
+    const tools = agent.getEffectiveTools();
+    const limit = (agent as unknown as { contextLimit(): number }).contextLimit();
+    const expected = calculateContextBudget(sent, tools, limit).totalActiveTokens;
+    const stats = agent.getTokenStats();
+    assert.equal(stats.estimatedRequests, 1);
+    assert.equal(stats.prompt, expected, "estimated usage matches the dispatched arrays, not later live memory");
+    const rebuilt = (agent as unknown as { requestMessages(messages: ChatMessage[]): ChatMessage[] }).requestMessages.call(agent, agent.getMessages());
+    assert.match(payloadMessageText(rebuilt), /LATE-DISPATCH-MEMORY-FACT/, "rebuilt live prompt now includes the late fact");
+    assert.ok(calculateContextBudget(rebuilt, tools, limit).totalActiveTokens > expected);
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("length-guarded recovery retry rechecks and counts the amended payload before sending", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;
