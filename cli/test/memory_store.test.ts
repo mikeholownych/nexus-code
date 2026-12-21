@@ -661,6 +661,46 @@ test("session digest reads and pruning use the same bounded scan and report over
   }
 });
 
+test("saving a digest at exactly the 1,024-entry scan bound prunes and keeps later updates writable", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (i: number): SessionDigest => ({
+      session_id: `bound-${String(i).padStart(4, "0")}`,
+      timestamp: new Date(Date.parse("2026-11-01T00:00:00.000Z") + i * 1000).toISOString(),
+      branch: "main", summary: `bound-summary-${i}`, touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    for (let i = 0; i < 1024; i++) {
+      fs.writeFileSync(path.join(paths.sessionsDir, `${make(i).session_id}.json`), encodeMemory("digest", make(i)), { mode: 0o600 });
+    }
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(loaded.digests.length, 10);
+    assert.equal(loaded.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), false, "exactly the scan bound is complete");
+    const incoming: SessionDigest = {
+      session_id: "incoming-bound-session", timestamp: "2026-12-20T00:00:00.000Z", branch: "main",
+      summary: "incoming", touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    };
+    const first = saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: incoming });
+    assert.equal(first.incomplete, false);
+    assert.ok(first.pruned >= 1, `expected stale digests to be pruned, got ${first.pruned}`);
+    let files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 10, "incoming digest is accounted for and the directory stays at ten");
+    assert.ok(files.includes("incoming-bound-session.json"));
+    assert.ok(!files.includes("bound-0000.json"));
+    const updated = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { ...incoming, timestamp: "2026-12-21T00:00:00.000Z", summary: "updated" },
+    });
+    assert.equal(updated.incomplete, false, "same-session update remains writable after retention pruning");
+    files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 10);
+    assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "incoming-bound-session.json"))).summary, "updated");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("project runtime files require a verified ignore policy before publication", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;

@@ -252,7 +252,7 @@ test("frozen Prefix reserves stored bytes/tokens and returns only newly eligible
   const request = projectMemory({
     workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
     targets: ["src/a.ts"],
-    frozenPrefix: { factIds: startup.prefix!.factIds, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
+    frozenPrefix: { factIds: startup.prefix!.factIds, factTargets: startup.prefix!.factTargets, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
     facts: { user: [frozenGlobal, scopedGlobal], project: [scopedPinned], working: null, digests: [] },
   });
   const additions = request.prefix?.text ?? "";
@@ -266,11 +266,46 @@ test("frozen Prefix reserves stored bytes/tokens and returns only newly eligible
   assert.ok(request.bytes <= MEMORY_ADMISSION_LIMITS.totalBytes);
   const withoutTargets = projectMemory({
     workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
-    frozenPrefix: { factIds: startup.prefix!.factIds, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
+    frozenPrefix: { factIds: startup.prefix!.factIds, factTargets: startup.prefix!.factTargets, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
     facts: { user: [frozenGlobal, scopedGlobal], project: [scopedPinned], working: null, digests: [] },
   });
   assert.equal(withoutTargets.prefix, null, "nonmatching or absent targets add no scoped Prefix slot");
   assert.equal(withoutTargets.tokens, startup.prefix!.tokens);
+});
+
+test("frozen Prefix skips only the tier-qualified identity so a scoped project pin sharing a global ID is admitted", () => {
+  const sharedId = "shared-frozen-id";
+  const global = { ...fact(sharedId), statement: "GLOBAL-FROZEN-SHARED" };
+  const projectPinned = { ...fact(sharedId, { pinned: true, scope_paths: ["src/**"] }), statement: "PROJECT-FROZEN-SHARED" };
+  const startup = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [global], project: [projectPinned], working: null, digests: [] },
+  });
+  assert.ok(startup.prefix);
+  assert.ok(startup.prefix!.text.includes("GLOBAL-FROZEN-SHARED"));
+  assert.ok(!startup.prefix!.text.includes("PROJECT-FROZEN-SHARED"));
+  assert.deepEqual(startup.prefix!.factIds, [sharedId], "public fact_ids shape remains bare IDs");
+  assert.deepEqual(startup.prefix!.factTargets, [`global:${sharedId}`]);
+  const request = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    targets: ["src/a.ts"],
+    frozenPrefix: { factIds: startup.prefix!.factIds, factTargets: startup.prefix!.factTargets, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
+    facts: { user: [global], project: [projectPinned], working: null, digests: [] },
+  });
+  assert.ok(request.prefix, "matching project pin is returned as a new Prefix addition");
+  assert.match(request.prefix!.text, /PROJECT-FROZEN-SHARED/);
+  assert.doesNotMatch(request.prefix!.text, /GLOBAL-FROZEN-SHARED/, "frozen global fact is not repeated");
+  assert.deepEqual(request.prefix!.factIds, [sharedId]);
+  assert.deepEqual(request.prefix!.factTargets, [`project:${sharedId}`]);
+  assert.equal(request.omissions.some((item) => item.id === sharedId), false, "shared-ID project pin is not silently omitted");
+  const unmatched = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    targets: ["docs/guide.md"],
+    frozenPrefix: { factIds: startup.prefix!.factIds, factTargets: startup.prefix!.factTargets, tokens: startup.prefix!.tokens, bytes: startup.prefix!.bytes },
+    facts: { user: [global], project: [projectPinned], working: null, digests: [] },
+  });
+  assert.equal(unmatched.prefix, null, "nonmatching path does not admit the scoped project pin");
+  assert.ok(unmatched.omissions.some((item) => item.tier === "project" && item.id === sharedId && item.reason === "scope"));
 });
 
 test("memory pressure policy drops Recall, compacts/omits Working and omits Prefix additively", () => {

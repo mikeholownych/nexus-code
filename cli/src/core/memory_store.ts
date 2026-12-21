@@ -1876,13 +1876,21 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
   let retention: SessionDigestRetention = { pruned: 0, incomplete: true };
   withMemoryLock(paths, "project", () => {
     requireProjectIgnorePolicy(paths.workspace, true);
-    // Never extend a digest directory whose retention cannot be verified by the bounded scan.
+    // Never extend a digest directory whose retention cannot be verified by the bounded scan. A complete scan is
+    // pruned first so the incoming digest is accounted for before publication (including exactly at the scan bound).
     const sessionsState = inspectContainedDirectory(paths.workspace, paths.sessionsDir);
-    if (sessionsState === "ok" && sessionDigestScan(paths.sessionsDir).truncated) {
-      throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory exceeds the bounded retention scan; no new digest was written");
-    }
     if (sessionsState !== "ok" && sessionsState !== "absent") {
       throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory cannot be verified for retention; no new digest was written");
+    }
+    let prunedBefore = 0;
+    let incompleteBefore = false;
+    if (sessionsState === "ok") {
+      if (sessionDigestScan(paths.sessionsDir).truncated) {
+        throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory exceeds the bounded retention scan; no new digest was written");
+      }
+      const pre = pruneSessionDigests(paths);
+      prunedBefore = pre.pruned;
+      incompleteBefore = pre.incomplete;
     }
     const destination = path.join(paths.sessionsDir, name);
     if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
@@ -1893,7 +1901,8 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
       }
     }
     writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
-    retention = pruneSessionDigests(paths);
+    const post = pruneSessionDigests(paths);
+    retention = { pruned: prunedBefore + post.pruned, incomplete: incompleteBefore || post.incomplete };
   });
   return retention;
 }

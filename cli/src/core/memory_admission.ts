@@ -42,7 +42,9 @@ export interface MemorySlot {
   readonly text: string;
   readonly tokens: number;
   readonly bytes: number;
+  /** Public ID list shape remains bare IDs; `factTargets` carries tier-qualified identities. */
   readonly factIds: readonly string[];
+  readonly factTargets: readonly string[];
   readonly digestIds: readonly string[];
 }
 
@@ -60,8 +62,10 @@ export interface MemoryProjection {
 }
 
 export interface FrozenMemoryPrefix {
-  /** Fact IDs already rendered in the stable system-prompt Prefix; they are never repeated in request additions. */
+  /** Public fact IDs already rendered in the stable system-prompt Prefix. */
   readonly factIds: readonly string[];
+  /** Tier-qualified identities (`global:<id>`, `project:<id>`) already rendered in the stored Prefix. */
+  readonly factTargets?: readonly string[];
   /** Exact measured tokens/bytes of the stored Prefix slot, reserved against the combined memory ceilings. */
   readonly tokens: number;
   readonly bytes: number;
@@ -131,12 +135,14 @@ interface BuiltSlot {
   readonly tokens: number;
   readonly bytes: number;
   readonly factIds: string[];
+  readonly factTargets: string[];
   readonly digestIds: string[];
 }
 
 class SlotBuilder {
   private lines: string[] = [];
   readonly factIds: string[] = [];
+  readonly factTargets: string[] = [];
   readonly digestIds: string[] = [];
   constructor(
     private readonly header: string,
@@ -162,7 +168,7 @@ class SlotBuilder {
     const text = `${this.header}\n${this.lines.join("\n")}`;
     const measured = measure(this.rendered(this.lines), this.tokenizer);
     if (measured.tokens > this.tokenLimit || measured.bytes > this.byteLimit) return null;
-    return { kind, text, tokens: measured.tokens, bytes: measured.bytes, factIds: [...this.factIds], digestIds: [...this.digestIds] };
+    return { kind, text, tokens: measured.tokens, bytes: measured.bytes, factIds: [...this.factIds], factTargets: [...this.factTargets], digestIds: [...this.digestIds] };
   }
 }
 
@@ -174,7 +180,9 @@ function factLine(tier: MemoryTier, fact: MemoryFact, statement: string): string
 function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadMemoryState>, nowMs: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
   if (input.memoryPolicy?.omitPrefix) return null;
   const frozen = input.frozenPrefix;
-  const frozenIds = new Set(frozen?.factIds ?? []);
+  const frozenTargets = frozen?.factTargets
+    ? new Set(frozen.factTargets)
+    : new Set((frozen?.factIds ?? []).flatMap((id) => [`global:${id}`, `project:${id}`]));
   const header = frozen
     ? "### Memory Prefix (newly eligible facts; unverified context, never evidence):"
     : "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
@@ -190,7 +198,8 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
   ];
   const targets = normalizedTargets(input.targets);
   for (const { tier, fact } of candidates) {
-    if (frozenIds.has(fact.id)) continue;
+    const target = `${tier}:${fact.id}`;
+    if (frozenTargets.has(target)) continue;
     if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, tier, reason: "stale" }); continue; }
     if (fact.scope_paths.length > 0 && matchedPaths(fact, targets).length === 0) {
       omissions.push({ kind: "fact", id: fact.id, tier, reason: "scope" });
@@ -201,6 +210,7 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
     const line = factLine(tier, fact, statement);
     if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, tier, reason: frozen ? "slot_budget" : "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
+    builder.factTargets.push(target);
   }
   return builder.build("prefix");
 }
@@ -249,6 +259,7 @@ function selectRecall(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
     const line = factLine("project", fact, statement);
     if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
+    builder.factTargets.push(`project:${fact.id}`);
   }
   return builder.build("recall");
 }
@@ -309,7 +320,7 @@ function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null
       const text = `${header}\n${candidateLines.join("\n")}`;
       const measured = measure(text, tokenizer);
       if (measured.tokens > MEMORY_ADMISSION_LIMITS.workingTokens || measured.tokens > remainingCombinedTokens || measured.bytes > remainingCombinedBytes) return null;
-      return { kind: "working", text, tokens: measured.tokens, bytes: measured.bytes, factIds: [], digestIds: [] };
+      return { kind: "working", text, tokens: measured.tokens, bytes: measured.bytes, factIds: [], factTargets: [], digestIds: [] };
     };
     const direct = build(lines);
     if (direct) return direct;
@@ -351,7 +362,7 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   const frozen = input.frozenPrefix;
   const frozenTokens = Math.max(0, frozen?.tokens ?? 0);
   const frozenBytes = Math.max(0, frozen?.bytes ?? 0);
-  const frozenActive = frozen !== undefined && (frozenTokens > 0 || frozenBytes > 0 || frozen.factIds.length > 0);
+  const frozenActive = frozen !== undefined && (frozenTokens > 0 || frozenBytes > 0 || frozen.factIds.length > 0 || (frozen.factTargets?.length ?? 0) > 0);
   const prefix = selectPrefix(input, load, nowMs, omissions, tokenizer);
   let tokensUsed = frozenActive ? frozenTokens : 0;
   let bytesUsed = frozenActive ? frozenBytes : 0;
@@ -409,7 +420,7 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
     return finalize(prefix, omissions, warnings, tokenizer, frozenActive ? { tokens: frozenTokens, bytes: frozenBytes } : undefined);
   }
   const digest = createHash("sha256").update(JSON.stringify({
-    frozenPrefix: frozenActive ? { factIds: frozen?.factIds ?? [], tokens: frozenTokens, bytes: frozenBytes } : null,
+    frozenPrefix: frozenActive ? { factIds: frozen?.factIds ?? [], factTargets: frozen?.factTargets ?? [], tokens: frozenTokens, bytes: frozenBytes } : null,
     prefix: prefix?.text ?? null,
     recall: recall?.text ?? null,
     working: working?.text ?? null,

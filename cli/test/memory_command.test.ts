@@ -581,6 +581,57 @@ test("end-to-end provider payload carries scoped global and pinned project facts
   }
 });
 
+test("end-to-end provider receives global and matching scoped project pin once each when they share an ID", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "a.ts"), "export const value = 1;\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const gw = await startGateway((n) => n === 1
+    ? { kind: "tools", calls: [{ name: "read_file", args: { path: "src/a.ts" } }] }
+    : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Read the shared-ID fixture." } }] });
+  let agent: AutonomousAgent | undefined;
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    addConfirmed(options, 'add invariant "E2E-SHARED-ID-GLOBAL" --global');
+    addConfirmed(options, 'add invariant "E2E-SHARED-ID-PROJECT" --pinned --path "src/**"');
+    const globalFact = decodeMemory("user", fs.readFileSync(paths.userFacts)).map((fact) => ({ ...fact, id: "shared-e2e-id" }));
+    const projectFact = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => ({ ...fact, id: "shared-e2e-id" }));
+    fs.writeFileSync(paths.userFacts, encodeMemory("user", globalFact), { mode: 0o600 });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", projectFact), { mode: 0o600 });
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const result = await agent.runTurn("Read src/a.ts and then complete the task.");
+    assert.notEqual(result.execution, "BLOCKED", `turn should complete, got ${result.reason ?? result.execution}`);
+    assert.ok(gw.requests.length >= 2, `provider should receive the follow-up request after read_file, saw ${gw.requests.length}`);
+    const payloadText = (index: number): string => payloadMessageText(gw.requests[index]?.body?.messages);
+    const occurrences = (text: string, marker: string): number => text.split(marker).length - 1;
+    for (const index of [0, 1]) {
+      const payload = payloadText(index);
+      assert.equal(occurrences(payload, "E2E-SHARED-ID-GLOBAL"), 1, `provider request ${index} carries the global fact exactly once`);
+      assert.equal(occurrences(payload, "E2E-SHARED-ID-PROJECT"), 1, `provider request ${index} carries the matching scoped project pin exactly once`);
+    }
+    const storedSystem = String(agent.getMessages()[0]?.content ?? "");
+    assert.match(storedSystem, /E2E-SHARED-ID-GLOBAL/);
+    assert.doesNotMatch(storedSystem, /E2E-SHARED-ID-PROJECT/, "scoped project pin stays ephemeral outside the stored Prefix");
+    const firstSystem = String(gw.requests[0]?.body?.messages?.[0]?.content ?? "");
+    assert.ok(firstSystem.startsWith(storedSystem), "the matching project pin is appended after the stable prefix boundary");
+    assert.ok(firstSystem.slice(storedSystem.length).includes("E2E-SHARED-ID-PROJECT"));
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("promptless step and resume exclude historical scoped targets and include new observations", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;

@@ -548,7 +548,7 @@ export class AutonomousAgent {
   private inferenceContextManifests: InferenceContextManifest[] = [];
   private inferenceContextSequence = 0;
   /** Stored Prefix epoch rendered into messages[0]: request additions exclude these IDs and reserve their usage. */
-  private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], tokens: 0, bytes: 0 };
+  private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
   private memoryPrefixDigest = "";
   /** Provenance of the last prompt assembled by buildSystemPrompt, attached to the system message when installed. */
   private memoryPromptProvenance?: MemoryPromptProvenance;
@@ -3629,7 +3629,7 @@ export class AutonomousAgent {
   }
 
   /** Fresh startup-Prefix snapshot from the current stores/authority; used for build, revalidation and restore. */
-  private currentMemoryPrefix(): { text: string; factIds: string[]; tokens: number; bytes: number; digest: string } | null {
+  private currentMemoryPrefix(): { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null {
     if (this.depth > 0 || this.isolatedReviewer || this.memoryShedding.prefix) return null;
     try {
       const projection = projectMemory({
@@ -3645,6 +3645,7 @@ export class AutonomousAgent {
       return {
         text: prefix.text,
         factIds: [...prefix.factIds],
+        factTargets: [...prefix.factTargets],
         tokens: prefix.tokens,
         bytes: prefix.bytes,
         digest: createHash("sha256").update(prefix.text).digest("hex"),
@@ -3704,7 +3705,7 @@ export class AutonomousAgent {
         const content = this.buildSystemPrompt();
         this.installSystemPromptContent(first, content);
       } else {
-        this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+        this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
         this.memoryPrefixDigest = "";
       }
     }
@@ -3740,13 +3741,13 @@ export class AutonomousAgent {
     this.resetMemoryShedding();
     const first = this.messages?.[0];
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) {
-      this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
       this.memoryPrefixDigest = "";
       return;
     }
     if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
         !first.content.includes("### Operating Rules:")) {
-      this.memoryPrefixEpoch = { factIds: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
       this.memoryPrefixDigest = "";
       return;
     }
@@ -3791,7 +3792,7 @@ export class AutonomousAgent {
    */
   private restoreLegacyMemoryPrefix(
     first: ChatMessage,
-    fresh: { text: string; factIds: string[]; tokens: number; bytes: number; digest: string } | null,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
   ): void {
     const content = String(first.content ?? "");
     const { rulesSection, generatedTail } = this.legacyPromptParts();
@@ -3844,7 +3845,7 @@ export class AutonomousAgent {
     memoryStart: number,
     memoryEnd: number,
     insertAt: number,
-    fresh: { text: string; factIds: string[]; tokens: number; bytes: number; digest: string } | null,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
   ): void {
     const original = String(first.content ?? "");
     const hasOld = memoryStart < memoryEnd;
@@ -3879,8 +3880,8 @@ export class AutonomousAgent {
       this.messages[0] = withPromptProvenance(first, content, provenance);
     }
     this.memoryPrefixEpoch = fresh
-      ? { factIds: fresh.factIds, tokens: fresh.tokens, bytes: fresh.bytes }
-      : { factIds: [], tokens: 0, bytes: 0 };
+      ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
     this.memoryPrefixDigest = fresh?.digest ?? "";
   }
 
@@ -5896,8 +5897,8 @@ export class AutonomousAgent {
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const memoryPrefix = this.currentMemoryPrefix();
     this.memoryPrefixEpoch = memoryPrefix
-      ? { factIds: memoryPrefix.factIds, tokens: memoryPrefix.tokens, bytes: memoryPrefix.bytes }
-      : { factIds: [], tokens: 0, bytes: 0 };
+      ? { factIds: memoryPrefix.factIds, factTargets: memoryPrefix.factTargets, tokens: memoryPrefix.tokens, bytes: memoryPrefix.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
     this.memoryPrefixDigest = memoryPrefix?.digest ?? "";
     const memorySection = memoryPrefix ? `\n${memoryPrefix.text}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
