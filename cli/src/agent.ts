@@ -3428,8 +3428,10 @@ export class AutonomousAgent {
     this.revalidateMemoryPrefixForRequest(messages);
     let memoryDigest = this.memoryPrefixDigest || "none";
     const memoryEligible = messages.length > 0 && this.depth === 0 && !this.isolatedReviewer && this.isolatedSystemPrompt === undefined;
-    // Extract targets before the pinned ledger is inserted: indices refer to the stored/source conversation.
+    // Extract targets and the Working anchor before generated projections are inserted: indices refer to the source.
     const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages) : [];
+    const sourceTurnStart = memoryEligible ? this.memoryTurnStartFor(messages) : messages.length;
+    let ledgerOffset = 0;
     const ledger = this.objective;
     if (ledger && this.durable && messages.length > 0) {
       const inContext = this.objectiveInContext(messages);
@@ -3439,6 +3441,7 @@ export class AutonomousAgent {
         const { presentCalls } = observationPresence(messages);
         const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
         messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+        ledgerOffset = 1;
       }
     }
     if (!memoryEligible) {
@@ -3470,11 +3473,9 @@ export class AutonomousAgent {
       if (projection.recall) memoryPrelude.push({ role: "system", content: projection.recall.text });
       if (memoryPrelude.length) messages = [messages[0], ...memoryPrelude, ...messages.slice(1)];
       if (projection.working) {
-        let lastUser = -1;
-        for (let i = messages.length - 1; i >= 0; i--) {
-          if (messages[i]?.role === "user") { lastUser = i; break; }
-        }
-        const at = lastUser >= 0 ? lastUser : messages.length;
+        // Working belongs before the turn's first operator message (or autonomous boundary), after projections.
+        const shifted = sourceTurnStart > 0 ? sourceTurnStart + ledgerOffset + memoryPrelude.length : -1;
+        const at = shifted >= 0 && shifted <= messages.length ? shifted : messages.length;
         messages = [...messages.slice(0, at), { role: "system", content: projection.working.text }, ...messages.slice(at)];
       }
     } catch {

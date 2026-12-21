@@ -702,8 +702,9 @@ function similarity(a: string, b: string): number {
 }
 
 function criticalTokens(statement: string): Set<string> {
-  const text = statement.normalize("NFKC").toLowerCase();
+  const text = statement.normalize("NFKC");
   const out = new Set<string>();
+  // Literals, paths, symbols and commands stay case-sensitive: on Linux src/App.ts and src/app.ts differ.
   for (const match of text.matchAll(/["'`][^"'`]+["'`]|\d+(?:\.\d+)?|[\w.-]*\/[\w./-]*|[\w-]+\(\)?|[\w-]+::[\w-]+/gu)) out.add(match[0]);
   for (const word of ["not", "never", "no", "without", "avoid", "must", "only"]) {
     if (tokensForStatement(text).includes(word)) out.add(`neg:${word}`);
@@ -1131,11 +1132,16 @@ function checkPinCap(facts: readonly MemoryFact[], tier: MemoryTier): void {
   if (encodedFactsBytes(pinned) > cap) throw new MemoryStoreError("MEMORY_PIN_FULL", `pinned ${tier} facts exceed ${cap} bytes`);
 }
 
+function isDuplicateStatement(a: string, b: string): boolean {
+  if (a.normalize("NFKC") === b.normalize("NFKC")) return true;
+  return similarity(a, b) >= 0.80 && sameCritical(a, b);
+}
+
 function findDuplicate(facts: readonly MemoryFact[], category: MemoryCategory, scopes: readonly string[], statement: string): MemoryFact | undefined {
-  const normalized = statement.normalize("NFKC").toLowerCase();
+  const normalized = statement.normalize("NFKC");
   const candidates = facts.filter((fact) => fact.category === category && sameScope(fact.scope_paths, scopes));
   for (const fact of candidates) {
-    if (fact.statement.normalize("NFKC").toLowerCase() === normalized) return fact;
+    if (fact.statement.normalize("NFKC") === normalized) return fact;
   }
   let best: { fact: MemoryFact; score: number } | undefined;
   for (const fact of candidates) {
@@ -1240,6 +1246,8 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
       tokens: estimateFactTokens(statement), created_at: nowText, last_used_at: nowText, use_count: 0,
       supersedes: superseded?.id ?? null,
     };
+    // Validate the assembled record (including scope paths and metadata) before any preview or publication decision.
+    if (scrubFact(fact).unsafe) throw new MemoryStoreError("MEMORY_SECRET", "sensitive content cannot be stored as memory");
     const proposed = [...facts, fact];
     checkPinCap(proposed, tier);
     let kept = proposed;
@@ -1707,13 +1715,18 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
       const used = Date.parse(fact.last_used_at);
       return !Number.isFinite(used) || nowMs - used > MEMORY_LIMITS.staleEnvDays * 86_400_000;
     })());
-    const seen = new Map<string, MemoryFact>();
+    const seen = new Map<string, MemoryFact[]>();
     const duplicates: MemoryFact[] = [];
     for (const fact of [...facts].sort((a, b) => scoreOf(b, nowMs) - scoreOf(a, nowMs) || a.id.localeCompare(b.id))) {
       if (fact.pinned) continue;
-      const key = `${fact.category}\0${fact.scope_paths.join("\0")}\0${fact.statement.normalize("NFKC").toLowerCase()}`;
-      if (seen.has(key)) duplicates.push(fact);
-      else seen.set(key, fact);
+      const key = `${fact.category}\0${fact.scope_paths.join("\0")}`;
+      const group = seen.get(key) ?? [];
+      if (group.some((existing) => isDuplicateStatement(fact.statement, existing.statement))) {
+        duplicates.push(fact);
+      } else {
+        group.push(fact);
+        seen.set(key, group);
+      }
     }
     const ids = new Set([...stale, ...duplicates].map((fact) => fact.id));
     return facts.filter((fact) => ids.has(fact.id));

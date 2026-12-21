@@ -2,7 +2,7 @@
 import { test, describe, afterEach } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { AutonomousAgent } from "../src/agent.js";
+import { AutonomousAgent, ContextBudgetError } from "../src/agent.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { exitCodeForTurn } from "../src/core/turn.js";
 import { gateway, repo, mute, roles } from "./helpers/capacity_fixture.js";
@@ -38,4 +38,32 @@ describe("D4 context capacity after earlier steps ran", () => {
     }
   });
 
+  test("recovery admission refusal returns the structured capacity result and keeps prior tool evidence", async () => {
+    const gw = await gateway((n) => (n === 1 ? { tool: { name: "read_file", args: { path: "notes.txt" } } } : { text: "unexpected" }));
+    const ws = repo({ "notes.txt": "ordinary notes" });
+    const agent = mute(new AutonomousAgent({ endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, workspace: ws, shell: "bash", contextLimit: 30000 } as any));
+    try {
+      const internals = agent as unknown as {
+        refreshAdmittedRequestForRecovery: (...args: unknown[]) => Promise<unknown>;
+      };
+      const original = internals.refreshAdmittedRequestForRecovery.bind(agent);
+      let refreshCalls = 0;
+      internals.refreshAdmittedRequestForRecovery = async (...args: unknown[]) => {
+        refreshCalls++;
+        if (refreshCalls >= 2) {
+          throw new ContextBudgetError(29000, 1000, 1000, 30000, { source: "client_estimate" });
+        }
+        return original(...args);
+      };
+      const result = await quiet(() => agent.runTurn("read the notes file"));
+      assert.equal(result.execution, "BLOCKED");
+      assert.equal(result.reason, "CONTEXT_CAPACITY_EXCEEDED");
+      assert.equal(result.capacity?.modelCalled, true);
+      assert.equal(result.capacity?.pendingMessageRetained, true);
+      assert.ok(roles(agent).includes("u") && roles(agent).includes("a") && roles(agent).includes("t"), "prior conversation and tool evidence stay in history");
+      assert.equal(gw.requests, 1, "the refused recovery submission was not sent");
+    } finally {
+      agent.shutdown(); await gw.close(); fs.rmSync(ws, { recursive: true, force: true });
+    }
+  });
 });

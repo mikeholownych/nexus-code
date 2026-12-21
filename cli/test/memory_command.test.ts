@@ -570,6 +570,45 @@ test("end-to-end provider payload carries scoped global and pinned project facts
   }
 });
 
+test("Working projection stays before the operator message with a generated skill note and prelude", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  let agent: AutonomousAgent | undefined;
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    addConfirmed(options, 'add invariant "WORKING-ANCHOR-SCOPED-FACT" --global --path "src/**"');
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    saveWorkingState({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      state: {
+        session_id: agent.getTaskId(), active_goal: "WORKING-ANCHOR-ACTIVE-GOAL", modified_files: ["src/a.ts"],
+        verified_invariants: [], failed_attempts: [], next_step: "WORKING-ANCHOR-NEXT-STEP", tokens: 12,
+      },
+    });
+    const source: ChatMessage[] = [
+      { role: "system", content: String(agent.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "Review src/a.ts for the working anchor" },
+      { role: "user", content: "[Nexus skill note] generated after operator submission", harness: "skill-note" },
+    ];
+    const shaped = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(agent, source);
+    const operatorIndex = shaped.findIndex((message) => message.role === "user" && message.harness === undefined);
+    const workingIndex = shaped.findIndex((message) => message.role === "system" && String(message.content).includes("WORKING-ANCHOR-ACTIVE-GOAL"));
+    const preludeIndex = shaped.findIndex((message) => message.role === "system" && String(message.content).includes("WORKING-ANCHOR-SCOPED-FACT"));
+    assert.ok(workingIndex > 0 && operatorIndex > workingIndex, `Working (${workingIndex}) is before the operator message (${operatorIndex})`);
+    assert.ok(preludeIndex > 0 && preludeIndex < workingIndex, "Working follows the ephemeral memory prelude");
+    assert.equal(shaped.filter((message) => message.harness === "skill-note").length, 1, "generated skill note remains present");
+  } finally {
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("scoped memory follows the current turn's explicit paths and drops earlier turns' targets", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;

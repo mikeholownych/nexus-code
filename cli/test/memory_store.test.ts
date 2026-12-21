@@ -958,3 +958,47 @@ test("archive-only deletion retries cleanly when the active facts file is absent
     f.cleanup();
   }
 });
+
+test("assembled facts validate scope paths for secrets in preview and publication", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    const input = {
+      workspace: f.workspace, homeDir: f.home, tier: "project" as const, trusted: true,
+      category: "invariant" as const, statement: "Keep the build reproducible",
+      scopePaths: ["src/AKIAIOSFODNN7EXAMPLE/**"], now: NOW,
+    };
+    assert.throws(() => addMemoryFact({ ...input, dryRun: true }), /MEMORY_SECRET/);
+    assert.equal(fs.existsSync(paths.projectFacts), false, "preview writes no fact bytes");
+    assert.throws(() => addMemoryFact(input), /MEMORY_SECRET/);
+    assert.equal(fs.existsSync(paths.projectFacts), false, "publication writes no fact bytes");
+    const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
+    assert.equal(loaded.projectFacts.length, 0);
+    assert.equal(loaded.blocked.project, false);
+    assert.deepEqual(loaded.diagnostics, []);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("case-sensitive identifiers remain distinct for deduplication and prune", () => {
+  const f = fixture();
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const first = addMemoryFact({ ...options, tier: "project", category: "invariant", statement: "Keep src/App.ts stable" });
+    assert.throws(() => addMemoryFact({ ...options, tier: "project", category: "invariant", statement: "Keep src/app.ts stable" }), /MEMORY_CONFLICT/);
+    const paths = memoryPaths(f.workspace, f.home);
+    assert.equal(decodeMemory("project", fs.readFileSync(paths.projectFacts)).length, 1);
+    const base = first.fact;
+    const second: MemoryFact = { ...base, id: "b".repeat(32), statement: "Keep src/app.ts stable" };
+    const third: MemoryFact = { ...base, id: "c".repeat(32), statement: "Run make build always" };
+    const fourth: MemoryFact = { ...base, id: "d".repeat(32), statement: "run make build always" };
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [base, second, third, fourth]));
+    const pruned = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
+    const ids = pruned.candidates.map((fact) => fact.id);
+    assert.ok(!ids.includes(base.id) && !ids.includes(second.id), "path-case conflict is not treated as a redundant duplicate");
+    assert.equal(ids.filter((id) => id === third.id || id === fourth.id).length, 1, "case-folded non-identifier duplicate is still prunable");
+  } finally {
+    f.cleanup();
+  }
+});

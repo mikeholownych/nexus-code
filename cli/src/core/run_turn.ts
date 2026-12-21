@@ -349,8 +349,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       : taskPrompt;
 
     const historyBeforeSubmission = this.messages.length;
-    this.memoryTurnStartIndex = historyBeforeSubmission;
     if (!skipPromptSubmission) {
+      this.memoryTurnStartIndex = historyBeforeSubmission;
       const operatorMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
@@ -367,6 +367,34 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     const pendingMessageChars = typeof effectiveUserContent === "string" ? effectiveUserContent.length : JSON.stringify(effectiveUserContent).length;
 
     let capacityBlock: CapacityRecord | null = null;
+    const recordCapacityRefusal = (err: ContextBudgetError): void => {
+      // Fail-closed admission refused the request before any inference call. A refusal is a bounded
+      // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
+      // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
+      // the conversation and tool evidence are kept untouched.
+      const modelCalled = stepsUsed > 0;
+      let retained = true;
+      if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
+        this.messages.length = historyBeforeSubmission;
+        retained = false;
+        // The withdrawn submission is not the objective either.
+        this.objective = priorLedger;
+        this.persistProgress({ messages: true });
+      }
+      capacityBlock = {
+        promptCountSource: err.count.source,
+        ...(err.count.unmeasured ? { unmeasured: err.count.unmeasured } : {}),
+        ...(err instanceof LedgerNotRetainedError ? { missingRequirements: err.missingRequirements } : {}),
+        estimatedPromptTokens: err.estimatedTokens,
+        completionReserveTokens: err.completionReserveTokens,
+        toolResponseReserveTokens: err.toolResponseReserveTokens,
+        contextLimit: err.contextLimit,
+        step: currentStep,
+        modelCalled,
+        pendingMessageRetained: retained,
+        pendingMessageChars,
+      };
+    };
     let modelStop: ModelStop = "NONE";
     let finalOutputComplete = false;
     let previousReplyEmpty = false;
@@ -834,32 +862,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           break;
         }
         if (!(err instanceof ContextBudgetError)) throw err;
-        // Fail-closed admission refused the request before any inference call. A refusal is a bounded
-        // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
-        // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
-        // the conversation and tool evidence are kept untouched.
-        const modelCalled = stepsUsed > 0;
-        let retained = true;
-        if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
-          this.messages.length = historyBeforeSubmission;
-          retained = false;
-          // The withdrawn submission is not the objective either.
-          this.objective = priorLedger;
-          this.persistProgress({ messages: true });
-        }
-        capacityBlock = {
-          promptCountSource: err.count.source,
-          ...(err.count.unmeasured ? { unmeasured: err.count.unmeasured } : {}),
-          ...(err instanceof LedgerNotRetainedError ? { missingRequirements: err.missingRequirements } : {}),
-          estimatedPromptTokens: err.estimatedTokens,
-          completionReserveTokens: err.completionReserveTokens,
-          toolResponseReserveTokens: err.toolResponseReserveTokens,
-          contextLimit: err.contextLimit,
-          step: currentStep,
-          modelCalled,
-          pendingMessageRetained: retained,
-          pendingMessageChars,
-        };
+        recordCapacityRefusal(err);
         break;
       }
       if (persistenceFailure) break;
@@ -986,7 +989,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         }
         if (err instanceof ContextBudgetError) {
           this.ui.stopSpinner(false, `Inference error: ${err.message}`);
-          throw err;
+          recordCapacityRefusal(err);
+          break;
         }
         if (streamedTokens) process.stdout.write("\n");
         if (err instanceof RecoveryCancelled) {
