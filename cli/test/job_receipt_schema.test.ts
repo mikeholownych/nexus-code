@@ -198,7 +198,8 @@ function withRuns(op: DurableOperationState, index: number, revision: string, ..
   validateOperationState(op);
 }
 function verifiedUnit(op: DurableOperationState, index: number, status: string, at: string, command?: string) {
-  Object.assign(op.units[index], { status: "COMPLETE", result: { summary: "done", completedAt: at, resourceId: "r1", outcome: "VERIFIED", verification: verification(status, command) } });
+  // As the runner records a verifier run it bound to the frozen candidate.
+  Object.assign(op.units[index], { status: "COMPLETE", result: { summary: "done", completedAt: at, resourceId: "r1", outcome: "VERIFIED", verification: { ...verification(status, command), frozenCandidateRelationship: "bound" } } });
 }
 const statusOf = (j: JobRecord, op: DurableOperationState) => buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED });
 
@@ -348,4 +349,34 @@ test("a blocked operation produced by the scheduler puts the required decision f
   assert.match(receipt.summary, /^BLOCKED: unit 'second'/);
   assert.deepEqual(receipt.pending_decisions.map((d) => d.id), ["second#1", "task#1"], "the required decision leads, then the advisory one");
   assert.match(JSON.stringify(buildJobStatus(j, op, receipt)), /"pending_decisions":\[\{"id":"second#1"/);
+});
+
+// Review cycle 2: a unit receipt proves the current candidate only when the runner bound it to that candidate.
+test("a newer unit pass that is unbound, filtered or not established cannot answer for a failed or pending frozen check", () => {
+  const j = job();
+  const weak: Array<[string, (v: NonNullable<NonNullable<DurableOperationState["units"][number]["result"]>["verification"]>) => void]> = [
+    ["not_established", (v) => { v.frozenCandidateRelationship = "not_established"; }],
+    ["filtered", (v) => { v.filtered = true; }],
+    ["definition unbound", (v) => { v.definitionBound = false; }],
+    ["no relationship on a frozen unit", (v) => { delete v.frozenCandidateRelationship; }],
+  ];
+  for (const [label, weaken] of weak) {
+    for (const [check, expected] of [["FAILED", "FAILED"], ["PENDING", "UNKNOWN"]] as const) {
+      const op = operation(j.operationId);
+      verifiedUnit(op, 0, "PASSED", "2026-11-24T10:09:00.000Z");
+      weaken(op.units[0].result!.verification!);
+      freeze(op, 0, REV_B);
+      withRuns(op, 0, REV_B, operatorRun(check, "2026-11-24T10:02:00.000Z"));
+      const receipt = statusOf(j, op);
+      assert.equal(receipt.verifier?.status, expected, `${label} against a ${check} check`);
+      assert.equal(buildJobStatus(j, op, receipt).receipt?.verifier?.status, expected, `${label}: the JSON status agrees`);
+    }
+  }
+  // Bound, it does count: the newest evidence decides.
+  const bound = operation(j.operationId);
+  verifiedUnit(bound, 0, "PASSED", "2026-11-24T10:09:00.000Z");
+  bound.units[0].result!.verification!.frozenCandidateRelationship = "bound";
+  freeze(bound, 0, REV_B);
+  withRuns(bound, 0, REV_B, operatorRun("FAILED", "2026-11-24T10:02:00.000Z"));
+  assert.equal(statusOf(j, bound).verifier?.status, "PASSED");
 });

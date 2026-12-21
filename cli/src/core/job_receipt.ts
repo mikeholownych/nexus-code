@@ -135,7 +135,11 @@ function recordedVerifierRun(operation: DurableOperationState | undefined, comma
   for (const unit of units) {
     for (const [at, run] of [[unit.failedRun?.at, unit.failedRun?.verification], [unit.result?.completedAt, unit.result?.verification]] as const) {
       if (!run) continue;
-      if (run.command !== command || run.frozenCandidateRelationship === "stale_mismatch") { excluded = true; continue; }
+      // A receipt proves the current candidate only when the runner bound it to the frozen one: not stale, not
+      // unestablished, not filtered, its definition bound. A unit with no frozen candidate (no isolation) has nothing to bind to.
+      const frozen = operation?.git?.units[unit.id]?.frozenCandidate !== undefined;
+      const bound = run.frozenCandidateRelationship === "bound" || (run.frozenCandidateRelationship === undefined && !frozen);
+      if (run.command !== command || !bound || run.filtered === true || run.definitionBound === false) { excluded = true; continue; }
       evidence.push({ at: at === undefined ? NaN : Date.parse(at), status: run.status });
     }
   }
