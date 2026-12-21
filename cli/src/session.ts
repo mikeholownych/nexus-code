@@ -321,8 +321,8 @@ export class SessionManager {
     return {
       createdAt: typeof createdAt === "string" && !Number.isNaN(Date.parse(createdAt)) ? createdAt : undefined,
       pinned: typeof raw.pinned === "boolean" ? raw.pinned : undefined,
-      forkedFrom: from && typeof from === "object" && typeof from.sessionId === "string" && from.sessionId
-        && typeof from.atMessage === "number" && Number.isSafeInteger(from.atMessage)
+      forkedFrom: from && typeof from === "object" && typeof from.sessionId === "string" && from.sessionId.trim()
+        && typeof from.atMessage === "number" && Number.isSafeInteger(from.atMessage) && from.atMessage >= 1
         && typeof from.at === "string" && !Number.isNaN(Date.parse(from.at))
         ? { sessionId: from.sessionId, atMessage: from.atMessage, at: from.at }
         : undefined,

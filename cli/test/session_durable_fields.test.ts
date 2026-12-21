@@ -135,7 +135,7 @@ function interactiveWriters(f: ReturnType<typeof fixture>) {
   const agent = { ...f.agent(f.durableState("unused")), getMessages: () => messages };
   return {
     repl(id: string) {
-      const repl = Object.create(InteractiveRepl.prototype) as any;
+      const repl = Object.create(InteractiveRepl.prototype) as Record<string, unknown> & { saveCurrentSession(title: string): void };
       repl.app = { getTaskState: () => ({}) };
       repl.agent = agent;
       repl.sessionManager = f.manager;
@@ -144,7 +144,7 @@ function interactiveWriters(f: ReturnType<typeof fixture>) {
       repl.saveCurrentSession("progress");
     },
     sidecar(id: string) {
-      const sidecar = Object.create(SidecarServer.prototype) as any;
+      const sidecar = Object.create(SidecarServer.prototype) as Record<string, unknown> & { saveSession(title: string): void };
       sidecar.app = {
         getTaskState: () => ({}), getAgent: () => agent, getConfig: () => ({ workspace: f.workspace, model: "m" }),
         getSessionManager: () => f.manager, getActiveValidationReceipt: () => null,
@@ -211,9 +211,9 @@ test("interactive progress writes keep creation time and fork lineage (D199)", (
   } finally { f.cleanup(); }
 });
 
-function editStored(f: ReturnType<typeof fixture>, id: string, edit: (record: any) => void): void {
+function editStored(f: ReturnType<typeof fixture>, id: string, edit: (record: Record<string, unknown>) => void): void {
   const file = f.manager.getStateManager().getStateFilePath(id);
-  const record = JSON.parse(fs.readFileSync(file, "utf8"));
+  const record = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
   edit(record);
   fs.writeFileSync(file, JSON.stringify(record));
 }
@@ -223,13 +223,16 @@ test("a corrupt stored field never overrides what the writer supplies (D198, D19
   try {
     const good = "2025-03-04T05:06:07.000Z";
     const lineage = { sessionId: "src", atMessage: 2, at: good };
-    const cases: Array<[string, any, any, any]> = [
+    const cases: Array<[string, unknown, unknown, unknown]> = [
       ["garbage date", "garbage", "yes", "x"],
       ["empty date", "", 1, { sessionId: "src" }],
       ["numeric date", 12345, null, { sessionId: "src", atMessage: "2", at: good }],
       ["object date", {}, [], null],
       ["empty source id", good, "yes", { sessionId: "", atMessage: 2, at: good }],
       ["fractional cut", good, "yes", { sessionId: "src", atMessage: 1.5, at: good }],
+      ["zero cut", good, "yes", { sessionId: "src", atMessage: 0, at: good }],
+      ["negative cut", good, "yes", { sessionId: "src", atMessage: -2, at: good }],
+      ["blank source id", good, "yes", { sessionId: "  ", atMessage: 2, at: good }],
       ["unparseable fork time", good, "yes", { sessionId: "src", atMessage: 2, at: "zz" }],
     ];
     for (const [name, createdAt, pinned, forkedFrom] of cases) {
@@ -249,7 +252,7 @@ test("a corrupt stored field never overrides what the writer supplies (D198, D19
       assert.equal(omitted.createdAt, good, name);
       assert.equal(Object.hasOwn(omitted, "pinned"), false, name);
       assert.equal(Object.hasOwn(omitted, "forkedFrom"), false, name);
-      assert.equal(f.manager.listSessions().find((s: any) => s.id === id)?.pinned ?? false, false, name);
+      assert.equal(f.manager.listSessions().find((s) => s.id === id)?.pinned ?? false, false, name);
     }
   } finally { f.cleanup(); }
 });
@@ -259,7 +262,7 @@ test("a writer's null pin falls back to the stored pin, and updatedAt strictly a
   try {
     f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: true, messages: [] });
     editStored(f, "np", (r) => { r.updatedAt = "2020-01-01T00:00:00.000Z"; });
-    f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: null as any, messages: [] });
+    f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: null as unknown as boolean, messages: [] });
     const saved = f.manager.loadSession("np")!;
     assert.equal(saved.pinned, true);
     assert.ok(Date.parse(saved.updatedAt) > Date.parse("2020-01-01T00:00:00.000Z"));
