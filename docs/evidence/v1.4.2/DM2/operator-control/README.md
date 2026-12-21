@@ -323,6 +323,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   generated prompt from current state. Tests cover metadata and stripped-legacy paths with absent, changed and shortened
   rules, quoted full skills/knowledge/memory markers and no actual catalog, no-op byte equality, and catalog changes.
 
+`25379507d` addresses the twenty-fourth independent review of `1a431b376`:
+
+- Legacy Prefix spans are validated against the canonical `memory_v1` fact schema: IDs accept the full
+  `[A-Za-z0-9_-]{1,128}` alphabet (so `orchard-rule_1` and mixed-ID sections are parsed), every fact line is checked,
+  and a partially valid/malformed span is rejected and rebuilt from current authorized state instead of leaving stale
+  bytes. Tests cover non-hex and mixed-ID deleted Prefix records.
+- Legacy restore verifies the span only at the boundary proven by the current rule block or generated tail; memory-like
+  examples quoted inside rules are never treated as generated memory and stay byte-identical when no Prefix exists.
+- Provenance offset documentation now states UTF-16 code-unit offsets (JavaScript string lengths/slices), matching the
+  implementation for non-ASCII prompts.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -375,4 +386,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `2f1cb00b4`: same gates exit 0; focused suites 133 passed on Node 24 and 133 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
 - Follow-up `d9c72ab15`: same gates exit 0; focused suites 134 passed on Node 24 and 134 on Node 22; isolated
+  `request_shape` and `context_convergence` tests pass.
+- Follow-up `25379507d`: same gates exit 0; focused suites 135 passed on Node 24 and 135 on Node 22; isolated
   `request_shape` and `context_convergence` tests pass.
