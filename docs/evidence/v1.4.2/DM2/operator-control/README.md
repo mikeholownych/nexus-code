@@ -837,3 +837,11 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up prepared-delete destination binding and worktree project lock fixes for `fb47cec9a`: same gates exit 0;
   focused suites including skill injection, capacity, sidecar and OpenAI chat protocol tests 284 passed on Node 24 and
   284 passed on Node 22 (sequential files); isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up `1532bf424` for reviews 7910020039, 7910084414 and 7910350896: `tsc`, build, lint, no-new-`any`, sdk-first,
+  complexity and format gates exit 0; focused hidden-format, admission, `/memory`, lock, journal and compaction
+  regressions pass; full focused suites including skill injection, capacity, sidecar and OpenAI chat protocol tests
+  308 passed on Node 24 and 308 passed on Node 22 (sequential files); isolated `request_shape` and
+  `context_convergence` tests pass. Add-journal destination digests and confined lock opening replace path-bearing
+  journals and `a+` lock opens; model file tools cannot write memory roots; hidden-format text is rejected on write and
+  admission and escaped in display; frozen Prefix epochs stay byte-stable for rules/skills/knowledge while destructive
+  drift is patched in the verified span, including compaction candidates.
