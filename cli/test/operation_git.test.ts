@@ -509,6 +509,9 @@ test("a conflicting unit stops the operation with a MERGE_CONFLICT decision", as
   assert.ok(blocked);
   assert.equal(blocked!.blocked?.decision.cause, "MERGE_CONFLICT");
   assert.match(blocked!.blocked!.decision.question, /conflicts/);
+  // A unit branch that merged the integration branch cannot be frozen (#1573), so that recovery must not be advised.
+  assert.doesNotMatch(blocked!.blocked!.decision.question, /Merge .* into the unit's branch|resolve and commit/);
+  assert.match(blocked!.blocked!.decision.question, /revise the unit|stop the operation and rerun the unit from the current integration tip/);
   assert.deepEqual(blocked!.blocked!.decision.options.map((option) => option.action.kind), ["retry", "revise", "cancel_operation"]);
   assert.equal(git(state.git!.integrationWorktree, ["status", "--porcelain"]), "", "the conflicting merge is aborted");
 });
