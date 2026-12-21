@@ -1337,6 +1337,30 @@ test("add and prune previews require a fresh matching confirmation and reject st
   }
 });
 
+test("list admission labels are tier-qualified when global and project stores share a fact ID", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "global", trusted: true, category: "invariant", statement: "GLOBAL-SHARED-ID-FACT", now: NOW });
+    addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "PROJECT-SHARED-ID-FACT", scopePaths: ["src/**"], now: NOW });
+    const globalFact = decodeMemory("user", fs.readFileSync(paths.userFacts)).map((fact) => ({ ...fact, id: "shared-id" }));
+    const projectFact = decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => ({ ...fact, id: "shared-id" }));
+    fs.writeFileSync(paths.userFacts, encodeMemory("user", globalFact), { mode: 0o600 });
+    fs.writeFileSync(paths.projectFacts, encodeMemory("project", projectFact), { mode: 0o600 });
+    const listed = executeMemoryCommand("list --json", { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+    assert.equal(listed.success, true, listed.output);
+    const report = JSON.parse(listed.output);
+    const globalEntry = report.facts.find((item: { tier: string }) => item.tier === "global");
+    const projectEntry = report.facts.find((item: { tier: string }) => item.tier === "project");
+    assert.equal(globalEntry.admission.slot, "prefix", "admitted global fact keeps its prefix label");
+    assert.equal(projectEntry.admission.slot, null, "scoped project fact with the same ID is not marked admitted");
+    assert.equal(projectEntry.admission.reason, "scope");
+    assert.ok(report.admission.omissions.some((item: { kind: string; tier?: string; id: string; reason: string }) => item.kind === "fact" && item.tier === "project" && item.id === "shared-id" && item.reason === "scope"), "omission carries its tier");
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("prune previews report candidate sizes and retained pins in text and JSON", () => {
   const f = fixture();
   try {

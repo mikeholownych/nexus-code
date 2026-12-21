@@ -394,28 +394,26 @@ test("session digest retention prioritizes timestamps rather than filenames and 
       session_id: sessionId, timestamp, branch: "main", summary: `summary-${sessionId}`,
       touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
     });
-    const names: string[] = [];
+    const backupPath = path.join(paths.sessionsDir, "backup-copy.json");
+    fs.writeFileSync(backupPath, encodeMemory("digest", makeDigest("backup-session", "2026-12-30T00:00:00.000Z")), { mode: 0o600 });
     for (let i = 0; i < 11; i++) {
-      const sessionId = `${String(i).padStart(2, "0")}-session`;
-      const name = i === 0 ? "zzz-old.json" : `${String(i).padStart(2, "0")}-session.json`;
+      const sessionId = i === 0 ? "zzzz-old-session" : i === 10 ? "aaaa-new-session" : `session-${String(i).padStart(2, "0")}`;
       const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString();
-      const digest = { ...makeDigest(sessionId, timestamp), session_id: i === 0 ? "old-session" : sessionId };
-      fs.writeFileSync(path.join(paths.sessionsDir, name), encodeMemory("digest", digest), { mode: 0o600 });
-      names.push(name);
+      const digest = makeDigest(sessionId, timestamp);
+      fs.writeFileSync(path.join(paths.sessionsDir, `${sessionId}.json`), encodeMemory("digest", digest), { mode: 0o600 });
     }
-    // Filename order puts the newest digest last, so filename slicing would drop it.
-    const newestName = "10-session.json";
-    fs.renameSync(path.join(paths.sessionsDir, newestName), path.join(paths.sessionsDir, "zzz-new.json"));
+    // Filename order puts the newest digest first? (aaaa-new-session) and oldest last (zzzz-old-session), opposite timestamps.
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
     assert.equal(loaded.digests.length, 10);
-    assert.ok(loaded.digests.some((item) => item.session_id === "10-session"), "newest timestamp survives filename mismatch");
-    assert.ok(!loaded.digests.some((item) => item.session_id === "old-session"), "oldest timestamp is excluded beyond retention");
-    assert.equal(loaded.digests[0]?.session_id, "10-session");
+    assert.equal(loaded.digests[0]?.session_id, "aaaa-new-session", "newest timestamp survives despite lexical name order");
+    assert.ok(!loaded.digests.some((item) => item.session_id === "zzzz-old-session"), "oldest timestamp is excluded beyond retention");
+    assert.ok(!loaded.digests.some((item) => item.session_id === "backup-session"), "non-canonical backup filename is not recalled");
     saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: makeDigest("newest-session", "2026-12-20T12:00:00.000Z") });
     const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
-    assert.equal(files.length, 10);
+    assert.equal(files.filter((name) => name !== "backup-copy.json").length, 10);
     assert.ok(files.includes("newest-session.json"));
-    assert.ok(!files.includes("zzz-old.json"));
+    assert.ok(!files.includes("zzzz-old-session.json"));
+    assert.ok(fs.existsSync(backupPath), "non-canonical private backup is preserved by retention");
   } finally {
     f.cleanup();
   }
@@ -560,7 +558,7 @@ test("session digest reads and pruning use the same bounded scan and report over
     // 257 entries exceed the historical 256 cap; the newest timestamp lives in the final filename.
     for (let i = 0; i < 257; i++) {
       const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
-      fs.writeFileSync(path.join(paths.sessionsDir, `${String(i).padStart(3, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `session-${String(i).padStart(3, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
     }
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
     assert.equal(loaded.digests.length, 10);
@@ -572,7 +570,7 @@ test("session digest reads and pruning use the same bounded scan and report over
     const files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
     assert.equal(files.length, 10, "pruning uses the same complete scan and retains exactly ten");
     assert.ok(files.includes("session-999.json"));
-    assert.ok(!files.includes("000.json"), "oldest digest is pruned consistently");
+    assert.ok(!files.includes("session-000.json"), "oldest digest is pruned consistently");
 
     // Above the scan bound, overflow is deterministic and visible on read and in pruning.
     const overflow = fixture();
@@ -581,7 +579,7 @@ test("session digest reads and pruning use the same bounded scan and report over
       fs.mkdirSync(overflowPaths.sessionsDir, { recursive: true, mode: 0o700 });
       for (let i = 0; i < 1026; i++) {
         const timestamp = new Date(Date.parse("2026-11-01T00:00:00.000Z") + i * 1000).toISOString();
-        fs.writeFileSync(path.join(overflowPaths.sessionsDir, `${String(i).padStart(4, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
+        fs.writeFileSync(path.join(overflowPaths.sessionsDir, `session-${String(i).padStart(4, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
       }
       const truncated = loadMemoryState({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true });
       assert.ok(truncated.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), "incomplete digest scan is visible in diagnostics");

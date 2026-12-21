@@ -24,6 +24,7 @@ export const MEMORY_ADMISSION_LIMITS = Object.freeze({
 export interface MemoryOmission {
   readonly kind: "fact" | "digest" | "working";
   readonly id: string;
+  readonly tier?: MemoryTier;
   readonly reason: "stale" | "secret" | "scope" | "slot_budget" | "total_budget" | "working_budget" | "session_mismatch" | "untrusted" | "memory_pressure";
 }
 
@@ -190,15 +191,15 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
   const targets = normalizedTargets(input.targets);
   for (const { tier, fact } of candidates) {
     if (frozenIds.has(fact.id)) continue;
-    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, reason: "stale" }); continue; }
+    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, tier, reason: "stale" }); continue; }
     if (fact.scope_paths.length > 0 && matchedPaths(fact, targets).length === 0) {
-      omissions.push({ kind: "fact", id: fact.id, reason: "scope" });
+      omissions.push({ kind: "fact", id: fact.id, tier, reason: "scope" });
       continue;
     }
     const statement = safeText(fact.statement);
-    if (statement === null) { omissions.push({ kind: "fact", id: fact.id, reason: "secret" }); continue; }
+    if (statement === null) { omissions.push({ kind: "fact", id: fact.id, tier, reason: "secret" }); continue; }
     const line = factLine(tier, fact, statement);
-    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, reason: frozen ? "slot_budget" : "slot_budget" }); continue; }
+    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, tier, reason: frozen ? "slot_budget" : "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
   }
   return builder.build("prefix");
@@ -237,16 +238,16 @@ function selectRecall(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
     const matched = matchedPaths(fact, targets);
     return { fact, matched };
   }).filter(({ fact, matched }) => {
-    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, reason: "stale" }); return false; }
-    if (safeText(fact.statement) === null) { omissions.push({ kind: "fact", id: fact.id, reason: "secret" }); return false; }
-    if (fact.scope_paths.length > 0 && matched.length === 0) { omissions.push({ kind: "fact", id: fact.id, reason: "scope" }); return false; }
+    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "stale" }); return false; }
+    if (safeText(fact.statement) === null) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "secret" }); return false; }
+    if (fact.scope_paths.length > 0 && matched.length === 0) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "scope" }); return false; }
     return true;
   }).sort((a, b) => b.matched.length - a.matched.length || scoreOf(b.fact, nowMs) - scoreOf(a.fact, nowMs) || a.fact.id.localeCompare(b.fact.id));
   for (const { fact } of candidates) {
     const statement = safeText(fact.statement);
     if (statement === null) continue;
     const line = factLine("project", fact, statement);
-    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, reason: "slot_budget" }); continue; }
+    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
   }
   return builder.build("recall");
@@ -387,7 +388,7 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   if (recall) {
     const sep = separatorCost();
     if (tokensUsed + sep.tokens + recall.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytesUsed + sep.bytes + recall.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
-      for (const id of recall.factIds) omissions.push({ kind: "fact", id, reason: "total_budget" });
+      for (const id of recall.factIds) omissions.push({ kind: "fact", id, tier: "project", reason: "total_budget" });
       for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
       recall = null;
     } else {

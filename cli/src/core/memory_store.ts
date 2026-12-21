@@ -596,7 +596,8 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
           const decoded: SessionDigest[] = [];
           for (const name of scan.names) {
             const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-            if (digest) decoded.push(digest);
+            // Only canonical digest filenames are owned by retention/recall; unrelated backups keep their bytes.
+            if (digest && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push(digest);
           }
           decoded.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.session_id.localeCompare(b.session_id));
           digests.push(...decoded.slice(0, MEMORY_LIMITS.sessionDigests));
@@ -1814,7 +1815,7 @@ function pruneSessionDigests(paths: MemoryPaths): SessionDigestRetention {
   for (const name of names) {
     const diagnostics: MemoryDiagnostic[] = [];
     const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-    if (digest && path.basename(name) === name) decoded.push({ name, digest });
+    if (digest && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push({ name, digest });
   }
   decoded.sort((a, b) => b.digest.timestamp.localeCompare(a.digest.timestamp) || a.digest.session_id.localeCompare(b.digest.session_id));
   let pruned = 0;

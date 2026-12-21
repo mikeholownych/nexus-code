@@ -99,17 +99,31 @@ function provisionalFactReport(fact: MemoryFact, tier: MemoryTier): Record<strin
   return { ...rest, provisional_id: provisionalId };
 }
 
-function admissionStatuses(projection: ReturnType<typeof projectMemory>): Map<string, FactAdmissionStatus> {
+function admissionStatuses(
+  projection: ReturnType<typeof projectMemory>,
+  loaded: ReturnType<typeof loadMemoryState>,
+): Map<string, FactAdmissionStatus> {
   const map = new Map<string, FactAdmissionStatus>();
-  const assign = (slot: "prefix" | "recall", ids: readonly string[]): void => {
-    for (const id of ids) if (!map.has(id)) map.set(id, { slot });
+  const keyOf = (tier: MemoryTier, id: string): string => `${tier}:${id}`;
+  const assignSlot = (slot: "prefix" | "recall"): void => {
+    const text = slot === "prefix" ? projection.prefix?.text ?? "" : projection.recall?.text ?? "";
+    for (const match of text.matchAll(/^- \[(global|project):([^\]]+)\]/gm)) {
+      const key = keyOf(match[1] as MemoryTier, match[2]!);
+      if (!map.has(key)) map.set(key, { slot });
+    }
   };
-  assign("prefix", projection.prefix?.factIds ?? []);
-  assign("recall", projection.recall?.factIds ?? []);
+  assignSlot("prefix");
+  assignSlot("recall");
   for (const omission of projection.omissions) {
     if (omission.kind !== "fact") continue;
-    if (slotOf(map.get(omission.id))) continue;
-    if (omission.reason === "slot_budget" || omission.reason === "total_budget") map.set(omission.id, { slot: null, reason: omission.reason });
+    const tiers: MemoryTier[] = omission.tier ? [omission.tier] : ["global", "project"];
+    for (const tier of tiers) {
+      const facts = tier === "global" ? loaded.userFacts : loaded.projectFacts;
+      if (!facts.some((fact) => fact.id === omission.id)) continue;
+      const key = keyOf(tier, omission.id);
+      if (slotOf(map.get(key))) continue;
+      if (!map.has(key)) map.set(key, { slot: null, reason: omission.reason });
+    }
   }
   return map;
 }
@@ -132,8 +146,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
     workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
     ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
   });
-  const admissionByFact = admissionStatuses(projection);
-  const admissionOf = (fact: MemoryFact): FactAdmissionStatus => admissionByFact.get(fact.id) ?? { slot: null };
+  const admissionByFact = admissionStatuses(projection, loaded);
+  const admissionOf = (fact: MemoryFact, tier: MemoryTier): FactAdmissionStatus => admissionByFact.get(`${tier}:${fact.id}`) ?? { slot: null };
   const showGlobal = tier === "all" || tier === "global";
   const showProject = tier === "all" || tier === "project";
   const showSession = tier === "all" || tier === "session";
@@ -146,8 +160,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
         schemaVersion: 1,
         trusted: loaded.trusted,
         facts: [
-          ...(showGlobal ? loaded.userFacts.map((fact) => factReport(fact, "global", admissionOf(fact))) : []),
-          ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factReport(fact, "project", admissionOf(fact))) : []),
+          ...(showGlobal ? loaded.userFacts.map((fact) => factReport(fact, "global", admissionOf(fact, "global"))) : []),
+          ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factReport(fact, "project", admissionOf(fact, "project"))) : []),
         ],
         admission: {
           preview: true,
@@ -161,7 +175,7 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
             recall: projection.recall ? { used_tokens: projection.recall.tokens, limit_tokens: projection.limits.recallTokens, bytes: projection.recall.bytes, fact_ids: projection.recall.factIds } : null,
             working: projection.working ? { used_tokens: projection.working.tokens, limit_tokens: projection.limits.workingTokens, bytes: projection.working.bytes } : null,
           },
-          omissions: projection.omissions.map((item) => ({ kind: item.kind, id: item.id, reason: item.reason })),
+          omissions: projection.omissions.map((item) => ({ kind: item.kind, id: item.id, ...(item.tier ? { tier: item.tier } : {}), reason: item.reason })),
         },
         working: showSession && loaded.working ? {
           session_id: loaded.working.session_id, active_goal: loaded.working.active_goal ? safeText(loaded.working.active_goal) : null,
@@ -182,8 +196,8 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
   }
   const lines: string[] = [];
   const facts = [
-    ...(showGlobal ? loaded.userFacts.map((fact) => factSummary(fact, "global", admissionOf(fact))) : []),
-    ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factSummary(fact, "project", admissionOf(fact))) : []),
+    ...(showGlobal ? loaded.userFacts.map((fact) => factSummary(fact, "global", admissionOf(fact, "global"))) : []),
+    ...(showProject && loaded.trusted ? loaded.projectFacts.map((fact) => factSummary(fact, "project", admissionOf(fact, "project"))) : []),
   ];
   if (facts.length) lines.push(...facts);
   if (showSession && loaded.trusted) {
@@ -194,7 +208,7 @@ function listMemory(options: MemoryCommandOptions, args: string[]): MemoryComman
   }
   if (!lines.length) lines.push("No memory records.");
   lines.push("", `Memory admission preview (untargeted; live request also applies targets, branch, frozen prefix and shedding): estimated=${projection.estimated} tokens=${projection.tokens}/${projection.limits.totalTokens} bytes=${projection.bytes}/${projection.limits.totalBytes} omissions=${projection.omissions.length}`);
-  for (const item of projection.omissions) lines.push(`! omitted ${item.kind} ${safeText(item.id)}: ${item.reason}`);
+  for (const item of projection.omissions) lines.push(`! omitted ${item.kind}${item.tier ? ` ${item.tier}` : ""} ${safeText(item.id)}: ${item.reason}`);
   if (loaded.diagnostics.length) {
     lines.push("", "Diagnostics:");
     for (const item of loaded.diagnostics) lines.push(`! ${item.tier} ${safeText(item.location)}: ${item.code} (${safeText(item.message)})`);
@@ -212,12 +226,12 @@ function showMemory(options: MemoryCommandOptions, id: string, json: boolean): M
     workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true,
     ...(options.sessionId ? { sessionId: options.sessionId } : {}), ...(options.now ? { now: options.now } : {}),
   });
-  const admissionByFact = admissionStatuses(projection);
+  const admissionByFact = admissionStatuses(projection, loaded);
   for (const [tier, facts] of [["global", loaded.userFacts], ["project", loaded.projectFacts]] as const) {
     const fact = facts.find((item) => item.id === id);
     if (!fact) continue;
-    const admission: FactAdmissionStatus = admissionByFact.get(fact.id) ?? { slot: null };
-    if (json) return { success: true, output: JSON.stringify({ schemaVersion: 1, ...factReport(fact, tier, admission), estimated: projection.estimated, admission_reasons: projection.omissions.filter((item) => item.id === fact.id), limits: MEMORY_LIMITS }, null, 2) };
+    const admission: FactAdmissionStatus = admissionByFact.get(`${tier}:${fact.id}`) ?? { slot: null };
+    if (json) return { success: true, output: JSON.stringify({ schemaVersion: 1, ...factReport(fact, tier, admission), estimated: projection.estimated, admission_reasons: projection.omissions.filter((item) => item.id === fact.id && (item.tier === undefined || item.tier === tier)), limits: MEMORY_LIMITS }, null, 2) };
     const lines = [
       `Memory ${fact.id}`,
       `Tier: ${tier}`,
@@ -308,16 +322,6 @@ function parseDelete(args: readonly MemoryToken[]): { id: string; confirm?: stri
   return { id, ...(confirm ? { confirm } : {}), dryRun, json };
 }
 
-function findPinTarget(options: MemoryCommandOptions, id: string): { tier: MemoryTier; fact: MemoryFact } | null {
-  const loaded = loadMemoryState({ workspace: options.workspace, homeDir: options.homeDir, trusted: options.trusted === true });
-  const global = loaded.userFacts.find((fact) => fact.id === id);
-  if (global) return { tier: "global", fact: global };
-  if (options.trusted === true) {
-    const project = loaded.projectFacts.find((fact) => fact.id === id);
-    if (project) return { tier: "project", fact: project };
-  }
-  return null;
-}
 
 function mutationAllowed(options: MemoryCommandOptions, dryRun: boolean): string | null {
   if (options.readOnly && !dryRun) return "Read-only mode blocks persistent memory edits.";
