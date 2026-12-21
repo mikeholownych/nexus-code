@@ -296,7 +296,10 @@ interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effe
  * State owned by one logical request, from admission to its receipt. Concurrent requests on one client share nothing
  * here, and the ledger key is ours: two callers may pass the same request id.
  */
-interface RequestScope { readonly reservation: string }
+interface RequestScope {
+  readonly reservation: string;
+  pending?: PendingRequest;
+}
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
 function modelIds(body: any): string[] {
@@ -793,8 +796,16 @@ export class LocalLlmClient {
   private readonly askedAgain = new WeakSet<ChatMessage>();
   /** A bounded warning when this connection keeps returning tool-call-shaped text after a required-call request. */
   private warnedToolCallTextOnly = false;
-  private pending?: PendingRequest;
   private readonly scope = new AsyncLocalStorage<RequestScope>();
+  /** What the request running in this async context has learned from the provider. */
+  private get pending(): PendingRequest | undefined {
+    return this.scope.getStore()?.pending;
+  }
+  private set pending(value: PendingRequest | undefined) {
+    const scope = this.scope.getStore();
+    if (scope) scope.pending = value;
+  }
+  private lastEffectiveModel?: string;
 
   constructor(
     config: HarnessConfig,
@@ -880,7 +891,7 @@ export class LocalLlmClient {
 
   /** Model identifier reported by the provider for the most recent request, when supplied. */
   public getLastEffectiveModel(): string | undefined {
-    return this.pending?.effectiveModel;
+    return this.lastEffectiveModel;
   }
 
   /** Whether the connection supports native tool calling (Responses, Anthropic, or OpenAI-compatible accepting tools). */
@@ -957,10 +968,10 @@ export class LocalLlmClient {
 
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
-    this.pending = undefined;
     const scope: RequestScope = { reservation: randomUUID() };
-    const pending = (): PendingRequest | undefined => this.pending;
+    const pending = (): PendingRequest | undefined => scope.pending;
     const base = () => {
+      this.lastEffectiveModel = pending()?.effectiveModel;
       const p = pending();
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);

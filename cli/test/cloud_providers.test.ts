@@ -1085,3 +1085,26 @@ describe("each live submission owns its reservation (DR177)", () => {
     } finally { await m.close(); }
   });
 });
+
+describe("one client's overlapping requests keep their own receipt state (DR177 review)", () => {
+  test("a request that fails after another finished does not inherit its id, model or usage", async () => {
+    const answer = { id: "msg-A", model: "model-A", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 7, output_tokens: 3 } };
+    let b: http.ServerResponse | undefined;
+    const m = await mock((_s, res, n) => { if (n === 1) b = res; else json(res, 200, answer); });
+    try {
+      const client = new LocalLlmClient(cfg("anthropic", `${m.url}/v1`));
+      const failing = rejects(client.chatCompletion(msgs, TOOLS, "B"));
+      for (let i = 0; !b && i < 500; i++) await new Promise((r) => setTimeout(r, 10));
+      await client.chatCompletion(msgs, TOOLS, "A");
+      json(b!, 400, { error: { message: "bad request" } });
+      await failing;
+      const receipts = UsageLedger.global().all();
+      const ofB = receipts.find((r) => r.requestId === "B");
+      assert.ok(ofB, "B has a receipt");
+      assert.equal(ofB.providerRequestId, undefined, "A's provider request id is not B's");
+      assert.equal(ofB.effectiveModel, undefined, "A's model is not B's");
+      assert.equal(ofB.usage, undefined, "A's usage is not B's");
+      assert.equal(receipts.find((r) => r.requestId === "A")?.usage?.inputTokens, 7);
+    } finally { await m.close(); }
+  });
+});
