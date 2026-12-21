@@ -10,7 +10,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
-import { loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, runnerAlive, specDigest, submitRequest } from "../src/core/job_runner.js";
+import { loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, resumeOutcome, runnerAlive, specDigest, submitRequest } from "../src/core/job_runner.js";
 import { newOperation } from "../src/core/operation.js";
 import { sameProcess } from "../src/core/process_identity.js";
 import { ensureRunnerTree, MAX_QUEUED_JOBS, parseJobSpecFile, RUNNER_FILE_VERSION, writePrivateJson } from "../src/core/runner_store.js";
@@ -32,7 +32,7 @@ test("one runner per state directory; a client refuses without one; SIGTERM canc
     assert.equal(fs.existsSync(world.paths.root), false, "a refused client leaves no state behind");
 
     const first = await world.startRunner();
-    for (const dir of [world.paths.root, world.paths.inbox, world.paths.rejected, world.paths.jobs]) assert.equal(mode(dir), 0o700, dir);
+    for (const dir of [world.paths.root, world.paths.inbox, world.paths.rejected, world.paths.accepted, world.paths.jobs]) assert.equal(mode(dir), 0o700, dir);
     assert.equal(mode(world.paths.runnerJson), 0o600);
     assert.equal(mode(world.paths.guard), 0o600);
     const info = readRunnerInfo(world.paths)!;
@@ -147,7 +147,7 @@ test("the inbox: a request the runner cannot trust is moved aside with the reaso
     }
     assert.deepEqual(fs.readdirSync(b.paths.jobs), [], "no refused request became a job");
     assert.equal(b.workers.length, 0);
-    assert.deepEqual(fs.readdirSync(b.paths.inbox).sort(), ["rejected", "req-0000000000000001.json.1234.tmp"]);
+    assert.deepEqual(fs.readdirSync(b.paths.inbox).sort(), ["accepted", "rejected", "req-0000000000000001.json.1234.tmp"]);
 
     // The same document, untouched, is accepted.
     const good = document("req-00000000000000ff");
@@ -273,6 +273,85 @@ test("bounds and outcomes: jobs run up to --max-jobs, the queue holds 32, a queu
     assert.equal(b.job(blocked.job.id).autoResumes, 0);
     assert.equal(JSON.parse(fs.readFileSync(path.join(b.paths.jobDir(blocked.job.id), "receipt.blocked-1.json"), "utf8")).outcome, "BLOCKED");
     assert.equal(b.job(complete.job.id).state, "COMPLETE");
+  } finally {
+    await b.cleanup();
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});
+
+// DR42: a resume keeps the BLOCKED receipt reachable until a durable archive exists, and every request has its own answer.
+test("resume is durable and observable: the receipt survives an interrupted or failed archive, and each request gets its own outcome", async () => {
+  const repo = makeRepo();
+  const b = bench(repo);
+  let interruptedAt = 0;
+  let reads = 0;
+  try {
+    const runner = b.runner({
+      standIn: () => ({ command: ["true"], result: { operationStatus: "BLOCKED", exit: 2 } }),
+      now: () => { if (interruptedAt && ++reads === interruptedAt) throw new Error("interrupted at the clock read"); return new Date(); },
+      schedules: false,
+    });
+    runner.start();
+    const blockedJob = async () => {
+      const id = b.submit();
+      await b.drive(runner, () => { try { return b.job(id).state === "BLOCKED"; } catch { return false; } });
+      return id;
+    };
+    const archiveOf = (id: string, n: number) => path.join(b.paths.jobDir(id), `receipt.blocked-${n}.json`);
+
+    // Interrupted at each clock read of the resume: while the record says BLOCKED its receipt is where it points, and
+    // once it says anything else the original receipt is archived.
+    const first = await blockedJob();
+    for (let call = 1; call <= 5; call++) {
+      if (b.job(first).state !== "BLOCKED") await b.drive(runner, () => b.job(first).state === "BLOCKED");
+      const original = fs.readFileSync(b.paths.receipt(first));
+      const attempts = b.job(first).attempts.length;
+      reads = 0;
+      interruptedAt = call;
+      submitRequest(b.paths, { kind: "resume", jobId: first });
+      try { runner.tick(); } catch { /* the interruption */ }
+      interruptedAt = 0;
+      const now = b.job(first);
+      const where = now.state === "BLOCKED" ? b.paths.receipt(first) : archiveOf(first, attempts);
+      assert.deepEqual(fs.readFileSync(where), original, `clock read ${call}: the original receipt is reachable (${now.state})`);
+    }
+    if (b.job(first).state !== "BLOCKED") await b.drive(runner, () => b.job(first).state === "BLOCKED");
+    const original = fs.readFileSync(b.paths.receipt(first));
+    const attemptsBefore = b.job(first).attempts.length;
+
+    // An archive that cannot be written refuses the resume and leaves the job as it was.
+    fs.mkdirSync(archiveOf(first, attemptsBefore));
+    const unarchivable = submitRequest(b.paths, { kind: "resume", jobId: first });
+    runner.tick();
+    assert.equal(b.job(first).state, "BLOCKED");
+    assert.deepEqual(fs.readFileSync(b.paths.receipt(first)), original);
+    assert.ok(requestRefusal(b.paths, unarchivable), "the failed archive is reported");
+    fs.rmdirSync(archiveOf(first, attemptsBefore));
+
+    // A good resume archives the identical bytes, and the next ending writes its own receipt.
+    const good = submitRequest(b.paths, { kind: "resume", jobId: first });
+    runner.tick();
+    assert.deepEqual(fs.readFileSync(archiveOf(first, attemptsBefore)), original, "the archive is the original receipt, byte for byte");
+    assert.ok(resumeOutcome(b.paths, good, first) && "accepted" in resumeOutcome(b.paths, good, first)!);
+    await b.drive(runner, () => b.job(first).attempts.length === attemptsBefore + 1 && b.job(first).state === "BLOCKED");
+
+    // Immediately blocked again, the first request still reports the transition it caused; a replay is not a second resume.
+    const outcome = resumeOutcome(b.paths, good, first);
+    assert.ok(outcome && "accepted" in outcome, "a fast return to BLOCKED does not hide the acceptance");
+    writePrivateJson(b.paths.request(good), { format: "nexus-runner-request", version: RUNNER_FILE_VERSION, id: good, at: new Date().toISOString(), kind: "resume", jobId: first });
+    runner.tick();
+    assert.equal(b.job(first).state, "BLOCKED", "the replayed request did not requeue the job");
+    assert.equal(b.job(first).attempts.length, attemptsBefore + 1);
+    assert.equal(requestRefusal(b.paths, good), undefined, "and was not refused after being accepted");
+
+    // Two requests in one tick: one transition, one accepted, the other refused with its reason.
+    const second = await blockedJob();
+    const a = submitRequest(b.paths, { kind: "resume", jobId: second });
+    const c = submitRequest(b.paths, { kind: "resume", jobId: second });
+    runner.tick();
+    const results = [resumeOutcome(b.paths, a, second), resumeOutcome(b.paths, c, second)];
+    assert.equal(results.filter((r) => r && "accepted" in r).length, 1, JSON.stringify(results));
+    assert.equal(results.filter((r) => r && "refused" in r).length, 1, JSON.stringify(results));
   } finally {
     await b.cleanup();
     fs.rmSync(repo, { recursive: true, force: true });

@@ -142,6 +142,8 @@ export interface RunnerPaths {
   runnerJson: string;
   inbox: string;
   rejected: string;
+  /** `inbox/accepted/<request id>.json`: the runner's durable answer to a request it carried out. */
+  accepted: string;
   jobs: string;
   request(requestId: string): string;
   jobDir(id: string): string;
@@ -167,6 +169,7 @@ export function runnerPaths(root: string = runnerRoot()): RunnerPaths {
     runnerJson: path.join(root, "runner.json"),
     inbox: path.join(root, "inbox"),
     rejected: path.join(root, "inbox", "rejected"),
+    accepted: path.join(root, "inbox", "accepted"),
     jobs,
     request: (requestId) => {
       if (!REQUEST_ID.test(requestId)) throw new RunnerStoreError(`'${requestId.slice(0, 80)}' is not a request id.`);
@@ -205,7 +208,7 @@ export function assertPrivateDir(dir: string, owner: number | undefined = euid()
 /** Creates the runner's directories (0700) and checks every one, the existing job directories included. */
 export function ensureRunnerTree(root: string = runnerRoot(), owner: number | undefined = euid()): RunnerPaths {
   const paths = runnerPaths(root);
-  const dirs = [paths.root, paths.inbox, paths.rejected, paths.jobs];
+  const dirs = [paths.root, paths.inbox, paths.rejected, paths.accepted, paths.jobs];
   for (const dir of dirs) {
     ensurePrivateDir(dir);
     assertPrivateDir(dir, owner);

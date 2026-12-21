@@ -20,6 +20,7 @@ import { gitSlug, planOperationGit } from "./operation_git.js";
 import { OperationStore } from "./operation_runner_persistence.js";
 import { redactForPersistence } from "./persistence_protection.js";
 import { humanRequirementForEffect, managedPolicy } from "./policy_runtime.js";
+import { writePrivateFile } from "./durable_file.js";
 import { descendants, identityOf, sameProcess, signalProcess, systemProcessIdentity, type ProcessIdentity, type ProcessIdentityReader } from "./process_identity.js";
 import {
   ensureRunnerTree, isTerminal, listJobs, MAX_JOB_ATTEMPTS, MAX_QUEUED_JOBS, newJobIds, newJobRecord, parseJobSpecFile, parseRunnerInfo, parseRunnerRequest, parseWorkerInfo,
@@ -181,6 +182,54 @@ export function requestRefusal(paths: RunnerPaths, requestId: string): string | 
   }
 }
 
+/**
+ * The runner's durable answer to an accepted resume: which request, which job, and how many attempts the job had when
+ * it was BLOCKED. A job that has left BLOCKED, or has run again since, shows that this request caused the transition.
+ */
+interface ResumeAck { format: "nexus-resume-ack"; version: typeof RUNNER_FILE_VERSION; requestId: string; jobId: string; attempts: number; at: string }
+
+function readResumeAck(paths: RunnerPaths, requestId: string): ResumeAck | undefined {
+  let value: unknown;
+  try { value = readPrivateJson(path.join(paths.accepted, `${requestId}.json`), { label: "Resume acknowledgement" }); } catch { return undefined; }
+  const o = value as Partial<ResumeAck> | undefined;
+  return o && o.format === "nexus-resume-ack" && o.requestId === requestId && typeof o.jobId === "string" && Number.isInteger(o.attempts) ? (o as ResumeAck) : undefined;
+}
+
+/** True while the job is still the BLOCKED one the acknowledgement was written for. */
+const stillBlockedAs = (job: JobRecord, ack: ResumeAck): boolean => job.state === "BLOCKED" && job.attempts.length === ack.attempts;
+
+/** What a client learns about its resume request: accepted (with the job as it now stands), refused, or not yet answered. */
+export type ResumeOutcome = { accepted: JobRecord } | { refused: string } | undefined;
+
+export function resumeOutcome(paths: RunnerPaths, requestId: string, jobId: string): ResumeOutcome {
+  const refused = requestRefusal(paths, requestId);
+  if (refused !== undefined) return { refused };
+  const ack = readResumeAck(paths, requestId);
+  if (!ack || ack.jobId !== jobId) return undefined;
+  const current = readJob(paths, jobId);
+  return current && !stillBlockedAs(current, ack) ? { accepted: current } : undefined;
+}
+
+/**
+ * Copies the BLOCKED receipt to its archive name, durably, and checks that what is there is the same bytes. A receipt
+ * that is already archived is accepted; an archive holding something else is not overwritten.
+ */
+function archiveReceipt(receipt: string, archive: string): void {
+  let bytes: Buffer;
+  try {
+    bytes = fs.readFileSync(receipt);
+  } catch (error: any) {
+    if (error?.code === "ENOENT") return; // there is none to keep
+    throw new RunnerStoreError(`the BLOCKED receipt cannot be read for archiving (${error?.code ?? "error"})`);
+  }
+  if (fs.existsSync(archive)) {
+    if (!fs.readFileSync(archive).equals(bytes)) throw new RunnerStoreError(`${path.basename(archive)} already holds a different receipt`);
+    return;
+  }
+  writePrivateFile(archive, bytes, { durable: true });
+  if (!fs.readFileSync(archive).equals(bytes)) throw new RunnerStoreError(`${path.basename(archive)} does not match the receipt it archives`);
+}
+
 export function readReceipt(paths: RunnerPaths, id: string): JobReceipt | undefined {
   return readPrivateJson(paths.receipt(id), { label: "Job receipt", limit: RECEIPT_JSON_LIMIT }) as JobReceipt | undefined;
 }
@@ -293,8 +342,20 @@ export class JobRunner {
     const info: RunnerInfo = { format: "nexus-runner", version: RUNNER_FILE_VERSION, ...self, startedAt: this.now().toISOString(), nexusVersion: this.options.nexusVersion ?? "unknown", maxJobs: this.maxJobs };
     writePrivateJson(this.paths.runnerJson, info);
     this.pruneLogs();
+    this.pruneAcknowledgements();
     // A queued job has no worker to settle; `tick` starts it.
     for (const job of this.activeJobs()) if (job.state !== "QUEUED") this.recover(job);
+  }
+
+  /** A client waits seconds for its answer; a day-old acknowledgement only serves a replay and has outlived it. */
+  private pruneAcknowledgements(): void {
+    const cutoff = this.now().getTime() - 24 * 60 * 60 * 1000;
+    try {
+      for (const name of fs.readdirSync(this.paths.accepted)) {
+        const file = path.join(this.paths.accepted, name);
+        try { if (fs.lstatSync(file).mtimeMs < cutoff) fs.rmSync(file, { force: true }); } catch { /* left for the next start */ }
+      }
+    } catch { /* none */ }
   }
 
   /** One pass: read requests, settle workers that ended, enforce deadlines, start queued jobs. */
@@ -460,13 +521,28 @@ export class JobRunner {
       else writeJob(this.paths, transition(job, "STOPPING", this.now()));
       return;
     }
+    // A replay of a request the runner already carried out is not a second resume, even if the job has since blocked again.
+    const prior = readResumeAck(this.paths, request.id);
+    if (prior && !stillBlockedAs(job, prior)) return;
     if (job.state !== "BLOCKED") throw new RunnerStoreError(`job ${job.id} is ${job.state}; only a BLOCKED job can be resumed`);
     if (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) throw new RunnerStoreError(`job ${job.id} is past its deadline (${job.deadlineAt})`);
     if (this.queuedCount() >= MAX_QUEUED_JOBS) throw new RunnerStoreError(`the queue is full (${MAX_QUEUED_JOBS} jobs)`);
-    // The BLOCKED receipt stays as evidence of that outcome; the next ending writes a new one.
-    try { fs.renameSync(this.paths.receipt(job.id), path.join(this.paths.jobDir(job.id), `receipt.blocked-${job.attempts.length}.json`)); } catch { /* none to keep */ }
-    writeJob(this.paths, transition(job, "QUEUED", this.now()));
+    // The BLOCKED receipt stays reachable until a durable archive of it exists and the job is QUEUED; the next ending
+    // writes a new one. An interruption at any point leaves the record BLOCKED with its receipt, or QUEUED with the archive.
+    const receipt = this.paths.receipt(job.id);
+    archiveReceipt(receipt, path.join(this.paths.jobDir(job.id), `receipt.blocked-${job.attempts.length}.json`));
+    const queued = transition(job, "QUEUED", this.now());
+    const ackFile = path.join(this.paths.accepted, `${request.id}.json`);
+    const ack: ResumeAck = { format: "nexus-resume-ack", version: RUNNER_FILE_VERSION, requestId: request.id, jobId: job.id, attempts: job.attempts.length, at: request.at };
+    writePrivateJson(ackFile, ack);
+    try {
+      writeJob(this.paths, queued);
+    } catch (error) {
+      fs.rmSync(ackFile, { force: true });
+      throw error;
+    }
     this.settled.delete(job.id);
+    try { fs.rmSync(receipt, { force: true }); } catch { /* the archive holds it; the next ending overwrites this one */ }
   }
 
   private queuedCount(): number {
