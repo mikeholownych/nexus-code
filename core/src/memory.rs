@@ -137,15 +137,30 @@ fn session_id(s: &str) -> bool {
 }
 
 fn hidden_format(c: char) -> bool {
+    // Unicode format controls (Cf) plus tag characters, except the ZWJ/ZWNJ joiners used by ordinary text.
+    if matches!(c, '\u{200C}' | '\u{200D}') {
+        return false;
+    }
     matches!(
         c,
-        '\u{061C}'
-            | '\u{200B}'
-            | '\u{200E}'
-            | '\u{200F}'
-            | '\u{FEFF}'
+        '\u{00AD}'
+            | '\u{0600}'..='\u{0605}'
+            | '\u{061C}'
+            | '\u{06DD}'
+            | '\u{070F}'
+            | '\u{0890}'..='\u{0891}'
+            | '\u{08E2}'
+            | '\u{180E}'
+            | '\u{200B}'..='\u{200F}'
             | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{FEFF}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{110BD}'
+            | '\u{110CD}'
+            | '\u{13430}'..='\u{1343F}'
+            | '\u{1BCA0}'..='\u{1BCA3}'
+            | '\u{1D173}'..='\u{1D17A}'
             | '\u{E0000}'..='\u{E007F}'
     )
 }
@@ -396,6 +411,7 @@ mod tests {
         assert!(!text("bidi \u{202E}override"));
         assert!(!text("tag \u{E0041}character"));
         assert!(!text("zero \u{200B}space"));
+        assert!(!text("word \u{2060}joiner"));
     }
 
     #[test]

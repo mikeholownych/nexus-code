@@ -127,7 +127,7 @@ test("/memory rejects hidden formatting on write and escapes unsafe display text
   const f = fixture();
   const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
   try {
-    for (const hidden of ["\u202e", "\u{E0041}", "\u200b"]) {
+    for (const hidden of ["\u202e", "\u{E0041}", "\u200b", "\u2060"]) {
       const rejected = executeMemoryCommand(`add invariant "Hidden ${hidden} text" --global`, options);
       assert.equal(rejected.success, false);
       assert.match(rejected.output, /MEMORY_STATEMENT_INVALID|invalid memory|hidden format|Usage: \/memory/i);

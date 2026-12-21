@@ -845,3 +845,10 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   journals and `a+` lock opens; model file tools cannot write memory roots; hidden-format text is rejected on write and
   admission and escaped in display; frozen Prefix epochs stay byte-stable for rules/skills/knowledge while destructive
   drift is patched in the verified span, including compaction candidates.
+- Follow-up `e169e1ec0` for review 7923485673: `tsc`, build, lint, no-new-`any`, sdk-first, complexity and format gates
+  exit 0; the Rust codec test and focused compaction/hidden-format regressions pass on Node 24 and Node 22. Revalidation
+  compares each compaction candidate's verified Prefix rows with the fresh projection by tier, fact target and rendered
+  text, so deleted and same-ID corrected rows are refreshed before commit and before the next provider request even
+  when the live epoch advanced first. Unrelated rules, skills, knowledge and surviving memory facts stay byte-stable.
+  Hidden-format policy is shared by the TypeScript schema, the Rust codec and `/memory` display: bidi overrides,
+  invisible spacing and Unicode tags are rejected, while ZWJ/ZWNJ in compound emoji and Persian text are accepted.

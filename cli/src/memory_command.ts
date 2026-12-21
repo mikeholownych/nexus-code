@@ -61,8 +61,9 @@ function factSizeBytes(fact: { id: string }): number {
 }
 
 function safeText(value: string): string {
-  // Same accepted-character policy as memory_schema.containsHiddenFormat: joiners are legitimate text.
-  return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u061C\u200B\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF\u{E0000}-\u{E007F}]/gu, (c) => {
+  // Same accepted-character policy as memory_schema.containsHiddenFormat: only ZWJ/ZWNJ are legitimate joiners.
+  return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]|\p{Cf}/gu, (c) => {
+    if (c === "\u200C" || c === "\u200D") return c;
     const code = c.codePointAt(0)!;
     return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, "0")}`;
   });
