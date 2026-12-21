@@ -469,6 +469,15 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   the fresh read observation for both short and long prior histories; tests cover both lengths, committed compaction and
   transcript isolation.
 
+`8f11fbfe7` addresses the review of `f03c57715`:
+
+- Mapped turn-boundary offsets are now scoped to the active turn: each new turn starts with a fresh boundary map, so
+  idle or queued compaction mappings from a previous turn cannot influence a later prompt or promptless step. Within
+  the current turn, compaction candidate and committed arrays keep their mapped boundaries.
+- Tests extend queued-compaction coverage through a subsequent unrelated prompt and promptless step (asserting no old
+  scoped facts and Working immediately before the new operator/autonomous boundary), and add an idle-compaction case
+  with prior multi-turn history confirming historical scoped facts stay out and Working precedes the new prompt.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -558,4 +567,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `context_convergence` tests pass.
 - Follow-up `cdb2e9ad8`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 233
   passed on Node 24 and 233 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
+- Follow-up `8f11fbfe7`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 234
+  passed on Node 24 and 234 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
