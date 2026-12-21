@@ -596,6 +596,19 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   a same-ID project fact.
 - Removed the unused `appendArchive` writer; archive publication goes only through the transactional path.
 
+`59263b5c9` (review turn at head `32eceb3e7`) addresses comment 7905998634:
+
+- Coincident operator/project roots are detected canonically, including symlink aliases where the path strings differ:
+  `canonicalLocation` resolves the longest existing ancestor, then project archive/delete-state/transaction stay
+  distinct from operator metadata. Regression tests run both alias directions (workspace alias and home alias):
+  interrupted global supersession leaves the global journal pending, a project add succeeds without
+  `MEMORY_TRANSACTION_CONFLICT`, project archive does not expose global eviction, and global duplicate recovery settles
+  its own journal.
+- Added a two-turn Chat Completions wire payload test using an intact read tool exchange: prior user, assistant tool
+  call, tool result, prior assistant reply, then Working as a `[System notice]` immediately before the current user
+  instruction, never in the leading system message or persisted conversation history. (The serializer fix is in
+  `54e2415be`; `appendArchive` was removed there as well.)
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -719,3 +732,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up review fixes for `8647b43be`: same gates exit 0; focused suites including skill injection, capacity,
   sidecar and OpenAI chat protocol tests 273 passed on Node 24 and 273 passed on Node 22 (sequential files); provider
   wire matrix 170 passed; isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up symlink/wire regression fixes for `a9e3c0818`: same gates exit 0; focused suites including skill injection,
+  capacity, sidecar and OpenAI chat protocol tests 275 passed on Node 24 and 275 passed on Node 22 (sequential files);
+  isolated `request_shape` and `context_convergence` tests pass.
