@@ -255,6 +255,7 @@ test("opposite signed literals and comparison/negation operators conflict and su
       ["Continue if !loaded && valid", "Continue if !(loaded && valid)"],
       ["Continue if !(ready() && healthy)", "Continue if !(ready()) && healthy"],
       ["Continue if !cached && fresh", "Continue if !cached || fresh"],
+      ["When reviewing the production deployment carefully, continue only if !state.ready", "When reviewing the production deployment carefully, continue only if !state.active"],
       ["Do not edit src/.", "Do not edit src/.."],
       ["Read src/report. only", "Read src/report only"],
     ];

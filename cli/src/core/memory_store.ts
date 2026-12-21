@@ -707,7 +707,7 @@ function criticalTokens(statement: string): string[] {
   // Ordered, multiplicity-preserving protected tokens: signed literals, paired comparisons (left operator right),
   // paths/root names (punctuation intact), dotted/function/type symbols, unary negation and full command tails.
   for (const match of text.matchAll(
-    /["'`][^"'`]+["'`]|(\S+\s*(?:<=|>=|==|!=|<|>)\s*\S+)|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|\b(?:Makefile|Dockerfile|Procfile|Gemfile|Rakefile|Vagrantfile|Justfile|Brewfile|Podfile|Fastfile|LICENSE|README|CHANGELOG)\b|!\s*\([^)]*\)|!\s*[A-Za-z_][\w-]*(?:\(\))?|!|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+)*/gu,
+    /["'`][^"'`]+["'`]|(\S+\s*(?:<=|>=|==|!=|<|>)\s*\S+)|[+-]?(?:\d+(?:\.\d+)?|\.\d+)|[\w.-]*\/[\w./-]*|[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+|\b(?:Makefile|Dockerfile|Procfile|Gemfile|Rakefile|Vagrantfile|Justfile|Brewfile|Podfile|Fastfile|LICENSE|README|CHANGELOG)\b|!\s*\([^)]*\)|!\s*[A-Za-z_][\w-]*(?:\.[A-Za-z_][\w-]*)*(?:\(\))?|!|[\w-]+\(\)?|[\w-]+::[\w-]+|(?:^|\s)(?:npm|pnpm|yarn|bun|cargo|pytest|meson|ninja|python3?|node|git|docker|bwrap|make)\s+\S+(?:\s+\S+)*/gu,
   )) {
     const raw = match[0];
     const index = match.index ?? 0;

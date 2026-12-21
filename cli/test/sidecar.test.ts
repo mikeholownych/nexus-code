@@ -459,6 +459,17 @@ describe("SidecarServer: slash and shutdown", () => {
     });
   });
 
+  test("bare /memory is busy-safe and aliases list while a turn is running", async () => {
+    await withSidecar(() => ({ kind: "text", content: "slow", delayMs: 1500 }), "auto", async ({ events, send }) => {
+      await send({ type: "prompt.submit", id: "t1", text: "one" });
+      await send({ type: "slash", id: "m1", command: "memory", args: "" });
+      const reply = await waitForEvent(events, (e) => e.type === "slash.result" && e.id === "m1");
+      assert.equal(reply.success, true);
+      assert.match(reply.output, /No memory records|Memory/);
+      assert.equal(events.some((e) => e.type === "error" && e.id === "m1"), false, "bare /memory is not rejected as BUSY");
+    });
+  });
+
   test("shutdown calls onShutdown", async () => {
     let shutdowns = 0;
     await withSidecar(readOnlyTurn, "auto", async ({ send }) => {

@@ -1800,7 +1800,10 @@ export class SidecarServer {
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
   if (name === "rules") return true;
-  if (name === "memory") return /^(?:list|show)(?:\s|$)/.test(args.trim());
+  if (name === "memory") {
+    const value = args.trim();
+    return value === "" || /^(?:list|show)(?:\s|$)/.test(value);
+  }
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");
   if (name === "diff") {
     const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
