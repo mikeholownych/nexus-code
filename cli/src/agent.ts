@@ -2085,6 +2085,7 @@ export class AutonomousAgent {
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
+    this.memoryToolObservationPaths.clear();
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(msgs);
@@ -2457,6 +2458,7 @@ export class AutonomousAgent {
     this.archiveForReading = [];
     this.admittedRequest = undefined;
     this.resetMemoryShedding();
+    this.memoryToolObservationPaths.clear();
     const systemPrompt = this.buildSystemPrompt();
     this.messages = [withPromptProvenance({ role: "system", content: systemPrompt }, systemPrompt, this.memoryPromptProvenance)];
     this.restoreFindings(undefined);
@@ -3594,6 +3596,7 @@ export class AutonomousAgent {
         if (typeof call.id !== "string") continue;
         const result = results.get(call.id);
         if (result === undefined) continue;
+        if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) continue;
         const observed = this.memoryToolObservationPaths.get(call.id);
         if (observed !== undefined) {
           for (const target of observed) addTarget(target);
@@ -3765,6 +3768,7 @@ export class AutonomousAgent {
    */
   private restoreMemoryPrefix(): void {
     this.admittedRequest = undefined;
+    this.memoryToolObservationPaths.clear();
     this.resetMemoryShedding();
     const first = this.messages?.[0];
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) {
@@ -6043,6 +6047,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     const toolName = call.function.name;
+    // A refused, blocked or failed attempt must never reuse paths cached for an earlier call with the same ID.
+    this.memoryToolObservationPaths.delete(call.id);
     // Direct dispatcher callers have no model conversation to reuse. Unknown state cannot prove a repeat.
     if (actor === "agent" && this.duplicateReads && !this.stateIdentityUncertainty && this.turnStartState !== "unknown") {
       const error = this.duplicateReads.before(call, () => readFingerprint(call, this.activeWorktree?.worktreePath ?? this.config.workspace, () => this.workspaceStateIdentity()));
@@ -6447,6 +6453,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
     if (!delegatedWorktreeCall) {
       this.suspectedInjection = undefined;
+      this.memoryToolObservationPaths.clear();
       this.duplicateReads = new DuplicateReads();
       this.sessionTurnSeq++;
     }

@@ -632,6 +632,57 @@ test("end-to-end provider receives global and matching scoped project pin once e
   }
 });
 
+test("reused call IDs across a conversation reset cannot admit paths from a blocked duplicate read", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "apple.ts"), "export const apple = 1;\n");
+  fs.writeFileSync(path.join(f.workspace, "src", "pear.ts"), "export const pear = 1;\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const gw = await startGateway((n) => {
+    if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/apple.ts" } }, { name: "read_file", args: { path: "src/pear.ts" } }] };
+    if (n === 2) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "First turn complete." } }] };
+    if (n === 3) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/apple.ts" } }, { name: "read_file", args: { path: "src/apple.ts" } }] };
+    return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Second turn complete." } }] };
+  });
+  let agent: AutonomousAgent | undefined;
+  try {
+    addConfirmed(options, 'add invariant "APPLE-SCOPED-FACT" --path "src/apple.ts"');
+    addConfirmed(options, 'add invariant "PEAR-SCOPED-FACT" --path "src/pear.ts"');
+    const config = buildConfig({
+      workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, continuation: false, temperature: 0,
+      approvalMode: "auto", fullAccess: true,
+    });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const payloadText = (index: number): string => payloadMessageText(gw.requests[index]?.body?.messages);
+    const first = await agent.runTurn("Look around and finish the first task.");
+    assert.notEqual(first.execution, "BLOCKED", `first turn should complete, got ${first.reason ?? first.execution}`);
+    assert.equal(gw.requests.length, 2);
+    assert.match(payloadText(1), /APPLE-SCOPED-FACT/);
+    assert.match(payloadText(1), /PEAR-SCOPED-FACT/);
+
+    agent.resetConversation();
+    const second = await agent.runTurn("Look around and finish the second task.");
+    assert.notEqual(second.execution, "BLOCKED", `second turn should complete, got ${second.reason ?? second.execution}`);
+    assert.ok(gw.requests.length >= 4, `second turn should reach a follow-up request, saw ${gw.requests.length}`);
+    const toolMessages = agent.getMessages().filter((message) => message.role === "tool" && message.name === "read_file");
+    assert.equal(toolMessages.length, 2, "second turn records both apple reads");
+    assert.ok(toolMessages.some((message) => /Duplicate|already|Error executing/i.test(String(message.content ?? ""))), "second identical apple read is blocked as a duplicate");
+    const afterRead = payloadText(3);
+    assert.match(afterRead, /APPLE-SCOPED-FACT/, "successful apple read activates its scoped fact");
+    assert.doesNotMatch(afterRead, /PEAR-SCOPED-FACT/, "blocked duplicate cannot admit a path cached under the same call ID before reset");
+  } finally {
+    agent?.shutdown();
+    await gw.close();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("successful file read with a harness step notice still activates its scoped memory on the next request", async () => {
   const f = fixture();
   const savedHome = process.env.HOME;

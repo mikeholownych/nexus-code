@@ -701,6 +701,48 @@ test("saving a digest at exactly the 1,024-entry scan bound prunes and keeps lat
   }
 });
 
+test("saving a new digest refuses when aliases fill the scan bound while same-session updates still write", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, timestamp: string, summary = `summary-${sessionId}`): SessionDigest => ({
+      session_id: sessionId, timestamp, branch: "main", summary,
+      touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
+    });
+    for (let i = 0; i < 10; i++) {
+      const digest = make(`owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    for (let i = 0; i < 1014; i++) {
+      const digest = make(`owner-${String(i).padStart(4, "0")}`, "2026-11-01T00:00:00.000Z");
+      fs.writeFileSync(path.join(paths.sessionsDir, `alias-${String(i).padStart(4, "0")}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    const aliasFile = path.join(paths.sessionsDir, "alias-0000.json");
+    const aliasBytes = fs.readFileSync(aliasFile);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024);
+    assert.throws(() => saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("new-session", "2026-12-20T00:00:00.000Z"),
+    }), /MEMORY_RETENTION_INCOMPLETE/, "a new entry is refused when pre-pruning cannot free scan room");
+    let files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 1024, "refused save leaves the directory unchanged");
+    assert.ok(!files.includes("new-session.json"));
+    assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes, "non-canonical alias bytes are preserved");
+    const updated = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("owned-9", "2026-12-21T00:00:00.000Z", "updated-owned-9"),
+    });
+    assert.equal(updated.incomplete, false, "same-session update does not create an entry and remains writable");
+    files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 1024);
+    assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "owned-9.json"))).summary, "updated-owned-9");
+    assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("project runtime files require a verified ignore policy before publication", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;

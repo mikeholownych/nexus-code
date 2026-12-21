@@ -1907,11 +1907,19 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
       incompleteBefore = pre.incomplete;
     }
     const destination = path.join(paths.sessionsDir, name);
-    if (fs.lstatSync(destination, { throwIfNoEntry: false })) {
+    const destinationExists = fs.lstatSync(destination, { throwIfNoEntry: false }) !== undefined;
+    if (destinationExists) {
       const diagnostics: MemoryDiagnostic[] = [];
       const existing = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
       if (!existing || existing.session_id !== input.digest.session_id) {
         throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
+      }
+    }
+    // Recheck room after pre-pruning: creating a new entry at the scan bound would make retention unverifiable.
+    if (!destinationExists && sessionsState === "ok") {
+      const remaining = sessionDigestScan(paths.sessionsDir);
+      if (remaining.truncated || remaining.names.length >= SESSION_SCAN_LIMIT) {
+        throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory has no room within the bounded retention scan; no new digest was written");
       }
     }
     writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
