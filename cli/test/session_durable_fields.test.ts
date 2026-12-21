@@ -228,6 +228,9 @@ test("a corrupt stored field never overrides what the writer supplies (D198, D19
       ["empty date", "", 1, { sessionId: "src" }],
       ["numeric date", 12345, null, { sessionId: "src", atMessage: "2", at: good }],
       ["object date", {}, [], null],
+      ["empty source id", good, "yes", { sessionId: "", atMessage: 2, at: good }],
+      ["fractional cut", good, "yes", { sessionId: "src", atMessage: 1.5, at: good }],
+      ["unparseable fork time", good, "yes", { sessionId: "src", atMessage: 2, at: "zz" }],
     ];
     for (const [name, createdAt, pinned, forkedFrom] of cases) {
       const id = `corrupt-${name.replace(/ /g, "-")}`;
