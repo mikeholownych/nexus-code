@@ -460,6 +460,15 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Sidecar busy-safe `/memory` now matches empty/whitespace and case-insensitive `list`/`show` prefixes, so bare `/memory`
   and `/memory LIST` run while a turn is active; test covers both.
 
+`cdb2e9ad8` addresses the review of `ca612e47d`:
+
+- Compaction now maps the turn boundary onto candidate and committed message arrays: `compactionCandidate` records the
+  index of the first surviving current-turn message (or the end when none survive) in a WeakMap, and request shaping
+  resolves the boundary on the source array before summary labelling. Promptless resume with a queued deterministic
+  `/compact` keeps Working before the surviving current-turn exchange, excludes historical scoped targets, and admits
+  the fresh read observation for both short and long prior histories; tests cover both lengths, committed compaction and
+  transcript isolation.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -546,4 +555,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   `context_convergence` tests pass.
 - Follow-up `7ba171cc2`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 232
   passed on Node 24 and 232 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
+- Follow-up `cdb2e9ad8`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 233
+  passed on Node 24 and 233 passed on Node 22 (sequential file execution); isolated `request_shape` and
   `context_convergence` tests pass.
