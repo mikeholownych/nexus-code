@@ -665,6 +665,17 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
 - Delegated subagent estimated usage now captures the exact successful dispatch messages/tools (including length-guard
   amendments) in `89a1a039b`.
 
+`aa91c42c7` (review turn at head `d1d6c1f5f`) addresses comment 7909138926:
+
+- Add/pin/delete/prune preview revisions now hash the canonical destination store path (`storeDestinationIdentity`:
+  `realRoot` of home or workspace plus the store-relative target file) alongside existing contents/actions, so two
+  trusted worktrees with identical store bytes cannot confirm each other's previews. Tests create two worktrees with
+  identical project fact bytes and verify distinct revision hashes and `MEMORY_REVISION_CONFLICT` on cross-store
+  confirmation for all four operations.
+- Known production limitation documented in source and here: request-time memory slot sizing uses the conservative
+  one-token-per-byte fallback (`routeTokenizer` is not wired into `projectMemory` at `agent.ts`), while full-request
+  route counting still enforces the final ceiling; route-aware slot sizing before admission remains a follow-up.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -805,4 +816,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   (sequential files); isolated `request_shape` and `context_convergence` tests pass.
 - Follow-up interrupted-prune recovery fixes for `94f4eeea4`: same gates exit 0; focused suites including skill
   injection, capacity, sidecar and OpenAI chat protocol tests 280 passed on Node 24 and 280 passed on Node 22
+  (sequential files); isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up destination-bound revision fixes for `d1d6c1f5f`: same gates exit 0; focused suites including skill
+  injection, capacity, sidecar and OpenAI chat protocol tests 281 passed on Node 24 and 281 passed on Node 22
   (sequential files); isolated `request_shape` and `context_convergence` tests pass.
