@@ -3557,7 +3557,8 @@ export class AutonomousAgent {
       if (typeof raw !== "string" || !raw.trim()) return;
       const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspace, raw);
       const rel = path.relative(workspace, resolved);
-      if (!rel || rel.startsWith("..") || path.isAbsolute(rel)) return;
+      // Reject the parent segment and descendants outside the workspace, but keep ordinary names like "..notes.md".
+      if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return;
       const normalized = rel.split(path.sep).join("/");
       if (normalized.split("/").some((part) => part === "" || part === "." || part === "..") || /[\u0000-\u001f\u007f]/.test(normalized)) return;
       targets.add(normalized);

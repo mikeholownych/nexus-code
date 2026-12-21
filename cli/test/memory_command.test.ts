@@ -581,6 +581,105 @@ test("end-to-end provider payload carries scoped global and pinned project facts
   }
 });
 
+test("promptless step and resume exclude historical scoped targets and include new observations", async () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+  fs.writeFileSync(path.join(f.workspace, "src", "old-read.ts"), "export const oldValue = 1;\n");
+  fs.writeFileSync(path.join(f.workspace, "src", "new.ts"), "export const newValue = 2;\n");
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  const makeGateway = () => startGateway((n) => n % 2 === 1
+    ? { kind: "tools", calls: [{ name: "read_file", args: { path: "src/new.ts" } }] }
+    : { kind: "text", content: "new turn done" });
+  const agents: AutonomousAgent[] = [];
+  try {
+    const probe = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
+    agents.push(probe);
+    const history: ChatMessage[] = [
+      { role: "system", content: String(probe.getMessages()[0]?.content ?? "") },
+      { role: "user", content: "Please inspect src/old-prompt.ts and complete the task." },
+      { role: "assistant", content: "", tool_calls: [{ id: "old-read-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/old-read.ts" }) } }] },
+      { role: "tool", tool_call_id: "old-read-1", name: "read_file", content: JSON.stringify({ path: "src/old-read.ts", content: "export const oldValue = 1;\n", start_line: 1, end_line: 1, total_lines: 1 }) },
+      { role: "assistant", content: "old turn done" },
+    ];
+    addConfirmed(options, 'add invariant "PROMPTLESS-OLD-PROMPT-FACT" --global --path "src/old-prompt.ts"');
+    addConfirmed(options, 'add invariant "PROMPTLESS-OLD-READ-FACT" --global --path "src/old-read.ts"');
+    addConfirmed(options, 'add invariant "PROMPTLESS-OLD-PINNED-FACT" --pinned --path "src/old-read.ts"');
+    addConfirmed(options, 'add invariant "PROMPTLESS-NEW-FACT" --global --path "src/new.ts"');
+
+    const shapedAndPayload = (agent: AutonomousAgent, gw: Awaited<ReturnType<typeof startGateway>>, index: number) => {
+      const bound = testAgent(agent).admittedRequest;
+      return {
+        payload: payloadMessageText(gw.requests[index]?.body?.messages),
+        bound: bound?.messages,
+      };
+    };
+
+    const gwStep = await makeGateway();
+    try {
+      const stepConfig = buildConfig({ workspace: f.workspace, endpoint: gwStep.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+      const stepAgent = new AutonomousAgent(stepConfig, 0, { durable: false });
+      agents.push(stepAgent);
+      stepAgent.restoreSession(history, false);
+      saveWorkingState({
+        workspace: f.workspace, homeDir: f.home, trusted: true,
+        state: {
+          session_id: stepAgent.getTaskId(), active_goal: "PROMPTLESS-WORKING-GOAL", modified_files: ["src/new.ts"],
+          verified_invariants: [], failed_attempts: [], next_step: "PROMPTLESS-WORKING-NEXT", tokens: 12,
+        },
+      });
+      await stepAgent.runTurn("", undefined, { step: true });
+      assert.ok(gwStep.requests.length >= 1);
+      const stepFirst = shapedAndPayload(stepAgent, gwStep, 0);
+      assert.doesNotMatch(stepFirst.payload, /PROMPTLESS-OLD-PROMPT-FACT|PROMPTLESS-OLD-READ-FACT|PROMPTLESS-OLD-PINNED-FACT/, "step: historical targets excluded");
+      assert.ok(stepFirst.bound, "step: shaped request was bound before dispatch");
+      const stepWorking = stepFirst.bound.findIndex((message) => message.role === "system" && String(message.content).includes("PROMPTLESS-WORKING-GOAL"));
+      const stepOldTool = stepFirst.bound.findIndex((message) => message.role === "tool" && String(message.content).includes("src/old-read.ts"));
+      assert.ok(stepWorking > stepOldTool, "step: Working sits at the autonomous boundary after the historical exchange");
+    } finally {
+      await gwStep.close();
+    }
+
+    const gwResume = await makeGateway();
+    try {
+      const resumeConfig = buildConfig({ workspace: f.workspace, endpoint: gwResume.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+      const resumeAgent = new AutonomousAgent(resumeConfig, 0, { durable: false });
+      agents.push(resumeAgent);
+      resumeAgent.restoreSession(history, false);
+      saveWorkingState({
+        workspace: f.workspace, homeDir: f.home, trusted: true,
+        state: {
+          session_id: resumeAgent.getTaskId(), active_goal: "PROMPTLESS-WORKING-GOAL", modified_files: ["src/new.ts"],
+          verified_invariants: [], failed_attempts: [], next_step: "PROMPTLESS-WORKING-NEXT", tokens: 12,
+        },
+      });
+      await resumeAgent.runTurn("", undefined, { resume: true });
+      assert.ok(gwResume.requests.length >= 2, "resume: provider received the new observation request");
+      const resumeFirst = shapedAndPayload(resumeAgent, gwResume, 0);
+      const resumeAfter = shapedAndPayload(resumeAgent, gwResume, 1);
+      assert.doesNotMatch(resumeFirst.payload, /PROMPTLESS-OLD-PROMPT-FACT|PROMPTLESS-OLD-READ-FACT|PROMPTLESS-OLD-PINNED-FACT/, "resume: historical targets excluded");
+      assert.doesNotMatch(resumeAfter.payload, /PROMPTLESS-OLD-PROMPT-FACT|PROMPTLESS-OLD-READ-FACT|PROMPTLESS-OLD-PINNED-FACT/, "resume: historical targets stay excluded after observation");
+      assert.match(resumeAfter.payload, /PROMPTLESS-NEW-FACT/, "resume: new in-turn observation activates its scoped fact");
+      assert.ok(resumeAfter.bound, "resume: second shaped request was bound before dispatch");
+      const resumeWorking = resumeAfter.bound.findIndex((message) => message.role === "system" && String(message.content).includes("PROMPTLESS-WORKING-GOAL"));
+      const resumeOldTool = resumeAfter.bound.findIndex((message) => message.role === "tool" && String(message.content).includes("src/old-read.ts"));
+      const resumeNewTool = resumeAfter.bound.findIndex((message) => message.role === "tool" && String(message.content).includes("src/new.ts"));
+      assert.ok(resumeWorking > resumeOldTool && resumeWorking < resumeNewTool, "resume: Working sits at the autonomous boundary between historical and new observations");
+      assert.equal(resumeAgent.getMessages().some((message) => message.role === "tool" && String(message.content).includes("PROMPTLESS-NEW-FACT")), false, "resume: ephemeral projection stays out of transcript history");
+    } finally {
+      await gwResume.close();
+    }
+  } finally {
+    for (const agent of agents) agent.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+    f.cleanup();
+  }
+});
+
 test("Working projection stays before the operator message with a generated skill note and prelude", () => {
   const f = fixture();
   const savedHome = process.env.HOME;
@@ -733,6 +832,9 @@ test("failed and mixed-batch reads never activate scoped memory", async () => {
     assert.equal(infoRequest(infoSource("src/missing.ts", { path: "src/missing.ts", exists: false })).some((message) => String(message.content).includes("MISSING-READ-SCOPED")), false, "file_info absence does not activate scoped memory");
     assert.equal(infoRequest(infoSource("src/a.ts", { path: "src/a.ts", exists: true })).some((message) => String(message.content).includes("BATCH-OK-SCOPED")), true, "existing file_info activates scoped memory");
     assert.equal(infoRequest(infoSource("src/a.ts", { path: "src/other.ts", exists: true })).some((message) => String(message.content).includes("BATCH-OK-SCOPED")), false, "mismatched receipt path is unverifiable");
+    addConfirmed(options, 'add invariant "DOTDOT-FILENAME-SCOPED" --global --path "..notes.md"');
+    assert.equal(infoRequest(infoSource("..notes.md", { path: "..notes.md", exists: true })).some((message) => String(message.content).includes("DOTDOT-FILENAME-SCOPED")), true, "ordinary two-dot filename remains a valid workspace target");
+    assert.equal(infoRequest(infoSource("../outside.md", { path: "../outside.md", exists: true })).some((message) => String(message.content).includes("DOTDOT-FILENAME-SCOPED")), false, "parent path segment is rejected");
 
     // Explicit request paths normalize trailing sentence punctuation before scope matching.
     const punctuationConfig = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" });

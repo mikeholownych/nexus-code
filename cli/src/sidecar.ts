@@ -1801,7 +1801,7 @@ function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
   if (name === "rules") return true;
   if (name === "memory") {
-    const value = args.trim();
+    const value = args.trim().toLowerCase();
     return value === "" || /^(?:list|show)(?:\s|$)/.test(value);
   }
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");

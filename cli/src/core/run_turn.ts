@@ -363,6 +363,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       if (skillNote) this.messages.push({ role: "user", content: skillNote, harness: "skill-note" });
       // The objective is durable before anything acts on it.
       this.persistProgress({ messages: true });
+    } else {
+      // Promptless step/resume: the autonomous boundary is after the prior conversation; keep it explicit so
+      // request shaping neither reuses historical targets nor anchors Working before the old submission.
+      this.memoryTurnStartIndex = historyBeforeSubmission;
+      this.memoryTurnStartMarker = undefined;
     }
     const pendingMessageChars = typeof effectiveUserContent === "string" ? effectiveUserContent.length : JSON.stringify(effectiveUserContent).length;
 

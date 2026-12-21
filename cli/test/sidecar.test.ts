@@ -467,6 +467,10 @@ describe("SidecarServer: slash and shutdown", () => {
       assert.equal(reply.success, true);
       assert.match(reply.output, /No memory records|Memory/);
       assert.equal(events.some((e) => e.type === "error" && e.id === "m1"), false, "bare /memory is not rejected as BUSY");
+      await send({ type: "slash", id: "m2", command: "memory", args: "LIST" });
+      const upper = await waitForEvent(events, (e) => e.type === "slash.result" && e.id === "m2");
+      assert.equal(upper.success, true);
+      assert.equal(events.some((e) => e.type === "error" && e.id === "m2"), false, "/memory LIST is a busy-safe list alias");
     });
   });
 
