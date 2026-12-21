@@ -676,6 +676,20 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   one-token-per-byte fallback (`routeTokenizer` is not wired into `projectMemory` at `agent.ts`), while full-request
   route counting still enforces the final ceiling; route-aware slot sizing before admission remains a follow-up.
 
+`e25e71c55` (review turn at head `fb47cec9a`) addresses comment 7909585820:
+
+- Prepared delete entries persist their canonical destination store identity and recovery/preview validates it before any
+  mutation (including recovery triggered by an unrelated edit). Copied journals cannot purge or settle a different
+  store; legacy/prepared entries from another destination fail closed with `MEMORY_DELETE_CONFLICT`, while same-store
+  retries still recover. Tests interrupt after archive purge, copy active/archive/journal into another store, verify
+  preview/retry/unrelated-add refusal leaves the copy untouched, and verify same-store retry succeeds.
+- Project locks now live under the canonical worktree `.nexus/memory/locks/project.lock` (with ignore verification before
+  lock creation), shared across operator homes and symlink aliases; global locks remain per operator home. A test holds
+  the canonical worktree lock and verifies a writer with a different home is refused, then succeeds after release.
+- Global/untrusted previews and operations pass `resolveProject: false` to `memoryPaths`, avoiding workspace/project
+  canonical resolution before trust; test spies `realpathSync` over untrusted global add preview, pin preview, delete
+  preview, prune preview and both loads and asserts zero project lookups.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -820,3 +834,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up destination-bound revision fixes for `d1d6c1f5f`: same gates exit 0; focused suites including skill
   injection, capacity, sidecar and OpenAI chat protocol tests 281 passed on Node 24 and 281 passed on Node 22
   (sequential files); isolated `request_shape` and `context_convergence` tests pass.
+- Follow-up prepared-delete destination binding and worktree project lock fixes for `fb47cec9a`: same gates exit 0;
+  focused suites including skill injection, capacity, sidecar and OpenAI chat protocol tests 284 passed on Node 24 and
+  284 passed on Node 22 (sequential files); isolated `request_shape` and `context_convergence` tests pass.
