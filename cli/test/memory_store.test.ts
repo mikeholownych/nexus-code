@@ -213,21 +213,28 @@ test("prune keeps a fresh duplicate when a stale equivalent has a higher score",
   const f = fixture();
   try {
     const paths = memoryPaths(f.workspace, f.home);
-    const base: MemoryFact = {
-      id: "a".repeat(32), category: "build_env", scope_paths: [], statement: "pnpm build uses cli/package.json",
-      source: "user_explicit", confidence: 1, pinned: false, tokens: 20, created_at: "2026-01-01T00:00:00.000Z",
-      last_used_at: "2026-01-01T00:00:00.000Z", use_count: 4_000_000_000, supersedes: null,
-    };
-    const fresh: MemoryFact = {
-      ...base, id: "b".repeat(32), confidence: 0.5, created_at: "2026-12-20T11:00:00.000Z", last_used_at: "2026-12-20T11:00:00.000Z", use_count: 0,
-    };
-    fs.mkdirSync(path.dirname(paths.projectFacts), { recursive: true });
-    fs.writeFileSync(paths.projectFacts, encodeMemory("project", [base, fresh]), { mode: 0o600 });
-    const preview = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
-    assert.deepEqual(preview.candidates.map((fact) => fact.id), [base.id], "only the stale equivalent is a prune candidate");
-    const applied = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
-    assert.deepEqual(applied.removed.map((fact) => fact.id), [base.id]);
-    assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)).map((fact) => fact.id), [fresh.id], "fresh duplicate survives stale removal");
+    for (const staleUses of [30, 0]) {
+      const base: MemoryFact = {
+        id: "a".repeat(32), category: "build_env", scope_paths: [], statement: "pnpm build uses cli/package.json",
+        source: "user_explicit", confidence: 0.5, pinned: false, tokens: 20, created_at: "2026-11-19T00:00:00.000Z",
+        last_used_at: "2026-11-19T00:00:00.000Z", use_count: staleUses, supersedes: null,
+      };
+      const fresh: MemoryFact = {
+        ...base, id: "b".repeat(32), created_at: "2026-12-20T11:00:00.000Z", last_used_at: "2026-12-20T11:00:00.000Z", use_count: 0,
+      };
+      const pinned: MemoryFact = {
+        ...base, id: "c".repeat(32), category: "invariant", statement: "PINNED-PRUNE-CONTROL", pinned: true,
+      };
+      fs.mkdirSync(path.dirname(paths.projectFacts), { recursive: true });
+      fs.writeFileSync(paths.projectFacts, encodeMemory("project", [base, fresh, pinned]), { mode: 0o600 });
+      const preview = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, dryRun: true, now: NOW });
+      assert.deepEqual(preview.candidates.map((fact) => fact.id), [base.id], `staleUses=${staleUses}: only the stale equivalent is a prune candidate`);
+      assert.deepEqual(preview.retainedPins.map((fact) => fact.id), [pinned.id]);
+      const applied = pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW });
+      assert.deepEqual(applied.removed.map((fact) => fact.id), [base.id]);
+      const remaining = decodeMemory("project", fs.readFileSync(paths.projectFacts));
+      assert.deepEqual(remaining.map((fact) => fact.id).sort(), [fresh.id, pinned.id].sort(), `staleUses=${staleUses}: fresh duplicate and pinned control survive reload`);
+    }
   } finally {
     f.cleanup();
   }
