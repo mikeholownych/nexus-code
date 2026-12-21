@@ -440,6 +440,14 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   grouped-call, boolean-operator and nested-negation cases; identical expression rules still deduplicate through add
   and confirmed prune; tests cover all.
 
+`77874c93e` addresses the companion review of `0566bb202`:
+
+- Unary negation tokens now preserve complete qualified operands (`!state.ready` vs `!state.active`, calls and member
+  chains), alongside the complete expression-condition signature; a high-similarity add/prune regression keeps both
+  facts distinct.
+- Bare `/memory` (empty/whitespace args) is now a busy-safe sidecar slash command because it aliases read-only `list`;
+  test drives a running turn and asserts `slash.result` succeeds without `BUSY`.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -521,3 +529,6 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
 - Follow-up `9f4ef59a6`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
   Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
+- Follow-up `77874c93e`: same gates exit 0; focused suites including skill injection, capacity and sidecar tests 231
+  passed on Node 24 and 231 passed on Node 22 (sequential file execution); isolated `request_shape` and
+  `context_convergence` tests pass.
