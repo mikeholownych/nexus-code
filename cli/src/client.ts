@@ -322,6 +322,8 @@ interface RequestScope {
   billable: boolean;
   /** What an accepted earlier send reported (an empty stream), added to the answering send's usage on the receipt. */
   earlierUsage?: UsageReport;
+  /** Estimated tokens already admitted for earlier sends of this logical request (fallback/resend), so the next admission does not double-count them. */
+  admittedEstimatedTokens?: number;
 }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
@@ -974,7 +976,9 @@ export class LocalLlmClient {
     // Spending limits cover provider connections, whose requests are recorded; the legacy endpoint path has no receipts.
     if (this.conn.providerId) {
       const scope = this.scope.getStore();
-      const reason = UsageLedger.global().admit(scope?.reservation ?? requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model, scope?.submissions);
+      const alreadyAdmitted = scope?.admittedEstimatedTokens ?? 0;
+      const estimatedTokens = Math.max(0, Math.ceil(payloadChars / 4) + this.maxOutputTokens - alreadyAdmitted);
+      const reason = UsageLedger.global().admit(scope?.reservation ?? requestId, estimatedTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model, scope?.submissions);
       if (reason) throw new InferenceError("policy_denied", "client", `Cloud spending limit: ${reason}.`, { requestId, failoverEligible: false });
     }
     const origin = originOf(url) ?? url;
@@ -1009,7 +1013,17 @@ export class LocalLlmClient {
       const latest = p?.usage !== scope.earlierUsage ? p?.usage : undefined;
       const lastUnreported = scope.earlierUsage !== undefined && scope.submissions > 1 && latest === undefined;
       const usage = receiptUsage(scope.earlierUsage, latest, lastUnreported);
-      reported = latest !== undefined || (scope.earlierUsage !== undefined && !lastUnreported);
+      // reported is true when every send in this logical request reported provider usage.
+      // A single send reports if either its latest usage or its earlier (fallback) usage is present.
+      // A fallback (submissions > 1) reports only when both sends reported; if the earlier send reported
+      // but the answering send was refused before sending, earlier data still counts.
+      reported =
+        scope.submissions === 1
+          ? latest !== undefined || (scope.earlierUsage !== undefined && Object.keys(scope.earlierUsage).length > 0)
+          : scope.earlierUsage !== undefined &&
+            Object.keys(scope.earlierUsage).length > 0 &&
+            latest !== undefined &&
+            !lastUnreported;
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);
       return {
@@ -2390,7 +2404,8 @@ export class LocalLlmClient {
           const attempt = this.scope.getStore();
           if (attempt) {
             attempt.billable = true;
-            attempt.earlierUsage = this.pending?.usage;
+            attempt.earlierUsage = result.usage ?? {};
+            attempt.admittedEstimatedTokens = Math.ceil(JSON.stringify(messages).length / 4) + Math.ceil(JSON.stringify(tools).length / 4) + this.maxOutputTokens;
           }
           this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
           return await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
