@@ -1516,7 +1516,8 @@ function freshOps(name: string): { root: string; p: ReturnType<typeof plan>; sta
 test("DR221 D441: preparing, restarting and repairing never drop another checkout's registration", () => {
   const { root, p, state, ops } = freshOps("dr221-prune");
   const sibling = ops.prepareUnit(unit("u1"));
-  const outside = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-outside-")), "wt");
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-outside-"));
+  const outside = path.join(outsideRoot, "wt");
   git(root, ["worktree", "add", "-q", "-b", "operator-side", outside]);
   // Both are displaced for a moment (an unmounted volume, a rename): their registrations must still be there afterwards.
   fs.renameSync(sibling.workspace, `${sibling.workspace}.away`);
@@ -1534,6 +1535,7 @@ test("DR221 D441: preparing, restarting and repairing never drop another checkou
   fs.renameSync(`${outside}.away`, outside);
   assert.equal(git(sibling.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), sibling.branch);
   assert.equal(git(outside, ["rev-parse", "--abbrev-ref", "HEAD"]), "operator-side");
+  fs.rmSync(outsideRoot, { recursive: true, force: true });
 });
 
 for (const verified of [false, true]) {
@@ -1632,6 +1634,51 @@ test("DR222 D444: an interrupted creation is refused until the operator removes 
   const again = ops.prepareUnit(unit("u1"));
   assert.notEqual(again.branch, prep.branch);
   assert.equal(git(root, ["rev-parse", "--verify", `refs/heads/${prep.branch}`]), p.baseCommit);
+});
+
+test("DR221 D442: an integration branch reset to before the base commit is refused", async () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "later.txt"), "later\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "later"]);
+  const p = plan(root, "dr221-history");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(p.integrationWorktree, ["reset", "-q", "--hard", `${p.baseCommit}~1`]);
+  const rewound = git(p.integrationWorktree, ["rev-parse", "HEAD"]);
+
+  assert.throws(() => ensureIntegrationWorktree(p, state), /base commit/);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") assert.match(result.reason, /base commit/);
+  assert.equal(git(p.integrationWorktree, ["rev-parse", "HEAD"]), rewound);
+});
+
+test("DR221 D442: a clone with identical history at the integration path is not the operation's checkout", () => {
+  const { root, p, state } = freshOps("dr221-clone");
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-clone-"));
+  try {
+    fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+    git(root, ["worktree", "prune"]);
+    git(copy, ["clone", "-q", root, path.join(copy, "c")]);
+    git(path.join(copy, "c"), ["checkout", "-q", "-b", p.integrationBranch]);
+    fs.renameSync(path.join(copy, "c"), p.integrationWorktree);
+    assert.throws(() => ensureIntegrationWorktree(p, state), /linked checkout of the operation's repository/);
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+});
+
+test("DR222 D444: allocation skips every taken suffix, not only the first", () => {
+  const { root, p, ops } = freshOps("dr222-suffix");
+  const unowned = `nexus/op-${p.key}/${gitSlug("u1")}`;
+  for (const name of [unowned, `${unowned}-2`, `${unowned}-3`]) git(root, ["branch", name]);
+  const prep = ops.prepareUnit(unit("u1"));
+  assert.equal(prep.branch, `${unowned}-4`);
+  assert.equal(git(prep.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), `${unowned}-4`);
 });
 
 for (const setting of ["no", "normal"]) {
