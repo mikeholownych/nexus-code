@@ -703,6 +703,8 @@ test("saving a digest at exactly the 1,024-entry scan bound prunes and keeps lat
 
 test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical digest and keeps updates writable", () => {
   const f = fixture();
+  const originalRename = fs.renameSync;
+  const originalUnlink = fs.unlinkSync;
   try {
     const paths = memoryPaths(f.workspace, f.home);
     fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
@@ -721,7 +723,6 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
     const aliasFile = path.join(paths.sessionsDir, "alias-0000.json");
     const aliasBytes = fs.readFileSync(aliasFile);
     assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024);
-    const originalRename = fs.renameSync;
     const destination = path.join(paths.sessionsDir, "new-session.json");
     mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
       if (to === destination) throw new Error("injected digest publication failure at JSON scan bound");
@@ -757,7 +758,61 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
     assert.equal(files.length, 1024);
     assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "owned-9.json"))).summary, "updated-owned-9");
     assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes);
+
+    mutableFs.unlinkSync = (file: fs.PathLike) => {
+      if (String(file).endsWith("owned-1.json")) throw new Error("injected digest prune unlink failure");
+      return originalUnlink(file);
+    };
+    syncBuiltinESMExports();
+    const interruptedSame = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("newer-session", "2026-12-22T00:00:00.000Z"),
+    });
+    assert.equal(interruptedSame.incomplete, true);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1025, "one interrupted unlink leaves one entry over the JSON bound");
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "owned-1.json")));
+    assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes);
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    const recoveredSame = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("newer-session", "2026-12-22T12:00:00.000Z"),
+    });
+    assert.equal(recoveredSame.incomplete, false, "same-session retry finishes interrupted pruning and saves");
+    assert.ok(recoveredSame.pruned >= 1);
+    files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 1024);
+    assert.ok(!files.includes("owned-1.json"));
+    assert.ok(files.includes("newer-session.json"));
+    assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes);
+
+    mutableFs.unlinkSync = (file: fs.PathLike) => {
+      if (String(file).endsWith("owned-2.json")) throw new Error("injected digest prune unlink failure");
+      return originalUnlink(file);
+    };
+    syncBuiltinESMExports();
+    const interruptedNew = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("third-session", "2026-12-23T00:00:00.000Z"),
+    });
+    assert.equal(interruptedNew.incomplete, true);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1025);
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    const recoveredNew = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("fourth-session", "2026-12-24T00:00:00.000Z"),
+    });
+    assert.equal(recoveredNew.incomplete, false, "new-save retry finishes interrupted pruning and saves");
+    files = fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json"));
+    assert.equal(files.length, 1024);
+    assert.ok(files.includes("third-session.json") && files.includes("fourth-session.json"));
+    assert.ok(!files.includes("owned-2.json") && !files.includes("owned-3.json"));
+    assert.deepEqual(fs.readFileSync(aliasFile), aliasBytes);
   } finally {
+    fs.renameSync = originalRename;
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
     f.cleanup();
   }
 });
@@ -792,6 +847,8 @@ test("backdating a same-session digest update keeps the ten newer records", () =
 test("saving a digest at the total scan bound evicts a canonical digest and refuses when no retention victim exists", () => {
   const f = fixture();
   const f2 = fixture();
+  const originalRename = fs.renameSync;
+  const originalUnlink = fs.unlinkSync;
   try {
     const make = (sessionId: string, timestamp: string, summary = `summary-${sessionId}`): SessionDigest => ({
       session_id: sessionId, timestamp, branch: "main", summary,
@@ -807,7 +864,6 @@ test("saving a digest at the total scan bound evicts a canonical digest and refu
       fs.writeFileSync(path.join(paths.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
     }
     assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
-    const originalRename = fs.renameSync;
     const destination = path.join(paths.sessionsDir, "entry-new-session.json");
     mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
       if (to === destination) throw new Error("injected digest publication failure at total scan bound");
@@ -837,6 +893,54 @@ test("saving a digest at the total scan bound evicts a canonical digest and refu
     assert.equal(updated.incomplete, false, "same-session update remains writable");
     assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
 
+    mutableFs.unlinkSync = (file: fs.PathLike) => {
+      if (String(file).endsWith("entry-owned-1.json")) throw new Error("injected digest prune unlink failure");
+      return originalUnlink(file);
+    };
+    syncBuiltinESMExports();
+    const interruptedSame = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-total-newer", "2026-12-22T00:00:00.000Z"),
+    });
+    assert.equal(interruptedSame.incomplete, true);
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2048, "one interrupted unlink leaves one entry over the total bound");
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "entry-owned-1.json")));
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    const recoveredSame = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-total-newer", "2026-12-22T12:00:00.000Z"),
+    });
+    assert.equal(recoveredSame.incomplete, false, "same-session retry finishes interrupted pruning at the total bound");
+    assert.ok(recoveredSame.pruned >= 1);
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
+    assert.equal(fs.existsSync(path.join(paths.sessionsDir, "entry-owned-1.json")), false);
+
+    mutableFs.unlinkSync = (file: fs.PathLike) => {
+      if (String(file).endsWith("entry-owned-2.json")) throw new Error("injected digest prune unlink failure");
+      return originalUnlink(file);
+    };
+    syncBuiltinESMExports();
+    const interruptedNew = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-total-third", "2026-12-23T00:00:00.000Z"),
+    });
+    assert.equal(interruptedNew.incomplete, true);
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2048);
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
+    const recoveredNew = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: make("entry-total-fourth", "2026-12-24T00:00:00.000Z"),
+    });
+    assert.equal(recoveredNew.incomplete, false, "new-save retry finishes interrupted pruning at the total bound");
+    assert.equal(fs.readdirSync(paths.sessionsDir).length, 2047);
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "entry-total-third.json")));
+    assert.ok(fs.existsSync(path.join(paths.sessionsDir, "entry-total-fourth.json")));
+    assert.equal(fs.existsSync(path.join(paths.sessionsDir, "entry-owned-2.json")), false);
+    assert.equal(fs.existsSync(path.join(paths.sessionsDir, "entry-owned-3.json")), false);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".txt")).length, 2037, "unrelated non-JSON files are preserved");
+
     const paths2 = memoryPaths(f2.workspace, f2.home);
     fs.mkdirSync(paths2.sessionsDir, { recursive: true, mode: 0o700 });
     for (let i = 0; i < 5; i++) {
@@ -854,6 +958,9 @@ test("saving a digest at the total scan bound evicts a canonical digest and refu
     assert.equal(fs.readdirSync(paths2.sessionsDir).length, 2047);
     assert.equal(fs.existsSync(path.join(paths2.sessionsDir, "small-new-session.json")), false);
   } finally {
+    fs.renameSync = originalRename;
+    fs.unlinkSync = originalUnlink;
+    syncBuiltinESMExports();
     f.cleanup();
     f2.cleanup();
   }
