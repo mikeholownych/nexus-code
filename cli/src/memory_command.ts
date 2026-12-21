@@ -61,7 +61,10 @@ function factSizeBytes(fact: { id: string }): number {
 }
 
 function safeText(value: string): string {
-  return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`);
+  return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\u{E0000}-\u{E007F}]|\p{Cf}/gu, (c) => {
+    const code = c.codePointAt(0)!;
+    return code > 0xffff ? `\\u{${code.toString(16)}}` : `\\u${code.toString(16).padStart(4, "0")}`;
+  });
 }
 
 interface MemoryToken {

@@ -9,6 +9,7 @@ import * as path from "node:path";
 import { flockSync } from "fs-ext-extra-prebuilt";
 import { fsyncDirectoryDurably, writeFully } from "./durable_file.js";
 import {
+  containsHiddenFormat,
   decodeMemory,
   encodeMemory,
   type MemoryFact,
@@ -112,11 +113,18 @@ export function memoryPaths(workspace: string, homeDir: string, options: { resol
   };
 }
 
-/** Canonical destination store path bound into preview revisions so confirmation cannot move between worktrees. */
-function storeDestinationIdentity(paths: MemoryPaths, tier: MemoryTier): string {
+/** Opaque digest of the canonical destinations bound into revisions and recovery journals. */
+export function storeDestinationIdentity(paths: MemoryPaths, tier: MemoryTier): string {
   const root = tier === "global" ? paths.home : paths.workspace;
-  const target = tier === "global" ? paths.userFacts : paths.projectFacts;
-  return path.join(realRoot(root), path.relative(root, target));
+  const canonical = (target: string): string => path.join(realRoot(root), path.relative(root, target));
+  return createHash("sha256").update(JSON.stringify({
+    schemaVersion: 1,
+    tier,
+    active: canonical(tier === "global" ? paths.userFacts : paths.projectFacts),
+    archive: canonical(tier === "global" ? paths.operatorArchive : paths.projectArchive),
+    deleteState: canonical(tier === "global" ? paths.operatorDeleteState : paths.projectDeleteState),
+    transaction: canonical(tier === "global" ? paths.operatorTransaction : paths.projectTransaction),
+  })).digest("hex");
 }
 
 export interface MemoryLoadResult {
@@ -403,8 +411,8 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
     if (entry.stage !== "prepared" && entry.stage !== "complete") throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry stage is invalid");
     let destination: string | undefined;
     if (entry.destination !== undefined) {
-      if (typeof entry.destination !== "string" || entry.destination.length === 0 || entry.destination.length > 4096 || /[\u0000-\u001f\u007f]/.test(entry.destination)) {
-        throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry destination is invalid");
+      if (typeof entry.destination !== "string" || !/^[a-f0-9]{64}$/.test(entry.destination)) {
+        throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry destination is not a valid store digest");
       }
       destination = entry.destination;
     }
@@ -682,8 +690,8 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
 
 function validGlob(glob: string): void {
   if (!glob || Buffer.byteLength(glob, "utf8") > MEMORY_LIMITS.scopePathBytes) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope path is empty or too long");
-  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\\]/.test(glob) || /^[A-Za-z]:/.test(glob) || glob.startsWith("/") || glob.startsWith("!")) {
-    throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope paths must be workspace-relative POSIX globs");
+  if (/[\u0000-\u001f\u007f-\u009f\u2028\u2029\\]/.test(glob) || containsHiddenFormat(glob) || /^[A-Za-z]:/.test(glob) || glob.startsWith("/") || glob.startsWith("!")) {
+    throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "scope paths must be workspace-relative POSIX globs without hidden format characters");
   }
   if (/[[\]{}()]/.test(glob)) throw new MemoryStoreError("MEMORY_SCOPE_INVALID", "unsupported glob syntax");
   const parts = glob.split("/");
@@ -719,6 +727,7 @@ export function normalizeMemoryStatement(input: unknown, category?: MemoryCatego
   const scalars = [...normalized].length;
   if (scalars < 1 || scalars > MEMORY_LIMITS.statementScalars) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement must contain 1-400 characters");
   if (/[\p{Cc}\p{Cs}]/u.test(normalized)) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement contains control characters");
+  if (containsHiddenFormat(normalized)) throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "statement contains hidden formatting characters");
   if (/Traceback \(most recent call last\):/i.test(normalized) || /(?:^|\n)\s+at .+\(.+:\d+:\d+\)/m.test(normalized) || /(?:^|\n)\s*#\d+\s+\S/.test(normalized)) {
     throw new MemoryStoreError("MEMORY_STATEMENT_INVALID", "raw stack traces cannot be stored as memory");
   }
@@ -838,12 +847,60 @@ function lockPath(paths: MemoryPaths, tier: MemoryTier): string {
   return path.join(locks, "project.lock");
 }
 
+function openMemoryLock(lock: string, root: string): number {
+  if (!contained(root, lock)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory lock escapes its authorized root");
+  const safe = (stat: fs.Stats): boolean => stat.isFile() && !stat.isSymbolicLink() && stat.nlink === 1 && privateMetadataSafe(stat);
+  let before: fs.Stats | undefined;
+  try {
+    before = fs.lstatSync(lock);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw new MemoryStoreError("MEMORY_LOCK_INVALID", "memory lock is not accessible");
+    }
+  }
+  if (before && !safe(before)) {
+    throw new MemoryStoreError("MEMORY_LOCK_INVALID", "memory lock must be a private regular single-link file");
+  }
+  let fd: number;
+  try {
+    fd = fs.openSync(lock, fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK, 0o600);
+  } catch {
+    throw new MemoryStoreError("MEMORY_LOCK_INVALID", "memory lock could not be opened without following links");
+  }
+  try {
+    const opened = fs.fstatSync(fd);
+    if (!safe(opened)) throw new MemoryStoreError("MEMORY_LOCK_INVALID", "opened memory lock is not a private regular single-link file");
+    let after: fs.Stats;
+    try {
+      after = fs.lstatSync(lock);
+    } catch {
+      throw new MemoryStoreError("MEMORY_LOCK_INVALID", "memory lock changed while it was being opened");
+    }
+    if (!safe(after) || after.dev !== opened.dev || after.ino !== opened.ino ||
+        (before && (before.dev !== opened.dev || before.ino !== opened.ino))) {
+      throw new MemoryStoreError("MEMORY_LOCK_INVALID", "memory lock changed while it was being opened");
+    }
+    return fd;
+  } catch (error) {
+    try { fs.closeSync(fd); } catch {}
+    throw error;
+  }
+}
+
 function withMemoryLock<T>(paths: MemoryPaths, tier: MemoryTier, fn: () => T): T {
   if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
   const lock = lockPath(paths, tier);
-  const fd = fs.openSync(lock, "a+", 0o600);
+  const fd = openMemoryLock(lock, tier === "global" ? paths.home : realRoot(paths.workspace));
   try {
-    flockSync(fd, "exnb");
+    try {
+      flockSync(fd, "exnb");
+    } catch (error) {
+      const code = typeof error === "object" && error !== null && "code" in error ? String((error as { code: unknown }).code) : "";
+      if (code === "EAGAIN" || code === "EWOULDBLOCK" || code === "EBUSY") {
+        throw new MemoryStoreError("MEMORY_BUSY", "another memory writer holds the store lock");
+      }
+      throw error;
+    }
     return fn();
   } finally {
     fs.closeSync(fd);
@@ -935,6 +992,7 @@ interface MemoryAddTransaction {
   readonly schemaVersion: 1;
   readonly id: string;
   readonly tier: MemoryTier;
+  readonly destination: string;
   readonly oldActiveDigest: string;
   readonly newActiveDigest: string;
   readonly oldArchiveDigest: string;
@@ -956,9 +1014,12 @@ function readTransaction(file: string, root: string): MemoryAddTransaction | nul
   try { parsed = JSON.parse(read.bytes!.toString("utf8")); } catch { throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
   const item = parsed as Record<string, unknown>;
-  const textKeys = ["id", "tier", "oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest", "newActiveBase64", "newArchiveBase64"] as const;
+  const textKeys = ["id", "tier", "destination", "oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest", "newActiveBase64", "newArchiveBase64"] as const;
   for (const key of textKeys) if (typeof item[key] !== "string") throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
   if (item.schemaVersion !== 1 || (item.tier !== "global" && item.tier !== "project")) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
+  if (typeof item.destination !== "string" || !/^[a-f0-9]{64}$/.test(item.destination)) {
+    throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal destination is not a valid store digest");
+  }
   return item as unknown as MemoryAddTransaction;
 }
 
@@ -978,6 +1039,10 @@ function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: str
   const journal = readTransaction(journalPath, root);
   if (!journal) return;
   if (journal.tier !== tier) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction tier mismatch");
+  // Refuse a copied journal before any replay, directory sync or cleanup: its post-image belongs to another store.
+  if (journal.destination !== storeDestinationIdentity(paths, tier)) {
+    throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "add transaction belongs to a different memory store; refusing recovery over a copied journal");
+  }
   const activePath = tier === "global" ? paths.userFacts : paths.projectFacts;
   const archivePath = tier === "global" ? paths.operatorArchive : paths.projectArchive;
   const activeLimit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
@@ -1018,7 +1083,7 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
   const oldArchive = readOptionalRegular(archivePath, MEMORY_LIMITS.archiveBytes, root);
   const journalPath = transactionPath(paths, tier);
   const journal: MemoryAddTransaction = {
-    schemaVersion: 1, id: randomUUID(), tier,
+    schemaVersion: 1, id: randomUUID(), tier, destination: storeDestinationIdentity(paths, tier),
     oldActiveDigest: bytesDigest(oldActive), newActiveDigest: bytesDigest(newActive),
     oldArchiveDigest: bytesDigest(oldArchive), newArchiveDigest: bytesDigest(newArchive),
     newActiveBase64: newActive.toString("base64"), newArchiveBase64: newArchive.toString("base64"),

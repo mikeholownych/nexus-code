@@ -3687,7 +3687,12 @@ export class AutonomousAgent {
     }
   }
 
-  /** Revalidate the frozen Prefix epoch before shaping each request; rebuild messages[0] when memory changed. */
+  /**
+   * Revalidate the frozen Prefix epoch before shaping each request. An external store change is reported as drift,
+   * never by rebuilding the whole system prompt: rules, skills and knowledge must stay byte-stable for the epoch.
+   * Only a destructive change (a frozen fact deleted or superseded) is patched in place, at the verified memory
+   * span, so stale Prefix bytes cannot reach the provider. Explicit `/memory` refresh, reset and resume rebuild.
+   */
   private revalidateMemoryPrefixForRequest(messages: ChatMessage[]): void {
     const first = messages[0];
     if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
@@ -3704,12 +3709,33 @@ export class AutonomousAgent {
         : createHash("sha256").update(first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)).digest("hex");
       if (current === freshDigest) return;
     } else if (freshDigest === this.memoryPrefixDigest) return;
-    const content = this.buildSystemPrompt();
-    const provenance = this.memoryPromptProvenance;
-    messages[0] = withPromptProvenance(first, content, provenance);
-    const stored = this.messages?.[0];
-    if (stored && (stored === first || (stored.role === "system" && stored.content === first.content))) {
-      this.messages[0] = withPromptProvenance(stored, content, provenance);
+
+    const freshTargets = new Set<string>([...(fresh?.factIds ?? []), ...(fresh?.factTargets ? [...fresh.factTargets] : [])]);
+    const removed = [...this.memoryPrefixEpoch.factIds, ...(this.memoryPrefixEpoch.factTargets ? [...this.memoryPrefixEpoch.factTargets] : [])].filter((id) => !freshTargets.has(id));
+    // A candidate may still carry an old generated section after the live message was already refreshed (for example
+    // while a compaction summary was in flight). Its epoch no longer lists the revoked fact, so detect the stale span
+    // from the verified offsets and clear it too; stale Prefix bytes must never be committed or sent to the provider.
+    const staleSection = Boolean(existingProvenance && existingProvenance.memoryStart < existingProvenance.memoryEnd && !fresh);
+    if (removed.length > 0 || staleSection) {
+      if (existingProvenance) {
+        // Patch the candidate's verified memory span too: a compaction candidate may not be the live first message.
+        // Never rebuild the whole prompt here: rules, skills and knowledge must stay byte-stable for the epoch.
+        messages[0] = this.patchMemorySpanInCandidate(first, existingProvenance, fresh);
+      } else {
+        // A restored/legacy prompt has no verified memory span. A revoked fact must not survive until reset, so this
+        // destructive drift alone rebuilds; non-destructive additions above stay byte-stable.
+        const content = this.buildSystemPrompt();
+        const provenance = this.memoryPromptProvenance;
+        const patched = withPromptProvenance(first, content, provenance);
+        messages[0] = patched;
+        const stored = this.messages[0];
+        if (stored && stored.role === "system" && typeof stored.content === "string" && stored.content === first.content && stored !== first) {
+          this.messages[0] = withPromptProvenance(stored, content, provenance);
+        }
+      }
+    }
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      console.log(`[context_memory] state=memory_prefix_drift destructive=${removed.length > 0 || staleSection ? 1 : 0} stored=${this.memoryPrefixDigest || "none"} current=${freshDigest || "none"}`);
     }
   }
 
@@ -3872,14 +3898,14 @@ export class AutonomousAgent {
     this.messages[0] = withPromptProvenance(first, rebuilt, provenance);
   }
 
-  /** Replace, insert or remove the generated Prefix at the verified span and bind the new epoch after verifying bytes. */
-  private applyMemoryPrefixRestore(
+  /** Compute a verified memory-span patch without installing it, so compaction candidates can be patched in place. */
+  private composeMemoryPrefixRestore(
     first: ChatMessage,
     memoryStart: number,
     memoryEnd: number,
     insertAt: number,
     fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
-  ): void {
+  ): { content: string; provenance: MemoryPromptProvenance } {
     const original = String(first.content ?? "");
     const hasOld = memoryStart < memoryEnd;
     const section = fresh ? `\n${fresh.text}\n` : "";
@@ -3898,16 +3924,28 @@ export class AutonomousAgent {
     } else if (hasOld) {
       content = original.slice(0, memoryStart) + original.slice(memoryEnd);
     }
-    const finalStart = fresh ? targetAt : targetAt;
-    const finalEnd = fresh ? targetAt + section.length : finalStart;
-    const provenance: MemoryPromptProvenance = {
-      promptDigest: promptDigestOf(content),
-      memoryStart: finalStart,
-      memoryEnd: finalEnd,
-      insertAt: finalStart,
+    return {
+      content,
+      provenance: {
+        promptDigest: promptDigestOf(content),
+        memoryStart: targetAt,
+        memoryEnd: fresh ? targetAt + section.length : targetAt,
+        insertAt: targetAt,
+      },
     };
+  }
+
+  /** Bind a computed Prefix patch and install it on the live conversation's first system message. */
+  private applyMemoryPrefixRestore(
+    first: ChatMessage,
+    memoryStart: number,
+    memoryEnd: number,
+    insertAt: number,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const { content, provenance } = this.composeMemoryPrefixRestore(first, memoryStart, memoryEnd, insertAt, fresh);
     this.memoryPromptProvenance = provenance;
-    if (content !== original || first.memoryPromptProvenance?.promptDigest !== provenance.promptDigest ||
+    if (content !== String(first.content ?? "") || first.memoryPromptProvenance?.promptDigest !== provenance.promptDigest ||
         first.memoryPromptProvenance.memoryStart !== provenance.memoryStart || first.memoryPromptProvenance.memoryEnd !== provenance.memoryEnd ||
         first.memoryPromptProvenance.insertAt !== provenance.insertAt) {
       this.messages[0] = withPromptProvenance(first, content, provenance);
@@ -3916,6 +3954,25 @@ export class AutonomousAgent {
       ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
       : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
     this.memoryPrefixDigest = fresh?.digest ?? "";
+  }
+
+  /** Patch a possibly-cloned system message at a verified memory span and mirror it onto the live first message. */
+  private patchMemorySpanInCandidate(
+    first: ChatMessage,
+    provenance: MemoryPromptProvenance,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): ChatMessage {
+    const patched = this.composeMemoryPrefixRestore(first, provenance.memoryStart, provenance.memoryEnd, provenance.insertAt, fresh);
+    this.memoryPromptProvenance = patched.provenance;
+    this.memoryPrefixEpoch = fresh
+      ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = fresh?.digest ?? "";
+    const stored = this.messages[0];
+    if (stored && stored.role === "system" && typeof stored.content === "string" && stored.content === first.content) {
+      this.messages[0] = withPromptProvenance(stored, patched.content, patched.provenance);
+    }
+    return withPromptProvenance(first, patched.content, patched.provenance);
   }
 
   /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */

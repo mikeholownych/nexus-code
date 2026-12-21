@@ -174,6 +174,22 @@ test("combined budgets cap every slot and report omissions without splitting ite
   assert.ok(tokenized.tokens < tokenized.bytes);
 });
 
+test("hidden format characters are omitted from admission while legitimate Unicode is preserved", () => {
+  const good = fact("unicode-good", { statement: "Café 中文 🚀 guidance" });
+  const bidi = fact("hidden-bidi", { statement: "Hidden \u202e bidi guidance" });
+  const tag = fact("hidden-tag", { statement: "Hidden \u{E0041} tag guidance" });
+  const projection = projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [good, bidi, tag], project: [], working: null, digests: [] },
+  });
+  const prefix = projection.prefix?.text ?? "";
+  assert.ok(prefix.includes("Café 中文 🚀 guidance"));
+  assert.equal(prefix.includes("\u202e"), false);
+  assert.equal(prefix.includes("\u{E0041}"), false);
+  assert.ok(projection.omissions.some((item) => item.id === bidi.id));
+  assert.ok(projection.omissions.some((item) => item.id === tag.id));
+});
+
 test("secret facts are omitted from every slot and untrusted workspaces load no project memory", () => {
   const secret = fact("secret-fact", { statement: "Bearer abcdefghijklmnopqrstuvwxyz012345" });
   const project = fact("project-fact", { pinned: true });

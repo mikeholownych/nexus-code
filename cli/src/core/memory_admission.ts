@@ -8,7 +8,7 @@ import {
   loadMemoryState,
   type MemoryTier,
 } from "./memory_store.js";
-import type { MemoryFact, SessionDigest, WorkingState } from "./memory_schema.js";
+import { containsHiddenFormat, type MemoryFact, type SessionDigest, type WorkingState } from "./memory_schema.js";
 import { matchRulePath } from "../rules/scope.js";
 import { SYSTEM_NOTICE_PREFIX } from "../protocols/common.js";
 import { redactForPersistence } from "./persistence_protection.js";
@@ -99,6 +99,7 @@ function measure(text: string, tokenizer?: (text: string) => number): { tokens: 
 }
 
 function safeText(value: string): string | null {
+  if (containsHiddenFormat(value)) return null;
   try {
     const redacted = redactForPersistence(value);
     if (redacted !== value) return null;

@@ -123,6 +123,33 @@ test("untrusted loads and /memory list never resolve project memory paths", () =
   }
 });
 
+test("/memory rejects hidden formatting on write and escapes unsafe display text", () => {
+  const f = fixture();
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  try {
+    for (const hidden of ["\u202e", "\u{E0041}", "\u200b"]) {
+      const rejected = executeMemoryCommand(`add invariant "Hidden ${hidden} text" --global`, options);
+      assert.equal(rejected.success, false);
+      assert.match(rejected.output, /MEMORY_STATEMENT_INVALID|invalid memory|hidden format|Usage: \/memory/i);
+      assert.equal(rejected.output.includes(hidden), false, "rejected output does not echo raw hidden characters");
+    }
+    const missing = executeMemoryCommand(`show missing\u202e`, options);
+    assert.equal(missing.success, false);
+    assert.equal(missing.output.includes("\u202e"), false);
+    assert.match(missing.output, /\\u202e|Usage: \/memory/);
+    const added = executeMemoryCommand('add invariant "Café 中文 🚀 guidance" --global --json', options);
+    assert.equal(added.success, true, added.output);
+    const preview = JSON.parse(added.output);
+    const confirmed = executeMemoryCommand(`add invariant "Café 中文 🚀 guidance" --global --json --confirm ${preview.revision}`, options);
+    assert.equal(confirmed.success, true, confirmed.output);
+    const listed = executeMemoryCommand("list global", options);
+    assert.equal(listed.success, true, listed.output);
+    assert.match(listed.output, /Café 中文 🚀 guidance/);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("/memory exposes list/show/add/pin/unpin/delete/prune with JSON, dry-run and read-only guards", () => {
   const f = fixture();
   const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
@@ -1465,6 +1492,41 @@ test("quoted memory statements beginning with option names are stored literally"
     assert.equal(JSON.parse(second.output).fact.statement, "--global");
     assert.equal(loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true }).userFacts.length, 2);
   } finally {
+    f.cleanup();
+  }
+});
+
+test("external memory additions report drift without rewriting the frozen system prompt", () => {
+  const f = fixture();
+  const savedHome = process.env.HOME;
+  const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+  process.env.HOME = f.home;
+  process.env.NEXUS_TRUST_WORKSPACE = "1";
+  const originalLog = console.log;
+  const logs: string[] = [];
+  let agent: AutonomousAgent | undefined;
+  try {
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    addConfirmed(options, 'add invariant "FROZEN-PREFIX-ANCHOR" --global');
+    const config = buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "fixture-model", approvalMode: "review" });
+    agent = new AutonomousAgent(config, 0, { durable: false });
+    const stored = String(agent.getMessages()[0]?.content ?? "");
+    assert.match(stored, /FROZEN-PREFIX-ANCHOR/);
+    console.log = (...args: unknown[]) => {
+      const line = String(args[0]);
+      if (line.startsWith("[context_memory]")) logs.push(line);
+    };
+    addConfirmed(options, 'add invariant "EXTERNAL-PREFIX-ADDITION" --global');
+    const shaped = (agent as unknown as { requestMessages(source: ChatMessage[]): ChatMessage[] }).requestMessages.call(agent, agent.getMessages());
+    assert.equal(String(agent.getMessages()[0]?.content ?? ""), stored, "external addition never rewrites the stored system prompt");
+    assert.ok(logs.some((line) => line.includes("state=memory_prefix_drift") && line.includes("destructive=0")), logs.join("\n"));
+    assert.ok(shaped.some((message) => String(message.content).includes("EXTERNAL-PREFIX-ADDITION")), "newly eligible fact is admitted ephemerally");
+    assert.equal(shaped[0]?.content, stored, "the byte-stable prefix message stays first");
+  } finally {
+    console.log = originalLog;
+    agent?.shutdown();
+    if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+    if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
     f.cleanup();
   }
 });
