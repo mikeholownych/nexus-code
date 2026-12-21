@@ -408,6 +408,13 @@ and child snapshot isolation; Q2 composite receipt/CI parity; Q3 hunk rejection 
   statements) in both text and JSON (`candidate_details` and `retained_pins` added while preserving existing `candidates`
   ID arrays); test covers text and JSON previews.
 
+`2fc6fe3c8` addresses the review of `020dc5bd4`:
+
+- Critical tokens now preserve signed numeric literals, comparison operators bound to their operands and unary
+  negation bound to symbols/calls (`-1`/`1`, `< 10`/`> 10`, `!isReady()`/`isReady()`), with operator whitespace and
+  trailing punctuation canonicalized. Add reports `MEMORY_CONFLICT` and both IDs survive prune for each opposite pair,
+  while a true prose duplicate remains conflict-free/prunable; test covers add preview and confirmed prune/reload.
+
 ## Release/v1.4.2 operator-priority status snapshot
 
 Status of the 13 PLAN.md "Operator priorities" roadmap items on release/v1.4.2 at the base above (source/git audit;
@@ -476,4 +483,7 @@ Run at the committed head of this slice with throwaway `HOME=$(mktemp -d)` and `
   tests pass.
 - Follow-up `7d4abec9e`: same gates exit 0; focused suites including skill injection and capacity tests 161 passed on
   Node 24 and 161 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
+  tests pass.
+- Follow-up `2fc6fe3c8`: same gates exit 0; focused suites including skill injection and capacity tests 162 passed on
+  Node 24 and 162 passed on Node 22 (sequential file execution); isolated `request_shape` and `context_convergence`
   tests pass.
