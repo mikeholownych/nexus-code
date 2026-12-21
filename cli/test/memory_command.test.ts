@@ -680,6 +680,85 @@ test("promptless step and resume exclude historical scoped targets and include n
   }
 });
 
+test("promptless resume preserves the autonomous boundary through queued compaction", async () => {
+  for (const longHistory of [false, true]) {
+    const f = fixture();
+    const savedHome = process.env.HOME;
+    const savedTrust = process.env.NEXUS_TRUST_WORKSPACE;
+    process.env.HOME = f.home;
+    process.env.NEXUS_TRUST_WORKSPACE = "1";
+    fs.mkdirSync(path.join(f.workspace, "src"), { recursive: true });
+    fs.writeFileSync(path.join(f.workspace, "src", "old-read.ts"), "export const oldValue = 1;\n");
+    fs.writeFileSync(path.join(f.workspace, "src", "new.ts"), "export const newValue = 2;\n");
+    const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+    const agents: AutonomousAgent[] = [];
+    let gw: Awaited<ReturnType<typeof startGateway>> | undefined;
+    try {
+      addConfirmed(options, 'add invariant "COMPACT-OLD-PROMPT-FACT" --global --path "src/old-prompt.ts"');
+      addConfirmed(options, 'add invariant "COMPACT-OLD-READ-FACT" --global --path "src/old-read.ts"');
+      addConfirmed(options, 'add invariant "COMPACT-OLD-PINNED-FACT" --pinned --path "src/old-read.ts"');
+      addConfirmed(options, 'add invariant "COMPACT-NEW-FACT" --global --path "src/new.ts"');
+      const probe = new AutonomousAgent(buildConfig({ workspace: f.workspace, endpoint: "http://127.0.0.1:9/v1", model: "m", approvalMode: "review" }), 0, { durable: false });
+      agents.push(probe);
+      const pausedExchange: ChatMessage[] = [
+        { role: "user", content: "Please inspect src/old-prompt.ts and complete the task." },
+        { role: "assistant", content: "", tool_calls: [{ id: "old-read-1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "src/old-read.ts" }) } }] },
+        { role: "tool", tool_call_id: "old-read-1", name: "read_file", content: JSON.stringify({ path: "src/old-read.ts", content: "export const oldValue = 1;\n", start_line: 1, end_line: 1, total_lines: 1 }) },
+      ];
+      const history: ChatMessage[] = [
+        { role: "system", content: String(probe.getMessages()[0]?.content ?? "") },
+        ...(longHistory ? [
+          { role: "user" as const, content: "Earlier request about docs/old.md." },
+          { role: "assistant" as const, content: "Earlier answer." },
+        ] : []),
+        ...pausedExchange,
+      ];
+      let compactionStatus: string | undefined;
+      let agent: AutonomousAgent | undefined;
+      gw = await startGateway((n) => {
+        if (n === 1) {
+          compactionStatus = agent!.requestCompaction("c1", false).status;
+          return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/new.ts" } }] };
+        }
+        return { kind: "text", content: "resumed done" };
+      });
+      const config = buildConfig({ workspace: f.workspace, endpoint: gw.url, model: "m", maxSteps: 5, temperature: 0, approvalMode: "auto", fullAccess: true });
+      agent = new AutonomousAgent(config, 0, { durable: false });
+      agents.push(agent);
+      agent.restoreSession(history, false);
+      saveWorkingState({
+        workspace: f.workspace, homeDir: f.home, trusted: true,
+        state: {
+          session_id: agent.getTaskId(), active_goal: `COMPACT-WORKING-${longHistory ? "LONG" : "SHORT"}`, modified_files: ["src/new.ts"],
+          verified_invariants: [], failed_attempts: [], next_step: "COMPACT-NEXT", tokens: 12,
+        },
+      });
+      await agent.runTurn("", undefined, { resume: true });
+      assert.equal(compactionStatus, "queued", `longHistory=${longHistory}: deterministic /compact queued during inference`);
+      assert.ok(agent.getMessages().some((message) => message.role === "system" && String(message.content).includes("[Structured Context Memory - durable task state]")), `longHistory=${longHistory}: compaction committed`);
+      assert.ok(gw.requests.length >= 2, `longHistory=${longHistory}: provider saw the post-compaction request`);
+      const first = payloadMessageText(gw.requests[0]?.body?.messages);
+      const after = payloadMessageText(gw.requests[1]?.body?.messages);
+      assert.doesNotMatch(first, /COMPACT-OLD-PROMPT-FACT|COMPACT-OLD-READ-FACT|COMPACT-OLD-PINNED-FACT/, `longHistory=${longHistory}: historical targets excluded before compaction`);
+      assert.doesNotMatch(after, /COMPACT-OLD-PROMPT-FACT|COMPACT-OLD-READ-FACT|COMPACT-OLD-PINNED-FACT/, `longHistory=${longHistory}: historical targets excluded after compaction`);
+      assert.match(after, /COMPACT-NEW-FACT/, `longHistory=${longHistory}: fresh observation survives compaction`);
+      const bound = testAgent(agent).admittedRequest?.messages;
+      assert.ok(bound, `longHistory=${longHistory}: post-compaction request was bound`);
+      const workingIndex = bound.findIndex((message) => message.role === "system" && String(message.content).includes(`COMPACT-WORKING-${longHistory ? "LONG" : "SHORT"}`));
+      const newAssistantIndex = bound.findIndex((message) => message.role === "assistant" && JSON.stringify(message.tool_calls ?? []).includes("src/new.ts"));
+      const newToolIndex = bound.findIndex((message) => message.role === "tool" && String(message.content).includes("src/new.ts"));
+      assert.ok(workingIndex >= 0 && workingIndex < newAssistantIndex && workingIndex < newToolIndex, `longHistory=${longHistory}: Working precedes the surviving current-turn exchange after compaction`);
+      assert.equal(agent.getMessages().some((message) => String(message.content).includes("COMPACT-NEW-FACT")), false, `longHistory=${longHistory}: ephemeral Recall stays out of transcript history`);
+    } finally {
+      for (const item of agents) item.shutdown();
+      if (gw) await gw.close();
+      if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+      if (savedTrust === undefined) delete process.env.NEXUS_TRUST_WORKSPACE; else process.env.NEXUS_TRUST_WORKSPACE = savedTrust;
+      f.cleanup();
+    }
+  }
+});
+
 test("Working projection stays before the operator message with a generated skill note and prelude", () => {
   const f = fixture();
   const savedHome = process.env.HOME;

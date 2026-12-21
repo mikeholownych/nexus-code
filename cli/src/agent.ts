@@ -557,6 +557,8 @@ export class AutonomousAgent {
   /** Marker/index of the current turn's operator submission so memory targets ignore earlier turns' messages. */
   private memoryTurnStartMarker?: ChatMessage;
   private memoryTurnStartIndex?: number;
+  /** Turn boundary offsets mapped onto compacted candidate/committed message arrays that no longer share indices. */
+  private memoryTurnBoundaries = new WeakMap<ChatMessage[], number>();
   /** Branch lookup reused across request projections within one turn/admission pass until workspace mutation. */
   private memoryBranchCache?: { workspace: string; mutationSeq: number; branch: string | null };
   /** Digest of the memory projection used by the latest request shaping; changes invalidate admission. */
@@ -3464,13 +3466,15 @@ export class AutonomousAgent {
   }
 
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
+    // Resolve the turn boundary on the source array before labelSummaryBlocks may clone it.
+    const sourceTurnStartIndex = this.memoryTurnStartFor(source);
     let messages = labelSummaryBlocks(source);
     this.revalidateMemoryPrefixForRequest(messages);
     let memoryDigest = this.memoryPrefixDigest || "none";
     const memoryEligible = messages.length > 0 && this.depth === 0 && !this.isolatedReviewer && this.isolatedSystemPrompt === undefined;
     // Extract targets and the Working anchor before generated projections are inserted: indices refer to the source.
-    const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages) : [];
-    const sourceTurnStart = memoryEligible ? this.memoryTurnStartFor(messages) : messages.length;
+    const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages, sourceTurnStartIndex) : [];
+    const sourceTurnStart = memoryEligible ? sourceTurnStartIndex : messages.length;
     let ledgerOffset = 0;
     const ledger = this.objective;
     if (ledger && this.durable && messages.length > 0) {
@@ -3528,6 +3532,8 @@ export class AutonomousAgent {
 
   /** Start index of the current turn's operator/tool messages in a request source. */
   private memoryTurnStartFor(messages: readonly ChatMessage[]): number {
+    const mapped = this.memoryTurnBoundaries.get(messages as ChatMessage[]);
+    if (mapped !== undefined && mapped >= 0 && mapped <= messages.length) return mapped;
     const marker = this.memoryTurnStartMarker;
     if (marker) {
       const at = messages.indexOf(marker);
@@ -3550,7 +3556,7 @@ export class AutonomousAgent {
    * Workspace-relative paths from operator deliverables, explicit paths in the current operator request, and
    * successful file tool observations in the current turn; bounded and sorted. Historical turns never contribute.
    */
-  private memoryTargetsFromMessages(messages: readonly ChatMessage[]): string[] {
+  private memoryTargetsFromMessages(messages: readonly ChatMessage[], turnStartOverride?: number): string[] {
     const workspace = path.resolve(this.config.workspace);
     const targets = new Set<string>();
     const addTarget = (raw: unknown): void => {
@@ -3564,7 +3570,7 @@ export class AutonomousAgent {
       targets.add(normalized);
     };
     for (const target of this.config.trustedDeliverableFiles ?? []) addTarget(target);
-    const turnStart = this.memoryTurnStartFor(messages);
+    const turnStart = turnStartOverride ?? this.memoryTurnStartFor(messages);
     const currentTurn = messages.slice(turnStart);
     for (const message of currentTurn) {
       if (message.role !== "user" || message.harness !== undefined) continue;
@@ -4806,6 +4812,7 @@ export class AutonomousAgent {
    * characters in total (shortest kept whole first), each cut marked as truncated and counted as removed.
    */
   private compactionCandidate(source: ChatMessage[], recentToolTurns: number, detailBudgetChars: number, unseenOutputChars?: number): { messages: ChatMessage[]; removedObservations: string[] } {
+    const sourceBoundary = this.memoryTurnStartFor(source);
     const system = source[0];
     // The operator's latest request; a note Nexus wrote after it (skill note, recovery, notice) is not the request.
     const currentUserIndex = source.map((message, index) => message.role === "user" && !isHarnessNote(message) ? index : -1).filter((index) => index >= 0).at(-1);
@@ -4863,7 +4870,18 @@ export class AutonomousAgent {
         if (share < text.length) selected.set(index, { ...source[index], content: `${text.slice(0, share)}${unseenTruncationNotice(share, text.length)}` });
       });
     }
-    for (const [index, message] of Array.from(selected.entries()).sort((left, right) => left[0] - right[0])) compacted.push(message);
+    const orderedSelected = Array.from(selected.entries()).sort((left, right) => left[0] - right[0]);
+    let compactedBoundary = compacted.length + orderedSelected.length;
+    let boundaryPlaced = false;
+    for (const [index, message] of orderedSelected) {
+      if (!boundaryPlaced && index >= sourceBoundary) {
+        compactedBoundary = compacted.length;
+        boundaryPlaced = true;
+      }
+      compacted.push(message);
+    }
+    if (!boundaryPlaced) compactedBoundary = compacted.length;
+    this.memoryTurnBoundaries.set(compacted, compactedBoundary);
     const { present: kept, truncated } = observationPresence(compacted);
     const removed = messagesToSummarize.length ? summary.removedObservations.filter((key) => !kept.has(key)) : [];
     for (const key of truncated) if (!removed.includes(key)) removed.push(key);
