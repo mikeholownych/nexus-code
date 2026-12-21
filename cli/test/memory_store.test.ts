@@ -4,6 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { syncBuiltinESMExports } from "node:module";
+import { flockSync } from "fs-ext-extra-prebuilt";
 import { createHash } from "node:crypto";
 import { test } from "node:test";
 import { decodeMemory, encodeMemory, type MemoryFact, type SessionDigest, type WorkingState } from "../src/core/memory_schema.js";
@@ -1203,6 +1204,140 @@ test("coincident symlinked roots isolate global and project transactions in both
   }
 });
 
+test("copied prepared delete journals cannot mutate another store", () => {
+  const a = fixture();
+  const b = fixture();
+  const originalRename = fs.renameSync;
+  try {
+    const pathsA = memoryPaths(a.workspace, a.home);
+    const added = addMemoryFact({
+      workspace: a.workspace, homeDir: a.home, tier: "project", trusted: true,
+      category: "invariant", statement: "COPIED-DELETE-JOURNAL-FACT", pinned: true, now: NOW,
+    });
+    fs.mkdirSync(path.dirname(pathsA.projectArchive), { recursive: true });
+    fs.writeFileSync(pathsA.projectArchive, JSON.stringify(added.fact) + "\n", { mode: 0o600 });
+    const preview = previewMemoryDelete({ workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", id: added.fact.id });
+    assert.equal(preview.archiveMatches, 1);
+    mutableFs.renameSync = (from: fs.PathLike, to: fs.PathLike) => {
+      if (to === pathsA.projectFacts) throw new Error("injected active replacement failure");
+      return originalRename(from, to);
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => deleteMemoryFactDetailed({
+      workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", id: added.fact.id, expectedRevision: preview.revision,
+    }), /MEMORY_WRITE_FAILED/);
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    assert.match(fs.readFileSync(pathsA.projectDeleteState, "utf8"), /"stage":"prepared"/);
+
+    const pathsB = memoryPaths(b.workspace, b.home);
+    fs.mkdirSync(path.dirname(pathsB.projectFacts), { recursive: true });
+    fs.mkdirSync(path.dirname(pathsB.projectArchive), { recursive: true });
+    fs.writeFileSync(pathsB.projectFacts, fs.readFileSync(pathsA.projectFacts), { mode: 0o600 });
+    fs.writeFileSync(pathsB.projectArchive, fs.readFileSync(pathsA.projectArchive), { mode: 0o600 });
+    fs.writeFileSync(pathsB.projectDeleteState, fs.readFileSync(pathsA.projectDeleteState), { mode: 0o600 });
+    const copiedActive = fs.readFileSync(pathsB.projectFacts);
+    const copiedJournal = fs.readFileSync(pathsB.projectDeleteState);
+    assert.throws(() => previewMemoryDelete({ workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", id: added.fact.id }), /MEMORY_DELETE_CONFLICT/);
+    assert.throws(() => deleteMemoryFactDetailed({
+      workspace: b.workspace, homeDir: b.home, trusted: true, tier: "project", id: added.fact.id, expectedRevision: preview.revision,
+    }), /MEMORY_DELETE_CONFLICT/);
+    assert.deepEqual(fs.readFileSync(pathsB.projectFacts), copiedActive);
+    assert.deepEqual(fs.readFileSync(pathsB.projectDeleteState), copiedJournal);
+    assert.throws(() => addMemoryFact({
+      workspace: b.workspace, homeDir: b.home, tier: "project", trusted: true,
+      category: "invariant", statement: "UNRELATED-ADD-IN-COPIED-STORE", now: NOW,
+    }), /MEMORY_DELETE_CONFLICT/);
+    assert.deepEqual(fs.readFileSync(pathsB.projectFacts), copiedActive, "unrelated mutation does not recover copied journal");
+    assert.deepEqual(fs.readFileSync(pathsB.projectDeleteState), copiedJournal);
+    assert.equal(decodeMemory("project", fs.readFileSync(pathsB.projectFacts)).some((fact) => fact.id === added.fact.id), true);
+
+    const retryPreview = previewMemoryDelete({ workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", id: added.fact.id });
+    assert.equal(retryPreview.revision, preview.revision);
+    const recovered = deleteMemoryFactDetailed({
+      workspace: a.workspace, homeDir: a.home, trusted: true, tier: "project", id: added.fact.id, expectedRevision: preview.revision,
+    });
+    assert.equal(recovered.fact.id, added.fact.id);
+    assert.equal(decodeMemory("project", fs.readFileSync(pathsA.projectFacts)).length, 0);
+    assert.ok(JSON.parse(fs.readFileSync(pathsA.projectDeleteState, "utf8")).entries.every((entry: { stage: string }) => entry.stage === "complete"));
+  } finally {
+    fs.renameSync = originalRename;
+    syncBuiltinESMExports();
+    a.cleanup();
+    b.cleanup();
+  }
+});
+
+test("project lock serializes writers per canonical worktree across operator homes", () => {
+  const f = fixture();
+  try {
+    const home2 = path.join(f.root, "home2");
+    fs.mkdirSync(home2);
+    const lockFile = path.join(fs.realpathSync(f.workspace), ".nexus", "memory", "locks", "project.lock");
+    fs.mkdirSync(path.dirname(lockFile), { recursive: true });
+    const fd = fs.openSync(lockFile, "a+", 0o600);
+    try {
+      flockSync(fd, "exnb");
+      assert.throws(() => addMemoryFact({
+        workspace: f.workspace, homeDir: home2, tier: "project", trusted: true,
+        category: "invariant", statement: "SECOND-HOME-BLOCKED-WRITER", now: NOW,
+      }), /EAGAIN|Resource temporarily unavailable|busy|lock/i);
+      assert.equal(fs.existsSync(memoryPaths(f.workspace, home2).projectFacts), false);
+    } finally {
+      fs.closeSync(fd);
+    }
+    const added = addMemoryFact({
+      workspace: f.workspace, homeDir: home2, tier: "project", trusted: true,
+      category: "invariant", statement: "SECOND-HOME-WRITER", now: NOW,
+    });
+    assert.equal(added.status, "added");
+    assert.match(fs.readFileSync(memoryPaths(f.workspace, home2).projectFacts, "utf8"), new RegExp(added.fact.id));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("global previews avoid resolving untrusted project memory paths", () => {
+  const f = fixture();
+  const originalRealpath = fs.realpathSync;
+  const mutableFsRealpath = fs as unknown as { realpathSync: typeof fs.realpathSync };
+  try {
+    const globalAdded = addMemoryFact({
+      workspace: f.workspace, homeDir: f.home, tier: "global", trusted: false,
+      category: "invariant", statement: "Keep global preview facts in operator memory", now: NOW,
+    });
+    const external = path.join(f.root, "external-global-preview");
+    fs.mkdirSync(external);
+    fs.symlinkSync(external, path.join(f.workspace, ".nexus"), "dir");
+    const projectLookups: string[] = [];
+    mutableFsRealpath.realpathSync = ((file: fs.PathLike): string => {
+      const text = String(file);
+      if (text.startsWith(f.workspace) || text.startsWith(external)) projectLookups.push(text);
+      return originalRealpath(file);
+    }) as typeof fs.realpathSync;
+    syncBuiltinESMExports();
+    try {
+      addMemoryFact({
+        workspace: f.workspace, homeDir: f.home, tier: "global", trusted: false,
+        category: "invariant", statement: "Keep global add previews read only", now: NOW, dryRun: true,
+      });
+      previewMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: false, tier: "global", id: globalAdded.fact.id, pinned: true });
+      previewMemoryDelete({ workspace: f.workspace, homeDir: f.home, trusted: false, tier: "global", id: globalAdded.fact.id });
+      pruneMemoryFacts({ workspace: f.workspace, homeDir: f.home, trusted: false, tier: "global", dryRun: true, now: NOW });
+      loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: false });
+      loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: false, prefixOnly: true });
+      assert.deepEqual(projectLookups, [], "global untrusted previews resolve zero workspace/project paths");
+    } finally {
+      mutableFsRealpath.realpathSync = originalRealpath;
+      syncBuiltinESMExports();
+    }
+  } finally {
+    mutableFsRealpath.realpathSync = originalRealpath;
+    syncBuiltinESMExports();
+    f.cleanup();
+  }
+});
+
 test("project runtime files require a verified ignore policy before publication", () => {
   const f = fixture();
   const saved = process.env.NEXUS_TRUST_WORKSPACE;
@@ -1391,8 +1526,9 @@ test("delete journal reconciles unresolved deletions under the lock and rotates 
     }));
     const activeBefore = encodeMemory("project", [first.fact, second.fact, third.fact]);
     const activeAfterFirst = encodeMemory("project", [second.fact, third.fact]);
+    const projectDestination = path.join(fs.realpathSync(f.workspace), path.relative(f.workspace, paths.projectFacts));
     const prepared = {
-      id: first.fact.id, tier: "project", revision: "b".repeat(64), archiveMatches: 0, stage: "prepared",
+      id: first.fact.id, tier: "project", revision: "b".repeat(64), archiveMatches: 0, stage: "prepared", destination: projectDestination,
       oldActiveDigest: digestOf(activeBefore), newActiveDigest: digestOf(activeAfterFirst),
       oldArchiveDigest: "absent", newArchiveDigest: "absent",
     };
@@ -1410,7 +1546,7 @@ test("delete journal reconciles unresolved deletions under the lock and rotates 
     const remainingActive = fs.readFileSync(paths.projectFacts);
     const remainingDigest = digestOf(remainingActive);
     const fullPrepared = Array.from({ length: 256 }, (_, i) => ({
-      id: i === 0 ? first.fact.id : `prepared-${i}`, tier: "project", revision: "c".repeat(64), archiveMatches: 0, stage: "prepared",
+      id: i === 0 ? first.fact.id : `prepared-${i}`, tier: "project", revision: "c".repeat(64), archiveMatches: 0, stage: "prepared", destination: projectDestination,
       oldActiveDigest: remainingDigest, newActiveDigest: remainingDigest,
       oldArchiveDigest: "absent", newArchiveDigest: "absent",
     }));

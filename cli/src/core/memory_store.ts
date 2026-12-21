@@ -86,14 +86,15 @@ function canonicalLocation(target: string): string {
   }
 }
 
-export function memoryPaths(workspace: string, homeDir: string): MemoryPaths {
+export function memoryPaths(workspace: string, homeDir: string, options: { resolveProject?: boolean } = {}): MemoryPaths {
   const ws = path.resolve(workspace);
   const home = path.resolve(homeDir);
   const memory = path.join(home, ".nexus", "memory");
   const project = path.join(ws, ".nexus", "memory");
   // When the workspace and operator home coincide (including through symlink aliases), keep project atomic metadata
   // distinct from the private operator journal/archive/transaction so the tier locks cannot race or reject recovery.
-  const sharedRoot = canonicalLocation(memory) === canonicalLocation(project);
+  // Global/untrusted callers skip canonical project resolution until trust is established.
+  const sharedRoot = options.resolveProject === false ? false : canonicalLocation(memory) === canonicalLocation(project);
   return {
     home,
     workspace: ws,
@@ -361,6 +362,8 @@ interface DeleteStateEntry {
   readonly revision: string;
   readonly archiveMatches: number;
   readonly stage: "prepared" | "complete";
+  /** Canonical destination store identity that prepared this deletion intent. */
+  readonly destination?: string;
   /** Private copy of the target fact retained while deletion is unresolved, so an interrupted deletion can settle. */
   readonly fact?: MemoryFact;
   /** Expected pre/post active and archive digests bound to this deletion intent. */
@@ -398,6 +401,13 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
     if (typeof entry.revision !== "string" || !/^[a-f0-9]{16,64}$/.test(entry.revision)) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry revision is invalid");
     if (typeof entry.archiveMatches !== "number" || !Number.isInteger(entry.archiveMatches) || entry.archiveMatches < 0) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry archive count is invalid");
     if (entry.stage !== "prepared" && entry.stage !== "complete") throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry stage is invalid");
+    let destination: string | undefined;
+    if (entry.destination !== undefined) {
+      if (typeof entry.destination !== "string" || entry.destination.length === 0 || entry.destination.length > 4096 || /[\u0000-\u001f\u007f]/.test(entry.destination)) {
+        throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry destination is invalid");
+      }
+      destination = entry.destination;
+    }
     let fact: MemoryFact | undefined;
     if (entry.fact !== undefined) {
       try {
@@ -419,7 +429,7 @@ function readDeleteState(file: string, root: string): DeleteStateEntry[] {
       digests[key] = value;
     }
     if (digestFields > 0 && digestFields < 4) throw new MemoryStoreError("MEMORY_DELETE_STATE_INVALID", "memory delete entry digest set is incomplete; remove or repair the prepared delete_state.json entry before retrying");
-    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(fact ? { fact } : {}), ...digests });
+    entries.push({ id: entry.id, tier: entry.tier, revision: entry.revision, archiveMatches: entry.archiveMatches, stage: entry.stage, ...(destination ? { destination } : {}), ...(fact ? { fact } : {}), ...digests });
   }
   return entries;
 }
@@ -484,7 +494,11 @@ function reconcilePreparedDeletes(paths: MemoryPaths, tier: MemoryTier, root: st
   const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
   if (loaded.blocked) throw new MemoryStoreError("MEMORY_STORE_INVALID", "existing memory records must be repaired before recovering deletions");
   const active = new Map(loaded.facts.map((fact) => [fact.id, fact]));
+  const destination = storeDestinationIdentity(paths, tier);
   for (const entry of prepared) {
+    if (entry.destination !== destination) {
+      throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "prepared deletion belongs to a different memory store; refusing to recover over a copied journal");
+    }
     if (entry.oldActiveDigest === undefined || entry.newActiveDigest === undefined
         || entry.oldArchiveDigest === undefined || entry.newArchiveDigest === undefined) {
       throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "prepared deletion lacks verified pre/post digests; remove or repair the prepared entry in delete_state.json (or recover it with an operator) before retrying");
@@ -813,12 +827,19 @@ function scoreOf(fact: MemoryFact, nowMs: number): number {
 }
 
 function lockPath(paths: MemoryPaths, tier: MemoryTier): string {
-  const key = tier === "global" ? "global" : createHash("sha256").update(realRoot(paths.workspace)).digest("hex");
-  ensureContainedDirectory(paths.home, paths.locksDir);
-  return path.join(paths.locksDir, `${key}.lock`);
+  if (tier === "global") {
+    ensureContainedDirectory(paths.home, paths.locksDir);
+    return path.join(paths.locksDir, "global.lock");
+  }
+  // Project writers serialize per canonical worktree, shared across operator homes and symlink aliases.
+  const root = realRoot(paths.workspace);
+  const locks = path.join(root, ".nexus", "memory", "locks");
+  ensureContainedDirectory(root, locks);
+  return path.join(locks, "project.lock");
 }
 
 function withMemoryLock<T>(paths: MemoryPaths, tier: MemoryTier, fn: () => T): T {
+  if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
   const lock = lockPath(paths, tier);
   const fd = fs.openSync(lock, "a+", 0o600);
   try {
@@ -1201,7 +1222,7 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
   const tier = input.tier === "global" ? "global" : "project";
   if (tier === "project" && input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "project memory requires a trusted workspace");
   if (tier === "project" && !path.isAbsolute(input.workspace)) throw new MemoryStoreError("MEMORY_PATH_INVALID", "workspace must be absolute");
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: tier === "project" });
   const category = validateCategory(input.category);
   const source = validateSource(input.source, tier);
   const confidence = validateConfidence(input.confidence, defaultConfidence(source));
@@ -1331,7 +1352,7 @@ function factTierLocation(paths: MemoryPaths, tier: MemoryTier): { kind: MemoryF
 /** Resolve an optional qualified tier without guessing when a bare ID exists in both stores. */
 function resolveFactTier(input: FactMutationInput): MemoryTier | null {
   if (input.tier) return input.tier;
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: input.trusted === true });
   const tiers: MemoryTier[] = input.trusted === true ? ["global", "project"] : ["global"];
   const hits: MemoryTier[] = [];
   for (const tier of tiers) {
@@ -1363,7 +1384,7 @@ function deleteTierHasCandidate(paths: MemoryPaths, tier: MemoryTier, id: string
 /** Resolve a deletion target's tier; reject a bare ID that exists in both stores. */
 function resolveDeleteTier(input: FactMutationInput): MemoryTier | null {
   if (input.tier) return input.tier;
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: input.trusted === true });
   const tiers: MemoryTier[] = input.trusted === true ? ["global", "project"] : ["global"];
   const hits = tiers.filter((tier) => deleteTierHasCandidate(paths, tier, input.id));
   if (hits.length > 1) throw new MemoryStoreError("MEMORY_TARGET_AMBIGUOUS", AMBIGUOUS_TARGET(input.id));
@@ -1507,7 +1528,7 @@ function deleteRevision(paths: MemoryPaths, tier: MemoryTier, fact: MemoryFact, 
 }
 
 function locateDeleteTarget(input: FactMutationInput, tier: MemoryTier): { tier: MemoryTier; fact: MemoryFact; snapshot: ArchiveSnapshot; revision: string } | null {
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: tier === "project" && input.trusted === true });
   const { kind, target, root, limit, archive } = factTierLocation(paths, tier);
   const diagnostics: MemoryDiagnostic[] = [];
   const loaded = decodeFacts(kind, target, root, limit, diagnostics, tier);
@@ -1520,28 +1541,32 @@ function locateDeleteTarget(input: FactMutationInput, tier: MemoryTier): { tier:
 
 /** Read-only preview of an explicit deletion: exact tier, fact, pin, archive matches and fresh target digest. */
 export function previewMemoryDelete(input: FactMutationInput): MemoryDeletePreview {
-  const paths = memoryPaths(input.workspace, input.homeDir);
   const targetTier = resolveDeleteTier(input);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: targetTier === "project" && input.trusted === true });
   const eligible = targetTier !== null && !(targetTier === "project" && input.trusted !== true);
   // A prepared deletion is authoritative for preview and confirmation, even if archive/active stages partially moved.
   if (eligible) {
     const tier = targetTier!;
     const root = tier === "global" ? paths.home : paths.workspace;
+    let entries: DeleteStateEntry[] = [];
     try {
-      const entry = readDeleteState(deleteStatePath(paths, tier), root)
-        .find((item) => item.id === input.id && item.tier === tier && item.stage === "prepared" && item.fact);
-      if (entry?.fact) {
-        return Object.freeze({
-          id: entry.fact.id,
-          tier,
-          fact: entry.fact,
-          pinned: entry.fact.pinned,
-          archiveMatches: entry.archiveMatches,
-          revision: entry.revision,
-        });
-      }
+      entries = readDeleteState(deleteStatePath(paths, tier), root);
     } catch {
       // Invalid private metadata cannot authorize a preview.
+    }
+    const entry = entries.find((item) => item.id === input.id && item.tier === tier && item.stage === "prepared" && item.fact);
+    if (entry?.fact) {
+      if (entry.destination !== storeDestinationIdentity(paths, tier)) {
+        throw new MemoryStoreError("MEMORY_DELETE_CONFLICT", "prepared deletion belongs to a different memory store; refusing to preview recovery");
+      }
+      return Object.freeze({
+        id: entry.fact.id,
+        tier,
+        fact: entry.fact,
+        pinned: entry.fact.pinned,
+        archiveMatches: entry.archiveMatches,
+        revision: entry.revision,
+      });
     }
     const located = locateDeleteTarget(input, tier);
     if (located) {
@@ -1587,7 +1612,7 @@ export interface DeleteMemoryFactResult {
 
 /** Confirmed recoverable deletion: journal intent, purge archive first, remove active, persist private tombstone. */
 export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMemoryFactResult {
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: input.trusted === true && input.tier !== "global" });
   const attempt = (tier: MemoryTier): DeleteMemoryFactResult | "not_found" | "untrusted" => {
     if (tier === "project" && input.trusted !== true) return "untrusted";
     const kind: MemoryFactKind = tier === "global" ? "user" : "project";
@@ -1646,7 +1671,7 @@ export function deleteMemoryFactDetailed(input: DeleteMemoryFactInput): DeleteMe
       const oldArchiveDigest = snapshot.digest;
       const newArchiveDigest = archiveDigestAfterPurge(root, archive, input.id);
       const prepared: DeleteStateEntry = {
-        id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", fact: targetFact,
+        id: input.id, tier, revision, archiveMatches: snapshot.matches, stage: "prepared", destination: storeDestinationIdentity(paths, tier), fact: targetFact,
         oldActiveDigest, newActiveDigest, oldArchiveDigest, newArchiveDigest,
       };
       const preparedEntries = boundDeleteEntries([...entries, prepared]);
@@ -1701,7 +1726,7 @@ export function previewMemoryPin(input: FactMutationInput & { readonly pinned: b
     throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
   }
   if (targetTier === "project" && input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: targetTier === "project" && input.trusted === true });
   const { kind, target, root, limit } = factTierLocation(paths, targetTier);
   const diagnostics: MemoryDiagnostic[] = [];
   const loaded = decodeFacts(kind, target, root, limit, diagnostics, targetTier);
@@ -1718,7 +1743,7 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
     throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found");
   }
   if (targetTier === "project" && input.trusted !== true) throw new MemoryStoreError("MEMORY_NOT_FOUND", "fact was not found (project memory requires a trusted workspace)");
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: targetTier === "project" && input.trusted === true });
   const { kind, target, root, limit } = factTierLocation(paths, targetTier);
   return withMemoryLock(paths, targetTier, () => {
     if (fs.existsSync(transactionPath(paths, targetTier))) {
@@ -1771,7 +1796,7 @@ export interface PruneMemoryResult {
 export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
   const tier = input.tier === "global" ? "global" : "project";
   if (tier === "project" && input.trusted !== true) throw new MemoryStoreError("MEMORY_UNTRUSTED", "project memory requires a trusted workspace");
-  const paths = memoryPaths(input.workspace, input.homeDir);
+  const paths = memoryPaths(input.workspace, input.homeDir, { resolveProject: tier === "project" });
   const kind: MemoryFactKind = tier === "global" ? "user" : "project";
   const target = tier === "global" ? paths.userFacts : paths.projectFacts;
   const root = tier === "global" ? paths.home : paths.workspace;
