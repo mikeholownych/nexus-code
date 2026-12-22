@@ -2340,3 +2340,45 @@ test("copied delete journal recovery refuses another store", () => {
     b.cleanup();
   }
 });
+
+test("archive deletion preserves blank lines and no trailing LF in surviving records", () => {
+  const f = fixture();
+  const options = { workspace: f.workspace, homeDir: f.home, trusted: true, now: NOW };
+  try {
+    // Add two facts and supersede both so both land in the archive
+    const fact1 = addMemoryFact({ ...options, category: "invariant", statement: "ARCHIVE-PRESERVE-ONE", now: NOW });
+    const fact2 = addMemoryFact({ ...options, category: "invariant", statement: "ARCHIVE-PRESERVE-TWO", now: NOW });
+    addMemoryFact({ ...options, category: "invariant", statement: "ARCHIVE-PRESERVE-THREE", now: NOW, supersedes: fact1.fact.id });
+    addMemoryFact({ ...options, category: "invariant", statement: "ARCHIVE-PRESERVE-FOUR", now: NOW, supersedes: fact2.fact.id });
+
+    const archivePath = memoryPaths(f.workspace, f.home).projectArchive;
+
+    // Rewrite archive manually: two records separated by a blank line,
+    // NO trailing LF. This simulates an archive that survived an interrupted
+    // purge or was written by an external process.
+    const record1 = JSON.stringify({
+      id: fact1.fact.id, category: "invariant", scope_paths: [], statement: "ARCHIVE-PRESERVE-ONE",
+      source: "user_explicit", confidence: 1, pinned: false, tokens: 0,
+      created_at: NOW.toISOString(), last_used_at: NOW.toISOString(), use_count: 0, supersedes: null,
+    });
+    const record2 = JSON.stringify({
+      id: fact2.fact.id, category: "invariant", scope_paths: [], statement: "ARCHIVE-PRESERVE-TWO",
+      source: "user_explicit", confidence: 1, pinned: false, tokens: 0,
+      created_at: NOW.toISOString(), last_used_at: NOW.toISOString(), use_count: 0, supersedes: null,
+    });
+    // Blank line between records, NO trailing newline
+    fs.writeFileSync(archivePath, record1 + "\n\n" + record2, { mode: 0o600 });
+
+    // Delete fact1 from the archive (fact1 is superseded, not active)
+    const deletePreview = previewMemoryDelete({ ...options, id: fact1.fact.id });
+    deleteMemoryFactDetailed({ ...options, id: fact1.fact.id, expectedRevision: deletePreview.revision });
+
+    // The surviving record (fact2) must be byte-for-byte identical:
+    // blank line between records removed, record2 intact, NO trailing LF appended
+    const archiveAfter = fs.readFileSync(archivePath);
+    const expectedAfter = Buffer.from(record2, "utf8");
+    assert.deepEqual(archiveAfter, expectedAfter, "surviving archive record must be byte-for-byte preserved");
+  } finally {
+    f.cleanup();
+  }
+});

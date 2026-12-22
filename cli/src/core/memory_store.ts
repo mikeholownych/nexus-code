@@ -938,7 +938,9 @@ function archiveContentBytes(root: string, archive: string, facts: readonly Memo
   const newIds = new Set(newFacts.map((fact) => fact.id));
   const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
   if (existing.status === "invalid") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable");
-  const oldLines = existing.status === "ok" ? existing.bytes!.toString("utf8").split("\n").filter((line) => line.length > 0) : [];
+  const existingText = existing.status === "ok" ? existing.bytes!.toString("utf8") : "";
+  const endsWithNewline = existingText.endsWith("\n");
+  const oldLines = existingText.split("\n");
   const records: string[] = [];
   for (const line of oldLines) {
     try {
@@ -949,7 +951,12 @@ function archiveContentBytes(root: string, archive: string, facts: readonly Memo
   }
   for (const fact of newFacts) records.push(JSON.stringify(fact));
   while (records.length > 0 && Buffer.byteLength(records.join("\n") + "\n", "utf8") > MEMORY_LIMITS.archiveBytes) records.shift();
-  return Buffer.from(records.length ? records.join("\n") + "\n" : "", "utf8");
+  const output = records.length === 0
+    ? ""
+    : endsWithNewline
+      ? records.join("\n") + "\n"
+      : records.join("\n");
+  return Buffer.from(output, "utf8");
 }
 
 function bytesDigest(bytes: Buffer | null): string {
@@ -1573,7 +1580,7 @@ function archiveDigestAfterPurge(root: string, archive: string, id: string): str
   const bytes = read.bytes!;
   const text = bytes.toString("utf8");
   const endsWithNewline = text.endsWith("\n");
-  const lines = text.split("\n");
+  const lines = text.split("\n").filter(Boolean);
   const kept: string[] = [];
   let changed = false;
   for (const line of lines) {
