@@ -1005,6 +1005,16 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           break;
         }
+        if (err instanceof CompactionCommitError) {
+          // A compaction that fails during recovery admission (for example the archive sink threw while refreshing
+          // the admitted request) must stop the turn with PERSISTENCE_FAILED, not be reported as a provider inference
+          // failure. No provider request is dispatched.
+          this.ui.stopSpinner(false, `Compaction could not be committed during recovery admission; no provider request was sent`);
+          persistenceFailure = err.outcome.message;
+          stepsUsed = currentStep;
+          endStep();
+          break;
+        }
         if (err instanceof ContextBudgetError) {
           this.ui.stopSpinner(false, `Inference error: ${err.message}`);
           recordCapacityRefusal(err);
