@@ -303,11 +303,8 @@ describe("config", () => {
       });
       assert.equal(shellOverride.status, 0, shellOverride.stderr);
       assert.deepEqual(JSON.parse(shellOverride.stdout), {
-        maxWaitMs: 20_000,
         unknownResumeBudget: 3,
-        maxRunsPerUnit: 4,
         minWaitMs: 250,
-        maxTotalActiveMs: 900_000,
         maxInferenceCalls: 3,
         maxToolInvocationsPerUnit: 2,
       });
@@ -315,11 +312,8 @@ describe("config", () => {
       const fileValues = runOperatorConfig(home, workspace);
       assert.equal(fileValues.status, 0, fileValues.stderr);
       assert.deepEqual(JSON.parse(fileValues.stdout), {
-        maxWaitMs: 60_000,
         unknownResumeBudget: 3,
-        maxRunsPerUnit: 4,
         minWaitMs: 250,
-        maxTotalActiveMs: 1_800_000,
         maxInferenceCalls: 5,
         maxToolInvocationsPerUnit: 4,
       });
@@ -329,8 +323,6 @@ describe("config", () => {
       assert.equal(configEnvFallback.status, 0, configEnvFallback.stderr);
       assert.deepEqual(JSON.parse(configEnvFallback.stdout), {
         unknownResumeBudget: 3,
-        maxRunsPerUnit: 9,
-        maxTotalActiveMs: 3_000_000,
         maxInferenceCalls: 7,
         maxToolInvocationsPerUnit: 8,
       }, "operator config.env is the fallback, and the project .env value is ignored");
