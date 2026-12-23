@@ -90,7 +90,10 @@ function reviewerAccepted(operation: DurableOperationState): boolean {
 
 function deterministicVerificationPassed(operation: DurableOperationState): boolean {
   const tester = operation.units.find((unit) => unit.id === "verify");
-  return tester?.status === "COMPLETE" && tester.result?.verification?.status === "PASSED" && tester.result.verification.hasExecutedTests && tester.result.verification.definitionBound !== false;
+  const receipt = tester?.result?.verification;
+  return tester?.status === "COMPLETE" && receipt?.status === "PASSED" && receipt.hasExecutedTests
+    && receipt.definitionBound !== false && receipt.isDeliverableBound !== false
+    && receipt.filtered !== true && receipt.frozenCandidateRelationship !== "stale_mismatch";
 }
 
 function goalReason(operation: DurableOperationState): { status: GoalStatus; reason?: string } | undefined {
@@ -151,6 +154,8 @@ function foldUnitLedgers(operation: DurableOperationState, store: OperationStore
   const verifierPassed = deterministicVerificationPassed(operation);
 
   for (const requirement of ledger.requirements) {
+    // Reading a goal must not undo a proposed or accepted scope decision.
+    if (requirement.status === "descoped") continue;
     const implemented = implementation?.ledger?.requirements.find((entry) => entry.id === requirement.id);
     const tested = verification?.ledger?.requirements.find((entry) => entry.id === requirement.id);
     const by = tested?.verifiedBy;

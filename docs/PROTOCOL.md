@@ -51,6 +51,10 @@ The sidecar sets no limit on the length of a line it reads. It does limit some c
 
 Commands may be sent at any time after `hello`, including while a turn runs. The sidecar handles them in the order received.
 
+### Goal progress
+
+After negotiation, `session.state` can include a `goal` snapshot with the goal and session IDs, generation, sequence, phase, status, check and review outcomes, turn and token limits, reserved tokens and gate freshness. A `verified` gate requires a current receipt; `unconfirmed` preserves a historical settlement whose proof is no longer current. Treat absent goal data as unavailable. Older peers may omit it. Display the inspector on operator request; do not infer completion from an operation status alone.
+
 ### Child detail
 
 Send `child.subscribe` with a `key` containing `session`, `parent` and `child`. The sidecar returns a `child.snapshot` and then `child.detail` events for that key. Send `child.unsubscribe` with the same key to stop delivery. Subscribing again retrieves the current snapshot after a gap or reconnect.
