@@ -1,5 +1,6 @@
 import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
+import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -150,7 +151,7 @@ export interface SidecarOptions {
   sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
-  write: (line: string) => void;
+  write: (line: string, controllerOnly?: boolean) => void;
   mode?: ApprovalMode;
   onShutdown?: () => void;
   /** Session to continue: an id, or "latest". */
@@ -166,7 +167,7 @@ export interface SidecarOptions {
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
 export class SidecarServer {
   private readonly app: ApplicationCore;
-  private readonly write: (line: string) => void;
+  private readonly write: (line: string, controllerOnly?: boolean) => void;
   private readonly onShutdown: () => void;
   private mode: ApprovalMode;
   private alwaysApprove = false;
@@ -197,6 +198,8 @@ export class SidecarServer {
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
   private activeSpec?: SlashSpec;
   private readonly evidence = new EvidenceLedger();
+  private readonly childStream = new ChildDetailStream();
+  private readonly childSubscriptions = new Set<string>();
   /** Evidence id → the complete diff written for that call (outlives the in-memory record). */
   private readonly diffFiles = new Map<string, string>();
   /** Evidence id → callId for operator-denied calls (outlives in-memory EvidenceLedger eviction). */
@@ -393,6 +396,24 @@ export class SidecarServer {
         }
         this.slash(command.id, command.command, command.args);
         return;
+      case "child.subscribe":
+      case "child.unsubscribe": {
+        const key = command.key;
+        const id = childKey(key);
+        if (command.type === "child.unsubscribe") {
+          this.childSubscriptions.delete(id);
+          return;
+        }
+        const snapshot = key.session === this.sessionId ? this.childStream.snapshot(key) : undefined;
+        if (!snapshot) {
+          this.emit({ type: "error", id: "child:" + key.child, code: "NOT_FOUND", message: "Child detail is unavailable for this session." });
+          return;
+        }
+        this.childSubscriptions.add(id);
+        if (this.childSubscriptions.size > 256) this.childSubscriptions.delete(this.childSubscriptions.values().next().value!);
+        this.emit({ type: "child.snapshot", snapshot });
+        return;
+      }
       case "tool.detail":
       case "receipt":
         try {
@@ -785,9 +806,14 @@ export class SidecarServer {
 
   private observerFor(turnId: string, durable = false): AgentObserver {
     const open = new Map<number, string>();
+    const children = new Map<number, ChildKey>();
     const refusals = new Set<number>();
     // The evidence ledger is a sink of its own, so its copy of the tool name is sanitized before it is stored; the events carry the raw name.
     return {
+      onChildDetail: ({ dispatch, kind, text }) => {
+        const key = children.get(dispatch);
+        if (key && key.session === this.sessionId) this.appendChildDetail(key, kind, text);
+      },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
       onToolStart: ({ dispatch, callId, tool: rawTool, args }) => {
         const tool = rawTool;
@@ -795,6 +821,10 @@ export class SidecarServer {
         const detail = tool === "spawn_subagent" ? delegateInputLabels(subject, args.inputs, durable) : args;
         const evidence = this.evidence.start(turnId, redactThenCap(rawTool, 200), subject, detail);
         open.set(dispatch, evidence);
+        if (tool === "spawn_subagent" && [this.sessionId, callId, evidence].every(v => v.length > 0 && Buffer.byteLength(v) <= 160)) {
+          children.set(dispatch, { session: this.sessionId, parent: callId, child: evidence });
+          this.appendChildDetail(children.get(dispatch)!, "status", "running");
+        }
         this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
       },
       onToolEnd: ({ dispatch, callId, tool: rawTool, success, output, error, denied, delegate }) => {
@@ -805,6 +835,11 @@ export class SidecarServer {
         const evidence = open.get(dispatch) ?? (refused ? this.evidence.start(turnId, tool, delegate.profile, {}) : "");
         if (tool === "spawn_subagent" && !evidence) return;
         open.delete(dispatch);
+        const child = children.get(dispatch);
+        if (child) {
+          this.appendChildDetail(child, "status", delegate?.outcome ?? (denied ? "denied" : success ? "completed" : "failed"));
+          this.childStream.finish(child);
+        }
         const declined = denied === true && this.operatorDeclined;
         if (denied === true) this.operatorDeclined = false;
         this.evidence.end(evidence, success, output, error, declined);
@@ -887,6 +922,13 @@ export class SidecarServer {
         else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, text);
       },
     };
+  }
+
+  private appendChildDetail(key: ChildKey, kind: ChildKind, text: string): void {
+    if (key.session !== this.sessionId) return;
+    if (!this.childStream.has(key) && !(kind === "status" && text === "running")) return;
+    const event = this.childStream.append(key, kind, text);
+    if (event && this.childSubscriptions.has(childKey(key))) this.emit({ type: "child.detail", event });
   }
 
   /** The running turn's budget as the client shows it: total steps (across segments) and the time limit. */
@@ -1278,7 +1320,12 @@ export class SidecarServer {
     const units = new Map<string,number>();
     let sequence = 0;
     return {
-      onDelegate: ({unitId,profile,result,reason}) => {
+      onDelegate: ({unitId,profile,result,reason,detail}) => {
+        if (detail) {
+          const dispatch = units.get(unitId);
+          if (dispatch !== undefined) observer.onChildDetail?.({ dispatch, ...detail });
+          return;
+        }
         const dispatch = units.get(unitId) ?? ++sequence;
         const identity = {dispatch,callId:"team-" + dispatch,tool:"spawn_subagent"};
         if (!result) {
@@ -1301,6 +1348,8 @@ export class SidecarServer {
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
+        this.childStream.clear();
+        this.childSubscriptions.clear();
         this.sessionId = sessionId;
         // A new id is a new record: it is stamped when it is first saved.
         this.sessionCreatedAt = undefined;
@@ -1523,6 +1572,8 @@ export class SidecarServer {
     }
     if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
+    this.childStream.clear();
+    this.childSubscriptions.clear();
     this.sessionId = session.id;
     this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;
     this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
@@ -1792,7 +1843,8 @@ export class SidecarServer {
 
   private emit(event: SidecarEvent): void {
     const safe = formatSafeSidecarEvent(event);
-    if (safe) this.write(encodeEvent(safe));
+    if (safe) this.write(encodeEvent(safe), event.type === "child.detail" || event.type === "child.snapshot" ||
+      (event.type === "error" && event.id?.startsWith("child:") === true));
   }
 }
 
@@ -2064,9 +2116,9 @@ async function main(argv: string[]): Promise<void> {
     app,
     mode: config.approvalMode,
     resume: typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
-    write: (line) => {
+    write: (line, controllerOnly) => {
       protocolWrite(line);
-      hub?.broadcast(line);
+      hub?.broadcast(line, controllerOnly);
     },
     onShutdown: () => {
       hub?.closeSync();

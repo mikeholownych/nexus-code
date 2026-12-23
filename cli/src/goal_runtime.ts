@@ -1,3 +1,4 @@
+import { hunkQualificationEpoch, withHunkSealGuard } from "./core/hunk_feedback.js";
 /** GOAL1 live runtime: frozen contract admission, durable journal transitions and deterministic verification wiring. */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -119,7 +120,8 @@ export function captureGoalSnapshot(workspace: string, contract: GoalContract): 
     timeoutMs: check.timeoutMs,
   }));
   const materialHash = verificationMaterialDigest(identity.worktreeRoot, checks);
-  const candidateId = `cand-${sha256([identity.head, state.tree, materialHash].join("\n")).slice(0, 12)}`;
+  const epoch = hunkQualificationEpoch(workspace);
+  const candidateId = `cand-${sha256([identity.head, state.tree, materialHash, ...(epoch ? [epoch] : [])].join("\n")).slice(0, 12)}`;
   return {
     repoId: identity.repoId,
     branch: identity.branch,
@@ -404,8 +406,22 @@ export function finalizeVerifiedGoal(
   runtime: GoalRuntime,
   now: () => number = Date.now,
 ): { sealed: boolean; reason?: string } {
+  try {
+    return withHunkSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now));
+  } catch (error) {
+    return { sealed: false, reason: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+function finalizeVerifiedGoalUnderGuard(
+  store: OperationStore, goalId: string, workspace: string, runtime: GoalRuntime, now: () => number,
+): { sealed: boolean; reason?: string } {
   const record = runtime.record;
   if (record.status !== "ACTIVE" || record.phase !== "EVALUATE") return { sealed: false, reason: `journal is ${record.status}/${record.phase}` };
+  const current = captureGoalSnapshot(workspace, record.contract);
+  if (!record.candidate || current.candidateId !== record.candidate.candidateId ||
+      current.tree !== record.candidate.tree || current.materialHash !== record.candidate.materialHash)
+    return { sealed: false, reason: "CANDIDATE_MISMATCH" };
   const problem = goalSealProblem(record.contract, record);
   if (problem) return { sealed: false, reason: problem };
   const state = store.manager.loadTaskState(goalId, workspace);

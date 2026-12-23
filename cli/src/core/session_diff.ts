@@ -144,6 +144,7 @@ export interface SessionDiffReviewSnapshot {
   errors: string[];
   /** Present if the full snapshot was also written to a private file for large TUI loading. */
   snapshotPath?: string;
+  hunkFeedback?: { anchors: Array<{ id: string; path: string; index: number }>; feedback: Array<{ id: string; path: string; index: number; kind: "comment" | "reject"; message: string; state: "open" | "resolved" }>; edits: Array<{ id: string; state: string; path: string }> };
 }
 
 function sha256Text(text: string): string {

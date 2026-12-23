@@ -1,3 +1,4 @@
+import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -2603,6 +2604,12 @@ export class AutonomousAgent {
       requirements: reviewCtx.requirements,
       validation: reviewCtx.validation,
     });
+    if (scope === "session") {
+      try {
+        const feedback = listHunkFeedback(this.config.workspace, this.sessionDiff);
+        snapshot.hunkFeedback = { ...feedback, anchors: feedback.anchors.map(({ id, path, index }) => ({ id, path, index })) };
+      } catch { /* Hunk actions require a provable Git candidate and protected journal. */ }
+    }
     const engineeringReview = this.getEngineeringReviewStore().buildDiffAnnotationSummary(snapshot);
     if (engineeringReview) {
       snapshot.engineeringReview = engineeringReview;
@@ -2612,7 +2619,32 @@ export class AutonomousAgent {
         } catch {}
       }
     }
+    if (options.writeArtifact && snapshot.snapshotPath) {
+      writePrivateFile(snapshot.snapshotPath, JSON.stringify(snapshot));
+    }
     return snapshot;
+  }
+
+  /** Invalidate current proof after an approved hunk write, including when undo restores old bytes. */
+  public noteHunkMutation(): void {
+    this.mutationSeq++;
+    if (this.objective) {
+      invalidateVerified(this.objective, "Hunk edit changed the workspace");
+      invalidateValidationChecks(this.objective, "Hunk edit changed the workspace");
+      invalidateContextEvidence(this.objective, "Hunk edit changed the workspace");
+    }
+    this.setUnverifiedChanges(true);
+    this.verificationEvidence = undefined;
+    this.activeValidationReceipt = undefined;
+    this.candidateTracker.invalidateReceipts("Hunk edit changed the workspace");
+    reloadRulesConfigForWorkspace(this.config);
+    const reserves = this.getContextReserves();
+    const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+      ...(this.config.rules ? { rules: this.config.rules } : {}),
+      readOnly: Boolean(this.config.readOnly),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.total),
+    });
+    if (rules.contextLimitReached) throw new RulesContextLimitError(rules.warnings);
   }
 
   /** Run an independent, read-only, policy-isolated engineering review over the current change. */
@@ -6118,6 +6150,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let inputState = state;
       for (const call of parsed.toolCalls) {
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
