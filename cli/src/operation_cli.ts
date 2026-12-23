@@ -733,7 +733,9 @@ export function registerOperationCommands(program: Command): void {
     .option("--replay", "Read-only replay: the recorded event timeline, oldest first")
     .option("--events <count>", "Events to include with --dag (newest kept)", "20")
     .description("Show operation state, parked work, wake time and pending decisions")
-    .action(operationAction(async (id: string | undefined, options: any) => {
+    .action(operationAction(async (id: string | undefined, options: {
+      workspace?: string; json?: boolean; dag?: boolean; replay?: boolean; events?: string;
+    }) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
       if (id?.startsWith("goal-") && !options.dag && !options.replay) {

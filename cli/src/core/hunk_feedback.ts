@@ -44,7 +44,7 @@ function location(workspace: string) {
 function readJournal(loc: ReturnType<typeof location>): Journal {
   let fd: number;
   try { fd = openVerified(loc.dir, loc.journal, "file", undefined, { nonBlocking: true }); }
-  catch (e: any) { if (e.code === "ENOENT") return { version: 1, workspace: loc.root, feedback: [], edits: [] }; throw e; }
+  catch (e: unknown) { if (e instanceof Error && "code" in e && e.code === "ENOENT") return { version: 1, workspace: loc.root, feedback: [], edits: [] }; throw e; }
   try {
     const stat = fs.fstatSync(fd);
     if ((stat.mode & 0o077) || stat.size > 32 * 1024 * 1024) throw new Error("Unsafe or oversized hunk journal");
@@ -84,7 +84,7 @@ function gitState(root: string, rel: string) {
   const s = captureGitStateFingerprint(root);
   if (!s.headSha || fs.realpathSync(s.repoRoot) !== root) throw new Error("Git workspace root or HEAD is unavailable");
   try { fs.lstatSync(path.join(s.gitDir, "index.lock")); throw new Error("Git index is locked"); }
-  catch (e: any) { if (e.code !== "ENOENT") throw e; }
+  catch (e: unknown) { if (!(e instanceof Error && "code" in e && e.code === "ENOENT")) throw e; }
   if (s.indexSha256 === null && fs.existsSync(path.join(s.gitDir, "index"))) throw new Error("Git index is unreadable");
   const ignored = spawnSync("git", [...trustedGitArgs(root), "check-ignore", "--quiet", "--", rel], { cwd: root });
   if (ignored.status !== 1) throw new Error(ignored.status === 0 ? "Ignored files are outside the candidate" : "Cannot verify candidate path");
@@ -376,7 +376,7 @@ export function hunkSealProblem(workspace: string): string | undefined {
 export function hunkQualificationEpoch(workspace: string): string | undefined {
   const root = fs.realpathSync(workspace);
   const dir = path.join(defaultSessionsDir(), "hunk-feedback");
-  try { fs.lstatSync(dir); } catch (e: any) { if (e.code === "ENOENT") return undefined; throw e; }
+  try { fs.lstatSync(dir); } catch (e: unknown) { if (e instanceof Error && "code" in e && e.code === "ENOENT") return undefined; throw e; }
   return readJournal(location(root)).epoch;
 }
 export function hunkQualificationProblem(workspace: string): string | undefined {
