@@ -6,7 +6,9 @@ import { parse as parseDotenv } from "dotenv";
 import { CONTENT_CALL_NOTE, isContentCallReply } from "./core/content_tool_call.js";
 import { acceptsToolChoice } from "./core/models_snapshot.js";
 import { parseAdmissionHeaders, parseAdvertisement, parseOllamaVersion, parseServerContext, parseTokenizeResponse, parseVllmVersion, serverKindOf, type AdmissionReport, type Advertisement, type RequestCount, type ServerKind } from "./core/provider_capabilities.js";
-import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled } from "./core/tool_grammar_provider.js";
+import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled, stableToolDefinitions } from "./core/tool_grammar_provider.js";
+import { PromptPrefixTracker, type PrefixEvidence, type PrefixMeasurement } from "./core/stable_prompt_prefix.js";
+import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { ChatMessage, ToolDefinition, HarnessConfig, ToolCall, ModelRoutingRole } from "./types.js";
 import { InformationFlowBoundary, DestinationTrustBoundary } from "./core/egress.js";
 import pc from "picocolors";
@@ -280,7 +282,7 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
   const total: UsageReport = {};
   for (const report of reports) {
     if (!report) continue;
-    for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens", "costUsd"] as const) {
+    for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "reasoningTokens", "costUsd"] as const) {
       if (report[key] !== undefined) total[key] = (total[key] ?? 0) + report[key]!;
     }
   }
@@ -729,6 +731,51 @@ const STALE_RESEND_WINDOW_MS = 60_000;
 const CONNECTION_CLOSED_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
 
 export class LocalLlmClient {
+  private readonly prefixTracker = new PromptPrefixTracker();
+  private prefixWorkspace: string;
+  private readonly prefixReadOnly: boolean;
+  private readonly prefixRouteRevision?: string;
+  private prefixSourceRevision?: string;
+  private prefixAttempt?: { evidence: PrefixEvidence; started?: number; firstToken?: number };
+
+  public setPromptSourceRevision(revision: string, workspace?: string): void {
+    this.prefixSourceRevision = revision;
+    if (workspace !== undefined) this.prefixWorkspace = workspace;
+  }
+  public getPromptPrefixMeasurement(): PrefixMeasurement | undefined { return this.prefixTracker.snapshot(); }
+
+  private serializePrefix(body: Record<string, unknown>, messages: ChatMessage[], tools: ToolDefinition[], endpoint: string): string {
+    const credential = this.credentialFor(endpoint);
+    const principal = `${process.getuid?.() ?? os.userInfo().username}:${credential ? accountMarker(credential) : "-"}:${this.oauthAccountId ?? "-"}`;
+    const prepared = this.prefixTracker.prepare(body, messages, {
+      host: os.hostname(), workspace: this.prefixWorkspace, principal, endpoint,
+      adapter: `${this.conn.providerId ?? "local"}:${this.conn.protocol}`, model: this.model,
+      trusted: isWorkspaceTrusted(this.prefixWorkspace, this.prefixReadOnly),
+      sourceRevision: this.prefixSourceRevision,
+      routeRevision: this.prefixRouteRevision,
+    }, tools);
+    this.prefixAttempt = { evidence: prepared.evidence };
+    return prepared.payload;
+  }
+
+  private startPrefixAttempt(): void {
+    if (this.prefixAttempt) this.prefixAttempt.started = performance.now();
+  }
+
+  private completePrefixAttempt(usage?: UsageReport): void {
+    const attempt = this.prefixAttempt;
+    if (attempt?.started !== undefined) {
+      this.prefixTracker.complete(attempt.evidence, performance.now() - attempt.started,
+        attempt.firstToken === undefined ? undefined : attempt.firstToken - attempt.started, usage);
+    }
+  }
+
+  private measuredTokenCallback(callback?: StreamTokenCallback): StreamTokenCallback {
+    return (token) => {
+      if (token && this.prefixAttempt && this.prefixAttempt.firstToken === undefined) this.prefixAttempt.firstToken = performance.now();
+      callback?.(token);
+    };
+  }
   private endpoints: string[] = [];
   private activeEndpointIndex: number = 0;
   /** Endpoints that have answered HTTP 2xx at least once in this session (REQ-TUI-105). */
@@ -804,6 +851,9 @@ export class LocalLlmClient {
       allowCredentialReload?: boolean;
     }
   ) {
+    this.prefixWorkspace = config.workspace;
+    this.prefixReadOnly = Boolean(config.readOnly);
+    this.prefixRouteRevision = config.roleRoutes?.[options?.role as ModelRoutingRole]?.revision;
     this.conn = connectionFor(config.provider, config.model);
     this.unsupportedParams = this.initialUnsupportedParams();
     // A provider's base URL already carries its API path and version; only the legacy endpoint path appends /v1.
@@ -952,6 +1002,7 @@ export class LocalLlmClient {
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
     this.pending = undefined;
+    this.prefixAttempt = undefined;
     this.reservations = [];
     const pending = (): PendingRequest | undefined => this.pending;
     const base = () => {
@@ -984,6 +1035,7 @@ export class LocalLlmClient {
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
+      this.completePrefixAttempt(pending()?.usage);
       UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage ? "provider" : "uncertain" }, this.workspace);
       return result;
     } catch (err: any) {
@@ -1996,7 +2048,7 @@ export class LocalLlmClient {
           }
           outboundTools = toolsEgress.sanitizedPayload || tools;
         }
-        outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
+        outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", stableToolDefinitions(outboundTools));
 
         const payload: any = this.chatBody(
           false,
@@ -2023,6 +2075,8 @@ export class LocalLlmClient {
           // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
           // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
           watchdog = this.createWatchdog(signal, currentEp);
+          const wirePayload = this.serializePrefix(payload, outboundMessages, outboundTools, currentEp);
+          this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
             headers: {
@@ -2032,7 +2086,7 @@ export class LocalLlmClient {
               "X-Request-ID": requestId,
               ...this.routingHeaders(currentEp),
             },
-            body: JSON.stringify(payload),
+            body: wirePayload,
             signal: watchdog.signal,
             ...this.fetchPolicy(),
           });
@@ -2190,7 +2244,7 @@ export class LocalLlmClient {
       }
       outboundTools = toolsEgress.sanitizedPayload || tools;
     }
-    outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
+    outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", stableToolDefinitions(outboundTools));
 
     const payload: any = this.chatBody(
       true,
@@ -2238,6 +2292,8 @@ export class LocalLlmClient {
           dispatchMarked = true;
           // Do not charge the durable dispatch-marker write against the provider's response deadline.
           watchdog = this.createWatchdog(signal, currentEp, true);
+          const wirePayload = this.serializePrefix(payload, messages, tools, currentEp);
+          this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
             headers: {
@@ -2247,7 +2303,7 @@ export class LocalLlmClient {
               "X-Request-ID": requestId,
               ...this.routingHeaders(currentEp),
             },
-            body: JSON.stringify(payload),
+            body: wirePayload,
             signal: watchdog.signal,
             ...this.fetchPolicy(),
           });
@@ -2291,7 +2347,7 @@ export class LocalLlmClient {
         this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
         this.pending = { endpoint: currentEp, executions: this.pending?.executions };
         let parser!: ReturnType<typeof chatStreamParser>;
-        parser = chatStreamParser(guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
+        parser = chatStreamParser(guardedStreamTokenCallback(this.measuredTokenCallback(onToken), signal, requestId, () => parser.text()));
         const syncReported = () => {
           const r = parser.reported();
           if (this.pending) {
@@ -2458,7 +2514,7 @@ export class LocalLlmClient {
         const input: NativeRequestInput = {
           model: this.model,
           messages: outbound.messages,
-          tools: outbound.tools,
+          tools: stableToolDefinitions(outbound.tools),
           temperature: this.temperature,
           maxOutputTokens: outputLimit.maxOutputTokens,
           stream,
@@ -2484,7 +2540,7 @@ export class LocalLlmClient {
         this.pending = { endpoint: currentEp };
         let watchdog: StreamWatchdog | undefined;
         let res: Response;
-        const payload = JSON.stringify(req.body);
+        const payload = this.serializePrefix(req.body, outbound.messages, outbound.tools, currentEp);
         const headers: Record<string, string> = { "Content-Type": "application/json", ...this.authorization(url), ...this.providerHeaders(outbound.messages), "X-Request-ID": requestId };
         if (wire.sign) {
           try {
@@ -2498,6 +2554,7 @@ export class LocalLlmClient {
           dispatchMarked = true;
           // The durable dispatch marker must be saved before starting the per-request deadline.
           watchdog = this.createWatchdog(signal, currentEp, stream);
+          this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
             headers,
@@ -2553,7 +2610,7 @@ export class LocalLlmClient {
           }
         } else {
           let parser!: ReturnType<typeof wire.stream>;
-          parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
+          parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(this.measuredTokenCallback(onToken), signal, requestId, () => parser.text()));
           try {
             await (wire.readStream ?? readSse)(
               res.body!,

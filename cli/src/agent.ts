@@ -65,6 +65,7 @@ import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
 import type { SessionApprovalSink } from "./core/denied_approvals.js";
@@ -5111,6 +5112,41 @@ export class AutonomousAgent {
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
   }
 
+  private prefixSourceRevision?: string;
+  private prefixPromptDigest?: string;
+
+  /** Revalidate persisted or previously assembled policy before each main request. */
+  private refreshPromptPrefix(): string {
+    const trusted = isWorkspaceTrusted(this.config.workspace);
+    // Normal CLI configurations retain the operator flags needed to reload rules settings.
+    if (this.isolatedSystemPrompt === undefined && this.config.rulesFlags !== undefined) {
+      reloadRulesConfigForWorkspace(this.config);
+    }
+    const reserves = this.getContextReserves();
+    const rules = this.isolatedSystemPrompt !== undefined || this.config.rulesConfigError ? undefined
+      : resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+    const knowledge = this.isolatedSystemPrompt === undefined ? this.knowledge?.exportPromptSection() : undefined;
+    const revision = createHash("sha256").update(JSON.stringify([
+      trusted, Boolean(this.config.readOnly), rules?.generation, rules?.prompt, this.config.rulesConfigError,
+      knowledge, this.role, Boolean(this.objective?.requirements.length), this.isolatedSystemPrompt,
+    ])).digest("hex");
+    const first = this.messages[0];
+    const currentDigest = first?.role === "system" && typeof first.content === "string"
+      ? createHash("sha256").update(first.content).digest("hex") : undefined;
+    if (revision !== this.prefixSourceRevision || !currentDigest || currentDigest !== this.prefixPromptDigest) {
+      const prompt = this.buildSystemPrompt();
+      const replacement: ChatMessage = { role: "system", content: prompt };
+      this.messages = first?.role === "system" ? [replacement, ...this.messages.slice(1)] : [replacement, ...this.messages];
+      this.prefixSourceRevision = revision;
+      this.prefixPromptDigest = createHash("sha256").update(prompt).digest("hex");
+    }
+    return revision;
+  }
+
   private buildSystemPrompt(): string {
     if (this.isolatedSystemPrompt !== undefined) {
       this.systemPromptSectionReferences = [{
@@ -6001,7 +6037,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let assistantMessage: ChatMessage;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
+      const prefixRevision = this.refreshPromptPrefix();
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
+      activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       try {
         // Subagent inference uses the selected connection's advertised limits too; after the first discovery the depth
         // guard prevents nested workers from repeatedly reading the same catalog.
@@ -6213,7 +6251,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const response = await submit();
-      this.safeEndTraceSpan(span, "ok");
+      this.safeEndTraceSpan(span, "ok", promptPrefixTraceAttributes(client.getPromptPrefixMeasurement?.()));
       return response;
     } catch (error) {
       this.safeEndTraceSpan(span, "error");
