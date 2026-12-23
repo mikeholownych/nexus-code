@@ -182,7 +182,7 @@ test("a successful resume reports session.resumed, history, then current session
   await rig.server.handleLine(JSON.stringify({ v: 1, type: "session.resume", id: "resume-ok", session: validId }));
   const resumed = rig.events.findIndex((event) => event.type === "session.resumed");
   const history = rig.events.findIndex((event) => event.type === "history");
-  const state = rig.events.findIndex((event) => event.type === "session.state");
+  const state = rig.events.findIndex((event, index) => index > history && event.type === "session.state");
   assert.ok(resumed >= 0 && resumed < history && history < state, "resume acknowledgement precedes transcript and current state");
   assert.equal(rig.events[resumed].id, "resume-ok");
   assert.equal(rig.events[resumed].session, validId);

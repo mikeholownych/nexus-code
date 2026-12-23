@@ -2327,6 +2327,10 @@ export class AutonomousAgent {
     this.observer = observer;
   }
 
+  public getObserver(): AgentObserver | undefined {
+    return this.observer;
+  }
+
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
     return this.completionSummary;
   }

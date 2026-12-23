@@ -303,6 +303,7 @@ test("V132-01: SIGKILL during pause/cancel persistence on goal, batch, and detac
     const afterRestart = await driveOperation(store.load(c.id), {
       store,
       entry: "existing",
+      goalDriver: c.id.startsWith("goal-"),
       workspace,
       executor: {
         run: async () => {
