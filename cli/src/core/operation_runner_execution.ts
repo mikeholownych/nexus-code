@@ -1,4 +1,4 @@
-import { captureChildMemory, withChildMemory, parseDistillation, queueChildFindings } from "./child_memory.js";
+import { captureChildMemory, withChildMemory, parseDistillation, queueChildFindings, assertChildMemoryCurrent } from "./child_memory.js";
 import { eligibleDiff } from "./delegation_preflight.js";
 import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
@@ -831,11 +831,16 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const greenPrompt = tdd && redEvidence ? `${prompt}\n\n${tddGreenProtocol(redEvidence)}` : prompt;
       const budgetFailure = this.contextBudgetFailure(agent, unit, greenPrompt, promptUnit.inputs);
       if (budgetFailure) return budgetFailure;
-      const memory = captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", ctx.memoryBatch);
+      const memory = captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", ctx.memoryBatch, {
+        paths: unit.authorizedScope,
+        stage: unit.role === "tester" ? "test" : unit.taskClass === "release" ? "release" : "dev",
+        tools: typeof agent.getEffectiveTools === "function" ? agent.getEffectiveTools().map(tool => tool.function.name) : [],
+      });
       const child = unit.id, attempt = unit.agentTaskId ?? unit.id;
       const refs = ctx.memoryEvidenceRefs ?? [];
       const binding = { child, attempt, snapshot: memory.id };
       const instruction = refs.length && memory.entries.length && unit.authorizedScope?.length ? `\nYou may return only a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (at most 400 characters), and evidence_ref selected from ${JSON.stringify(refs)}. Restrict scope_paths to ${JSON.stringify(unit.authorizedScope)}. Return [] if none.` : "";
+      if (memory.entries.length) assertChildMemoryCurrent(memory);
       const turn = await withChildMemory({ ...memory, displayWorkspace: ctx.workspace ?? config.workspace }, () =>
         agent.runTurn(greenPrompt + instruction, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) }));
       if (turn.capacity?.pendingMessageRetained !== false && turn.persistence?.durable !== false) {

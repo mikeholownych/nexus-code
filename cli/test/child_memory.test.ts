@@ -10,7 +10,8 @@ import { KnowledgeGraph } from "../src/knowledge.js";
 import { KnowledgeSuggestions } from "../src/knowledge_suggestions.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { acquireFileGuard } from "../src/core/file_guard.js";
-import { captureChildMemory, assertChildMemoryCurrent, parseDistillation, withChildMemory, childMemoryPrompt, mergeChildFindings } from "../src/core/child_memory.js";
+import { captureChildMemory, assertChildMemoryCurrent, parseDistillation, withChildMemory, childMemoryPrompt, mergeChildFindings, childMemoryAllowsWrite } from "../src/core/child_memory.js";
+import { createManageKnowledgeHandler } from "../src/core/spine_handlers.js";
 
 function fixture(t: TestContext) {
   isolateGitConfig(t);
@@ -45,7 +46,7 @@ test("spawned children retain frozen views through parent changes and nested del
   const first = captureChildMemory(workspace, "researcher", batch);
   new KnowledgeGraph(workspace).set("layout", "Changed", "architecture");
   const sibling = captureChildMemory(workspace, "implementer", batch);
-  assert.equal(first.id, sibling.id);
+  assert.notEqual(first.id, sibling.id, "snapshot identity includes the role allowance");
   assert.equal(first.entries[0].value, "The parser lives in src");
   assert.ok(Object.isFrozen(first.entries[0]));
   await withChildMemory(first, async () => {
@@ -76,4 +77,89 @@ test("parent lock revalidates the current revision before writing", t => {
   }), /parent_changed/);
   assert.equal(store.list().length, 0);
   assert.deepEqual(mergeChildFindings(workspace, snapshot, [candidate]).accepted, []);
+});
+
+test("child allowance filters categories, paths, stages, hosts and tools", t => {
+  const { workspace } = fixture(t);
+  const graph = new KnowledgeGraph(workspace);
+  const host = os.hostname();
+  graph.set("allowed", "matching scoped memory", "architecture", { tags: ["path:src/app", "stage:test", `host:${host}`, "tool:read_file"] });
+  graph.set("wrong_path", "outside child scope", "architecture", { tags: ["path:docs/private", "stage:test", `host:${host}`, "tool:read_file"] });
+  graph.set("wrong_stage", "release only", "architecture", { tags: ["path:src/app", "stage:release", `host:${host}`, "tool:read_file"] });
+  graph.set("wrong_host", "other host", "architecture", { tags: ["path:src/app", "stage:test", "host:other-host", "tool:read_file"] });
+  graph.set("wrong_tool", "unauthorized tool", "architecture", { tags: ["path:src/app", "stage:test", `host:${host}`, "tool:run_command"] });
+  graph.set("wrong_category", "not in explorer policy", "rule", { tags: ["path:src/app", "stage:test", `host:${host}`, "tool:read_file"] });
+  graph.set("malformed_scope", "invalid scope must not become unscoped", "architecture", { tags: ["path:../private"] });
+
+  const snapshot = captureChildMemory(workspace, "researcher", undefined, {
+    paths: ["src"], stage: "test", host, tools: ["read_file"],
+  });
+  assert.deepEqual(snapshot.entries.map(entry => entry.key), ["allowed"]);
+  assert.deepEqual(snapshot.allowance.paths, ["src"]);
+  assert.equal(snapshot.allowance.stage, "test");
+  assert.deepEqual(snapshot.allowance.tools, ["read_file"]);
+
+  assert.equal(captureChildMemory(workspace, "researcher", undefined, { paths: ["tests"], stage: "test", host, tools: ["read_file"] }).entries.length, 0);
+  assert.equal(captureChildMemory(workspace, "researcher", undefined, { paths: ["src"], stage: "dev", host, tools: ["read_file"] }).entries.length, 0);
+  assert.equal(captureChildMemory(workspace, "researcher", undefined, { paths: ["src"], stage: "test", host: "other-host", tools: ["read_file"] }).entries.length, 0);
+  assert.equal(captureChildMemory(workspace, "researcher", undefined, { paths: ["src"], stage: "test", host, tools: ["run_tests"] }).entries.length, 0);
+  assert.equal(captureChildMemory(workspace, "security_reviewer", undefined, { paths: ["src"], stage: "test", host, tools: ["read_file"] }).entries.length, 0);
+  assert.ok(!captureChildMemory(workspace, "researcher").entries.some(entry => entry.key === "malformed_scope"));
+  assert.equal(captureChildMemory(workspace, "researcher", undefined, { paths: ["../private"], stage: "test", host, tools: ["read_file"] }).entries.length, 0);
+});
+
+test("nested child scopes only narrow paths, stages, tools and write authority", async t => {
+  const { workspace } = fixture(t);
+  const graph = new KnowledgeGraph(workspace);
+  const host = os.hostname();
+  graph.set("inside", "inside authorized path", "architecture", { tags: ["path:src/app", "stage:dev", `host:${host}`, "tool:read_file"] });
+  graph.set("outside", "outside authorized path", "architecture", { tags: ["path:docs/private", "stage:dev", `host:${host}`, "tool:run_command"] });
+  const parent = captureChildMemory(workspace, "implementer", undefined, { paths: ["src"], stage: "dev", host, tools: ["read_file"] });
+  await withChildMemory(parent, () => {
+    const child = captureChildMemory(workspace, "researcher", undefined, { paths: ["*"], stage: "dev", host, tools: ["read_file", "run_command"] });
+    assert.deepEqual(child.allowance.paths, ["src"]);
+    assert.deepEqual(child.allowance.tools, ["read_file"]);
+    assert.deepEqual(child.entries.map(entry => entry.key), ["inside"]);
+    assert.equal(childMemoryAllowsWrite(), true);
+    const wrongStage = captureChildMemory(workspace, "researcher", undefined, { paths: ["*"], stage: "release", host, tools: ["read_file"] });
+    assert.equal(wrongStage.entries.length, 0);
+    const wrongPath = captureChildMemory(workspace, "researcher", undefined, { paths: ["docs"], stage: "dev", host, tools: ["read_file"] });
+    assert.equal(wrongPath.entries.length, 0, "a disjoint nested scope cannot fall back to unscoped parent facts");
+    const reviewer = captureChildMemory(workspace, "security_reviewer", undefined, { paths: ["*"], stage: "dev", host, tools: ["read_file"] });
+    assert.equal(childMemoryAllowsWrite(), true);
+    assert.equal(reviewer.entries.length, 0);
+    assert.equal(reviewer.allowance.write, "none");
+  });
+});
+
+test("child memory tools expose only the inherited projection and reject direct writes", async t => {
+  const { root, workspace } = fixture(t);
+  const other = path.join(root, "other");
+  fs.mkdirSync(other);
+  const git = (...args: string[]) => execFileSync("git", ["-C", other, ...args], { stdio: "ignore" });
+  git("init", "--template=");
+  fs.writeFileSync(path.join(other, "file.txt"), "initial");
+  git("add", "file.txt");
+  git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-m", "initial");
+  setWorkspaceTrusted(other, true);
+  const otherGraph = new KnowledgeGraph(other);
+  otherGraph.set("private", "must never be inherited", "architecture");
+  const host = os.hostname();
+  new KnowledgeGraph(workspace).set("scoped", "only this child may see it", "architecture", {
+    tags: ["path:src", "stage:dev", `host:${host}`, "tool:read_file"],
+  });
+  const child = captureChildMemory(workspace, "researcher", undefined, { paths: ["src"], stage: "dev", host, tools: ["read_file"] });
+  const handler = createManageKnowledgeHandler(new KnowledgeGraph(workspace));
+  await withChildMemory(child, async () => {
+    assert.equal(new KnowledgeGraph(other).exportPromptSection(), "");
+    const listed = await handler({ action: "list" });
+    assert.match(listed.output, /only this child may see it/);
+    assert.doesNotMatch(listed.output, /The parser lives in src/);
+    const set = await handler({ action: "set", key: "child-write", value: "forbidden" });
+    assert.match(set.error, /Child memory is read-only/);
+    const del = await handler({ action: "delete", key: "layout" });
+    assert.match(del.error, /Child memory is read-only/);
+  });
+  assert.equal(new KnowledgeGraph(workspace).get("child-write"), undefined);
+  assert.ok(new KnowledgeGraph(workspace).get("layout"));
 });

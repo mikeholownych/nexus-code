@@ -1,4 +1,4 @@
-import { captureChildMemory, withChildMemory, parseDistillation, mergeChildFindings } from "./child_memory.js";
+import { captureChildMemory, withChildMemory, parseDistillation, mergeChildFindings, childMemoryEntries, childMemoryAllowsWrite, assertChildMemoryCurrent, hasChildMemoryContext } from "./child_memory.js";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { HarnessConfig } from "../types.js";
@@ -88,6 +88,25 @@ export function createManageKnowledgeHandler(knowledge: KnowledgeGraph) {
   return async (args: any) => {
     try {
       const action = args?.action || "list";
+      const inherited = childMemoryEntries();
+      if (hasChildMemoryContext()) {
+        if (inherited === undefined) return { success: false, output: "", error: "Child memory workspace does not match the inherited scope." };
+        if (action === "set" || action === "delete" || !childMemoryAllowsWrite()) {
+          return { success: false, output: "", error: "Child memory is read-only; ask the parent to review a structured memory candidate." };
+        }
+        const entries = inherited.map(({ key, value, category }) => ({ key, value, category }));
+        if (action === "get") {
+          const entry = entries.find(item => item.key === (args.key || ""));
+          return { success: true, output: JSON.stringify({ found: Boolean(entry), entry }) };
+        }
+        if (action === "query") {
+          const query = String(args.key || args.value || "").toLowerCase();
+          const selected = entries.filter(item => (!args.category || item.category === args.category) &&
+            (!query || item.key.toLowerCase().includes(query) || item.value.toLowerCase().includes(query)));
+          return { success: true, output: JSON.stringify({ total: selected.length, entries: selected }) };
+        }
+        return { success: true, output: JSON.stringify({ total: entries.length, entries }) };
+      }
       if (action === "set") {
         return {
           success: false,
@@ -740,6 +759,8 @@ export function setupSpineHandlersImpl(this: any): void {
       return { success: false, output: "", error: "Delegate inputs changed after preparation. Retry the group." };
     }
     if (this.activeTurn?.controller.signal.aborted) return {success:false, output:"", error:"Parent turn cancelled"};
+    try { if (memory.entries.length) assertChildMemoryCurrent(memory); }
+    catch { return { success: false, output: "", error: "Subagent memory scope changed before launch. Prepare a fresh delegation." }; }
     const releaseDelegationSlot = acquireTransientDelegationSlot(limits.maxActiveChildren);
     if (!releaseDelegationSlot) return { success: false, output: "", error: "Subagent not started: the active delegated-child limit is full." };
     if (limits.maxInferenceSteps !== undefined) {
@@ -1353,7 +1374,19 @@ export function prepareTransient(this: TransientHost, args: unknown, context: { 
       : {}),
   };
 
-  const memory = captureChildMemory(workspace, profile, cache);
+  const rawMemoryScope = requestedInputs.authorized_scope;
+  const memoryPaths = typeof rawMemoryScope === "string" && rawMemoryScope.trim()
+    ? rawMemoryScope.split(/[\r\n,]+/).map(value => value.trim()).filter(Boolean).map(value => {
+        if (value === ".") return "*";
+        return path.isAbsolute(value) && (value === workspace || value.startsWith(workspace + path.sep))
+          ? path.relative(workspace, value).split(path.sep).join("/") : value;
+      })
+    : [];
+  const memory = captureChildMemory(workspace, profile, cache, {
+    paths: memoryPaths,
+    stage: profile === "tester" ? "test" : "dev",
+    tools: delegatedToolAllowList,
+  });
   const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared, memory.id])).digest("hex");
   return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, memory, derivedDiff: !!prepared.base };
 }
