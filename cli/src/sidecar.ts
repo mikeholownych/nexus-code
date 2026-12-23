@@ -1,3 +1,6 @@
+import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
+import { sessionGoalAttachment } from "./goal.js";
+import type { GoalRecord } from "./goal_reducer.js";
 import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
@@ -193,6 +196,10 @@ export class SidecarServer {
   private readonly fullHistoryReplay: boolean;
   private readonly history: string[];
   private sessionId: string;
+  private goalSnapshot: GoalProgressSnapshot | null = null;
+  private goalSequence = 0;
+  private goalPublishTimer?: ReturnType<typeof setTimeout>;
+  private pendingGoalContinue?: string;
   /** When this session record was first created: fixed for the life of the id, so `updatedAt` alone advances on later saves. */
   private sessionCreatedAt?: string = new Date().toISOString();
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
@@ -493,6 +500,8 @@ export class SidecarServer {
     this.negotiated = { protocol, experimental: experimental ? this.experimentalOffered : [] };
     this.unsupportedProtocol = undefined;
     this.emit({ type: "initialized", id, protocol, capabilities: [...SIDECAR_CAPABILITIES], experimental: [...this.negotiated.experimental] });
+    this.emitSessionState();
+    this.continueAttachedGoal();
   }
 
   /**
@@ -1320,6 +1329,7 @@ export class SidecarServer {
     const units = new Map<string,number>();
     let sequence = 0;
     return {
+      onGoalProgress: record => this.publishGoalProgress(record),
       onDelegate: ({unitId,profile,result,reason,detail}) => {
         if (detail) {
           const dispatch = units.get(unitId);
@@ -1348,9 +1358,12 @@ export class SidecarServer {
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
+        clearTimeout(this.goalPublishTimer);
+        this.goalPublishTimer = undefined;
         this.childStream.clear();
         this.childSubscriptions.clear();
         this.sessionId = sessionId;
+        this.goalSnapshot = null;
         // A new id is a new record: it is stamped when it is first saved.
         this.sessionCreatedAt = undefined;
         this.app.getAgent().bindSessionDiff(sessionId, this.app.getSessionManager().getSessionsDir());
@@ -1575,6 +1588,15 @@ export class SidecarServer {
     this.childStream.clear();
     this.childSubscriptions.clear();
     this.sessionId = session.id;
+    clearTimeout(this.goalPublishTimer);
+    this.goalPublishTimer = undefined;
+    this.goalSnapshot = null;
+    try {
+      const attached = sessionGoalAttachment(this.app.getConfig(), session);
+      this.pendingGoalContinue = attached.continueId;
+      if (attached.record) this.publishGoalProgress(attached.record);
+      if (attached.message) this.emit({ type: "notice", text: attached.message });
+    } catch (error) { this.emit({ type: "notice", text: `Goal recovery: ${errorText(error)}` }); }
     this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;
     this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
     // What compaction replaced stays searchable after a resume (read_archive): only compactions this record committed.
@@ -1647,6 +1669,7 @@ export class SidecarServer {
         return;
       }
       this.resumeRecoveryRequired = false;
+      if (this.negotiated) queueMicrotask(() => this.continueAttachedGoal());
       this.emitSessionState();
     } catch (err) {
       this.resumeRecoveryRequired = true;
@@ -1788,6 +1811,8 @@ export class SidecarServer {
     this.signIns.clear();
     for (const list of this.modelLists.values()) list.abort();
     this.shutdownPromise ??= (async () => {
+      clearTimeout(this.goalPublishTimer);
+      this.goalPublishTimer = undefined;
       this.startupProbeAbort.abort();
       this.sideQuestionAbort?.abort(new Error("sidecar shutdown"));
       this.turnAbort?.abort(new Error("sidecar shutdown"));
@@ -1796,6 +1821,29 @@ export class SidecarServer {
       this.onShutdown();
     })();
     return this.shutdownPromise;
+  }
+
+  private continueAttachedGoal(): void {
+    const id = this.pendingGoalContinue;
+    this.pendingGoalContinue = undefined;
+    if (!id || this.activeTurn || this.app.getAgent().getApprovalMode() === "read-only") return;
+    this.slash(`goal-recovery-${id}`, "goal", `resume ${id}`);
+  }
+
+  private publishGoalProgress(record: GoalRecord): void {
+    if (record.contract.sessionId !== this.sessionId) return;
+    this.goalSnapshot = projectGoalProgress(record, this.app.getConfig().workspace, this.sessionId, ++this.goalSequence);
+    if (!this.negotiated) return;
+    if (record.status !== "ACTIVE") {
+      clearTimeout(this.goalPublishTimer);
+      this.goalPublishTimer = undefined;
+      this.emitSessionState();
+    } else if (!this.goalPublishTimer) {
+      this.goalPublishTimer = setTimeout(() => {
+        this.goalPublishTimer = undefined;
+        this.emitSessionState();
+      }, 100);
+    }
   }
 
   private emitSessionState(): void {
@@ -1816,6 +1864,7 @@ export class SidecarServer {
       workspace: config.workspace,
       workspace_name: path.basename(config.workspace),
       gate_status: true,
+      ...(this.negotiated ? { goal: this.goalSnapshot } : {}),
       ...(changes ? {session_files: {...changes, files: changes.files.map(file => ({
         ...file, path: redactThenCap(file.path, 512),
       }))}} : {}),
@@ -2103,6 +2152,7 @@ async function main(argv: string[]): Promise<void> {
   const configLoadError = operatorConfigLoadError();
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
+  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
   const configured = buildConfig(options);
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
@@ -2115,7 +2165,7 @@ async function main(argv: string[]): Promise<void> {
   const server = new SidecarServer({
     app,
     mode: config.approvalMode,
-    resume: typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
+    resume: options.continue ? (app.getSessionManager().listSessions().find(s => path.resolve(s.workspace) === path.resolve(config.workspace))?.id ?? "__no_workspace_session__") : typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
     write: (line, controllerOnly) => {
       protocolWrite(line);
       hub?.broadcast(line, controllerOnly);

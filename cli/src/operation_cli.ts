@@ -610,8 +610,22 @@ export function registerOperationCommands(program: Command): void {
       const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
-      const state = id ? store.load(id) : store.latestResumable();
+      const state = id ? store.load(id) : store.list().find(candidate => {
+        if (candidate.id.startsWith("goal-")) {
+          const journal = store.loadGoalJournal(candidate.id);
+          if (journal && !["ACTIVE", "WAITING"].includes(journal.status)) return false;
+          return ["RUNNING", "WAITING"].includes(withDerivedPause(candidate).status);
+        }
+        return ["RUNNING", "WAITING", "PAUSED"].includes(candidate.status);
+      });
       if (!state) throw new Error("No resumable operation in this workspace.");
+      if (state.id.startsWith("goal-") || store.loadGoalJournal(state.id)) {
+        const { GoalOrchestrator } = await import("./goal.js");
+        const { renderGoal } = await import("./goal_command.js");
+        const result = await new GoalOrchestrator(config).resume(state.id);
+        console.log(options.json ? JSON.stringify(result, null, 2) : renderGoal(result));
+        return;
+      }
       // Re-read and adjust under the driver lock: this snapshot may already be stale.
       await drive(state, config, store, Boolean(options.discover), Boolean(options.json), {
         entry: "existing",
@@ -718,9 +732,16 @@ export function registerOperationCommands(program: Command): void {
     .option("--replay", "Read-only replay: the recorded event timeline, oldest first")
     .option("--events <count>", "Events to include with --dag (newest kept)", "20")
     .description("Show operation state, parked work, wake time and pending decisions")
-    .action(operationAction((id: string | undefined, options: any) => {
+    .action(operationAction(async (id: string | undefined, options: any) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
+      if (id?.startsWith("goal-") && !options.dag && !options.replay) {
+        const { GoalOrchestrator } = await import("./goal.js");
+        const { renderGoal } = await import("./goal_command.js");
+        const result = new GoalOrchestrator(buildConfig(options)).results(id);
+        console.log(options.json ? JSON.stringify(result, null, 2) : renderGoal(result));
+        return;
+      }
       if (options.dag && options.replay) {
         console.error(pc.red("--dag and --replay are separate read-only views; pass one of them."));
         process.exitCode = 2;
@@ -760,12 +781,24 @@ export function registerOperationCommands(program: Command): void {
       }
       // A record whose driver is not provably alive is shown as drive would leave it: PAUSED, with the reason.
       const ops = (id ? [store.loadForInspection(id)] : store.listForInspection()).map((state) => withDerivedPause(state));
+      const goalViews = new Map<string, import("./goal.js").GoalResult>();
+      if (ops.some(state => state.id.startsWith("goal-"))) {
+        const { GoalOrchestrator } = await import("./goal.js");
+        const goals = new GoalOrchestrator(buildConfig(options));
+        for (const state of ops) if (state.id.startsWith("goal-")) goalViews.set(state.id, goals.results(state.id));
+      }
       if (options.json) return void console.log(JSON.stringify(ops.map((state) => ({
         ...state,
+        ...(goalViews.has(state.id) ? { status: goalViews.get(state.id)!.status, goalReason: goalViews.get(state.id)!.reason } : {}),
         tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
       })), null, 2));
       if (!ops.length) return void console.log("No operations in this workspace.");
-      ops.forEach((state) => printStatus(state, store, workspace));
+      const { renderGoal } = await import("./goal_command.js");
+      ops.forEach((state) => {
+        const goal = goalViews.get(state.id);
+        if (goal) console.log(renderGoal(goal));
+        else printStatus(state, store, workspace);
+      });
     }));
 
   const quality = op.command("quality").description("Inspect review evidence and record operator dispositions");

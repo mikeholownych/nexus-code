@@ -128,5 +128,10 @@
     "protocol": 1,
     "schemaSha256": "b0d72a1cd05552ed9e2afc435594595fa31fae048910cabcd9b21afd3c79d82f",
     "note": "Add optional keyed child detail subscriptions and bounded snapshots for DX3; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "ccef67cf79fefe08200ab1a862abbc2bf55487b8d6610584e352c4e1b72a5563",
+    "note": "Add optional negotiated goal.progress snapshots to session.state. Older clients ignore the field and older sidecars omit it."
   }
 ]

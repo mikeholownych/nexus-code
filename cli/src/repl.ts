@@ -45,6 +45,7 @@ import { SensitivePersistenceError } from "./core/persistence_protection.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { executeBatchCommand } from "./batch_command.js";
 import { executeGoalCommand } from "./goal_command.js";
+import { sessionGoalAttachment } from "./goal.js";
 import { isKnowledgeSuggestionCommand } from "./knowledge_command.js";
 import { executeLoopCommand } from "./loop_command.js";
 import { routeSlash } from "./slash/router.js";
@@ -141,6 +142,7 @@ export class InteractiveRepl {
   private history: string[] = [];
   private sessionManager: SessionManager;
   private currentSessionId: string;
+  private restoredGoalSession?: SessionData;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
   /** Cancels a running durable /team, /batch, or /goal operation (Ctrl-C). */
@@ -183,6 +185,7 @@ export class InteractiveRepl {
           : this.sessionManager.loadSession(resumeSessionId);
         if (sess) {
           this.currentSessionId = sess.id;
+          this.restoredGoalSession = sess;
           if (sess.workspace && fs.existsSync(sess.workspace)) {
             this.config.workspace = sess.workspace;
             this.agent.setWorkspace(sess.workspace);
@@ -725,6 +728,20 @@ export class InteractiveRepl {
   async start(): Promise<void> {
     const exitRequested = new Promise<void>((resolve) => { this.exitResolve = resolve; });
     this.printWelcome();
+    if (this.restoredGoalSession) {
+      try {
+        const attachment = sessionGoalAttachment(this.config, this.restoredGoalSession);
+        if (attachment.message) console.log(pc.yellow(formatDiagnosticForOutput(attachment.message)));
+        if (attachment.continueId && !this.config.readOnly) {
+          this.operationAbort = new AbortController();
+          try {
+            const result = await executeGoalCommand(`resume ${attachment.continueId}`, this.config, this.operationAbort.signal, undefined, { sessionId: this.currentSessionId });
+            console.log(formatDiagnosticForOutput(result.output));
+          } finally { this.operationAbort = undefined; }
+        }
+      } catch (error) { console.log(pc.yellow(formatDiagnosticForOutput(error))); }
+      this.restoredGoalSession = undefined;
+    }
     const startupWarning = await this.agent.probeStartupEndpoint();
     if (startupWarning) {
       console.log(pc.yellow(`⚠️  ${startupWarning}\n`));
@@ -1906,7 +1923,7 @@ export class InteractiveRepl {
               const events: Array<{ type: string; message: string }> = [];
               const result = await executeGoalCommand(arg, this.config, this.operationAbort.signal, (event) => {
                 if (events.length < 200) events.push(event);
-              });
+              }, { sessionId: this.currentSessionId });
               for (const event of events) {
                 const color = event.type.startsWith("RESOURCE_") ? pc.dim : pc.cyan;
                 console.log(color(`◆ ${formatDiagnosticForOutput(event.message)}`));

@@ -42,6 +42,7 @@ export const SIDECAR_CAPABILITIES = [
   "child.subscribe",
   "child.unsubscribe",
   "gate.status",
+  "goal.progress",
   /** `model.select`: switch model between turns; answered with `model.result`. */
   "model.select",
   /** `models.list`: providers and models; answered with `models.catalog`. */
@@ -162,6 +163,7 @@ export type SidecarEvent =
       workspace: string;
       workspace_name: string;
       gate_status?: boolean;
+      goal?: import("./goal_projection.js").GoalProgressSnapshot | null;
       session_files?: {
         total: number; added: number | null; removed: number | null;
         files: {path: string; added: number | null; removed: number | null}[];

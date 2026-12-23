@@ -1,4 +1,4 @@
-import { hunkQualificationEpoch, withHunkSealGuard } from "./core/hunk_feedback.js";
+import { hunkQualificationEpoch, hunkQualificationProblem, withHunkGoalSealGuard } from "./core/hunk_feedback.js";
 /** GOAL1 live runtime: frozen contract admission, durable journal transitions and deterministic verification wiring. */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -24,12 +24,13 @@ import {
   type GoalRunCommandRequest,
   type GoalVerificationPlanContext,
 } from "./goal_verification.js";
-import { workingState } from "./worktrunk/verification.js";
+import { captureVerificationState, goalReceiptDigest, recordGoalReceiptUnderSealGuard } from "./worktrunk/verification.js";
 import { statusOf } from "./worktrunk/core.js";
 import { verificationMaterialDigest } from "./core/operation_verification_material.js";
 import type { OperationVerificationCheck } from "./core/operation_verification.js";
 import { applyRequirementUpdates, recordAttempt, type ObjectiveLedger, type VerificationAttempt } from "./core/objective.js";
 import type { DurableOperationState, UnitRunResult } from "./core/operation.js";
+import { DurableStateManager } from "./core/state.js";
 import type { UnitRunContext, WorkUnitExecutor } from "./core/operation_runner.js";
 import type { OperationStore } from "./core/operation_runner_persistence.js";
 import type { ResourceDescriptor } from "./core/resources.js";
@@ -109,8 +110,8 @@ export function captureGoalSnapshot(workspace: string, contract: GoalContract): 
   if (identity.repoId !== contract.worktree.repoId || identity.branch !== contract.worktree.branch || identity.worktreeRoot !== contract.worktree.worktreeRoot) {
     throw new Error("GOAL1 worktree identity no longer matches the admitted contract");
   }
-  const dirty = statusOf(identity.worktreeRoot).total > 0;
-  const state = workingState(identity.worktreeRoot, dirty);
+  const state = captureVerificationState(identity.worktreeRoot);
+  if (!state) throw new Error("Goal worktree is not a certifiable linked checkout");
   const checks: OperationVerificationCheck[] = contract.checks.map((check) => ({
     id: check.id,
     purpose: check.id,
@@ -221,15 +222,15 @@ type GoalEventBody = GoalEvent extends infer T
 export class GoalRuntime {
   private recordValue: GoalRecord;
 
-  constructor(private readonly store: OperationStore, readonly goalId: string, record: GoalRecord) {
+  constructor(private readonly store: OperationStore, readonly goalId: string, record: GoalRecord, private readonly onChange?: (record: GoalRecord) => void) {
     const validated = validateGoalRecord(record);
     if (!validated.ok) throw new Error(`Invalid goal journal for '${goalId}': ${validated.errors[0]?.message ?? "validation failed"}`);
     this.recordValue = validated.record;
   }
 
-  static load(store: OperationStore, goalId: string): GoalRuntime | undefined {
+  static load(store: OperationStore, goalId: string, onChange?: (record: GoalRecord) => void): GoalRuntime | undefined {
     const record = store.loadGoalJournal(goalId);
-    return record ? new GoalRuntime(store, goalId, record) : undefined;
+    return record ? new GoalRuntime(store, goalId, record, onChange) : undefined;
   }
 
   get record(): GoalRecord {
@@ -242,6 +243,7 @@ export class GoalRuntime {
     if (result.record !== this.recordValue) {
       this.store.saveGoalJournal(this.goalId, result.record);
       this.recordValue = result.record;
+      this.onChange?.(this.recordValue);
     }
     return result;
   }
@@ -264,6 +266,7 @@ export class GoalRuntime {
     if (!validated.ok) throw new Error(`Invalid sealed goal journal: ${validated.errors[0]?.message ?? "validation failed"}`);
     const saved = this.store.saveGoalSeal(this.goalId, validated.record, objective);
     this.recordValue = saved;
+    this.onChange?.(saved);
     return saved;
   }
 
@@ -345,6 +348,10 @@ function verifyLedgerRequirements(
   record: GoalRecord,
   now: () => number,
 ): { ok: true } | { ok: false; reason: string } {
+  if (ledger.objectiveSha256 !== contract.objectiveSha256 ||
+      ledger.requirements.length !== contract.requirements.length ||
+      new Set(ledger.requirements.map(r => r.id)).size !== contract.requirements.length)
+    return { ok: false, reason: "LEDGER_SCOPE_MISMATCH" };
   const candidate = record.candidate;
   if (!candidate) return { ok: false, reason: "NO_CANDIDATE" };
   const at = new Date(now()).toISOString();
@@ -355,6 +362,8 @@ function verifyLedgerRequirements(
   for (const requirement of ledger.requirements) {
     const mapped = contract.requirements.find((entry) => entry.id === requirement.id);
     if (!mapped) return { ok: false, reason: `UNCOVERED_REQUIREMENT:${requirement.id}` };
+    if ((requirement.kind ?? "feature") !== mapped.kind)
+      return { ok: false, reason: `REQUIREMENT_KIND_CHANGED:${requirement.id}` };
     if (requirement.kind === "constraint" || requirement.kind === "invariant") {
       const bound = requiredChecks.find((check) => check.authority === "operator" && check.requirementIds.includes(requirement.id) && check.command === requirement.verifier);
       if (!bound) return { ok: false, reason: `HARD_REQUIREMENT_UNBOUND:${requirement.id}` };
@@ -398,6 +407,37 @@ function verifyLedgerRequirements(
   return { ok: true };
 }
 
+/** Canonical, domain-separated manifest. The signed verifier field binds this digest. */
+export function goalManifestDigest(record: GoalRecord, intentId: string, ledger: ObjectiveLedger): string {
+  const c = record.candidate;
+  if (!c) throw new Error("Goal candidate missing");
+  return sha256(JSON.stringify([
+    "nexus-goal-manifest-v1", intentId, record.contract.goalId, record.contract.objectiveSha256,
+    record.revision, record.contract.planDigest, record.contract.worktree,
+    [ledger.objectiveSha256, ledger.requirements.map(r => [r.id, r.text, r.detail ?? null, r.kind ?? "feature", r.verifier ?? null, r.verifierSource ?? null, r.source]),
+      ledger.scopeChanges, ledger.steeringConflicts ?? []],
+    c.repoId, c.worktreeRoot, c.branch, c.head, c.tree, c.materialHash, c.candidateId, c.scopeRevision,
+    record.lastCheck?.evidenceDigests ?? [], record.review.state, record.review.verdictDigest,
+  ]));
+}
+
+/** Historical settlement and current authenticated freshness are independent. */
+export function currentGoalReceipt(workspace: string, record: GoalRecord, suppliedLedger?: ObjectiveLedger): boolean {
+  const seal = record.seal, candidate = record.candidate;
+  if (!seal?.receiptDigest || !candidate || record.status !== "SETTLED" || hunkQualificationProblem(workspace)) return false;
+  // Preparation increments the revision once and settlement increments it again.
+  const preparedRevision = record.revision;
+  try {
+    const ledger = suppliedLedger ?? new DurableStateManager().loadTaskState(record.contract.goalId, workspace).objective;
+    if (!ledger) return false;
+    const manifest = goalManifestDigest({ ...record, revision: seal.preparedAtRevision - 1 }, seal.intentId, ledger);
+    if (manifest !== seal.manifestDigest || preparedRevision < seal.preparedAtRevision) return false;
+    const current = captureGoalSnapshot(workspace, record.contract);
+    if (current.candidateId !== candidate.candidateId || current.tree !== candidate.tree) return false;
+    return goalReceiptDigest(workspace, `goal-v1:${manifest}`, { head: candidate.head, tree: candidate.tree, dirty: true }) === seal.receiptDigest;
+  } catch { return false; }
+}
+
 /** Mark covered requirements verified and seal only after coverage, authority, evidence and independent review pass. */
 export function finalizeVerifiedGoal(
   store: OperationStore,
@@ -407,7 +447,7 @@ export function finalizeVerifiedGoal(
   now: () => number = Date.now,
 ): { sealed: boolean; reason?: string } {
   try {
-    return withHunkSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now));
+    return withHunkGoalSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now));
   } catch (error) {
     return { sealed: false, reason: error instanceof Error ? error.message : String(error) };
   }
@@ -417,7 +457,7 @@ function finalizeVerifiedGoalUnderGuard(
   store: OperationStore, goalId: string, workspace: string, runtime: GoalRuntime, now: () => number,
 ): { sealed: boolean; reason?: string } {
   const record = runtime.record;
-  if (record.status !== "ACTIVE" || record.phase !== "EVALUATE") return { sealed: false, reason: `journal is ${record.status}/${record.phase}` };
+  if (record.status !== "ACTIVE" || !["EVALUATE", "SEAL"].includes(record.phase)) return { sealed: false, reason: `journal is ${record.status}/${record.phase}` };
   const current = captureGoalSnapshot(workspace, record.contract);
   if (!record.candidate || current.candidateId !== record.candidate.candidateId ||
       current.tree !== record.candidate.tree || current.materialHash !== record.candidate.materialHash)
@@ -430,17 +470,19 @@ function finalizeVerifiedGoalUnderGuard(
   const requirements = verifyLedgerRequirements(ledger, record.contract, record, now);
   if (!requirements.ok) return { sealed: false, reason: requirements.reason };
   const candidate = record.candidate!;
-  const manifestDigest = sha256(JSON.stringify([
-    "goal-seal-v1", record.contract.planDigest, candidate.candidateId, candidate.tree, candidate.materialHash,
-    record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
-  ]));
-  const intentId = `seal-${goalId}`;
-  const prepared = runtime.preview({ type: "prepare_seal", intentId, manifestDigest });
-  if (!prepared.accepted) return { sealed: false, reason: `prepare_seal: ${prepared.reason ?? "refused"}` };
-  const receiptDigest = sha256(JSON.stringify([
-    "goal-local-receipt-v1", intentId, manifestDigest, candidate.candidateId,
-    record.lastCheck?.evidenceDigests ?? [], record.review.verdictDigest,
-  ]));
+  const intentId = record.seal?.intentId ?? `seal-${randomUUID()}`;
+  const manifestDigest = goalManifestDigest(record.seal
+    ? { ...record, revision: record.seal.preparedAtRevision - 1 } : record, intentId, ledger);
+  if (record.seal && record.seal.manifestDigest !== manifestDigest) return { sealed: false, reason: "GOAL_MANIFEST_CHANGED" };
+  // Persist the intent before publishing a registry receipt.
+  const prepared = record.seal ? { accepted: true, record } : runtime.apply({ type: "prepare_seal", intentId, manifestDigest });
+  if (!prepared.accepted) return { sealed: false, reason: "prepare_seal refused" };
+  const expected = { head: candidate.head, tree: candidate.tree, dirty: true };
+  const verifier = `goal-v1:${manifestDigest}`;
+  const receiptDigest = record.seal
+    ? goalReceiptDigest(workspace, verifier, expected)
+    : recordGoalReceiptUnderSealGuard(workspace, verifier, expected);
+  if (!receiptDigest) return { sealed: false, reason: "GOAL_RECEIPT_UNAVAILABLE" };
   const committed = reduceGoalEvent(prepared.record, {
     type: "commit_seal",
     driverGeneration: prepared.record.driverGeneration,

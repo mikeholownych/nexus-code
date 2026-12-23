@@ -19,6 +19,7 @@ export interface SlashSpec {
 
 /** What the sidecar lets a command read and change. */
 export interface SlashHost {
+  onGoalProgress?: (record: import("../goal_reducer.js").GoalRecord) => void;
   onDelegate?: import("../core/operation_runner.js").OperationRunnerOptions["onDelegate"];
   readonly app: ApplicationCore;
   mode(): ApprovalMode;

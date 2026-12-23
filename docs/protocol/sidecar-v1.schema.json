@@ -619,6 +619,142 @@
         "valid"
       ]
     },
+    "GoalProgressSnapshot": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "type": "string"
+        },
+        "checks_passed": {
+          "type": "number"
+        },
+        "checks_total": {
+          "type": "number"
+        },
+        "deadline_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gate": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "number"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "review": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "number"
+        },
+        "session": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "stop": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "token_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens_remaining": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens_reserved": {
+          "type": "number"
+        },
+        "tokens_used": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turns": {
+          "type": "number"
+        },
+        "turns_remaining": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "checks",
+        "checks_passed",
+        "checks_total",
+        "deadline_ms",
+        "gate",
+        "generation",
+        "goal",
+        "phase",
+        "review",
+        "sequence",
+        "session",
+        "status",
+        "stop",
+        "token_limit",
+        "tokens_remaining",
+        "tokens_reserved",
+        "tokens_used",
+        "turn_limit",
+        "turns",
+        "turns_remaining"
+      ]
+    },
     "HistoryEntry": {
       "description": "One entry of a resumed conversation: a message, a tool the agent called, or the last turn's outcome.",
       "type": "object",
@@ -2437,6 +2573,16 @@
                     "branch",
                     "dirty"
                   ]
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "goal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GoalProgressSnapshot"
                 },
                 {
                   "type": "null"

@@ -1,7 +1,10 @@
 /** Durable engineering goals are existing team operations with a pinned ObjectiveLedger. */
 import { randomUUID } from "node:crypto";
+import { SessionManager } from "./session.js";
+import { prepareGoalReceipt, readReceiptKey } from "./worktrunk/verification.js";
+import { operatorConfigHome } from "./config.js";
 import { acceptDescoping, applyRequirementUpdates, createLedger, recordAttempt, requirementDone, type ObjectiveLedger, type VerificationAttempt } from "./core/objective.js";
-import { OperationRunner, AgentWorkUnitExecutor, OperationLockedError, OperationStore, driveOperation, type WorkUnitExecutor } from "./core/operation_runner.js";
+import { OperationRunner, AgentWorkUnitExecutor, OperationLockedError, OperationStore, driveOperation, resourcesFromConfig, type WorkUnitExecutor } from "./core/operation_runner.js";
 import { STALE_PAUSE_PREFIX, stampDriver, staleDriver, withDerivedPause } from "./core/driver_identity.js";
 import { TeamOrchestrator } from "./team.js";
 import type { DurableOperationState, OperationEvent, WorkUnit } from "./core/operation.js";
@@ -10,7 +13,7 @@ import type { ResourceDescriptor } from "./core/resources.js";
 import type { HarnessConfig, ExecutionResult, ChatMessage } from "./types.js";
 import { GOAL_DEFAULT_CHECK_TIMEOUT_MS, type GoalStartOptions } from "./goal_options.js";
 import { MAX_TOTAL_TOKENS } from "./core/operation_schema.js";
-import { admitVerifiedGoal, captureGoalSnapshot, createRustGoalCommandRunner, finalizeVerifiedGoal, GoalRuntime, wrapGoalExecutor, type GoalCommandRunnerHandle } from "./goal_runtime.js";
+import { admitVerifiedGoal, captureGoalSnapshot, createRustGoalCommandRunner, currentGoalReceipt, finalizeVerifiedGoal, GoalRuntime, wrapGoalExecutor, type GoalCommandRunnerHandle } from "./goal_runtime.js";
 import type { GoalCheckAuthority, GoalRecord } from "./goal_reducer.js";
 import { createGoalRecord, projectGoal } from "./goal_reducer.js";
 import type { GoalRunCommandRequest } from "./goal_verification.js";
@@ -52,6 +55,8 @@ export interface GoalResumeOptions {
 
 export interface GoalRunnerOptions {
   signal?: AbortSignal;
+  sessionId?: string;
+  onProgress?: (record: GoalRecord) => void;
   onEvent?: (event: OperationEvent) => void;
   store?: OperationStore;
   executor?: WorkUnitExecutor;
@@ -123,7 +128,7 @@ function copiedAttempt(ledger: ObjectiveLedger, source: VerificationAttempt): Ve
  * A goal's top-level ObjectiveLedger is the acceptance ledger. Work-unit ledgers remain attached to their durable
  * task records; only implementer evidence and verifier-backed tester states are folded into the parent ledger.
  */
-function foldUnitLedgers(operation: DurableOperationState, store: OperationStore, workspace: string): ObjectiveLedger | undefined {
+function foldUnitLedgers(operation: DurableOperationState, store: OperationStore, workspace: string, persist = true): ObjectiveLedger | undefined {
   const parent = store.manager.loadTaskState(operation.id, workspace);
   if (!parent.objective || parent.objective.objective !== operation.objective) return parent.objective ?? undefined;
   const ledger = parent.objective;
@@ -181,7 +186,7 @@ function foldUnitLedgers(operation: DurableOperationState, store: OperationStore
   if (JSON.stringify(ledger) !== before) {
     parent.updatedAt = new Date().toISOString();
     parent.objective = ledger;
-    store.manager.saveTaskState(parent);
+    if (persist) store.manager.saveTaskState(parent);
   }
   return ledger;
 }
@@ -223,6 +228,26 @@ export class GoalOrchestrator {
     };
   }
 
+  /** A saved operation cannot authorize a destination or budget removed by the current operator policy. */
+  private revalidateResumePolicy(operation: DurableOperationState, record: GoalRecord): void {
+    const configured = this.options.resources ?? resourcesFromConfig(this.config);
+    const routeIdentity = (r: ResourceDescriptor) => JSON.stringify([
+      r.id, r.provider, r.providerId ?? null, r.endpoint, r.model, r.account ?? null, r.apiKeyEnv ?? null, r.taskClass ?? null,
+    ]);
+    const allowed = new Set(configured.map(routeIdentity));
+    if (operation.resources.some(resource => !allowed.has(routeIdentity(resource))))
+      throw new Error("Goal inference routes changed; restore the admitted routes before resuming");
+    const limits = this.verifiedBounds({ checkTimeoutMs: GOAL_DEFAULT_CHECK_TIMEOUT_MS });
+    for (const [saved, current] of [
+      [record.limits.maxTurns, limits.maxTurns],
+      [record.limits.maxTokens, limits.maxTokens],
+      [record.limits.timeoutMs, limits.timeoutMs],
+    ]) {
+      if (current !== null && (saved === null || saved > current))
+        throw new Error("Goal budget exceeds the current operator policy; review the limits before resuming");
+    }
+  }
+
   private commandRunner(): GoalCommandRunnerHandle {
     if (this.options.runCommand) return { run: this.options.runCommand, shutdown: async () => {} };
     return createRustGoalCommandRunner(this.config);
@@ -251,7 +276,10 @@ export class GoalOrchestrator {
       else if (projection.goalStatus === "PAUSED" || projection.goalStatus === "BLOCKED") {
         projected = { status: projection.goalStatus, reason: `GOAL1 journal: ${projection.reason ?? projection.phase}` };
       } else if (projection.goalStatus === "COMPLETE") {
-        projected = state.status === "COMPLETE" ? state : { status: "BLOCKED", reason: state.reason ?? "GOAL1 journal is not accepted by the goal ledger." };
+        projected = state.status === "COMPLETE"
+          ? currentGoalReceipt(this.config.workspace, journal, ledger) ? state
+            : { ...state, reason: "Historical completion is recorded; the current worktree receipt is unconfirmed." }
+          : { status: "BLOCKED", reason: state.reason ?? "GOAL1 journal is not accepted by the goal ledger." };
       } else if (fresh.status === "COMPLETE") {
         projected = { status: "BLOCKED", reason: `GOAL1 journal is ${journal.status}/${journal.phase} (${projection.goalStatus}); seal is incomplete.` };
       }
@@ -314,7 +342,7 @@ export class GoalOrchestrator {
     try {
       const fresh = this.store.load(operation.id);
       let ledger: ObjectiveLedger | undefined;
-      if (release) ledger = foldUnitLedgers(fresh, this.store, this.config.workspace);
+      if (release) ledger = foldUnitLedgers(fresh, this.store, this.config.workspace, false);
       else {
         try { ledger = this.store.manager.loadTaskState(operation.id, this.config.workspace).objective ?? undefined; } catch { /* fail closed: goalStatus reports the missing ledger */ }
       }
@@ -348,7 +376,7 @@ export class GoalOrchestrator {
   private finalizeRuntime(goalId: string, runtime: GoalRuntime): string | undefined {
     const release = this.store.acquire(goalId);
     try {
-      const expectsSeal = runtime.record.status === "ACTIVE" && runtime.record.phase === "EVALUATE";
+      const expectsSeal = runtime.record.status === "ACTIVE" && ["EVALUATE", "SEAL"].includes(runtime.record.phase);
       const outcome = finalizeVerifiedGoal(this.store, goalId, this.config.workspace, runtime, this.options.now ?? Date.now);
       return !outcome.sealed && expectsSeal ? `GOAL1 seal failed: ${outcome.reason ?? "unknown reason"}` : undefined;
     } catch (error) {
@@ -555,6 +583,7 @@ export class GoalOrchestrator {
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
       entry: "existing",
+      goalDriver: true,
       prepare: (state) => {
         extras.prepare?.(state);
         if (state.status === "PAUSED" && !state.pauseReason) {
@@ -606,7 +635,7 @@ export class GoalOrchestrator {
       const bounds = this.verifiedBounds(options);
       const admitted = admitVerifiedGoal({
         goalId: id,
-        sessionId: `session-${id}`,
+        sessionId: this.options.sessionId ?? `session-${id}`,
         objective: text,
         workspace: this.config.workspace,
         ledger,
@@ -621,8 +650,9 @@ export class GoalOrchestrator {
       if (!admitted.ok) {
         throw new Error(`GOAL1 admission failed: ${admitted.errors.map((error) => `${error.code}: ${error.message}`).join("; ")}`);
       }
+      prepareGoalReceipt(this.config.workspace);
       record = createGoalRecord(admitted.contract, { driverGeneration: 1 });
-      runtime = new GoalRuntime(this.store, id, record);
+      runtime = new GoalRuntime(this.store, id, record, this.options.onProgress);
       runner = this.commandRunner();
       executor = wrapGoalExecutor(this.executor, runtime, {
         store: this.store,
@@ -659,6 +689,8 @@ export class GoalOrchestrator {
         );
         const progressState = createGoalProgressState(id, record.contract, baseline, nowIso);
         this.store.save(operation, ledger, record, progressState);
+        if (this.options.sessionId) new SessionManager().linkGoal(this.options.sessionId, this.config.workspace, id);
+        this.options.onProgress?.(record);
         runtime.require({ type: "start_planning" });
       } else {
         this.store.save(operation, createLedger(text, nowIso));
@@ -674,6 +706,10 @@ export class GoalOrchestrator {
 
   async resume(id?: string, options: GoalResumeOptions = {}): Promise<GoalResult> {
     const selected = this.resolveTarget(id);
+    if (selected.status === "COMPLETE") {
+      const journal = this.store.loadGoalJournal(selected.id);
+      if (!journal || journal.status === "SETTLED") return this.result(selected);
+    }
     if (selected.status === "CANCELLED") throw new Error(`goal ${selected.id} was cancelled and cannot be resumed`);
     const existingProgress = this.loadProgress(selected.id);
     const corrective = options.correctiveInstruction?.trim();
@@ -696,7 +732,15 @@ export class GoalOrchestrator {
     try {
       fresh = this.store.load(selected.id);
       if (fresh.status === "CANCELLED") throw new Error(`goal ${fresh.id} was cancelled and cannot be resumed`);
-      runtime = GoalRuntime.load(this.store, fresh.id);
+      runtime = GoalRuntime.load(this.store, fresh.id, this.options.onProgress);
+      if (runtime) {
+        this.revalidateResumePolicy(fresh, runtime.record);
+        const current = captureGoalSnapshot(this.config.workspace, runtime.record.contract);
+        if (!readReceiptKey(operatorConfigHome())) throw new Error("Goal receipt key is unavailable; restore the operator key before resuming");
+        const saved = runtime.record.candidate;
+        if (saved && (current.candidateId !== saved.candidateId || current.tree !== saved.tree))
+          throw new Error("Goal candidate or verifier material changed; reconcile the workspace before resuming");
+      }
       const progress = this.loadProgress(fresh.id);
       if (progress && progress.status !== "ACTIVE") {
         const inputChanged = progress.reason === "INPUT_CHANGED";
@@ -777,6 +821,7 @@ export class GoalOrchestrator {
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
       ...(this.options.maxInProcessWaitMs !== undefined ? { maxInProcessWaitMs: this.options.maxInProcessWaitMs } : {}),
       entry: "existing",
+      goalDriver: true,
       resumeAfterDecision: true,
       prepare: (fresh) => {
         if (fresh.status === "PAUSED") {
@@ -946,4 +991,42 @@ export function goalEvidenceRows(operation: DurableOperationState): string[] {
   }
   for (const receipt of operation.integrations ?? []) rows.push(`integration ${receipt.sequence ?? "?"}: ${receipt.unitId} ${receipt.verification} at ${receipt.integratedCommit}`);
   return rows;
+}
+
+/** Resolve a conversation's goal by exact ownership. A fork has no write authority over its source. */
+export function resolveSessionGoal(config: HarnessConfig, session: { id: string; activeGoal?: { version: number; id: string } }): GoalRecord | undefined {
+  const store = new OperationStore(config.workspace);
+  const link = session.activeGoal;
+  if (link) {
+    if (link.version !== 1 || !/^goal-[a-f0-9-]+$/.test(link.id)) throw new Error("Invalid session goal reference");
+    const record = store.loadGoalJournal(link.id);
+    if (!record || record.contract.goalId !== link.id || record.contract.sessionId !== session.id)
+      throw new Error("Session goal reference is missing or belongs to another session");
+    return record;
+  }
+  const matches = store.list().filter(isGoal).flatMap(op => {
+    const journal = store.loadGoalJournal(op.id);
+    return journal?.contract.sessionId === session.id ? [journal] : [];
+  });
+  if (matches.length > 1) throw new Error("Multiple goals belong to this session; select a goal explicitly");
+  return matches[0];
+}
+
+/** Explain attachment without authorizing a new dispatch. Only an undriven, reconciled active goal may continue. */
+export function sessionGoalAttachment(config: HarnessConfig, session: { id: string; activeGoal?: { version: number; id: string } }): {
+  record?: GoalRecord; message?: string; continueId?: string;
+} {
+  const record = resolveSessionGoal(config, session);
+  if (!record) return {};
+  const store = new OperationStore(config.workspace);
+  const op = store.load(record.contract.goalId);
+  const live = store.activeLock(op.id);
+  const stale = staleDriver(op);
+  const active = record.status === "ACTIVE" || record.status === "WAITING";
+  const canContinue = active && !live && !stale && (op.status === "RUNNING" || op.status === "WAITING");
+  return {
+    record,
+    message: `Goal ${op.id}: ${record.status}/${record.phase}. ${live ? "A driver is active." : stale ? "Driver recovery requires explicit resume." : `Inspect with /goal status ${op.id}.`}`,
+    ...(canContinue ? { continueId: op.id } : {}),
+  };
 }

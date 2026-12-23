@@ -355,6 +355,18 @@ export function withHunkSealGuard<T>(workspace: string, fn: () => T): T {
     return fn();
   });
 }
+/** Mark the current hunk generation qualified only after a goal's authenticated seal succeeds. */
+export function withHunkGoalSealGuard<T extends { sealed: boolean }>(workspace: string, fn: () => T): T {
+  return guarded(workspace, (loc, journal) => {
+    reconcile(loc, journal);
+    if (journal.feedback.some(f => f.kind === "reject" && f.state === "open") || journal.edits.some(e => e.state === "unknown"))
+      throw new Error("Unresolved hunk rejection or edit blocks sealing");
+    const result = fn();
+    if (result.sealed && journal.epoch) { journal.qualifiedEpoch = journal.epoch; save(loc, journal); }
+    return result;
+  });
+}
+
 export function hunkSealProblem(workspace: string): string | undefined {
   try { withHunkSealGuard(workspace, () => undefined); return undefined; }
   catch (e) { return e instanceof Error ? e.message : String(e); }
