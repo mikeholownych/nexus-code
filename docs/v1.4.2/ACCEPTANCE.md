@@ -32,7 +32,7 @@ Run [G01–G10](../GOAL_REDESIGN_V1_4_2.md#7-g4--regression-and-qualification-ma
 - GOAL1–2 require isolated scripted runs with exact call counts, failure controls and archive/reload checks on Node 22 and 24.
 - GOAL3 requires dual-entry restart fixtures, signed linked-worktree tests, Rust inspector tests and an installed PTY. Verify historical acceptance separately from current freshness.
 - GOAL4 requires a clean combined rerun, compatible prior records and peers, operator documentation review and an installed CLI/TUI/worker run from the RC. Reconcile DR139–142 evidence per ID. A successful synthetic receipt test cannot qualify the installed gate.
-- Candidate results and remaining qualification work are recorded in [GOAL4](../evidence/v1.4.2/GOAL4/8b4be31/REPORT.md) and [REL01](../evidence/v1.4.2/REL01/8b4be31/REPORT.md). These records do not grant promotion authority.
+- Candidate results and remaining qualification work are recorded in [GOAL4](../evidence/v1.4.2/GOAL4/bc0e82e/REPORT.md) and [REL01](../evidence/v1.4.2/REL01/bc0e82e/REPORT.md). These records do not grant promotion authority.
 
 ## Rules qualification
 
