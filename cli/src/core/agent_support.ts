@@ -59,8 +59,8 @@ export interface SubagentResult {
 export interface AgentObserver {
   onAssistantDelta?(text: string): void;
   /** `dispatch` is unique per call within this agent; model call ids can repeat, even within one step. */
-  onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string }): void;
-  onToolEnd?(event: { dispatch: number; callId: string; tool: string; success: boolean; output: string; error?: string; denied?: boolean; delegate?: import("./delegation_preflight.js").DelegateResult }): void;
+  onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string; child_id?: string }): void;
+  onToolEnd?(event: { dispatch: number; callId: string; tool: string; success: boolean; output: string; error?: string; denied?: boolean; child_id?: string; delegate?: import("./delegation_preflight.js").DelegateResult }): void;
   /** A tool result was labelled and fenced as suspected prompt injection (CS-7); `signals` are rule ids, never content. */
   onInjectionSuspected?(event: { tool: string; step: number; signals: string[] }): void;
   /** The loop is waiting out (or has finished waiting out) a provider failure. `discardedPartialOutput`: deltas already sent for the failed submission are void. */

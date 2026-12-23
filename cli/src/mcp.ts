@@ -163,6 +163,8 @@ export class McpConnection {
   public serverName: string;
   public config: McpServerConfig;
   public transport: "stdio" | "sse" | "websocket" | "http" = "stdio";
+  /** Bounded detail used by the one startup notice for a failed connection. */
+  public lastConnectError = "";
   private child: ChildProcess | null = null;
   private ws: any = null;
   private httpEndpoint?: string;
@@ -211,6 +213,7 @@ export class McpConnection {
     this.resources = [];
     this.prompts = [];
     const generation = this.generation;
+    this.lastConnectError = "";
     try {
       const ok = this.transport === "websocket" && this.config.url
         ? await this.connectWebSocket(this.config.url)
@@ -220,7 +223,8 @@ export class McpConnection {
       if (generation !== this.generation) return false;
       this.connected = ok;
       return ok;
-    } catch {
+    } catch (err: any) {
+      this.lastConnectError = String(err?.message ?? err).replace(/[\r\n]/g, " ").slice(0, 200);
       return false;
     } finally {
       if (generation === this.generation && !this.connected) this.disconnect();
@@ -748,6 +752,10 @@ export class McpClientManager {
   private policyRefusals: string[] = [];
   private readonly connecting = new Set<McpConnection>();
   private lifecycle = 0;
+  private connectingServer: string | undefined;
+  private configProblems: string[] = [];
+  private failedConnects: Array<{ name: string; error: string }> = [];
+  private joinNotified = new Set<string>();
 
   private async startConnection(conn: McpConnection): Promise<boolean> {
     McpClientManager.activeManagers.add(this);
@@ -805,6 +813,9 @@ export class McpClientManager {
     const lifecycle = this.lifecycle;
     McpClientManager.activeManagers.add(this);
     this.policyRefusals = [];
+    this.configProblems = [];
+    this.failedConnects = [];
+    this.joinNotified.clear();
 
     for (const file of mcpConfigFiles(this.workspace, this.trusted, this.readOnly)) {
       if (fs.existsSync(file)) {
@@ -817,21 +828,48 @@ export class McpClientManager {
               if ((serverCfg.command || serverCfg.url) && !this.connections.has(name)) {
                 const conn = new McpConnection(name, serverCfg);
                 if (this.refusedByPolicy(conn, fromWorkspace)) continue;
-                const ok = await this.startConnection(conn);
+                this.connectingServer = name;
+                let ok = false;
+                try {
+                  ok = await this.startConnection(conn);
+                } finally {
+                  if (this.connectingServer === name) this.connectingServer = undefined;
+                }
                 if (lifecycle !== this.lifecycle) return;
                 if (ok) {
                   this.installConnection(name, conn);
-                }
+                } else this.failedConnects.push({ name, error: conn.lastConnectError || "connection failed" });
               }
             }
           }
-        } catch {
-          // Ignore invalid JSON configs
+        } catch (err: any) {
+          this.configProblems.push(`${file}: not valid JSON (Nexus ignores the whole file): ${String(err?.message ?? err).replace(/[\r\n]/g, " ").slice(0, 200)}`);
         }
       }
     }
 
     this.rebuildToolMap();
+  }
+
+  /** The MCP server currently inside connect(), if the startup join budget expires first. */
+  public connectingServerName(): string | undefined {
+    return this.connectingServer;
+  }
+
+  public markJoinTimeout(name: string): void {
+    this.joinNotified.add(name);
+  }
+
+  public drainStartupProblems(): { config: string[]; connects: Array<{ name: string; error: string }> } {
+    const config = this.configProblems;
+    const connects = this.failedConnects.filter((item) => !this.joinNotified.has(item.name));
+    this.configProblems = [];
+    this.failedConnects = [];
+    return { config, connects };
+  }
+
+  public connectedServerNames(): string[] {
+    return [...this.connections.values()].filter((conn) => conn.connected).map((conn) => conn.serverName);
   }
 
   private installConnection(name: string, connection: McpConnection): void {

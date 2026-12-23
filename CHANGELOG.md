@@ -14,6 +14,8 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 **Planned for v1.4.2** — The [`/goal` redesign](docs/GOAL_REDESIGN_V1_4_2.md) proposes executable checks before subjective review, hard budgets, stall detection, resumable progress, signed worktree evidence and a live TUI inspector. [Implementation phases](docs/v1.4.2/PLAN.md#goal-redesign) are pending.
 
+**In progress for v1.4.2** — [Runtime hardening](docs/RUNTIME_HARDENING_V1_4_2.md) on this branch: startup waits at most 200ms for MCP connect and does not retry a failed connect every turn; a mutation of an existing file with no read baseline is refused with `CONFLICT_NO_BASELINE`; headless `tool.start` / `tool.end` for `spawn_subagent` carry `profile`, a stable `child_id`, and `status`, and a catchable run with an open tool emits `error.partial`. `schemaVersion` stays 1. Tool arguments and outputs are not streamed.
+
 ## [Unreleased]
 
 Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).

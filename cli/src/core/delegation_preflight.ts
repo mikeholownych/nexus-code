@@ -15,6 +15,8 @@ export interface DelegateResult {
   outcome: DelegateStatus;
   duration_ms?: number;
   effects_unknown?: boolean;
+  /** Stable id allocated before `runSubagent`. The same value is `tool.start` / `tool.end` `child_id`. */
+  child_id?: string;
 }
 
 /** Never imply that a partial, binary, or truncated patch is complete. */
@@ -104,4 +106,4 @@ export function prepareInputs(
 }
 
 // One sequential transient dispatch per parent. Never put prepared evidence into model arguments.
-export const activeDelegate = new WeakMap<object, { snapshot?: string; result?: DelegateResult }>();
+export const activeDelegate = new WeakMap<object, { snapshot?: string; result?: DelegateResult; childId?: string }>();

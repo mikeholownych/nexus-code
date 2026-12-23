@@ -43,6 +43,7 @@ export type ConflictCode =
   | "CONFLICT_HUNK_OVERLAP"
   | "CONFLICT_TOCTOU"
   | "CONFLICT_RETRY_LIMIT"
+  | "CONFLICT_NO_BASELINE"
   | "PARTIAL_WRITE_DETECTED";
 
 export interface FileBaseline {
@@ -442,6 +443,21 @@ export class WorkspaceConcurrencyCoordinator {
           message: `CONFLICT_STALE_READ: '${rel}' changed since expected baseline (expected_sha256=${exp.slice(0, 12)}, current_sha256=${live.sha256?.slice(0, 12) ?? "absent"}). No changes written; re-read the file first.`,
         };
       }
+    }
+
+    // A matching expected_sha256 is the caller's baseline. Otherwise an existing file this process has not read
+    // must not be mutated: resume clears the map, and a missing entry is not permission to overwrite.
+    const explicitHash = typeof args.expected_sha256 === "string" && args.expected_sha256.trim().length > 0;
+    if (!explicitHash && !baseline && live.exists && (toolName === "write_file" || toolName === "delete_file" || toolName === "edit_file" || toolName === "patch_file")) {
+      return {
+        allow: false,
+        outcome: "CONFLICTED",
+        code: "CONFLICT_NO_BASELINE",
+        relPath: rel,
+        currentSha256: live.sha256,
+        peerClaims,
+        message: `CONFLICT_NO_BASELINE: '${rel}' has no read baseline in this process (current_sha256=${live.sha256?.slice(0, 12) ?? "absent"}). No changes written; re-read the file first.`,
+      };
     }
 
     const interveningExternalEdit = Boolean(

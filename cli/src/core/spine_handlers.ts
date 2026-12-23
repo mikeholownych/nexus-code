@@ -764,6 +764,10 @@ export function setupSpineHandlersImpl(this: any): void {
     }, limits.maxDurationMs);
     deadlineTimer?.unref?.();
 
+    const childSlot = activeDelegate.get(this);
+    const subagentId = childSlot?.childId ?? randomUUID();
+    if (childSlot && !childSlot.childId) childSlot.childId = subagentId;
+
     this.ui.startSpinner(`Delegate · ${profile}`);
     let subagent: any;
     const delegatedStartedAt = Date.now();
@@ -788,7 +792,6 @@ export function setupSpineHandlersImpl(this: any): void {
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
       console.log(pc.cyan(`\n🤖 [Subagent Report Received]\n`));
       const stats = subagent.getTokenStats();
-      const subagentId = randomUUID();
       // V132-12: Attribute delegated subagent file mutations back to the parent session diff tracker
       // (clean attribution on completion; explicit unknown/partial provenance on cancel or failure).
       const subagentTouchedFiles: string[] = typeof subagent.getSessionDiffTracker === "function" && this.sessionDiff
@@ -834,7 +837,7 @@ export function setupSpineHandlersImpl(this: any): void {
       };
     } finally {
       if (dispatch) dispatch.result = {
-        profile, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
+        profile, child_id: subagentId, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
         outcome: timedOut ? "deadline" : stoppedAt !== undefined ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed",
         effects_unknown: !completed && subagent?.turnMutations > 0,
       };
