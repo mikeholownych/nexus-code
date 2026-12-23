@@ -7,7 +7,7 @@ import { CONTENT_CALL_NOTE, isContentCallReply } from "./core/content_tool_call.
 import { acceptsToolChoice } from "./core/models_snapshot.js";
 import { parseAdmissionHeaders, parseAdvertisement, parseOllamaVersion, parseServerContext, parseTokenizeResponse, parseVllmVersion, serverKindOf, type AdmissionReport, type Advertisement, type RequestCount, type ServerKind } from "./core/provider_capabilities.js";
 import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled } from "./core/tool_grammar_provider.js";
-import { ChatMessage, ToolDefinition, HarnessConfig, ToolCall } from "./types.js";
+import { ChatMessage, ToolDefinition, HarnessConfig, ToolCall, ModelRoutingRole } from "./types.js";
 import { InformationFlowBoundary, DestinationTrustBoundary } from "./core/egress.js";
 import pc from "picocolors";
 import type {
@@ -2700,4 +2700,19 @@ export class LocalLlmClient {
       throw new Error("Invalid embedding response format");
     });
   }
+}
+
+/** Build an isolated client for one explicitly configured operator route. It has no fallback endpoints. */
+export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole): LocalLlmClient | undefined {
+  const route = config.roleRoutes?.[role];
+  if (!route) return undefined;
+  return new LocalLlmClient({
+    ...config,
+    provider: route.provider,
+    endpoint: route.endpoint,
+    model: route.model,
+    apiKey: route.apiKey,
+    credentialOrigin: route.credentialOrigin,
+    fallbackEndpoints: undefined,
+  }, { role });
 }
