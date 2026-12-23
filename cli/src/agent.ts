@@ -4930,11 +4930,10 @@ export class AutonomousAgent {
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
     // A configured memory route is used only when the operator explicitly asks for model-assisted compaction.
-    const summaryClient = useLlm ? (this.roleClients.get("memory") ?? this.client) : this.client;
+    const summaryClient = await this.compactionClient(useLlm, signal);
 
     if (useLlm) {
       try {
-        if (this.roleClients.has("memory")) await this.refreshCapabilities(summaryClient, "memory role", false, signal);
         const llmPrompt: ChatMessage[] = [
           {
             role: "system",
@@ -4982,6 +4981,14 @@ export class AutonomousAgent {
       if (!(err instanceof CompactionCommitError)) throw err;
       return { ok: false, durable: false, message: err.outcome.message + llmNote, outcome: err.outcome };
     }
+  }
+
+  private async compactionClient(useLlm: boolean, signal?: AbortSignal): Promise<LocalLlmClient> {
+    if (!useLlm) return this.client;
+    const memoryClient = this.roleClients.get("memory");
+    if (!memoryClient) return this.client;
+    await this.refreshCapabilities(memoryClient, "memory role", false, signal);
+    return memoryClient;
   }
 
   /**
