@@ -37,6 +37,16 @@ export interface CheckpointInfo {
   untrackedFiles?: string[];
   untrackedFileModes?: Record<string, number>;
   files?: Array<{ path: string; content: string }>;
+  /** Present together on checkpoints owned by a turn. An empty list owns no paths. */
+  turnId?: string;
+  turnPaths?: string[];
+}
+
+function validTurnPath(value: unknown): value is string {
+  return typeof value === "string" && value.length > 0 && !value.includes(String.fromCharCode(0)) &&
+    !value.includes(String.fromCharCode(92)) && !value.startsWith("/") && !/^[A-Za-z]:/.test(value) &&
+    path.posix.normalize(value) === value && value !== "." && value !== ".." &&
+    !value.startsWith("../") && !value.split("/").includes(".git");
 }
 
 function gitNulEntries(output: Buffer): Buffer[] {
@@ -1040,7 +1050,9 @@ export class CheckpointManager {
     }
   }
 
-  public createCheckpoint(name?: string, options: { allowSensitive?: boolean } = {}): CheckpointInfo {
+  public createCheckpoint(name?: string, options: { allowSensitive?: boolean; turnId?: string } = {}): CheckpointInfo {
+    if (options.turnId !== undefined && !/^[A-Za-z0-9_-]{1,128}$/.test(options.turnId))
+      throw new Error("Invalid checkpoint turn ID");
     const untrusted = this.untrustedReason();
     if (untrusted) throw new Error(`Checkpoint refused: ${this.workspace} is not a trusted worktree (${untrusted}); no checkpoint was written`);
     const allowSensitive = options.allowSensitive === true;
@@ -1129,6 +1141,7 @@ export class CheckpointManager {
         ...(allowSensitive ? { allowSensitive: true } : {}),
         untrackedFiles: untrackedPaths,
         untrackedFileModes,
+        ...(options.turnId !== undefined ? { turnId: options.turnId, turnPaths: [] } : {}),
       };
       writePrivateFile(targetFile, JSON.stringify(checkpoint, null, 2), { durable: true });
       // The private writer's directory sync is best effort. Confirm the rename
@@ -1200,6 +1213,12 @@ export class CheckpointManager {
     const name = raw.name.replace(control, "");
     const timestamp = raw.timestamp.replace(control, "");
     const checkpoint: CheckpointInfo = { id: raw.id, name, timestamp };
+    if (raw.turnId !== undefined || raw.turnPaths !== undefined) {
+      if (typeof raw.turnId !== "string" || !/^[A-Za-z0-9_-]{1,128}$/.test(raw.turnId) ||
+          !Array.isArray(raw.turnPaths) || !raw.turnPaths.every(validTurnPath)) return null;
+      checkpoint.turnId = raw.turnId;
+      checkpoint.turnPaths = [...new Set<string>(raw.turnPaths)];
+    }
     if (typeof raw.workspace === "string") checkpoint.workspace = raw.workspace;
     if (typeof raw.gitRef === "string" && /^[0-9a-f]{7,64}$/i.test(raw.gitRef)) checkpoint.gitRef = raw.gitRef;
     const snapshotDir = this.confinedSnapshotDir(raw.id, raw.snapshotDir);
@@ -1454,6 +1473,66 @@ export class CheckpointManager {
     return this.restore(target.id);
   }
 
+  /** Add paths observed by the owning turn after successful mutations. */
+  public recordTurnPaths(id: string, turnId: string, paths: readonly string[]): void {
+    const checkpoint = this.getCheckpoint(id);
+    if (!checkpoint || checkpoint.id !== id || checkpoint.turnId !== turnId || !checkpoint.turnPaths ||
+        checkpoint.workspace !== this.workspace || !paths.every(validTurnPath)) {
+      throw new Error("Invalid checkpoint turn ownership or paths");
+    }
+    checkpoint.turnPaths = [...new Set([...checkpoint.turnPaths, ...paths])];
+    writePrivateFile(path.join(this.checkpointDir, `${id}.json`), JSON.stringify(checkpoint, null, 2), { durable: true });
+    fsyncDirectoryDurably(this.checkpointDir);
+  }
+
+  private restoreTurnCheckpoint(cp: CheckpointInfo, warning: string): { success: boolean; message: string } {
+    const paths = cp.turnPaths!;
+    if (cp.workspace !== this.workspace) throw new Error("Checkpoint belongs to another workspace");
+    this.assertUntrackedDestinationSafe(paths, this.workspace);
+    for (const name of paths) {
+      if (lstatOrAbsent(path.join(this.workspace, name))?.isDirectory())
+        throw new Error("Scoped restore refuses to replace a directory");
+    }
+    const savedUntracked = paths.filter(name => cp.untrackedFiles?.includes(name));
+    if (savedUntracked.length) {
+      if (!cp.snapshotDir) throw new Error("Checkpoint is missing its untracked snapshot");
+      this.assertUntrackedSnapshotSafe(savedUntracked, cp.snapshotDir, cp.allowSensitive === true, cp.snapshotManifest);
+    }
+    if (this.isGit && cp.gitRef) {
+      this.assertNoActiveGitOperation();
+      this.assertGitIndexUnlocked();
+      const env = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
+      const trees = cp.snapshotManifest?.git;
+      if (!trees) throw new Error("Scoped checkpoint has no verified Git trees");
+      const actual = this.snapshotTrees(cp.gitRef, trees.source);
+      if (actual.worktree !== trees.worktree || actual.index !== trees.index)
+        throw new Error("Checkpoint Git tree integrity mismatch");
+      const worktreePaths = new Set(this.gitRefBlobPaths(trees.worktree));
+      const indexPaths = new Set(this.gitRefBlobPaths(trees.index));
+      const current = gitNulEntries(execFileSync("git", ["-c", "core.fsmonitor=false", "ls-files", "-z"], {
+        cwd: this.workspace, env, maxBuffer: 64 * 1024 * 1024,
+      })).map(entry => entry.toString("utf8"));
+      if (paths.some(name => [...worktreePaths, ...indexPaths, ...current].some(other => other.startsWith(name + "/"))))
+        throw new Error("Scoped restore refuses a directory pathspec");
+      const currentSet = new Set(current);
+      for (const name of paths) {
+        const git = (source: string, mode: "--worktree" | "--staged") =>
+          execFileSync("git", ["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+            "restore", `--source=${source}`, mode, "--", name], { cwd: this.workspace, env, stdio: "ignore" });
+        if (worktreePaths.has(name)) git(trees.worktree, "--worktree");
+        else if (lstatOrAbsent(path.join(this.workspace, name))) fs.rmSync(path.join(this.workspace, name), { force: true });
+        if (indexPaths.has(name) || currentSet.has(name)) git(trees.index, "--staged");
+      }
+    } else {
+      for (const name of paths) {
+        if (lstatOrAbsent(path.join(this.workspace, name))) fs.rmSync(path.join(this.workspace, name), { force: true });
+      }
+    }
+    if (savedUntracked.length)
+      this.copyUntrackedEntries(savedUntracked, cp.snapshotDir!, this.workspace, cp.allowSensitive === true, cp.untrackedFileModes);
+    return { success: true, message: `Restored paths owned by turn ${cp.turnId} from checkpoint '${cp.name}' (${cp.id})${warning}` };
+  }
+
   public restore(id: string): { success: boolean; message: string } {
     // The manager can outlive a git init or the removal of repository metadata.
     this.checkGit();
@@ -1474,6 +1553,7 @@ export class CheckpointManager {
 
     const warning = cp.snapshotManifest ? "" : " (legacy checkpoint, integrity unverified)";
     try {
+      if (cp.turnId !== undefined && cp.turnPaths !== undefined) return this.restoreTurnCheckpoint(cp, warning);
       if (this.isGit && cp.gitRef) {
         const hookGuardEnv = envWithoutConfiguredHooks(this.workspace, ["reference-transaction", "post-index-change"]);
         this.hookSuppression = hookGuardEnv;
