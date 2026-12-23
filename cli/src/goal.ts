@@ -35,6 +35,8 @@ export interface GoalResult {
   id: string;
   status: GoalStatus;
   operation: DurableOperationState;
+  /** Raw scheduler status when the goal acceptance verdict differs. */
+  schedulerStatus?: DurableOperationState["status"];
   ledger?: ObjectiveLedger;
   reason?: string;
   usage?: GoalUsage;
@@ -300,7 +302,8 @@ export class GoalOrchestrator {
     return {
       id: fresh.id,
       status: projected.status,
-      operation: result.operation,
+      operation: { ...result.operation, status: projected.status },
+      ...(fresh.status !== projected.status ? { schedulerStatus: fresh.status } : {}),
       ...(ledger ? { ledger } : {}),
       ...(reason ? { reason } : {}),
       ...(result.usage ? { usage: result.usage } : {}),

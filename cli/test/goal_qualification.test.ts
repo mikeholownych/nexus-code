@@ -100,3 +100,32 @@ test("status preserves proposed and accepted scope decisions over older child ev
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a completed scheduler does not present an unaccepted goal as complete", async () => {
+  const fs = await import("node:fs");
+  const os = await import("node:os");
+  const path = await import("node:path");
+  const { GoalOrchestrator } = await import("../src/goal.js");
+  const { OperationStore } = await import("../src/core/operation_runner.js");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-verdict-"));
+  try {
+    const workspace = path.join(root, "workspace");
+    fs.mkdirSync(workspace);
+    const store = new OperationStore(workspace, path.join(root, "tasks"));
+    const local = { ...config, workspace };
+    const operation = new TeamOrchestrator(local, { id: "goal-verdict", independentReview: true, resources: [] })
+      .plan("full", "Implement the feature");
+    operation.status = "COMPLETE";
+    store.save(operation);
+    const parent = store.manager.loadTaskState(operation.id, workspace);
+    parent.objective = createLedger(operation.objective);
+    store.manager.saveTaskState(parent);
+    const result = new GoalOrchestrator(local, { store }).results(operation.id);
+    assert.equal(result.status, "BLOCKED");
+    assert.equal(result.operation.status, "BLOCKED");
+    assert.equal(result.schedulerStatus, "COMPLETE");
+    assert.match(result.reason ?? "", /review/i);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
