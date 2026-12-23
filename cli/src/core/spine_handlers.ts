@@ -24,6 +24,8 @@ import { snapshot } from "../file_diff.js";
 import pc from "picocolors";
 import { collectMaterialDependencies } from "../material_deps.js";
 import { DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFingerprint, RESUMED_WINDOW_REASON } from "./agent_support.js";
+import type { ConfirmHandler } from "./agent_support.js";
+import { refreshChildGate } from "./child_detail_gate.js";
 import type { AutonomousAgent } from "../agent.js";
 import type { KnowledgeGraph } from "../knowledge.js";
 import { ROLE_PROFILES, isReadOnlyRole, roleToolAllowList, type AgentRole } from "./roles.js";
@@ -780,9 +782,40 @@ export function setupSpineHandlersImpl(this: any): void {
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
-      const report = await subagent.runSubagent(subPrompt, this.activeTurn?.onConfirm, delegatedController.signal);
+      const dispatchId = dispatch?.dispatch;
+      const detail = (kind: import("../protocol.js").ChildKind, text: string) => {
+        if (dispatchId !== undefined) this.observer?.onChildDetail?.({ dispatch: dispatchId, kind, text });
+      };
+      const gate = () => { if (dispatchId !== undefined) refreshChildGate(subagentConfig.workspace, detail); };
+      gate();
+      detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
+      detail("status", "running");
+      subagent.setObserver({
+        onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
+          const subject = e.args.path ?? e.args.file_path;
+          detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
+        },
+        onToolEnd: (e: { tool: string; success: boolean; denied?: boolean }) => {
+          detail("tool", `${e.tool} · ${e.denied ? "denied" : e.success ? "succeeded" : "failed"}`);
+          gate();
+        },
+        onActivity: (e: { phase: string; step: number }) => detail("progress", `${e.phase} · step ${e.step}`),
+      });
+      const confirm: ConfirmHandler | undefined = this.activeTurn?.onConfirm;
+      const childConfirm: ConfirmHandler | undefined = confirm && (async (...args) => {
+        detail("approval", `Approval pending for ${args[0]}`);
+        const approved = await confirm(...args);
+        detail("approval", `${approved ? "Approved" : "Declined"}: ${args[0]}`);
+        return approved;
+      });
+      const reportPromise = subagent.runSubagent(subPrompt, childConfirm, delegatedController.signal);
+      // These references describe the actual child system message and its inclusion reasons.
+      const sources = subagent.getSystemPromptContextSources?.() as import("./context_inventory.js").ContextSourceItemInput[] | undefined;
+      detail("rules", sources?.filter(s => s.sourceType === "project_rules").map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included");
+      const report = await reportPromise;
       const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
       completed = subResult.completed;
+      detail("status", subResult.completed ? "completed" : subResult.reason ?? "failed");
       needsInput = !!subResult.needsInput?.length;
       this.ui.stopSpinner(subResult.completed);
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
@@ -1345,5 +1378,5 @@ export function prepareTransient(this: TransientHost, args: unknown, context: { 
   };
 
   const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared])).digest("hex");
-  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, derivedDiff: !!prepared.base };
+  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, requestedInputs, derivedDiff: !!prepared.base };
 }

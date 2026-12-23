@@ -6150,6 +6150,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let inputState = state;
       for (const call of parsed.toolCalls) {
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
