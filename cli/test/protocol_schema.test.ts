@@ -124,9 +124,16 @@ test("parseCommand handles exactly the command variants the schema publishes", (
   assert.ok(handled.includes("initialize"));
 });
 
-test("every announced capability is a published command type, and the list is sorted and unique", () => {
+test("announced capabilities describe published commands or the goal state feature", () => {
   const commands = variantTypes("SidecarCommand");
-  for (const capability of SIDECAR_CAPABILITIES) assert.ok(commands.includes(capability), `${capability} is a command type`);
+  for (const capability of SIDECAR_CAPABILITIES) {
+    if (capability === "goal.progress") {
+      const state = schema.$defs.SidecarEvent.oneOf.find((variant: Schema) => variant.properties.type.const === "session.state");
+      assert.ok(state?.properties.goal, "goal.progress announces the optional session.state goal snapshot");
+    } else {
+      assert.ok(commands.includes(capability), `${capability} is a command type`);
+    }
+  }
   assert.deepEqual([...SIDECAR_CAPABILITIES], [...new Set<string>(SIDECAR_CAPABILITIES)].sort());
   assert.ok(PROTOCOL_MIN <= PROTOCOL_VERSION && PROTOCOL_VERSION <= PROTOCOL_MAX, "the default version lies in the announced range");
   assert.deepEqual(EXPERIMENTAL_FEATURES, ["receipt.verify", "session.resume"]);

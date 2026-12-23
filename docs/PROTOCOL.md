@@ -53,7 +53,7 @@ Commands may be sent at any time after `hello`, including while a turn runs. The
 
 ### Goal progress
 
-After negotiation, `session.state` can include a `goal` snapshot with the goal and session IDs, generation, sequence, phase, status, check and review outcomes, turn and token limits, reserved tokens and gate freshness. A `verified` gate requires a current receipt; `unconfirmed` preserves a historical settlement whose proof is no longer current. Treat absent goal data as unavailable. Older peers may omit it. Display the inspector on operator request; do not infer completion from an operation status alone.
+After negotiation, the `goal.progress` capability announces that `session.state` can include a `goal` snapshot with the goal and session IDs, generation, sequence, phase, status, check and review outcomes, turn and token limits, reserved tokens and gate freshness. A `verified` gate requires a current receipt; `unconfirmed` preserves a historical settlement whose proof is no longer current. Treat absent goal data as unavailable. Older peers may omit it. Display the inspector on operator request; do not infer completion from an operation status alone.
 
 ### Child detail
 
@@ -206,7 +206,7 @@ The `code` of an `error` event:
 
 ## Capabilities
 
-Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown`. Each name in `hello.capabilities` is the `type` of a further command this sidecar accepts, so a client checks that the name is present before it sends that command. Names are sorted. Within a protocol version a name is never removed or given a new meaning.
+Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown`. Command capabilities in `hello.capabilities` identify further commands the sidecar accepts. Check the name before sending a command. `goal.progress` identifies the optional `session.state.goal` feature. Names are sorted. Within a protocol version a name is never removed or given a new meaning.
 
 | Capability | The sidecar accepts |
 |---|---|
@@ -215,6 +215,7 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 | `child.unsubscribe` | `child.unsubscribe` |
 | `checkpoint.choice` | `checkpoint.choice`, the reply to `checkpoint.choice.request` |
 | `gate.status` | `gate.status` |
+| `goal.progress` | Optional `goal` snapshot in `session.state` |
 | `model.select` | `model.select`, answered with `model.result` |
 | `models.list` | `models.list`, answered with `models.catalog` |
 | `provider.connect` | `provider.connect`, with `provider.cancel` and `provider.local-cancel` for the same request |

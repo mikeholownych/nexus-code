@@ -29,10 +29,9 @@ export const MAX_PROTOCOL_NUMBER = 65_535;
 export const MAX_CLIENT_FIELD = 100;
 
 /**
- * Stable features of this sidecar, announced in `hello` and `initialized`. Each name is the `type` of a command a
- * client may send beyond the minimal set every sidecar handles (`prompt.submit`, `cancel`, `approve`, `deny`,
- * `shutdown`), so a client checks `capabilities.includes(type)` before it sends that command. Sorted; a name is
- * never removed or given a new meaning within a protocol version.
+ * Stable features announced in `hello` and `initialized`. Command names identify commands beyond the minimal
+ * set (`prompt.submit`, `cancel`, `approve`, `deny`, `shutdown`). `goal.progress` announces the optional
+ * `session.state.goal` snapshot. Names are sorted and retain their meaning within a protocol version.
  */
 export const SIDECAR_CAPABILITIES = [
   /** `answer`: the operator's decision on a question a turn ended BLOCKED / NEEDS_INPUT with. */
