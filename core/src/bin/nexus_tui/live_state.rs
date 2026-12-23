@@ -263,6 +263,7 @@ pub struct Session {
     pub context_tokens: Option<u64>,
     pub context_limit: Option<u64>,
     pub endpoint_kind: Option<String>,
+    pub role_routes: Vec<crate::protocol::RoleRouteInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1360,6 +1361,7 @@ impl LiveState {
                 context_tokens,
                 context_limit,
                 endpoint_kind,
+                role_routes,
             } => {
                 self.session_received = true;
                 self.workspace = workspace;
@@ -1379,6 +1381,7 @@ impl LiveState {
                     context_tokens,
                     context_limit,
                     endpoint_kind,
+                    role_routes,
                 };
                 self.cancel_requested &= busy;
                 if !self.cancel_requested {
@@ -5272,6 +5275,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                role_routes: Vec::new(),
             }
         );
     }
