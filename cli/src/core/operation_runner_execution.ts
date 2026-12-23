@@ -1,3 +1,4 @@
+import { captureChildMemory, withChildMemory, parseDistillation, queueChildFindings } from "./child_memory.js";
 import { eligibleDiff } from "./delegation_preflight.js";
 import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
@@ -830,7 +831,13 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const greenPrompt = tdd && redEvidence ? `${prompt}\n\n${tddGreenProtocol(redEvidence)}` : prompt;
       const budgetFailure = this.contextBudgetFailure(agent, unit, greenPrompt, promptUnit.inputs);
       if (budgetFailure) return budgetFailure;
-      const turn = await agent.runTurn(greenPrompt, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) });
+      const memory = captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", ctx.memoryBatch);
+      const child = unit.id, attempt = unit.agentTaskId ?? unit.id;
+      const refs = ctx.memoryEvidenceRefs ?? [];
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = refs.length && memory.entries.length && unit.authorizedScope?.length ? `\nYou may return only a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (at most 400 characters), and evidence_ref selected from ${JSON.stringify(refs)}. Restrict scope_paths to ${JSON.stringify(unit.authorizedScope)}. Return [] if none.` : "";
+      const turn = await withChildMemory({ ...memory, displayWorkspace: ctx.workspace ?? config.workspace }, () =>
+        agent.runTurn(greenPrompt + instruction, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) }));
       if (turn.capacity?.pendingMessageRetained !== false && turn.persistence?.durable !== false) {
         ctx.messagesSubmitted?.();
         this.recordRenderedInputs(unit, promptUnit.inputs);
@@ -856,6 +863,11 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const completion = agent.getCompletionSummary();
       const summary = completion?.summary;
       const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence, completion?.notes);
+      if (outcome.kind === "completed" && instruction && summary && ctx.memoryBatch && !ctx.signal?.aborted) {
+        try { queueChildFindings(ctx.memoryBatch, { snapshot: memory, findings: parseDistillation(summary, binding),
+          refs, scope: unit.authorizedScope ?? [] }); }
+        catch { /* Invalid output has no memory authority. */ }
+      }
       if (!turn.verification?.command) return outcome;
       const verification = {
         command: turn.verification.command,
