@@ -439,6 +439,28 @@ pub enum ReviewFocus {
 pub enum ReviewMutation {
     ToggleReviewed(String),
     RevertFile(String),
+    Hunk(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Default, serde::Deserialize)]
+pub struct HunkReview {
+    #[serde(default)]
+    pub(super) anchors: Vec<HunkAnchor>,
+    #[serde(default)]
+    pub(super) feedback: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) edits: Vec<serde_json::Value>,
+    #[serde(skip)]
+    pub(super) comment: Option<(String, String)>,
+    #[serde(skip)]
+    pub(super) confirmation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub(super) struct HunkAnchor {
+    id: String,
+    path: String,
+    index: usize,
 }
 
 /// Multi-file session diff review state (file tree, ownership, validation linkage, safe revert).
@@ -453,6 +475,7 @@ pub struct SessionReviewData {
     pub show_sidebar: bool,
     pub stale: bool,
     pub pending_revert: Option<String>,
+    pub hunk: HunkReview,
     pub action_request: Option<(String, ReviewMutation)>,
     pub banner: Option<(Tone, String)>,
 }
@@ -3557,6 +3580,7 @@ impl LiveState {
                 show_sidebar,
                 stale: false,
                 pending_revert: None,
+                hunk: HunkReview::default(),
                 action_request: None,
                 banner,
             })),
@@ -3664,6 +3688,10 @@ impl LiveState {
                     review.content = content;
                     review.top = 0;
                     review.left = 0;
+                    let hunk = serde_json::from_str::<serde_json::Value>(output)
+                        .ok()
+                        .and_then(|v| serde_json::from_value(v.get("hunkFeedback")?.clone()).ok())
+                        .unwrap_or_default();
                     review.session = Some(Box::new(SessionReviewData {
                         requested_path: None,
                         snapshot,
@@ -3673,6 +3701,7 @@ impl LiveState {
                         show_sidebar,
                         stale: false,
                         pending_revert: None,
+                        hunk,
                         action_request: None,
                         banner: prev_banner,
                     }));
@@ -3734,6 +3763,64 @@ impl LiveState {
                         session.banner = Some((
                             if success { Tone::Good } else { Tone::Caution },
                             output.to_string(),
+                        ));
+                    }
+                }
+                ReviewMutation::Hunk(intent) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(output).ok();
+                    if success && intent == "preview" {
+                        if let Some(value) = parsed.as_ref()
+                            && let Some(token) = value["confirmationId"].as_str()
+                            && let Some(patch) = value["patch"].as_str()
+                        {
+                            session.hunk.confirmation = Some(token.to_string());
+                            session.banner = Some((
+                                Tone::Caution,
+                                "Inverse patch preview. [y] apply [n] cancel".into(),
+                            ));
+                            review.content = Loaded::Ready(ReviewContent::operation(
+                                diff_view::parse(patch),
+                                None,
+                            ));
+                            review.top = 0;
+                            review.left = 0;
+                        }
+                    } else if success && (intent == "apply" || intent == "undo") {
+                        let path = session
+                            .snapshot
+                            .files
+                            .get(session.selected_file)
+                            .map(|f| f.path.clone());
+                        let banner = Some((
+                            Tone::Good,
+                            "Hunk updated. Fresh verification required.".into(),
+                        ));
+                        if let Some(action) = self.open_session_review_with_banner(
+                            SessionScope::Session,
+                            true,
+                            banner,
+                        ) {
+                            if let Some(Overlay::Review(r)) = &mut self.overlay
+                                && let Some(s) = &mut r.session
+                            {
+                                s.requested_path = path;
+                            }
+                            self.outbox.push(action);
+                        }
+                    } else {
+                        if success
+                            && (intent == "comment" || intent == "reject")
+                            && let Some(value) = parsed
+                        {
+                            session.hunk.feedback.push(value);
+                        }
+                        session.banner = Some((
+                            if success { Tone::Good } else { Tone::Bad },
+                            if success {
+                                format!("Hunk {intent} recorded.")
+                            } else {
+                                output.to_string()
+                            },
                         ));
                     }
                 }
@@ -3849,6 +3936,158 @@ impl LiveState {
     fn on_review_key(&mut self, key: KeyEvent) -> Option<Action> {
         let page = Self::page(self.layout.overlay_rows);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // Hunk actions carry only the opaque ID. The sidecar reconstructs the change.
+        if let Some(Overlay::Review(review)) = &mut self.overlay
+            && let Some(session) = &mut review.session
+        {
+            if let Some((id, text)) = &mut session.hunk.comment {
+                match key.code {
+                    KeyCode::Esc => session.hunk.comment = None,
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && text.len() < 2000 => text.push(c),
+                    KeyCode::Enter if !text.trim().is_empty() => {
+                        let args = format!("hunk comment {id} {text}");
+                        session.hunk.comment = None;
+                        self.panel_seq += 1;
+                        let req = format!("d{}", self.panel_seq);
+                        session.action_request =
+                            Some((req.clone(), ReviewMutation::Hunk("comment".into())));
+                        return Some(Action::Send(Command::Slash {
+                            id: req,
+                            command: "diff".into(),
+                            args,
+                        }));
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            if let Some(token) = session.hunk.confirmation.clone() {
+                match key.code {
+                    KeyCode::Char('y' | 'Y') => {
+                        if self.session.busy {
+                            return None;
+                        }
+                        session.hunk.confirmation = None;
+                        self.panel_seq += 1;
+                        let req = format!("d{}", self.panel_seq);
+                        session.action_request =
+                            Some((req.clone(), ReviewMutation::Hunk("apply".into())));
+                        return Some(Action::Send(Command::Slash {
+                            id: req,
+                            command: "diff".into(),
+                            args: format!("hunk apply {token}"),
+                        }));
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                        session.hunk.confirmation = None;
+                        if let Some(file) = session.snapshot.files.get(session.selected_file) {
+                            review.content = Loaded::Ready(ReviewContent::for_session_file(
+                                file,
+                                review.compact_context,
+                            ));
+                        }
+                        review.top = 0;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            if !ctrl
+                && key.code == KeyCode::Char('U')
+                && !self.session.busy
+                && session.action_request.is_none()
+            {
+                let token = session
+                    .hunk
+                    .edits
+                    .iter()
+                    .rev()
+                    .find(|e| e["state"] == "applied")?["id"]
+                    .as_str()?
+                    .to_string();
+                self.panel_seq += 1;
+                let req = format!("d{}", self.panel_seq);
+                session.action_request = Some((req.clone(), ReviewMutation::Hunk("undo".into())));
+                return Some(Action::Send(Command::Slash {
+                    id: req,
+                    command: "diff".into(),
+                    args: format!("hunk undo {token}"),
+                }));
+            }
+            if !ctrl && matches!(key.code, KeyCode::Char('C' | 'R' | 'P')) {
+                if self.session.busy || session.action_request.is_some() {
+                    return None;
+                }
+                let file = session
+                    .snapshot
+                    .files
+                    .get(session.selected_file)?
+                    .path
+                    .clone();
+                let index = match &review.content {
+                    Loaded::Ready(content) => {
+                        let gaps: Vec<(usize, usize)> = if review.view_mode == DiffViewMode::Split
+                            && (self.layout.overlay_diff_width == 0
+                                || self.layout.overlay_diff_width >= diff_view::MIN_SPLIT_WIDTH)
+                        {
+                            content
+                                .split_rows
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, r)| match r {
+                                    diff_view::SplitRow::Gap(_, h) => Some((i, *h)),
+                                    _ => None,
+                                })
+                                .collect()
+                        } else {
+                            content
+                                .rows
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, r)| match r {
+                                    diff_view::Row::Gap(_, h) => Some((i, *h)),
+                                    _ => None,
+                                })
+                                .collect()
+                        };
+                        gaps.iter()
+                            .rev()
+                            .find(|(i, _)| *i <= review.top)
+                            .or(gaps.first())
+                            .map(|(_, h)| *h)?
+                    }
+                    _ => return None,
+                };
+                let anchor = session
+                    .hunk
+                    .anchors
+                    .iter()
+                    .find(|a| a.path == file && a.index == index)?
+                    .id
+                    .clone();
+                if key.code == KeyCode::Char('C') {
+                    session.hunk.comment = Some((anchor, String::new()));
+                    return None;
+                }
+                let (intent, target) = if key.code == KeyCode::Char('R') {
+                    ("reject", anchor)
+                } else {
+                    ("preview", anchor)
+                };
+                self.panel_seq += 1;
+                let req = format!("d{}", self.panel_seq);
+                session.action_request = Some((req.clone(), ReviewMutation::Hunk(intent.into())));
+                return Some(Action::Send(Command::Slash {
+                    id: req,
+                    command: "diff".into(),
+                    args: format!("hunk {intent} {target}"),
+                }));
+            }
+        }
 
         // Handle inline safe-revert confirmation first (`y` confirms, `n`/`Esc` cancels without closing overlay).
         if let Some(Overlay::Review(review)) = &mut self.overlay
@@ -8616,6 +8855,77 @@ mod tests {
             composer: None,
             prompt: None,
         });
+    }
+
+    #[test]
+    fn diff_review_hunk_intents_use_opaque_ids_and_confirm_preview() {
+        let mut state = ready();
+        open_single_file_session_review(
+            &mut state,
+            "src/app.ts",
+            "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let Some(Overlay::Review(review)) = &mut state.overlay else {
+            panic!("review")
+        };
+        let session = review.session.as_mut().unwrap();
+        let id = "a".repeat(64);
+        session.hunk.anchors.push(HunkAnchor {
+            id: id.clone(),
+            path: "src/app.ts".into(),
+            index: 0,
+        });
+        assert!(state.on_key(key(KeyCode::Char('C'))).is_none());
+        state.on_key(key(KeyCode::Char('x')));
+        let Some(Action::Send(Command::Slash {
+            id: request, args, ..
+        })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!("comment")
+        };
+        assert_eq!(args, format!("hunk comment {id} x"));
+        state.apply(Event::SlashResult {
+            id: request,
+            command: "diff".into(),
+            success: true,
+            output: r#"{"kind":"comment","state":"resolved"}"#.into(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+        let Some(Action::Send(Command::Slash {
+            id: request, args, ..
+        })) = state.on_key(key(KeyCode::Char('R')))
+        else {
+            panic!("reject")
+        };
+        assert_eq!(args, format!("hunk reject {id}"));
+        state.apply(Event::SlashResult {
+            id: request,
+            command: "diff".into(),
+            success: true,
+            output: r#"{"kind":"reject","state":"open"}"#.into(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+        let Some(Action::Send(Command::Slash {
+            id: request, args, ..
+        })) = state.on_key(key(KeyCode::Char('P')))
+        else {
+            panic!("preview")
+        };
+        assert_eq!(args, format!("hunk preview {id}"));
+        state.apply(Event::SlashResult { id: request, command: "diff".into(), success: true,
+            output: r#"{"confirmationId":"preview-token","patch":"--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-new\n+old\n"}"#.into(),
+            format: None, clipboard: None, composer: None, prompt: None });
+        let Some(Action::Send(Command::Slash { args, .. })) = state.on_key(key(KeyCode::Char('y')))
+        else {
+            panic!("confirm")
+        };
+        assert_eq!(args, "hunk apply preview-token");
     }
 
     #[test]
