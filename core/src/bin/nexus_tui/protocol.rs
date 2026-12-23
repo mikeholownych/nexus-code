@@ -26,6 +26,16 @@ pub struct PostureInfo {
     pub profile: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RoleRouteInfo {
+    pub role: String,
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
 impl PostureInfo {
     /// The profile to show beside the sandbox text, or none when the text already says it or there is nothing to add
     /// (an unconfined session with the sandbox off, or the legacy `none` text).
@@ -321,6 +331,9 @@ pub enum Event {
         context_limit: Option<u64>,
         #[serde(default)]
         endpoint_kind: Option<String>,
+        /// Credential-free route metadata from newer sidecars.
+        #[serde(default)]
+        role_routes: Vec<RoleRouteInfo>,
     },
     #[serde(rename = "assistant.delta")]
     AssistantDelta { turn_id: String, text: String },
@@ -773,6 +786,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                role_routes: vec![],
             })
         );
         assert_eq!(
@@ -800,6 +814,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                role_routes: vec![],
             })
         );
         // SB-1: the effective sandbox profile is an additive, optional field of the posture.
@@ -828,6 +843,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                role_routes: vec![],
             })
         );
         assert_eq!(
@@ -850,8 +866,13 @@ mod tests {
                 context_tokens: Some(1200),
                 context_limit: Some(32768),
                 endpoint_kind: Some("cloud".into()),
+                role_routes: vec![],
             })
         );
+        assert!(matches!(
+            parse_event(r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false,"role_routes":[{"role":"planning","provider":"fixture","model":"planner","revision":"r1"}]}"#),
+            Ok(Event::SessionState { role_routes, .. }) if role_routes == vec![RoleRouteInfo { role: "planning".into(), provider: Some("fixture".into()), model: "planner".into(), revision: Some("r1".into()) }]
+        ));
         assert!(matches!(
             parse_event(
                 r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"review","git":null,"busy":true}"#

@@ -150,6 +150,8 @@ export interface HarnessConfig {
   coderModel?: string;       // Ultra-fast surgical implementation model (e.g. Qwen 2.5 Coder 32B @ 150 tok/s)
   coderEndpoint?: string;    // Dedicated endpoint for coder model
   coderApiKey?: string;      // API key for coder model
+  /** Operator-owned inference routes, resolved from [routing.roles] in nexus.toml. Keys never enter session events. */
+  roleRoutes?: Partial<Record<ModelRoutingRole, ModelRoute>>;
   tdd?: boolean;             // Enforce strict RED-GREEN-REFACTOR protocol
   role?: "researcher" | "architect" | "implementer" | "tester" | "reviewer"; // Specialized agent role
   provider?: string;         // Cloud provider id (see providers.ts); undefined = the appliance/endpoint path
@@ -183,6 +185,19 @@ export interface HarnessConfig {
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */
   step?: boolean;
+}
+
+export type ModelRoutingRole = "planning" | "coding" | "search" | "memory" | "shell_summary" | "goal_review";
+
+/** A validated route to an operator-registered provider. apiKey is process-local and must never be serialized. */
+export interface ModelRoute {
+  provider?: string;
+  endpoint: string;
+  model: string;
+  /** Non-secret identity of the endpoint/model binding, persisted with request evidence. */
+  revision?: string;
+  apiKey?: string;
+  credentialOrigin?: string;
 }
 
 export interface ExecutionResult {

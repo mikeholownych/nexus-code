@@ -1780,6 +1780,7 @@ export class SidecarServer {
       context_tokens: facts.context_tokens,
       context_limit: facts.context_limit,
       endpoint_kind: facts.endpoint_kind,
+      ...(agent.getEffectiveRoleRoutes?.().length ? { role_routes: agent.getEffectiveRoleRoutes() } : {}),
       posture: {
         mode: facts.mode,
         sandbox: sandboxPostureText(sandboxInput),
