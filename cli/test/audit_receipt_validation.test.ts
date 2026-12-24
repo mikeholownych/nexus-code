@@ -83,3 +83,31 @@ test("DR240 new attempt links survive two persistence and audit round trips", ()
     security.recordVerificationAttempt("Makefile", "build", "write_file", "blocked");
   }
 });
+
+// The accepted vocabularies come from the verify contract's types (see `isVerifyReceipt`): each value the contract
+// names is accepted, and a value it does not name is refused.
+test("DR240 receipt enumerations accept every contract value and refuse any other", () => {
+  const subject = savedSubject({ flight: false });
+  const receipt = path.join(subject.root, "verify-result.json");
+  const accepts = (value: unknown): boolean => {
+    fs.writeFileSync(receipt, JSON.stringify(value));
+    try {
+      exportAuditBundle(subject.request({ receiptFiles: [receipt] }));
+      return true;
+    } catch (err) {
+      assert.ok(err instanceof AuditExportError && /is not a `nexus verify` result document/.test(err.message), String(err));
+      return false;
+    }
+  };
+  const base = blockedReceipt();
+  const cases: Array<[string, readonly string[], (v: string) => object]> = [
+    ["outcome", ["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_ESTABLISHED"], outcome => ({ ...base, outcome })],
+    ["typecheck", ["NOT_RUN", "PASSED", "FAILED", "TIMED_OUT", "ENVIRONMENT", "NOT_APPLICABLE", "PREEXISTING", "UNAVAILABLE"], status => ({ ...base, typecheck: { status } })],
+    ["guard", ["NOT_RUN", "CLEAR", "BLOCKED"], status => ({ ...base, guard: { ...base.guard, status } })],
+    ["review", ["ACCEPT", "REJECT"], verdict => ({ ...base, review: { status: "COMPLETE", verdict, verifiedObservations: [], suspectedDefects: [], unprovenCriteria: [], scopeViolations: [], reviewerConfidenceNote: "n" } })],
+  ];
+  for (const [name, values, build] of cases) {
+    for (const value of values) assert.ok(accepts(build(value)), `${name} ${value} is accepted`);
+    assert.ok(!accepts(build("NOT_A_VALUE")), `${name} outside the contract is refused`);
+  }
+});
