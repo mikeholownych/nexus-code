@@ -656,7 +656,18 @@ const NO_NEED = new RegExp(String.raw`\b(?:dont|do not|never|no need to|no need 
 const NO_LONGER = new RegExp(String.raw`\b${TARGET}\s+(?:no longer\s+(?:applies|apply|matters|needed|required|relevant)|(?:is|are)\s+(?:no longer\s+(?:needed|required|relevant|applicable)|obsolete|cancelled|canceled|void|not needed|unnecessary|dropped)|can be\s+(?:dropped|skipped|ignored|removed)|should be\s+(?:dropped|removed|skipped|ignored))`, "g");
 
 const DEFERRED = /\b(?:yet|for now|until|later|temporarily|first)\b/;
-const unquoted = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ").replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, " ");
+const unquoted = (text: string) => text
+  .replace(/```[\s\S]*?(?:```|$)/g, " ")
+  .replace(/`[^`\n]*`/g, " ")
+  .replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, " ")
+  .replace(/(^|[\s([{])'[^'\n]*'(?=$|[\s.,!?;:)])/gm, "$1 ")
+  .replace(/\u2018[^\u2019\n]*\u2019/g, " ");
+
+/** Split independent clauses while keeping conjunctions inside a numbered target list intact. */
+const steeringClauses = (sentence: string) => sentence
+  .split(/;|,\s*(?=(?:but|then|however|whereas|while|yet|and\s+(?:drop|remove|ignore|skip|disregard|abandon|cancel|scrap|descope|do\b|dont\b|do not\b|never\b))\b)|\b(?:but|then|however|whereas|while)\b|\byet\s+(?=(?:drop|remove|ignore|skip|disregard|abandon|cancel|scrap|descope)\b)/i)
+  .map((part) => part.trim())
+  .filter(Boolean);
 
 const normalizeClause = (text: string) => text.toLowerCase().replace(/['\u2019]/g, "").replace(/\s*[,&]\s*/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
 
@@ -668,8 +679,8 @@ const normalizeClause = (text: string) => text.toLowerCase().replace(/['\u2019]/
 export function steeringNegations(ledger: ObjectiveLedger, text: string): string[] {
   const live = gatingRequirements(ledger).filter((r) => !requirementDone(r));
   const found = new Set<string>();
-  for (const sentence of unquoted(text).split(/[.!?;\n]+/)) {
-    const clause = normalizeClause(sentence);
+  for (const sentence of unquoted(text).split(/[.!?\n]+/)) for (const rawClause of steeringClauses(sentence)) {
+    const clause = normalizeClause(rawClause);
     if (!clause || DEFERRED.test(clause)) continue;
     const refs: string[] = [];
     for (const m of clause.matchAll(DROP)) {
