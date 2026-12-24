@@ -29,7 +29,7 @@ const DRIVER = `
   const resources = [{ id: "r1", provider: new URL(endpoint).origin, endpoint, model: "m", capabilities: ["tools"], rank: 0 }];
   const store = new OperationStore(workspace, stateDir);
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", approvalMode: "auto", fullAccess: true },
+    baseConfig: { endpoint, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", approvalMode: "auto", fullAccess: true, sandbox: "auto" },
     createAgent: (config, depth, opts) => {
       const agent = new AutonomousAgent(config, depth, undefined, opts);
       agent.stateManager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [agent.primaryWorkspacePathIdentity] });

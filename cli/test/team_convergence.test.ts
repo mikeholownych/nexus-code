@@ -247,6 +247,7 @@ describe("/team truthful outcome", () => {
           ...env.config,
           approvalMode: "auto",
           fullAccess: true,
+          sandbox: "auto",
           authoritativeVerifierCommand: "make test",
           trustedDeliverableFiles: ["math.js"],
         },

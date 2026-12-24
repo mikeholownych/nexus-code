@@ -346,6 +346,7 @@ test("a real RED then GREEN run is not completed without independent verificatio
       temperature: 0,
       approvalMode: "auto",
       fullAccess: true,
+      sandbox: "auto",
       authoritativeVerifierCommand: "env -u NODE_TEST_CONTEXT node --test test/value.test.js",
       trustedDeliverableFiles: ["src/value.js"],
     } as any,
