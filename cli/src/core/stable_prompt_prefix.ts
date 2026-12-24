@@ -1,10 +1,12 @@
-import { createHash } from "node:crypto";
+import { createHash, createHmac, randomBytes } from "node:crypto";
 import type { ChatMessage, ToolDefinition } from "../types.js";
 import type { UsageReport } from "../usage.js";
 import { stableToolDefinitions } from "./tool_grammar_provider.js";
 import { textOf } from "../protocols/common.js";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
+// Route identities are pseudonymized only for this process. Prompt digests remain deterministic.
+const routeFingerprintKey = randomBytes(32);
 
 /** Identity contains no credentials. Account is an opaque process-local principal marker. */
 export interface PrefixRouteIdentity {
@@ -117,9 +119,9 @@ export function serializePromptPrefix(
   const prefixDigest = digest(prefix);
   // The wire prefix covers active system/rules/facts and adapted tools. Trust and route changes
   // invalidate even when their current rendered text happens to be identical.
-  const fingerprint = digest(JSON.stringify([route.host, route.workspace, route.principal, route.endpoint,
+  const fingerprint = createHmac("sha256", routeFingerprintKey).update(JSON.stringify([route.host, route.workspace, route.principal, route.endpoint,
     route.adapter, route.model, route.trusted, route.routeRevision ?? "", route.sourceRevision ?? "", prefixDigest,
-    digest(JSON.stringify(eligible)), digest(JSON.stringify(stableToolDefinitions(tools)))]));
+    digest(JSON.stringify(eligible)), digest(JSON.stringify(stableToolDefinitions(tools)))])).digest("hex");
   return { payload, fingerprint, prefixDigest, prefixBytes: Buffer.byteLength(prefix, "utf8") };
 }
 
