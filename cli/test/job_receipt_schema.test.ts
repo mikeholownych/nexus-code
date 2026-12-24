@@ -176,6 +176,41 @@ test("the job status document: checked-in schema, ledger, and what `job status -
   assert.deepEqual(validate(JSON.parse(JSON.stringify(ended)), statusSchema, statusSchema), []);
   assert.deepEqual(ended.operation, { id: j.operationId, status: "RUNNING", origin: { kind: "job", jobId: j.id, unattended: true }, units: [{ id: "task", status: op.units[0].status }, { id: "second", status: op.units[1].status }] });
   assert.equal(buildJobStatus(j, operation(j.operationId), undefined).operation?.origin, null);
-  assert.ok(validate({ ...queued, schema_version: 3 }, statusSchema, statusSchema).length > 0);
+  assert.ok(validate({ ...queued, schema_version: JOB_STATUS_SCHEMA_VERSION + 1 }, statusSchema, statusSchema).length > 0);
   assert.ok(validate({ job: j, operation: null, receipt: null }, statusSchema, statusSchema).length > 0);
+});
+
+
+test("receipt validation binds terminal outcome, job, operation and attempt count", async () => {
+  const { validateJobReceipt } = await import("../src/core/job_receipt.js");
+  const j = job({ state: "BLOCKED", outcome: { status: "BLOCKED", receipt: "receipt.json" } });
+  const receipt = buildJobReceipt(j, operation(j.operationId), { outcome: "BLOCKED", endedAt: ENDED });
+  assert.equal(validateJobReceipt(receipt, j), receipt);
+  for (const bad of [undefined, { ...receipt, job_id: "job-000000000000" }, { ...receipt, outcome: "COMPLETE" }, { ...receipt, operation_id: "bg-000000000000" }, { ...receipt, attempts: 1 }, { ...receipt, schema_version: 99 }, { ...receipt, schema_version: "2" }])
+    assert.throws(() => validateJobReceipt(bad, j), /missing or inconsistent/);
+});
+
+test("completion excludes advisory work from finished counts and actionable decisions", () => {
+  const j = job({ verifier: null });
+  const op = operation(j.operationId);
+  op.units[0].status = "COMPLETE";
+  Object.assign(op.units[1], { required: false, status: "BLOCKED", blocked: { reason: "BLOCKED/UNVERIFIED (EXECUTION_FAILED): advisory", decision: { id: "advisory", question: "retry?" } } });
+  const receipt = buildJobReceipt(j, op, { outcome: "COMPLETE", endedAt: ENDED });
+  assert.match(receipt.summary, /1 unit\(s\) finished/);
+  assert.equal(receipt.reason, null);
+  assert.deepEqual(receipt.pending_decisions, []);
+});
+
+test("a later applicable verifier failure supersedes an earlier unit pass", () => {
+  const j = job(), op = operation(j.operationId);
+  op.units[0].result = { summary: "passed", completedAt: "2026-11-24T10:01:00Z", resourceId: "r", outcome: "VERIFIED",
+    verification: { command: "npm test", status: "PASSED", hasExecutedTests: true } };
+  op.qualityChanges.push({ formatVersion: 1, binding: {} as any, checkRuns: [{
+    runId: "r2", checkId: "nexus-operator-verifier", required: true, applicability: "APPLICABLE",
+    command: "npm test", workingDirectory: "/work/repo", configurationSha256: "c".repeat(64), tool: "shell",
+    toolVersion: "1", startedAt: "2026-11-24T10:02:00Z", completedAt: "2026-11-24T10:03:00Z", outcome: "FAILED",
+  }], reviewRuns: [], findingDispositions: [], deliveryAttempts: [] });
+  assert.equal(buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED }).verifier?.status, "FAILED");
+  op.qualityChanges[0]!.checkRuns[0]!.command = "unrelated";
+  assert.equal(buildJobReceipt(j, op, { outcome: "BLOCKED", endedAt: ENDED }).verifier?.status, "PASSED");
 });

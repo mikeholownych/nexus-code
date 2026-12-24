@@ -122,6 +122,7 @@ export interface SchedulePointer {
   receipt: string;
   outcome: string;
   integrationBranch: string | null;
+  attempts?: number;
   at: string;
 }
 
@@ -317,7 +318,7 @@ export function parseScheduleRecord(value: unknown): ScheduleRecord {
 
 export function parseSchedulePointer(value: unknown): SchedulePointer {
   const label = "schedule pointer";
-  const p = strictObject(label, value, ["format", "version", "scheduleId", "jobId", "receipt", "outcome", "integrationBranch", "at"]);
+  const p = strictObject(label, value, ["format", "version", "scheduleId", "jobId", "receipt", "outcome", "integrationBranch", "at"], ["attempts"]);
   if (p.format !== "nexus-schedule-latest" || (p.version !== 1 && p.version !== SCHEDULE_FILE_VERSION)) throw new RunnerStoreError(`${label}: not a version ${SCHEDULE_FILE_VERSION} nexus-schedule-latest.`);
   return {
     format: "nexus-schedule-latest",
@@ -327,6 +328,7 @@ export function parseSchedulePointer(value: unknown): SchedulePointer {
     receipt: text(`${label}.receipt`, p.receipt, 4096),
     outcome: text(`${label}.outcome`, p.outcome, 32, /^[A-Z_]+$/),
     integrationBranch: p.integrationBranch === null ? null : text(`${label}.integrationBranch`, p.integrationBranch, 512),
+    ...(p.attempts === undefined ? {} : { attempts: integer("pointer.attempts", p.attempts, 0, 64) }),
     at: timestamp(`${label}.at`, p.at),
   };
 }

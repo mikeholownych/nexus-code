@@ -4,8 +4,8 @@
  * outcome is the job's own, a unit's `outcome` is copied from the operation, and `unattended` is always true.
  * Schema: docs/protocol/job-receipt-v<N>.schema.json (cli/scripts/gen_job_receipt_schema.mjs).
  */
-import type { DurableOperationState, EscalationDecision, OperationOrigin, QualityCheckRun, WorkUnit } from "./operation.js";
-import type { JobBudgets, JobPolicy, JobRecord, TerminalJobState } from "./runner_store.js";
+import type { DurableOperationState, EscalationDecision, OperationOrigin, WorkUnit } from "./operation.js";
+import { RunnerStoreError, isTerminal, type JobBudgets, type JobPolicy, type JobRecord, type TerminalJobState } from "./runner_store.js";
 import { unattendedApprovalMode } from "./unattended.js";
 
 export const JOB_RECEIPT_SCHEMA_VERSION = 2;
@@ -76,7 +76,7 @@ export interface JobReceipt {
 /** The document `docs/protocol/job-receipt-v<N>.schema.json` describes. */
 export type JobReceiptDocument = JobReceipt;
 
-export const JOB_STATUS_SCHEMA_VERSION = 2;
+export const JOB_STATUS_SCHEMA_VERSION = 3;
 
 /** What `nexus job status <id> --json` prints: the job record, a summary of its operation, and its receipt once it ended. */
 export interface JobStatusOutput {
@@ -120,23 +120,27 @@ function unitReason(unit: WorkUnit): string | null {
 
 /** The operator verifier's recorded run, newest unit last; NOT_RUN when no unit recorded one (never started: a read-only run, or one that ended first). */
 function verifierState(operation: DurableOperationState | undefined, command?: string): { status: string; detail?: string } {
-  const recorded = (operation?.units ?? []).flatMap((unit) => [unit.failedRun?.verification, unit.result?.verification]).filter((v) => v !== undefined);
-  const last = recorded[recorded.length - 1];
-  if (last) return { status: last.status };
-  const candidateRuns = operation?.qualityChanges.flatMap((change) => change.checkRuns)
-    .filter((run) => run.checkId === "nexus-operator-verifier" && run.command === command);
-  let candidateRun: QualityCheckRun | undefined;
-  for (const run of candidateRuns ?? []) {
-    if (!candidateRun || Date.parse(run.startedAt) >= Date.parse(candidateRun.startedAt)) candidateRun = run;
+  if (!command) return { status: "NOT_RUN" };
+  const evidence: Array<{ at?: string; status: string; candidate?: string }> = [];
+  for (const unit of operation?.units ?? []) {
+    if (unit.failedRun?.verification.command === command)
+      evidence.push({ at: unit.failedRun.at, status: unit.failedRun.verification.status, candidate: unit.failedRun.verification.candidateId });
+    if (unit.result?.verification?.command === command)
+      evidence.push({ at: unit.result.completedAt, status: unit.result.verification.status, candidate: unit.result.verification.candidateId });
   }
-  if (candidateRun) {
-    if (candidateRun.outcome === "PENDING" || candidateRun.outcome === "UNKNOWN") {
-      return { status: "UNKNOWN", detail: "the candidate-bound verifier result is unknown; Nexus will not replay that check" };
-    }
-    if (candidateRun.outcome === "PASSED" || candidateRun.outcome === "FAILED" || candidateRun.outcome === "TIMED_OUT") {
-      return { status: candidateRun.outcome };
-    }
-    return { status: candidateRun.outcome, detail: candidateRun.failureReason };
+  for (const change of operation?.qualityChanges ?? []) for (const run of change.checkRuns) {
+    if (run.checkId !== "nexus-operator-verifier" || run.command !== command || run.applicability !== "APPLICABLE") continue;
+    evidence.push({ at: run.completedAt ?? run.startedAt, status: run.outcome });
+  }
+  if (evidence.length) {
+    if (evidence.some(e => !e.at || !Number.isFinite(Date.parse(e.at)))) return { status: "UNKNOWN", detail: "verifier chronology is unavailable" };
+    evidence.sort((a, b) => Date.parse(a.at!) - Date.parse(b.at!));
+    const last = evidence.at(-1)!;
+    if (evidence.some(e => e.at === last.at && e.status !== last.status))
+      return { status: "UNKNOWN", detail: "verifier chronology is ambiguous" };
+    return last.status === "PENDING" || last.status === "UNKNOWN"
+      ? { status: "UNKNOWN", detail: "the candidate-bound verifier result is unknown; Nexus will not replay that check" }
+      : { status: last.status };
   }
   // A blocked unit whose turn ended after the verifier ran says how (the run is recorded only when it established a result).
   for (const unit of operation?.units ?? []) {
@@ -152,7 +156,7 @@ function verifierState(operation: DurableOperationState | undefined, command?: s
 
 function summarize(job: JobRecord, operation: DurableOperationState | undefined, end: JobEnd, reason: string | null): string {
   const branch = operation?.git?.integrationBranch;
-  if (end.outcome === "COMPLETE") return `COMPLETE: ${operation?.units.length ?? 0} unit(s) finished${branch ? `; results are on ${branch}` : ""}; nothing was merged into your branch.`;
+  if (end.outcome === "COMPLETE") return `COMPLETE: ${operation?.units.filter(u => u.status === "COMPLETE").length ?? 0} unit(s) finished${branch ? `; results are on ${branch}` : ""}; nothing was merged into your branch.`;
   const blocked = operation?.units.find((unit) => unit.status === "BLOCKED" && unit.blocked);
   if (end.outcome === "BLOCKED" && blocked && reason === "VERIFIER_FAILED" && job.verifier) {
     return `BLOCKED: unit '${blocked.id}' VERIFIER_FAILED: operator verifier '${job.verifier.slice(0, 80)}' failed on the frozen candidate; nothing was merged.`.slice(0, 600);
@@ -174,9 +178,10 @@ function withVerifierNote(summary: string, job: JobRecord, operation: DurableOpe
 export function buildJobReceipt(job: JobRecord, operation: DurableOperationState | undefined, end: JobEnd): JobReceipt {
   const units = operation?.units ?? [];
   const verifier = job.verifier === null ? undefined : verifierState(operation, job.verifier);
-  const reason = end.reason ?? (verifier?.status === "FAILED" ? "VERIFIER_FAILED" : undefined) ?? units.map(unitReason).find((r) => r !== null) ?? null;
+  const reason = end.reason ?? (end.outcome === "COMPLETE" ? null
+    : (verifier?.status === "FAILED" ? "VERIFIER_FAILED" : undefined) ?? units.filter(u => u.required !== false).map(unitReason).find(r => r !== null) ?? null);
   const decisions = new Map<string, EscalationDecision>();
-  for (const decision of [...(operation?.blocked?.decisions ?? []), ...units.flatMap((unit) => (unit.status === "BLOCKED" && unit.blocked ? [unit.blocked.decision] : []))]) {
+  for (const decision of end.outcome === "COMPLETE" ? [] : [...(operation?.blocked?.decisions ?? []), ...units.flatMap((unit) => (unit.required !== false && unit.status === "BLOCKED" && unit.blocked ? [unit.blocked.decision] : []))]) {
     if (!decisions.has(decision.id)) decisions.set(decision.id, decision);
   }
   return {
@@ -216,4 +221,22 @@ export function buildJobReceipt(job: JobRecord, operation: DurableOperationState
     })),
     missed: end.missed ?? null,
   };
+}
+
+/** Validate a receipt against its terminal job before exposing it to a consumer. */
+export function validateJobReceipt(value: unknown, job: JobRecord): JobReceipt {
+  const r = value as Partial<JobReceipt> | undefined;
+  const version: unknown = r?.schema_version;
+  const invalid = (): never => { throw new RunnerStoreError(`Job ${job.id} has missing or inconsistent receipt evidence.`); };
+  if (!isTerminal(job.state) || !r || r.format !== "nexus-job-receipt" || (version !== 1 && version !== JOB_RECEIPT_SCHEMA_VERSION)
+    || r.job_id !== job.id || r.operation_id !== job.operationId || r.outcome !== job.state || r.unattended !== true
+    || r.workspace !== job.workspace || r.base_commit !== job.baseCommit || r.policy !== job.policy
+    || r.attempts !== job.attempts.length || r.schedule_id !== (job.origin.kind === "schedule" ? job.origin.scheduleId : null)
+    || (job.origin.kind === "trigger" && (r.trigger_id !== job.origin.triggerId || r.trigger_event?.id !== job.origin.eventId
+      || r.trigger_event.kind !== job.origin.eventKind || r.trigger_event.approved_sha256 !== job.origin.approvedSha256))
+    || (job.origin.kind === "schedule" && r.schedule_occurrence !== job.origin.dueAt)
+    || typeof r.summary !== "string" || typeof r.ended_at !== "string" || !Number.isFinite(Date.parse(r.ended_at))
+    || !Array.isArray(r.units) || r.units.some(u => !u || typeof u.id !== "string" || typeof u.status !== "string")
+    || !Array.isArray(r.pending_decisions) || r.pending_decisions.some(d => !d || typeof d.id !== "string" || typeof d.question !== "string" || typeof d.decide !== "string")) return invalid();
+  return r as JobReceipt;
 }

@@ -228,3 +228,12 @@ test("the agent's file tools refuse every schedule path, absolute or relative, e
     assert.equal(security.isPathProtected(path.join(w.root, "nexus-schedule-notes.md")).protected, false);
   } finally { w.cleanup(); }
 });
+
+
+test("latest pointers preserve attempt identity and read older pointers", async () => {
+  const { parseSchedulePointer } = await import("../src/core/schedule_store.js");
+  const pointer = { format: "nexus-schedule-latest", version: 2, scheduleId: "nightly", jobId: "job-012345abcdef", receipt: "/tmp/receipt.json", outcome: "BLOCKED", integrationBranch: null, at: "2026-11-24T00:00:00.000Z" };
+  assert.deepEqual(parseSchedulePointer(pointer), pointer);
+  assert.equal(parseSchedulePointer({ ...pointer, attempts: 2 }).attempts, 2);
+  assert.throws(() => parseSchedulePointer({ ...pointer, attempts: -1 }));
+});
