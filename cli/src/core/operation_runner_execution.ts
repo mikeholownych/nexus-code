@@ -1,3 +1,4 @@
+import { captureChildMemory, withChildMemory, parseDistillation, queueChildFindings } from "./child_memory.js";
 import { eligibleDiff } from "./delegation_preflight.js";
 import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
@@ -19,6 +20,7 @@ import { ROLE_PROFILES, SPECIALIST_CONTRACTS, isReadOnlyRole, isSpecialistRole, 
 import { applyProviderCatalog, ResourceRegistry, type ResourceConditionRecord, type ResourceDescriptor } from "./resources.js";
 import { turnSucceeded, type InferenceFailure, type TurnResult } from "./turn.js";
 import type { InputContext, UnitRunContext, WorkUnitExecutor } from "./operation_runner.js";
+import { refreshChildGate } from "./child_detail_gate.js";
 import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./operation_runner_diagnostics.js";
 import type { ObjectiveLedger } from "./objective.js";
 import { isTestPath } from "../tester.js";
@@ -627,6 +629,32 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const { inputs: effectiveInputs, why: inputWhy } = ctx.preparedInputs ? { inputs: ctx.preparedInputs, why: {} } : this.collectSpecialistInputs(unit, ctx, config.workspace, config.authoritativeVerifierCommand?.trim() || undefined);
       const inputFailure = this.specialistInputFailure(unit, effectiveInputs, inputWhy);
       if (inputFailure) return inputFailure;
+      if (ctx.onDelegateDetail && unit.role) {
+        const detail = ctx.onDelegateDetail;
+        const gate = () => refreshChildGate(config.workspace, detail);
+        gate();
+        detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: inputWhy, inputs: effectiveInputs ?? {} }), null, 2));
+        let lastRules: string | undefined;
+        const rules = () => {
+          const sources = agent.getSystemPromptContextSources?.();
+          if (!sources) return;
+          const text = sources.filter(s => s.sourceType === "project_rules")
+            .map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included";
+          if (text !== lastRules) { lastRules = text; detail("rules", text); }
+        };
+        agent.addObserver?.({
+          onActivity: e => { rules(); detail("progress", `${e.phase} · step ${e.step}`); },
+          onToolStart: e => {
+            rules();
+            const subject = e.args.path ?? e.args.file_path;
+            detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
+          },
+          onToolEnd: e => {
+            detail("tool", `${e.tool} · ${e.denied ? "denied" : e.success ? "succeeded" : "failed"}`);
+            gate();
+          },
+        });
+      }
       // Prompts render the effective inputs (collected, then the caller's); the stored unit keeps only the caller's.
       const promptUnit: WorkUnit = effectiveInputs === unit.inputs ? unit : { ...unit, inputs: effectiveInputs };
       if (unit.agentTaskId) {
@@ -830,7 +858,13 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const greenPrompt = tdd && redEvidence ? `${prompt}\n\n${tddGreenProtocol(redEvidence)}` : prompt;
       const budgetFailure = this.contextBudgetFailure(agent, unit, greenPrompt, promptUnit.inputs);
       if (budgetFailure) return budgetFailure;
-      const turn = await agent.runTurn(greenPrompt, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) });
+      const memory = captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", ctx.memoryBatch);
+      const child = unit.id, attempt = unit.agentTaskId ?? unit.id;
+      const refs = ctx.memoryEvidenceRefs ?? [];
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = refs.length && memory.entries.length && unit.authorizedScope?.length ? `\nYou may return only a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (at most 400 characters), and evidence_ref selected from ${JSON.stringify(refs)}. Restrict scope_paths to ${JSON.stringify(unit.authorizedScope)}. Return [] if none.` : "";
+      const turn = await withChildMemory({ ...memory, displayWorkspace: ctx.workspace ?? config.workspace }, () =>
+        agent.runTurn(greenPrompt + instruction, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) }));
       if (turn.capacity?.pendingMessageRetained !== false && turn.persistence?.durable !== false) {
         ctx.messagesSubmitted?.();
         this.recordRenderedInputs(unit, promptUnit.inputs);
@@ -856,6 +890,11 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const completion = agent.getCompletionSummary();
       const summary = completion?.summary;
       const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence, completion?.notes);
+      if (outcome.kind === "completed" && instruction && summary && ctx.memoryBatch && !ctx.signal?.aborted) {
+        try { queueChildFindings(ctx.memoryBatch, { snapshot: memory, findings: parseDistillation(summary, binding),
+          refs, scope: unit.authorizedScope ?? [] }); }
+        catch { /* Invalid output has no memory authority. */ }
+      }
       if (!turn.verification?.command) return outcome;
       const verification = {
         command: turn.verification.command,

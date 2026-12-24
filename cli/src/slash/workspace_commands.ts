@@ -1,3 +1,5 @@
+import { addHunkFeedback, previewHunkRejection, applyHunkEdit, withdrawHunkRejection } from "../core/hunk_feedback.js";
+import { createHash } from "node:crypto";
 import { knowledgeSuggestionAudit } from "../knowledge_suggestions.js";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -90,7 +92,7 @@ function parseDiffScope(token: string | undefined): DiffReviewScope | undefined 
   return undefined;
 }
 
-function diff(ctx: SlashContext): SlashOutcome {
+async function diff(ctx: SlashContext): Promise<SlashOutcome> {
   const cwd = workspace(ctx);
   const rawArgs = ctx.args.trim();
 
@@ -117,6 +119,40 @@ function diff(ctx: SlashContext): SlashOutcome {
   const headMatch = rawArgs.match(/^(\S+)(?:\s+([\s\S]*))?$/);
   const head = headMatch?.[1]?.toLowerCase();
   const afterHead = headMatch?.[2] ?? "";
+
+  if (head === "hunk") {
+    const match = /^(comment|reject|withdraw|preview|apply|undo)\s+([a-f0-9-]{32,64})(?:\s+([\s\S]*))?$/.exec(afterHead);
+    if (!match) return reply("diff", "Usage: /diff hunk <comment|reject|withdraw|preview|apply|undo> <id> [comment]", false);
+    const [, intent, id, message = ""] = match;
+    try {
+      if (intent === "comment" || intent === "reject") {
+        if (ctx.host.isBusy?.()) throw new Error("Hunk review is unavailable while a turn is active");
+        const result = addHunkFeedback(cwd, tracker, id, intent, message);
+        return reply("diff", JSON.stringify(result));
+      }
+      if (intent === "withdraw") {
+        if (ctx.host.isBusy?.()) throw new Error("Hunk review is unavailable while a turn is active");
+        return reply("diff", JSON.stringify(withdrawHunkRejection(cwd, tracker, id, message)));
+      }
+      if (intent === "preview") return reply("diff", JSON.stringify(previewHunkRejection(cwd, tracker, id)));
+      if (ctx.host.isBusy?.()) throw new Error("Hunk edits are unavailable while a turn is active");
+      if (agent.getApprovalMode() === "read-only" || ctx.host.app.getConfig().readOnly) throw new Error("Read-only session");
+      const approved = await ctx.host.requestApproval?.("edit_file", { detail: `Confirm hunk ${intent} ${id}` }, ctx.signal);
+      if (!approved || ctx.signal.aborted) throw new Error("Hunk edit was not approved");
+      await applyHunkEdit(cwd, tracker, id, intent === "undo", async (rel, before, after) => {
+        const protection = agent.getSecurityManager().isPathProtected(path.resolve(cwd, rel));
+        if (protection.protected) throw new Error(protection.reason || "Protected path");
+        const expected_sha256 = createHash("sha256").update(before).digest("hex");
+        const result = before
+          ? await agent.getBridge().executeTool("edit_file", { path: rel, old_content: before, new_content: after, expected_sha256 })
+          : await agent.getBridge().executeTool("write_file", { path: rel, content: after, overwrite: true, expected_sha256 });
+        return result.success;
+      }, () => agent.noteHunkMutation());
+      return reply("diff", JSON.stringify({ ok: true, reverify: true }));
+    } catch (err) {
+      return reply("diff", JSON.stringify({ ok: false, error: errorText(err) }), false);
+    }
+  }
 
   // `/diff review <path> [done|todo|clear]` — durable per-file reviewed toggle
   if (head === "review") {

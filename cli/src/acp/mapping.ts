@@ -74,6 +74,8 @@ type Event<T extends SidecarEvent["type"]> = Extract<SidecarEvent, { type: T }>;
  * The key type makes a missing entry a compile error, and a test compares the keys with the union in protocol.ts.
  */
 export const SIDECAR_EVENT_DISPOSITION: Record<SidecarEvent["type"], { disposition: "mapped" | "consumed" | "dropped"; why: string }> = {
+  "child.detail": { disposition: "dropped", why: "Delegate detail is available to clients that subscribe to the child stream" },
+  "child.snapshot": { disposition: "dropped", why: "ACP does not request child stream snapshots" },
   hello: { disposition: "consumed", why: "session start: the protocol version and the capabilities `receipt` and `tool.detail` are required" },
   initialized: { disposition: "consumed", why: "session start: the answer to the adapter's own initialize" },
   "session.resumed": { disposition: "consumed", why: "experimental session resume acknowledgement is followed by history replay and current state" },
