@@ -1,3 +1,4 @@
+import { captureChildMemory, withChildMemory, parseDistillation, mergeChildFindings } from "./child_memory.js";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { HarnessConfig } from "../types.js";
@@ -769,7 +770,7 @@ export function setupSpineHandlersImpl(this: any): void {
   this.spine.registerHandler("spawn_subagent", async (args: any, context: any) => {
     const ready = prepareTransient.call(this, args, context);
     if ("error" in ready) return ready;
-    const { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants } = ready;
+    const { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, memory } = ready;
     const dispatch = activeDelegate.get(this);
     if (dispatch && dispatch.snapshot !== ready.snapshot) {
       return { success: false, output: "", error: "Delegate inputs changed after preparation. Retry the group." };
@@ -842,11 +843,19 @@ export function setupSpineHandlersImpl(this: any): void {
         detail("approval", `${approved ? "Approved" : "Declined"}: ${args[0]}`);
         return approved;
       });
-      const reportPromise = subagent.runSubagent(subPrompt, childConfirm, delegatedController.signal);
+      const child = randomUUID(), attempt = randomUUID();
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = memory.entries.length ? `
+Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (400 characters maximum), and evidence_ref (a parent recorded operation reference). Return [] if none.` : "";
+      const reportPromise = withChildMemory(memory, () => subagent.runSubagent(subPrompt + instruction, childConfirm, delegatedController.signal));
       // These references describe the actual child system message and its inclusion reasons.
       const sources = subagent.getSystemPromptContextSources?.() as import("./context_inventory.js").ContextSourceItemInput[] | undefined;
       detail("rules", sources?.filter(s => s.sourceType === "project_rules").map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included");
       const report = await reportPromise;
+      if (report.completed && !delegatedController.signal.aborted && instruction) {
+        try { mergeChildFindings(memory.workspace, memory, parseDistillation(report.summary, binding)); }
+        catch { /* Malformed child output cannot change parent knowledge. */ }
+      }
       const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
       completed = subResult.completed;
       detail("status", subResult.completed ? "completed" : subResult.reason ?? "failed");
@@ -1411,6 +1420,7 @@ export function prepareTransient(this: TransientHost, args: unknown, context: { 
       : {}),
   };
 
-  const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared])).digest("hex");
-  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, requestedInputs, derivedDiff: !!prepared.base };
+  const memory = captureChildMemory(workspace, profile, cache);
+  const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared, memory.id])).digest("hex");
+  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, memory, requestedInputs, derivedDiff: !!prepared.base };
 }

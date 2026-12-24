@@ -85,7 +85,7 @@ describe("D-03: Nexus state is not a workspace change", () => {
       assert.equal(getGitInfo(repo).dirtyCount, 0, "header (session.state git.dirty) counts Nexus state");
       assert.equal(gitStatusLine(prompts.at(-1)!), "0", "the model's [Git Status] line counts Nexus state");
       assert.equal(slash("git", repo).output, "Working tree clean.", "/git lists Nexus state");
-      assert.match(slash("diff", repo).output, /^Working tree clean/);
+      assert.match((await slash("diff", repo)).output, /^Working tree clean/);
       assert.match(slash("commit", repo).output, /nothing to commit/);
       assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf-8" }), "", "the user's own git status lists .nexus/");
       assert.equal(fs.readFileSync(path.join(repo, ".git", "info", "exclude"), "utf-8").includes(".nexus"), false, "recording a receipt must not write Git metadata");
@@ -113,13 +113,13 @@ describe("D-03: Nexus state is not a workspace change", () => {
       assert.equal(getGitInfo(repo).dirtyCount, 1);
       assert.equal(gitStatusLine(prompts.at(-1)!), "1");
       assert.equal(slash("git", repo).output, " M base.txt");
-      assert.match(slash("diff", repo).output, /^diff --git a\/base.txt b\/base.txt/);
+      assert.match((await slash("diff", repo)).output, /^diff --git a\/base.txt b\/base.txt/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
 
-  test("an untracked user file is counted once, and /diff does not call the tree clean", () => {
+  test("an untracked user file is counted once, and /diff does not call the tree clean", async () => {
     const repo = freshRepo();
     try {
       fs.mkdirSync(path.join(repo, ".nexus"));
@@ -127,7 +127,7 @@ describe("D-03: Nexus state is not a workspace change", () => {
       fs.writeFileSync(path.join(repo, "new.txt"), "new\n");
       assert.equal(getGitInfo(repo).dirtyCount, 1);
       assert.equal(slash("git", repo).output, "?? new.txt");
-      const diff = slash("diff", repo).output;
+      const diff = (await slash("diff", repo)).output;
       assert.doesNotMatch(diff, /Working tree clean/);
       assert.match(diff, /1 untracked/);
     } finally {
@@ -195,14 +195,14 @@ describe("D-03: Nexus state is not a workspace change", () => {
     }
   });
 
-  test("/diff names staged files rather than calling the tree clean", () => {
+  test("/diff names staged files rather than calling the tree clean", async () => {
     const repo = freshRepo();
     try {
       fs.writeFileSync(path.join(repo, "staged.txt"), "s\n");
       fs.writeFileSync(path.join(repo, "base.txt"), "staged edit\n");
       execSync("git add staged.txt base.txt", { cwd: repo });
       fs.writeFileSync(path.join(repo, "loose.txt"), "u\n");
-      assert.equal(slash("diff", repo).output, "No unstaged changes to tracked files; 1 untracked, 2 staged (see /git).");
+      assert.equal((await slash("diff", repo)).output, "No unstaged changes to tracked files; 1 untracked, 2 staged (see /git).");
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
