@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ChildDetailStream, CHILD_DETAIL_MAX_BYTES, CHILD_DETAIL_MAX_EVENTS } from "../src/core/child_detail_stream.js";
