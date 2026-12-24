@@ -38,7 +38,7 @@ export async function verifyRuntime(dir: string, publicKey: string): Promise<Run
     }
   }
   await inventory(dir);
-  if (allowed.size) throw new DesktopError("denied", "Missing runtime file");
+  if (allowed.size) throw new DesktopError("denied", "Missing runtime file: " + allowed.values().next().value);
   for (const f of manifest.files) {
     const file = path.join(dir, ...f.path.split("/"));
     const real = await fs.realpath(file), base = await fs.realpath(dir);

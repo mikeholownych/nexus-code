@@ -13,6 +13,9 @@ files:
 extraResources:
   - from: packaging/staged/local
     to: runtime/local
+  # electron-builder omits a source root's node_modules directory by default.
+  - from: packaging/staged/local/node_modules
+    to: runtime/local/node_modules
   - from: packaging/staged/remote
     to: runtime/remote
   - from: packaging/staged/trust.pem
