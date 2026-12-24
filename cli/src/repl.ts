@@ -342,6 +342,7 @@ export class InteractiveRepl {
       updatedAt: new Date().toISOString(),
       workspace: this.config.workspace,
       model: this.config.model,
+      ...(durableState.sandbox_mode === "dangerously_bypassed" || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       endpoint: persistableEndpoint(this.config.endpoint),
       messages,
       ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
@@ -423,7 +424,8 @@ export class InteractiveRepl {
     const facts = surfaceFacts(this.app, this.currentSessionId);
     const trusted = isWorkspaceTrusted(this.config.workspace, Boolean(this.config.readOnly));
     // SB-1: the one describer; the source is derived from the settings in force, never assumed to be managed policy.
-    const sandboxStatus = sandboxPostureText(sandboxPostureInputFromConfig(this.config));
+    const sandboxStatus = this.config.dangerouslyBypassApprovalsAndSandbox
+      ? "DANGEROUS BYPASS" : sandboxPostureText(sandboxPostureInputFromConfig(this.config));
     const trustStatus = trusted ? "trusted" : "untrusted (nexus trust .)";
     console.log(pc.dim(`mode: ${facts.mode} · sandbox: ${sandboxStatus} · workspace: ${trustStatus}`));
 

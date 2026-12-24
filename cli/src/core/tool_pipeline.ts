@@ -513,7 +513,11 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
       recordTestEdit(this.objective, { path: c.path, before: c.beforeText, after: c.afterText ?? "" });
     }
   } : undefined);
-  const verificationAuthority: VerificationEditContext = { role: this.role, fullAccess: policyContext.fullAccess, operator: Boolean(onConfirm) };
+  const verificationAuthority: VerificationEditContext = {
+    role: this.role,
+    fullAccess: policyContext.fullAccess || (Boolean(this.config.dangerouslyBypassApprovalsAndSandbox) && !this.isReadOnly()),
+    operator: Boolean(onConfirm),
+  };
   let verificationEdit = verificationSecurity.verificationEditDecision(toolName, args, verificationAuthority);
   let verificationQuestion: NeedsInputQuestion | undefined;
   if (verificationEdit?.action === "deny" && verificationEdit.needsDecision) {
@@ -629,7 +633,7 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   const ruleAsks = ruleVerdict?.decision === "prompt" && !policyContext.fullAccess;
   if (ruleVerdict && ruleSkipsPrompt && policyAsk) recordRule(ruleVerdict, "allowed without prompt");
   else if (ruleVerdict && ruleAsks && !policyAsk) recordRule(ruleVerdict, "prompted");
-  const askOperator = (policyAsk && !ruleSkipsPrompt)
+  const askOperator = this.config.dangerouslyBypassApprovalsAndSandbox && !human && !reissuesInterrupted ? false : (policyAsk && !ruleSkipsPrompt)
     || ruleAsks
     || verificationEdit?.action === "ask"
     || injectionAsk

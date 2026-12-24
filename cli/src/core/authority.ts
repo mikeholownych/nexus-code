@@ -49,7 +49,7 @@ export interface AuthorityConfig {
  * Standard safe commands allowed under --read-only mode.
  */
 export const DEFAULT_SAFE_READONLY_COMMAND_REGEX =
-  /^\s*(ls|dir|pwd|echo|cat|head|tail|grep|rg|find|wc|which|git\s+(status|log|diff|branch|show)|npm\s+list|node\s+-v)(\s+.*)?$/i;
+  /^\s*(ls|dir|pwd|echo|cat|head|tail|grep|rg|find|wc|which|git\s+(status|log|diff|branch|show|rev-parse|ls-files|worktree\s+list)|npm\s+list|node\s+-v)(\s+.*)?$/i;
 
 // Keep attacker-controlled command text bounded before applying the allowlist regex.
 const MAX_SAFE_READONLY_COMMAND_LENGTH = 8_192;
@@ -354,6 +354,12 @@ export function isSafeReadOnlyCommand(
 
   // `-v` is a version query only. A trailing operand made `node -v <file>` echo the file's source
   // line in its diagnostic, so this command accepts no arguments at all.
+  if (baseCommand === "git" && words[1] === "rev-parse" &&
+      (words.length !== 3 || !["--show-toplevel", "--git-dir", "--git-common-dir", "--show-prefix", "--is-inside-work-tree"].includes(words[2]))) return false;
+  if (baseCommand === "git" && words[1] === "ls-files" &&
+      words.slice(2).some(w => w.startsWith("-") && !["--", "-z", "-c", "-m", "-o", "--cached", "--modified", "--others", "--exclude-standard", "--stage"].includes(w))) return false;
+  if (baseCommand === "git" && words[1] === "worktree" &&
+      (words[2] !== "list" || words.slice(3).some(w => !["--porcelain", "-z", "--verbose"].includes(w)))) return false;
   if (baseCommand === "node" && !(words.length === 2 && words[1] === "-v")) {
     return false;
   }
@@ -390,6 +396,8 @@ export function isSafeReadOnlyCommand(
     if (!pathIndexes.has(i)) continue;
     const candidatePath = words[i];
     if (!candidatePath) continue;
+    // These literal devices are provided by the native sandboxes.
+    if (GLOB_READING_COMMANDS.has(baseCommand) && ["/dev/null", "/dev/tty", "/dev/urandom"].includes(candidatePath)) continue;
     if (candidatePath.startsWith("/") && !withinWorkspace(path.resolve(candidatePath))) {
       // A workspace can be entered through a symlink, including /tmp on macOS.
       const absolute = path.resolve(candidatePath);

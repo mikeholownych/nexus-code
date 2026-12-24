@@ -422,6 +422,27 @@ export function isDockerAvailable(): boolean {
 
 const SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec";
 
+/** Resolve a linked checkout without invoking Git or trusting repository configuration. */
+export function linkedWorktreeMetadata(workspace: string): { common: string; gitDir: string; objects: string } | undefined {
+  try {
+    const root = fs.realpathSync(workspace);
+    const marker = path.join(root, ".git");
+    const stat = fs.lstatSync(marker);
+    if (!stat.isFile() || stat.size > 4096) return undefined;
+    const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(fs.readFileSync(marker, "utf8"));
+    if (!match) return undefined;
+    const gitDir = fs.realpathSync(path.resolve(root, match[1]));
+    const common = fs.realpathSync(path.resolve(gitDir, "../.."));
+    if (path.basename(common) !== ".git" || path.dirname(gitDir) !== path.join(common, "worktrees")) return undefined;
+    if (fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim() !== "../..") return undefined;
+    const backlink = fs.readFileSync(path.join(gitDir, "gitdir"), "utf8").trim();
+    if (fs.realpathSync(path.resolve(gitDir, backlink)) !== marker) return undefined;
+    const objects = path.join(common, "objects");
+    if (fs.realpathSync(objects) !== objects || !fs.statSync(objects).isDirectory()) return undefined;
+    return { common, gitDir, objects };
+  } catch { return undefined; }
+}
+
 function resolveSeatbeltWorkspace(workspace: string): string {
   const resolved = path.resolve(workspace);
   try { return fs.realpathSync(resolved); } catch { /* retain paths for workspaces planned before creation */ }
@@ -487,6 +508,15 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   }
   for (const parent of pathParents) {
     allow.push(`(allow file-read-metadata (literal ${quoteProfilePath(parent)}))`);
+  }
+  const linked = linkedWorktreeMetadata(absWorkspace);
+  if (linked) {
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(linked.common)}))`);
+    if (!options.readOnlyHost) {
+      for (const dir of [linked.gitDir, linked.objects]) {
+        allow.push(`(allow file-write* (subpath ${quoteProfilePath(dir)}))`);
+      }
+    }
   }
   const deny: string[] = [];
   const hardVisibilityMasks = new Set(directoriesToHide(state.root));
@@ -1275,9 +1305,8 @@ export function wrapSandboxedCommand(
   const dockerSandboxAvailable = dependencies.dockerSandboxAvailable ?? (() => isSandboxAvailable("docker"));
   const seatbeltAvailable = dependencies.seatbeltAvailable ?? isSeatbeltAvailable;
   const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
-  const usesSeatbelt = mode === "seatbelt" || (mode === "auto" && process.platform === "darwin");
   const networkRequested = options.network !== false && (options.network === true || sandboxNetworkEnabled());
-  const absWorkspace = usesSeatbelt ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
+  const absWorkspace = resolveSeatbeltWorkspace(workspace);
   const shell = options.shell || "bash";
 
   if (mode === "none") {
@@ -1378,7 +1407,11 @@ export function wrapSandboxedCommand(
       }
 
       bwrapArgs.push("--tmpfs", "/");
+      const linked = linkedWorktreeMetadata(absWorkspace);
       const knownDirectories = new Set<string>(["/"]);
+      const linkedNeedsLaterCreation = linked && (isPathWithin(linked.common, "/tmp") ||
+        (userHome !== "/" && isPathWithin(linked.common, userHome)));
+      if (linked && !linkedNeedsLaterCreation) appendDirectoryTree(bwrapArgs, linked.common, knownDirectories);
       for (const mountpoint of ["/dev", "/proc", "/tmp"]) {
         appendDirectoryTree(bwrapArgs, mountpoint, knownDirectories);
       }
@@ -1409,6 +1442,13 @@ export function wrapSandboxedCommand(
       if (workspaceNeedsLaterCreation) {
         const containingMount = homeIsUsable && isPathWithin(absWorkspace, userHome) ? userHome : "/tmp";
         appendDirectoryTree(bwrapArgs, absWorkspace, new Set(["/", containingMount]));
+      }
+      if (linked) {
+        if (linkedNeedsLaterCreation) {
+          const containingMount = userHome !== "/" && isPathWithin(linked.common, userHome) ? userHome : "/tmp";
+          appendDirectoryTree(bwrapArgs, linked.common, new Set(["/", containingMount]));
+        }
+        bwrapArgs.push("--ro-bind", linked.common, linked.common);
       }
       // Bind through inherited fd 3 so a rename or replacement of the source
       // pathname cannot redirect Bubblewrap to a different directory.
@@ -1460,6 +1500,12 @@ export function wrapSandboxedCommand(
       // HOME=/ means the host root remains visible read-only in this profile. If
       // Nexus credentials already exist there, mask them before binding a workspace.
       if (userHome === "/" && fs.existsSync("/.config/nexus")) bwrapArgs.push("--tmpfs", "/.config/nexus");
+      const linked = linkedWorktreeMetadata(absWorkspace);
+      if (linked) {
+        // Keep shared refs, configuration and hooks read-only.
+        bwrapArgs.push("--ro-bind", linked.common, linked.common,
+          "--bind", linked.gitDir, linked.gitDir, "--bind", linked.objects, linked.objects);
+      }
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
@@ -1473,7 +1519,23 @@ export function wrapSandboxedCommand(
       // environment, so a sandboxed command cannot see the operator's credentials either (read-only branch above
       // already starts from --clearenv with a fixed PATH/HOME).
       bwrapArgs.push("--clearenv");
-      for (const [name, value] of Object.entries(buildCommandEnvironment())) {
+      const commandEnv = buildCommandEnvironment();
+      // Resolve a workspace-local Cargo target through existing symlinks before passing it to the shell.
+      const target = commandEnv.CARGO_TARGET_DIR;
+      if (target) {
+        const absolute = path.resolve(absWorkspace, target);
+        let parent = absolute;
+        const suffix: string[] = [];
+        while (!fs.existsSync(parent) && parent !== path.dirname(parent)) {
+          suffix.unshift(path.basename(parent));
+          parent = path.dirname(parent);
+        }
+        try {
+          const canonical = path.join(fs.realpathSync(parent), ...suffix);
+          if (isPathWithin(canonical, absWorkspace)) commandEnv.CARGO_TARGET_DIR = canonical;
+        } catch { /* leave an unresolved target unchanged */ }
+      }
+      for (const [name, value] of Object.entries(commandEnv)) {
         bwrapArgs.push("--setenv", name, value);
       }
     }

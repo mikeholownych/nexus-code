@@ -31,6 +31,8 @@ export interface VerificationRecord {
   tree: string;
   verifier: string;
   recordedAt: string;
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
   /**
    * Hex HMAC-SHA256 of the other fields under the operator receipt key. Absent on a record written before the key
    * existed; those records do not authorise a merge.
@@ -70,6 +72,11 @@ function parseRecords<T extends object>(value: unknown, keys: readonly string[],
     for (const key of Object.keys(record)) if (!allowed.has(key)) throw new Error(`unexpected ${name} field '${key}'`);
     for (const key of [...keys, ...optional]) {
       if (optional.includes(key) && record[key] === undefined) continue;
+      if (key === "approvals_bypassed") {
+        if (record[key] !== true) throw new Error("invalid approvals_bypassed");
+        continue;
+      }
+      if (key === "sandbox_mode" && record[key] !== "dangerously_bypassed") throw new Error("invalid sandbox_mode");
       const maxLen = key === "branch" ? MAX_BRANCH_LENGTH : MAX_FIELD_LENGTH;
       if (typeof record[key] !== "string" || !(record[key] as string) || (record[key] as string).length > maxLen) {
         throw new Error(`${name}.${key} must be a short non-empty string`);
@@ -110,7 +117,7 @@ function parseRegistry(text: string): Registry {
     }
     return entry as unknown as RegistryEntry;
   });
-  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac"]);
+  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac", "sandbox_mode", "approvals_bypassed"]);
   const waivers = parseRecords<WaiverRecord>(root.waivers, ["branch", "head", "reason", "recordedAt"], "waivers");
   return {
     version: 1, ...(root.previous !== undefined ? { previous: root.previous as string } : {}), worktrees,

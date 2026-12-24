@@ -1431,16 +1431,16 @@ describe("the posture describer", () => {
     const all = (name: SandboxProfileName) => PROFILE_SPECS[name].residual.join("\n");
     const allProfiles = SANDBOX_PROFILE_NAMES.map(all).join("\n");
     assert.doesNotMatch(allProfiles, /engine auto with no engine available.*worker runs unconfined/i);
-    assert.match(allProfiles, /Bubblewrap uses namespaces without an additional Nexus seccomp filter/i);
+    assert.match(allProfiles, /Bubblewrap uses namespaces and the Nexus seccomp filter/i);
     assert.match(allProfiles, /macOS uses Seatbelt policy/i);
     assert.match(all(":workspace"), /broad host reads/);
     assert.match(all(":workspace"), /node_modules/);
     assert.match(all(":workspace"), /operator's user/);
-    assert.match(all(":network"), /unrestricted egress/);
+    assert.match(all(":network"), /host allowlist proxy/);
     assert.match(all(":network"), /broad host reads/);
     assert.match(all(":read-only"), /operator's user/);
     assert.doesNotMatch(all(":read-only"), /broad host reads/);
-    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /without an additional Nexus seccomp filter/);
+    for (const name of SANDBOX_PROFILE_NAMES) assert.match(all(name), /Nexus seccomp filter/);
   });
 });
 

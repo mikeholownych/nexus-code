@@ -170,6 +170,8 @@ export type SidecarEvent =
         trusted: boolean;
         /** The effective sandbox profile (`:workspace`, `:read-only`, `:network` or `unconfined`); additive (SB-1). */
         profile?: string;
+        sandbox_mode?: "dangerously_bypassed";
+        approvals_bypassed?: boolean;
       };
     }
   | { type: "assistant.delta"; turn_id: string; text: string }

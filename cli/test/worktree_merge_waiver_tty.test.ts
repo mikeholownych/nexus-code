@@ -97,7 +97,7 @@ for (const parent of ["/tmp", "/var/tmp"]) {
     const command = [
       "test -f .git",
       "touch linked-control && echo control > linked-control",
-      ...(parent === "/tmp" ? ["test ! -e ../../../.git/HEAD"] : []),
+      "test -r ../../../.git/HEAD",
       "! touch ../../../.git/refs/heads/main.lock",
     ].join(" && ");
     const launch = wrapSandboxedCommand(command, f.dir, { mode: "bwrap", network: false });

@@ -49,6 +49,8 @@ export interface SessionData extends DurableTaskState {
   id: string;
   workspace: string;
   model: string;
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
 }
 
 export interface SessionIndexEntry {
@@ -243,6 +245,7 @@ export class SessionManager {
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
+      ...(session.sandbox_mode === "dangerously_bypassed" ? { sandbox_mode: session.sandbox_mode, approvals_bypassed: true } : {}),
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
       createdAt: session.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),

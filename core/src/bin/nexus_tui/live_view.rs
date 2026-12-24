@@ -2879,6 +2879,9 @@ fn format_posture_summary(state: &LiveState) -> String {
     let endpoint = s.endpoint_kind.as_deref().unwrap_or("local");
     let mut parts = vec![endpoint.to_string()];
     if let Some(p) = &s.posture {
+        if p.approvals_bypassed || p.sandbox_mode.as_deref() == Some("dangerously_bypassed") {
+            parts.push("DANGEROUS BYPASS".to_string());
+        }
         parts.push(if p.trusted { "trusted" } else { "untrusted" }.to_string());
         let sandbox = p.sandbox.split(" (").next().unwrap_or_default();
         let scope = match sandbox {
@@ -2977,21 +2980,37 @@ fn render_frontier_header(
         "nexus".to_string()
     };
     let left_room = usize::from(cols[0].width.saturating_sub(3));
-    let left_fit = suffix(&left_label, left_room);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                left_fit,
-                Style::default().fg(if matches!(state.link, Link::Crashed { .. }) {
-                    theme::CALLOUT_ROSE
-                } else {
-                    theme::PROSE
-                }),
-            ),
-        ])),
-        cols[0],
-    );
+    let bypassed = s.posture.as_ref().is_some_and(|p| {
+        p.approvals_bypassed || p.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+    });
+    let mut left_spans = vec![Span::raw("  ")];
+    let label_room = if bypassed {
+        let badge = "DANGEROUS BYPASS";
+        left_spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(theme::WARNING)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let remaining = left_room.saturating_sub(badge.width() + 3);
+        if remaining > 0 {
+            left_spans.push(Span::raw(" · "));
+        }
+        remaining
+    } else {
+        left_room
+    };
+    if label_room > 0 {
+        left_spans.push(Span::styled(
+            suffix(&left_label, label_room),
+            Style::default().fg(if matches!(state.link, Link::Crashed { .. }) {
+                theme::CALLOUT_ROSE
+            } else {
+                theme::PROSE
+            }),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
 
     let pill_style = if inspector_visible {
         Style::default()
@@ -3347,7 +3366,20 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                 segments.push((
                     5,
                     vec![
-                        Span::styled(format!(" · sandbox: {}", posture.sandbox), muted),
+                        Span::styled(
+                            if posture.approvals_bypassed
+                                || posture.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+                            {
+                                " · DANGEROUS BYPASS".to_string()
+                            } else {
+                                format!(" · sandbox: {}", posture.sandbox)
+                            },
+                            if posture.approvals_bypassed {
+                                Style::default().fg(theme::WARNING)
+                            } else {
+                                muted
+                            },
+                        ),
                         Span::styled(
                             posture
                                 .profile_to_show()
@@ -5226,6 +5258,8 @@ mod tests {
         state.session.context_limit = Some(100);
         state.session.endpoint_kind = Some("local".into());
         state.session.posture = Some(crate::protocol::PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "auto".into(),
             sandbox: ":workspace (bwrap, network off, operator)".into(),
             trusted: true,
@@ -5298,9 +5332,32 @@ mod tests {
     }
 
     #[test]
+    fn dangerous_bypass_is_visible_in_status() {
+        let mut state = ready();
+        state.session.posture = Some(crate::protocol::PostureInfo {
+            sandbox_mode: Some("dangerously_bypassed".into()),
+            approvals_bypassed: true,
+            mode: "auto".into(),
+            sandbox: "dangerously_bypassed".into(),
+            trusted: true,
+            profile: Some("unconfined".into()),
+        });
+        let mut terminal = Terminal::new(TestBackend::new(100, 2)).unwrap();
+        terminal
+            .draw(|frame| {
+                render_frontier_header(frame, frame.area(), &state, false, false);
+            })
+            .unwrap();
+        assert!(terminal.backend().to_string().contains("DANGEROUS BYPASS"));
+        assert!(format_posture_summary(&state).contains("DANGEROUS BYPASS"));
+    }
+
+    #[test]
     fn framed_composer_reflows_at_the_inner_edge_and_keeps_safety_visible() {
         let mut state = ready();
         state.session.posture = Some(crate::protocol::PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "review".into(),
             sandbox: "off".into(),
             trusted: false,

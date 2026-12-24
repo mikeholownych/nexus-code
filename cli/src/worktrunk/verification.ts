@@ -30,9 +30,14 @@ function errorCode(error: unknown): string | undefined {
 
 /** Length-prefixed fields, so a value cannot absorb the separator. `mac` is not an input. */
 export function receiptSigningInput(record: Omit<VerificationRecord, "mac">): Buffer {
-  const fields = [record.branch, record.head, record.tree, record.verifier, record.recordedAt];
+  const bypassed = record.sandbox_mode === "dangerously_bypassed" && record.approvals_bypassed === true;
+  if ((record.sandbox_mode !== undefined || record.approvals_bypassed !== undefined) && !bypassed) {
+    throw new Error("incomplete receipt execution posture");
+  }
+  const fields = [record.branch, record.head, record.tree, record.verifier, record.recordedAt,
+    ...(bypassed ? ["dangerously_bypassed", "true"] : [])];
   const body = fields.map((field) => `${Buffer.byteLength(field, "utf8")}\n${field}`).join("\n");
-  return Buffer.from(`${RECEIPT_MAC_VERSION}\n${body}`, "utf8");
+  return Buffer.from(`${bypassed ? "nexus-worktree-receipt-v2" : RECEIPT_MAC_VERSION}\n${body}`, "utf8");
 }
 
 export function receiptMac(key: Buffer, record: Omit<VerificationRecord, "mac">): string {
@@ -103,7 +108,8 @@ export function readReceiptKey(home: string): Buffer | undefined {
 
 function macMatches(key: Buffer, record: VerificationRecord): boolean {
   if (!record.mac || !/^[0-9a-f]{64}$/.test(record.mac)) return false;
-  const expected = Buffer.from(receiptMac(key, record), "hex");
+  let expected: Buffer;
+  try { expected = Buffer.from(receiptMac(key, record), "hex"); } catch { return false; }
   const given = Buffer.from(record.mac, "hex");
   return timingSafeEqual(expected, given);
 }
@@ -288,7 +294,7 @@ export function captureVerificationState(workspace: string): WorkingState | unde
  * (the state captured before the verifier started) nothing is recorded if the working state is no longer that state:
  * an edit made while the verifier ran was not tested. Never throws.
  */
-export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
+export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome(), dangerousBypass = false): boolean {
   try {
     const repo = openRepo(workspace);
     const entry = currentEntry(repo);
@@ -310,6 +316,7 @@ export function recordVerification(workspace: string, verifier: string, expected
       tree: state.tree,
       verifier: redactSecrets(verifier).slice(0, 200) || "verifier",
       recordedAt: new Date().toISOString(),
+      ...(dangerousBypass ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
     };
     const mac = receiptMac(key, body);
     updateRegistry(repo.commonDir, (reg) => {
@@ -336,13 +343,14 @@ export interface RecordRequest {
   before?: WorkingState;
   /** Operator home that holds the receipt key. Defaults to the same home merge checks. */
   home?: string;
+  dangerousBypass?: boolean;
 }
 
 /** The agent's recording step: a receipt only for a passing, deliverable-bound, configured-or-independent run on the state that was tested. */
 export function recordVerificationIfEligible(workspace: string, request: RecordRequest): boolean {
   if (request.unrecordableWorktree || request.dryRun || !request.verifierSucceeded || !request.hasExecuted || !request.deliverableBound || !request.verified) return false;
   if (!request.before) return false;
-  return recordVerification(workspace, request.verifier, request.before, request.home);
+  return recordVerification(workspace, request.verifier, request.before, request.home, request.dangerousBypass);
 }
 
 /**

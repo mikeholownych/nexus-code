@@ -92,3 +92,24 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 ## Example
 
 [`examples/sandbox-profiles/`](../examples/sandbox-profiles/) prints the effective profile of each of the three profiles with `nexus doctor --json`; it needs no model.
+
+
+## Explicit dangerous bypass
+
+For an operator-controlled session, `--dangerously-bypass-approvals-and-sandbox`
+or `--dangerously-skip-permissions` runs commands on the host and skips ordinary
+approval prompts. Use only in an environment you independently trust and isolate.
+Workspace configuration cannot enable this mode. Managed policy restrictions,
+read-only roles and worktree isolation requirements continue to apply. The flag
+cannot be combined with sandbox, worktree, read-only or approval options.
+
+The CLI and TUI display a warning. Session records and audit exports identify
+bypassed sessions, and worktree verification receipts authenticate the bypass
+fields with their HMAC. Resuming a session without the flag does not enable
+bypass and retains its recorded history.
+
+Linked checkouts expose the shared Git directory read-only. Their own Git
+metadata and the shared object store are writable for staging. Shared refs,
+configuration and hooks remain read-only. The shared object store can be
+modified by commands in this profile, so use separate clones when isolation
+from other checkouts is required.

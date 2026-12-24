@@ -709,6 +709,9 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
       omitted.push({ artefact: artefactPath, reason: "after redaction the sensitive-content check still classified part of it as a credential (or the classifier failed), so it was left out" });
     }
   };
+  if (session.sandbox_mode === "dangerously_bypassed" || raw.sandbox_mode === "dangerously_bypassed") {
+    generated("receipts/execution-posture.json", "evidence_provenance", { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true }, v => JSON.stringify(v, null, 2));
+  }
   const asJson = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
   const exportJson = loaded.exportJson;
   if (isObject(exportJson.export)) exportJson.export.exportedAt = createdAt;

@@ -48,7 +48,7 @@ export function parseSandboxValue(raw: string | true | undefined): { engine?: Sa
 }
 
 const SHARED_RESIDUAL = [
-  "Bubblewrap uses namespaces without an additional Nexus seccomp filter; macOS uses Seatbelt policy",
+  "Bubblewrap uses namespaces and the Nexus seccomp filter; macOS uses Seatbelt policy",
   "sandboxed commands still run as the operator's user, not a separate account",
   "MCP servers and plugins are not sandboxed",
 ] as const;
@@ -78,7 +78,7 @@ export const PROFILE_SPECS: Record<SandboxProfileName, { readOnly: boolean; netw
     readOnly: false,
     network: true,
     summary: "--sandbox --sandbox-network: as :workspace, with the network on",
-    residual: ["unrestricted egress: no domain filter in the sandbox, so anything a command can read it can also send", ...WRITE_RESIDUAL, ...SHARED_RESIDUAL],
+    residual: ["Bubblewrap uses a host allowlist proxy; data can still be sent to allowed hosts", ...WRITE_RESIDUAL, ...SHARED_RESIDUAL],
   },
 };
 

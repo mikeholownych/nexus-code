@@ -641,6 +641,7 @@ export function setupSpineHandlersImpl(this: any): void {
       verified: isVerified,
       verifier: this.verificationEvidence?.command || this.config.authoritativeVerifierCommand?.trim() || "verifier",
       before: verificationStateBefore,
+      dangerousBypass: Boolean(this.config.dangerouslyBypassApprovalsAndSandbox),
     });
     // Files a passing run covered are verified; ones it did not cover stay for a later run to cover.
     if (verifierSucceeded && hasExecuted && this.verificationEvidence?.isDeliverableBound && this.verificationEvidence.definitionBound !== false) {

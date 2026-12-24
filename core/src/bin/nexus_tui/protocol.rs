@@ -21,6 +21,10 @@ pub struct PostureInfo {
     pub mode: String,
     pub sandbox: String,
     pub trusted: bool,
+    #[serde(default)]
+    pub sandbox_mode: Option<String>,
+    #[serde(default)]
+    pub approvals_bypassed: bool,
     /// The effective sandbox profile (`:workspace`, `:read-only`, `:network` or `unconfined`). Absent from an older sidecar.
     #[serde(default)]
     pub profile: Option<String>,
@@ -719,6 +723,8 @@ mod tests {
     #[test]
     fn profile_to_show_hides_an_unconfined_profile_when_the_sandbox_text_is_off_or_none() {
         let posture = |sandbox: &str, profile: Option<&str>| PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "review".into(),
             sandbox: sandbox.into(),
             trusted: true,
@@ -791,6 +797,8 @@ mod tests {
                 busy: false,
                 session: None,
                 posture: Some(PostureInfo {
+                    sandbox_mode: None,
+                    approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: "off".into(),
                     trusted: false,
@@ -819,6 +827,8 @@ mod tests {
                 busy: false,
                 session: None,
                 posture: Some(PostureInfo {
+                    sandbox_mode: None,
+                    approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: ":workspace (bwrap, network off, --sandbox :workspace)".into(),
                     trusted: true,

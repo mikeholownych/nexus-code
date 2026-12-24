@@ -1475,6 +1475,7 @@ export class SidecarServer {
         updatedAt: now,
         workspace: config.workspace,
         model: config.model,
+        ...(durableState.sandbox_mode === "dangerously_bypassed" || config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
         endpoint: persistableEndpoint(config.endpoint),
         messages,
         ...(typeof agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: agent.getInferenceContextManifests() } : {}),
@@ -1782,9 +1783,10 @@ export class SidecarServer {
       endpoint_kind: facts.endpoint_kind,
       posture: {
         mode: facts.mode,
-        sandbox: sandboxPostureText(sandboxInput),
+        sandbox: config.dangerouslyBypassApprovalsAndSandbox ? "dangerously_bypassed" : sandboxPostureText(sandboxInput),
         trusted,
         profile: describeSandboxPosture(sandboxInput).profile,
+        ...(config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       },
     };
   }
@@ -2000,6 +2002,8 @@ export function createSidecarProgram(): Command {
     .option("--planner-endpoint <url>", "Inference endpoint for the planner model")
     .option("--coder-model <name>", "Model for code implementation")
     .option("--coder-endpoint <url>", "Inference endpoint for the coder model")
+    .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run without sandbox or approval prompts")
+    .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
     .option("--approve", "Require operator approval before edits and shell commands")
     .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
     .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -2051,7 +2055,9 @@ async function main(argv: string[]): Promise<void> {
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
   if (options.continue) options.resume ??= true;
-  const configured = buildConfig(options);
+  const dangerousBypass = options.dangerouslyBypassApprovalsAndSandbox === true || options.dangerouslySkipPermissions === true;
+  const configured = buildConfig(options, { dangerousBypass });
+  if (dangerousBypass) console.error("WARNING: DANGEROUS BYPASS active. Approvals and sandboxing are disabled.");
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
   if (sandboxRefusal) throw new Error(sandboxRefusal);
   const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });

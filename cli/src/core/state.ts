@@ -207,6 +207,8 @@ export interface CompactionProvenanceRecord {
 }
 
 export interface DurableTaskState {
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
   schemaVersion: number;
   taskId: string;
   sessionId: string;
