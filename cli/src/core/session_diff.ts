@@ -154,8 +154,14 @@ function sha256Buffer(buf: Buffer): string {
   return createHash("sha256").update(buf).digest("hex");
 }
 
-function safeSessionFileStem(sessionId: string): string {
+function legacySessionFileStem(sessionId: string): string {
   return sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 120) || "session";
+}
+
+function safeSessionFileStem(sessionId: string, workspace: string): string {
+  const readable = sessionId.replace(/[^A-Za-z0-9._-]/g, "_").slice(0, 48) || "session";
+  const identity = createHash("sha256").update(`${sessionId}\0${path.resolve(workspace)}`).digest("hex").slice(0, 32);
+  return `${readable}-${identity}`;
 }
 
 function normalizeRelPath(workspace: string, filePath: string): string | null {
@@ -394,11 +400,11 @@ export class SessionDiffTracker {
   }
 
   public getLedgerPath(sessionId: string = this.sessionId): string {
-    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId)}.diff-ledger.json`);
+    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId, this.workspace)}.diff-ledger.json`);
   }
 
   public getSnapshotArtifactPath(sessionId: string = this.sessionId): string {
-    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId)}.review-snapshot.json`);
+    return path.join(this.sessionsDir, `${safeSessionFileStem(sessionId, this.workspace)}.review-snapshot.json`);
   }
 
   /** Switch to another session (e.g., on /resume or /new) and load its durable ledger. */
@@ -460,10 +466,15 @@ export class SessionDiffTracker {
 
   private loadLedger(sessionId: string): SessionDiffLedgerData {
     const file = this.getLedgerPath(sessionId);
-    if (!fs.existsSync(file)) return this.emptyLedger(sessionId);
-    try {
-      const parsed = JSON.parse(fs.readFileSync(file, "utf8")) as Partial<SessionDiffLedgerData>;
-      if (parsed && parsed.version === DIFF_LEDGER_VERSION && parsed.files && typeof parsed.files === "object") {
+    const legacyFile = path.join(this.sessionsDir, `${legacySessionFileStem(sessionId)}.diff-ledger.json`);
+    for (const candidate of [file, ...(legacyFile === file ? [] : [legacyFile])]) {
+      if (!fs.existsSync(candidate)) continue;
+      try {
+        const parsed = JSON.parse(fs.readFileSync(candidate, "utf8")) as Partial<SessionDiffLedgerData>;
+        if (parsed?.sessionId !== sessionId || typeof parsed.workspace !== "string" || path.resolve(parsed.workspace) !== this.workspace) {
+          continue;
+        }
+        if (parsed.version === DIFF_LEDGER_VERSION && parsed.files && typeof parsed.files === "object" && !Array.isArray(parsed.files)) {
         const baseCommit =
           typeof parsed.baseCommit === "string" && /^[0-9a-f]{7,64}$/i.test(parsed.baseCommit)
             ? parsed.baseCommit
@@ -477,9 +488,10 @@ export class SessionDiffTracker {
           turnOrder: Array.isArray(parsed.turnOrder) ? parsed.turnOrder.filter((t) => typeof t === "string") : [],
           files: parsed.files,
         };
+        }
+      } catch {
+        // A corrupt or ambiguous legacy ledger is never rebound to a new identity.
       }
-    } catch {
-      // Corrupt ledger falls back safely without throwing; review explicitly notes missing baseline if needed.
     }
     return this.emptyLedger(sessionId);
   }

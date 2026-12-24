@@ -272,8 +272,8 @@ export class SidecarServer {
     } catch (err) {
       resumed = { ok: false, message: `Could not resume ${this.resume ?? "latest"}: ${errorText(err)}` };
     }
-    // A resume that found nothing to restore is a fresh start: the model detection it skipped runs now.
-    if (this.resume && !resumed?.ok) void this.app.getAgent().detectPlaceholderModel();
+    // A failed requested resume remains blocked instead of silently creating a replacement conversation.
+    if (this.resume && !resumed?.ok) this.resumeRecoveryRequired = true;
     this.emitSessionState();
     if (resumed) this.emit({ type: "notice", text: resumed.message });
     if (isNexusDirPermissive()) {
@@ -1521,7 +1521,21 @@ export class SidecarServer {
     if (protocolRequestId && session.workspace && path.resolve(session.workspace) !== path.resolve(this.app.getConfig().workspace ?? process.cwd())) {
       return { ok: false, message: "The requested session belongs to a different workspace." };
     }
-    if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    const recovery = manager.recoverSession(session.id, {
+      expectedWorkspace: this.app.getConfig().workspace,
+      workspacePaths: [this.app.getAgent().getWorkspacePathIdentity()],
+      candidateTracker: this.app.getAgent().getCandidateTracker(),
+      worktreeManager: this.app.getAgent().getWorktreeManager(),
+      authorityEngine: this.app.getAgent().getAuthorityEngine(),
+      currentConfig: { readOnly: this.app.getConfig().readOnly, fullAccess: this.app.getConfig().fullAccess },
+    });
+    if (!recovery) return { ok: false, message: `Session ${session.id} could not be recovered from its durable state.` };
+    if (session.worktreeBinding && !recovery.state.worktreeBinding) {
+      return { ok: false, message: `Session ${session.id} records a worktree binding that its durable state does not contain.` };
+    }
+    if (recovery.state.worktreeBinding) this.app.getAgent().restoreSessionWorktree(recovery);
+    else if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    else return { ok: false, message: `Session workspace is unavailable: ${session.workspace || "unknown"}` };
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.sessionId = session.id;
     this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;

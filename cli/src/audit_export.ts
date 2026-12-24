@@ -328,9 +328,30 @@ function stateFile(dir: string, id: string): string {
 }
 
 /** Whether the store holds a record under exactly this id. `index.json` of the session store is its index, not a session. */
-function storeHas(dir: string, store: AuditStore, id: string): boolean {
-  if (store === "sessions" && id === "index") return false;
-  return fs.lstatSync(stateFile(dir, id), { throwIfNoEntry: false })?.isFile() === true;
+function storeRecordId(dir: string, store: AuditStore, id: string): string | undefined {
+  if (store !== "sessions") {
+    return fs.lstatSync(stateFile(dir, id), { throwIfNoEntry: false })?.isFile() === true ? id : undefined;
+  }
+  if (id === "index") return undefined;
+  if (!fs.existsSync(dir)) return undefined;
+  const candidates = new Set<string>();
+  for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!name.isFile() || !name.name.endsWith(".json") || name.name === "index.json" || name.name.startsWith(".corrupt-") ||
+        name.name.endsWith(".diff-ledger.json") || name.name.endsWith(".review-snapshot.json") || name.name.endsWith(".review-ledger.json")) continue;
+    const physicalId = name.name.slice(0, -".json".length);
+    if (physicalId === id) {
+      candidates.add(physicalId);
+      continue;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, name.name), "utf8"));
+      if (raw && typeof raw === "object" && [raw.sessionId, raw.taskId, raw.id].some(alias => alias === id)) candidates.add(physicalId);
+    } catch {
+      // A malformed file can be selected only by its exact physical key. Its error is surfaced by snapshotStore.
+    }
+  }
+  if (candidates.size > 1) throw new AuditExportError("usage", `${id} matches more than one session record; specify a unique session id`);
+  return [...candidates][0];
 }
 
 /** The subject's own files, each read once, under the store's guard when the store has one. Nothing is written. */
@@ -665,13 +686,16 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
 
   // 3. The subject: found by its exact id, its files read once, loaded from a private copy.
   const dirs: Record<AuditStore, string> = { tasks: request.tasksDir ?? defaultTaskStateDir(), sessions: request.sessionsDir ?? defaultSessionsDir() };
-  const present = (["tasks", "sessions"] as const).filter((store) => (request.store === undefined || request.store === store) && storeHas(dirs[store], store, id));
+  const present = (["tasks", "sessions"] as const)
+    .filter((store) => request.store === undefined || request.store === store)
+    .map((store) => ({ store, physicalId: storeRecordId(dirs[store], store, id) }))
+    .filter((entry): entry is { store: AuditStore; physicalId: string } => entry.physicalId !== undefined);
   if (present.length === 0) throw new AuditExportError("subject_not_found", `no task or session has the id ${id}${request.store ? ` in the ${request.store} store` : ""} (the id must be exact; a prefix is not accepted)`);
   if (present.length > 1) usage(`${id} is both a task and a session; say which with --store tasks or --store sessions`);
-  const store = present[0];
-  const snapshot = snapshotStore(dirs[store], store, id);
+  const { store, physicalId } = present[0];
+  const snapshot = snapshotStore(dirs[store], store, physicalId);
   omitted.push(...snapshot.omitted);
-  const loaded = loadFromPrivateCopy(snapshot, id, now);
+  const loaded = loadFromPrivateCopy(snapshot, physicalId, now);
   const { session } = loaded;
   const raw = snapshot.raw;
   if (loaded.rewritten) {

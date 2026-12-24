@@ -1231,6 +1231,9 @@ export class AutonomousAgent {
     taskId: string,
     options: TaskRecoveryOptions = {}
   ): Promise<TaskRecoveryResult> {
+    // Receipt authority is task- and candidate-specific. Drop it before any
+    // recovery attempt, including a record with no receipt list.
+    this.activeValidationReceipt = undefined;
     const recoveryResult = this.stateManager.recoverTaskState(taskId, {
       expectedWorkspace: this.config.workspace,
       candidateTracker: this.candidateTracker,
@@ -1245,22 +1248,9 @@ export class AutonomousAgent {
 
     const state = recoveryResult.state;
     this.currentTaskId = state.taskId;
-    // Switch to the recorded worktree before restoring the recovered envelope: setWorkspace() resets the
-    // conversation, so restoring first would silently drop the messages, objective, archive and findings that
-    // recovery just read from disk. The binding is authoritative only after the state manager validated it.
-    if (state.worktreeBinding && recoveryResult.worktreeStatus === "consistent") {
-      this.activeWorktree = {
-        taskId: state.worktreeBinding.taskId,
-        worktreePath: state.worktreeBinding.worktreePath,
-        branch: state.worktreeBinding.branch,
-        kind: state.worktreeBinding.kind ?? "task",
-        ...readWorktreeDestination(state.worktreeBinding),
-        ...(readWorktreeMergedTip(state.worktreeBinding) ? { mergedTip: readWorktreeMergedTip(state.worktreeBinding) } : {}),
-      };
-      // Remember the checkout the task was resumed from so /merge and /discard can return there.
-      this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
-      this.switchWorktreeWorkspace(state.worktreeBinding.worktreePath);
-    }
+    // Enter a validated binding before restoring the conversation: setWorkspace
+    // resets messages, so the order is part of session recovery correctness.
+    this.restoreSessionWorktree(recoveryResult);
     this.activePlan = state.activePlan || [];
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
@@ -1324,10 +1314,7 @@ export class AutonomousAgent {
     // verifier independence after recovery.
     this.persistProgress({ unverifiedChangesPending: true });
 
-    if (state.validationReceipts && state.validationReceipts.length > 0) {
-      const activeReceipt = state.validationReceipts.find((r) => r.status === "PASSED");
-      this.activeValidationReceipt = activeReceipt;
-    }
+    this.activeValidationReceipt = recoveryResult.activeValidationReceipt;
 
     return recoveryResult;
   }
@@ -1448,6 +1435,25 @@ export class AutonomousAgent {
 
   public getActiveWorktree(): ActiveWorktree | undefined {
     return this.activeWorktree;
+  }
+
+  /** Apply only a worktree binding that the durable state manager validated during recovery. */
+  public restoreSessionWorktree(recovery: TaskRecoveryResult): void {
+    const binding = recovery.state.worktreeBinding;
+    if (!binding) return;
+    if (recovery.worktreeStatus !== "consistent") {
+      throw new Error(`Session worktree binding is ${recovery.worktreeStatus}; the recorded checkout was not opened.`);
+    }
+    this.activeWorktree = {
+      taskId: binding.taskId,
+      worktreePath: binding.worktreePath,
+      branch: binding.branch,
+      kind: binding.kind ?? "task",
+      ...readWorktreeDestination(binding),
+      ...(readWorktreeMergedTip(binding) ? { mergedTip: readWorktreeMergedTip(binding) } : {}),
+    };
+    this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
+    this.switchWorktreeWorkspace(binding.worktreePath);
   }
 
   /**
