@@ -1,12 +1,25 @@
-import { createHash, createHmac, randomBytes } from "node:crypto";
+import { createHash } from "node:crypto";
 import type { ChatMessage, ToolDefinition } from "../types.js";
 import type { UsageReport } from "../usage.js";
 import { stableToolDefinitions } from "./tool_grammar_provider.js";
 import { textOf } from "../protocols/common.js";
 
 const digest = (text: string) => createHash("sha256").update(text).digest("hex");
-// Route identities are pseudonymized only for this process. Prompt digests remain deterministic.
-const routeFingerprintKey = randomBytes(32);
+// Route identities are compared by equality and never passed to a hash function.
+// Only the process-local tag is exposed in measurements.
+const routeTags = new Map<string, number>();
+let nextRouteTag = 1;
+function routeTag(route: PrefixRouteIdentity): number {
+  const key = JSON.stringify([route.host, route.workspace, route.principal, route.endpoint,
+    route.adapter, route.model, route.trusted, route.routeRevision ?? "", route.sourceRevision ?? ""]);
+  let tag = routeTags.get(key);
+  if (tag === undefined) {
+    if (routeTags.size >= 64) routeTags.clear();
+    tag = nextRouteTag++;
+    routeTags.set(key, tag);
+  }
+  return tag;
+}
 
 /** Identity contains no credentials. Account is an opaque process-local principal marker. */
 export interface PrefixRouteIdentity {
@@ -119,9 +132,9 @@ export function serializePromptPrefix(
   const prefixDigest = digest(prefix);
   // The wire prefix covers active system/rules/facts and adapted tools. Trust and route changes
   // invalidate even when their current rendered text happens to be identical.
-  const fingerprint = createHmac("sha256", routeFingerprintKey).update(JSON.stringify([route.host, route.workspace, route.principal, route.endpoint,
-    route.adapter, route.model, route.trusted, route.routeRevision ?? "", route.sourceRevision ?? "", prefixDigest,
-    digest(JSON.stringify(eligible)), digest(JSON.stringify(stableToolDefinitions(tools)))])).digest("hex");
+  const contentFingerprint = digest(JSON.stringify([prefixDigest, digest(JSON.stringify(eligible)),
+    digest(JSON.stringify(stableToolDefinitions(tools)))]));
+  const fingerprint = `${routeTag(route)}:${contentFingerprint}`;
   return { payload, fingerprint, prefixDigest, prefixBytes: Buffer.byteLength(prefix, "utf8") };
 }
 
