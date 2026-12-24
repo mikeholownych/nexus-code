@@ -325,7 +325,7 @@ pub enum Event {
         #[serde(default)]
         session: Option<String>,
         #[serde(default)]
-        posture: Option<PostureInfo>,
+        posture: Option<Box<PostureInfo>>,
         /// Surface facts (v1.1.4 I-3); each is absent from older sidecars.
         #[serde(default)]
         read_only: Option<bool>,
@@ -810,14 +810,14 @@ mod tests {
                 git: None,
                 busy: false,
                 session: None,
-                posture: Some(PostureInfo {
+                posture: Some(Box::new(PostureInfo {
                     sandbox_mode: None,
                     approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: "off".into(),
                     trusted: false,
                     profile: None,
-                }),
+                })),
                 read_only: None,
                 context_tokens: None,
                 context_limit: None,
@@ -841,14 +841,14 @@ mod tests {
                 git: None,
                 busy: false,
                 session: None,
-                posture: Some(PostureInfo {
+                posture: Some(Box::new(PostureInfo {
                     sandbox_mode: None,
                     approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: ":workspace (bwrap, network off, --sandbox :workspace)".into(),
                     trusted: true,
                     profile: Some(":workspace".into()),
-                }),
+                })),
                 read_only: None,
                 context_tokens: None,
                 context_limit: None,
