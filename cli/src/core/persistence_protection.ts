@@ -11,6 +11,7 @@ import { readRegistry } from "../worktrunk/registry.js";
 import { openRepo } from "../worktrunk/repo.js";
 import { MAX_POINTER_BYTES, parseGitfilePointer, readSmallFile, untrustedCheckoutReason } from "./checkout_trust.js";
 import { ensurePrivateDir, writePrivateFile, appendPrivateFile } from "./durable_file.js";
+import type { DurableOperationState, OperationGitUnit } from "./operation.js";
 
 export class SensitivePersistenceError extends Error {
   constructor(destination: string) {
@@ -637,15 +638,16 @@ export function redactTaskStateForPersistence<T extends {
   }
 
   const stateRecord = value as unknown as UnknownRecord;
-  const goalJournalMask = maskGoalJournalField(stateRecord.goalJournal, stateRecord, selectedWorkspace, boundary);
-  const goalProgressMask = maskGoalProgressField(stateRecord.goalProgress, stateRecord, selectedWorkspace, boundary);
+  const operation = (value as unknown as { operation: DurableOperationState }).operation;
+  const goalPayload = operation?.goalPayload;
+  const goalJournalMask = maskGoalJournalField(goalPayload?.journal ?? stateRecord.goalJournal, stateRecord, selectedWorkspace, boundary);
+  const goalProgressMask = maskGoalProgressField(goalPayload?.progress ?? stateRecord.goalProgress, stateRecord, selectedWorkspace, boundary);
   const preserveOperationGitPaths = hasValidatedOperationGitPaths(value as any, selectedWorkspace);
-  const operation = (value as any).operation;
-  const operationGit = operation?.git;
+  const operationGit = operation?.git!;
   const integrationBranch = preserveOperationGitPaths && operation.id === value.taskId
     ? resolveOperationIntegrationBranch(value.taskId, operationGit)
     : undefined;
-  const operationUnits = Object.values(operationGit?.units ?? {}) as any[];
+  const operationUnits = Object.values(operationGit?.units ?? {});
   const preserveUnitBranches = preserveOperationGitPaths
     ? operationUnits.map((unit) => {
         if (typeof unit.branch !== "string") return false;
@@ -672,24 +674,29 @@ export function redactTaskStateForPersistence<T extends {
       : {}),
     ...(preserveOperationGitPaths ? {
       operation: {
-        ...(value as any).operation,
+        ...operation,
         git: {
           ...operationGit,
           repoRoot: OPERATION_GIT_PATH_PLACEHOLDER,
           baseDir: OPERATION_GIT_PATH_PLACEHOLDER,
           integrationWorktree: OPERATION_GIT_PATH_PLACEHOLDER,
           ...(integrationBranch ? { integrationBranch: WORKTREE_BRANCH_PLACEHOLDER } : {}),
-          units: Object.fromEntries(Object.entries(operationGit.units ?? {}).map(([id, unit]: [string, any], index) => [
+          units: Object.fromEntries(Object.entries(operationGit.units ?? {}).map(([id, unit], index) => [
             id,
             { ...unit, worktree: OPERATION_GIT_PATH_PLACEHOLDER, ...(preserveUnitBranches[index] ? { branch: WORKTREE_BRANCH_PLACEHOLDER } : {}) },
           ])),
         },
       },
     } : {}),
-    ...(goalJournalMask ? { goalJournal: goalJournalMask.masked } : {}),
-    ...(goalProgressMask ? { goalProgress: goalProgressMask.masked } : {}),
+    ...(!goalPayload && goalJournalMask ? { goalJournal: goalJournalMask.masked } : {}),
+    ...(!goalPayload && goalProgressMask ? { goalProgress: goalProgressMask.masked } : {}),
   };
-  const protectedValue = redactForPersistence(masked);
+  if (goalPayload) Object.assign(masked, { operation: {
+    ...(masked as unknown as { operation: DurableOperationState }).operation,
+    goalPayload: { ...goalPayload, journal: goalJournalMask?.masked ?? goalPayload.journal,
+      progress: goalProgressMask?.masked ?? goalPayload.progress },
+  } });
+  const protectedValue = redactForPersistence(masked) as typeof masked & { operation: DurableOperationState };
   if (preserveOperationGitPaths &&
       Object.keys(operationGit.units ?? {}).length !== Object.keys(protectedValue.operation.git.units ?? {}).length) {
     throw new Error("Operation git unit identities collide during persistence protection");
@@ -727,8 +734,28 @@ export function redactTaskStateForPersistence<T extends {
         },
       },
     } : {}),
-    ...(goalJournalMask ? { goalJournal: goalJournalMask.restore((protectedValue as unknown as UnknownRecord).goalJournal) } : {}),
-    ...(goalProgressMask ? { goalProgress: goalProgressMask.restore((protectedValue as unknown as UnknownRecord).goalProgress) } : {}),
+    ...(goalPayload && protectedValue.operation?.goalPayload ? { operation: {
+      ...protectedValue.operation,
+      ...(preserveOperationGitPaths ? {
+        git: {
+          ...protectedValue.operation.git!,
+          repoRoot: operationGit.repoRoot, baseDir: operationGit.baseDir,
+          integrationWorktree: operationGit.integrationWorktree,
+          ...(integrationBranch ? { integrationBranch } : {}),
+          units: Object.fromEntries(Object.entries(protectedValue.operation.git!.units ?? {}).map(([id, unit]: [string, OperationGitUnit], index) => [
+            id, { ...unit, worktree: operationUnits[index].worktree,
+              ...(preserveUnitBranches[index] ? { branch: operationUnits[index].branch } : {}) },
+          ])),
+        },
+      } : {}),
+      goalPayload: {
+        ...protectedValue.operation.goalPayload,
+        journal: (goalJournalMask?.restore(protectedValue.operation.goalPayload.journal) ?? protectedValue.operation.goalPayload.journal) as typeof goalPayload.journal,
+        progress: (goalProgressMask?.restore(protectedValue.operation.goalPayload.progress) ?? protectedValue.operation.goalPayload.progress) as typeof goalPayload.progress,
+      },
+    } } : {}),
+    ...(!goalPayload && goalJournalMask ? { goalJournal: goalJournalMask.restore((protectedValue as unknown as UnknownRecord).goalJournal) } : {}),
+    ...(!goalPayload && goalProgressMask ? { goalProgress: goalProgressMask.restore((protectedValue as unknown as UnknownRecord).goalProgress) } : {}),
   };
 }
 

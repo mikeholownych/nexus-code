@@ -46,6 +46,7 @@ export class AmbiguousSessionResumeError extends Error {
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
  */
 export interface SessionData extends DurableTaskState {
+  activeGoal?: { version: 1; id: string };
   id: string;
   workspace: string;
   model: string;
@@ -220,6 +221,19 @@ export class SessionManager {
     return withStateStoreGuard(this.sessionsDir, () => this.saveSessionLocked(session, workspacePath));
   }
 
+  /** Link an operation to its owning conversation. Forks deliberately omit this reference. */
+  public linkGoal(id: string, workspace: string, goalId: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+      this.saveSessionLocked(
+        { ...(existing ?? {}), id, workspace, activeGoal: { version: 1, id: goalId } },
+        undefined,
+        WorkspacePath.fromSelectedWorkspace(workspace),
+      );
+    });
+  }
+
   private saveSessionLocked(
     session: Partial<SessionData> & { id: string },
     workspacePath?: WorkspacePath,
@@ -234,7 +248,12 @@ export class SessionManager {
     const sessionId = session.sessionId || session.id;
     const workspace = session.workspace || session.workspacePath || process.cwd();
 
+    const previous = this.stateManager.hasTaskState(taskId)
+      ? this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : []) as SessionData
+      : undefined;
+    const activeGoal = session.activeGoal ?? previous?.activeGoal;
     const fullState: SessionData = {
+      ...(activeGoal?.version === 1 && /^goal-[a-f0-9-]+$/.test(activeGoal.id) ? { activeGoal } : {}),
       schemaVersion: session.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
       taskId,
       sessionId,

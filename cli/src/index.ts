@@ -310,6 +310,7 @@ async function startRepl(options: any): Promise<void> {
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
+  if (options.continue) resumeId = app.getSessionManager().listSessions().find(s => path.resolve(s.workspace) === path.resolve(config.workspace))?.id ?? "__no_workspace_session__";
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {
@@ -404,6 +405,7 @@ function commandOptions(cmd: Command): Record<string, any> {
       }
     }
   }
+  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
   return options;
 }

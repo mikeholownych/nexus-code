@@ -88,6 +88,9 @@ test("receipt.verify is experimental, BUSY during a turn, and returns the select
     fs.writeFileSync(logPath, `${JSON.stringify(linked)}\n`);
     const agent = {
       setApprovalMode() {}, bindSessionDiff() {}, setArchiveSink() {}, setProgressListener() {},
+      getContextBudget: () => ({ totalActiveTokens: 0, contextLimit: 65536 }),
+      getApprovalMode: () => "read-only",
+      getActivePlan: () => [],
       getFlightRecorder: () => ({ getLogPath: () => logPath }),
     };
     const app = {

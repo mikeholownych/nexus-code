@@ -63,12 +63,12 @@ describe("SidecarServer: capability negotiation", () => {
   test("initialize with an overlapping range is answered with the highest common version", async () => {
     await withSidecar(async ({ events, send }) => {
       await send({ type: "initialize", id: "i1", client: CLIENT, protocol_min: 1, protocol_max: 4 });
-      assert.deepEqual(events.at(-1), { v: 1, type: "initialized", id: "i1", protocol: PROTOCOL_MAX, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] });
+      assert.deepEqual(events.findLast((event) => event.type === "initialized"), { v: 1, type: "initialized", id: "i1", protocol: PROTOCOL_MAX, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] });
     });
     // No range: the version of the message itself.
     await withSidecar(async ({ events, send }) => {
       await send({ type: "initialize", id: "i2", client: CLIENT });
-      assert.deepEqual(events.at(-1), { v: 1, type: "initialized", id: "i2", protocol: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] });
+      assert.deepEqual(events.findLast((event) => event.type === "initialized"), { v: 1, type: "initialized", id: "i2", protocol: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] });
     });
   });
 
@@ -91,7 +91,7 @@ describe("SidecarServer: capability negotiation", () => {
       assert.equal(events.some((e) => e.type === "turn.result" && e.turn_id === "t1"), false, "no prompt runs under an unsupported protocol");
       // A compatible retry unblocks the connection.
       await send({ type: "initialize", id: "i2", client: CLIENT, protocol_min: 1, protocol_max: 3 });
-      assert.deepEqual(events.at(-1), { v: 1, type: "initialized", id: "i2", protocol: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] });
+      assert.deepEqual(events.findLast((event) => event.type === "initialized"), { v: 1, type: "initialized", id: "i2", protocol: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] });
       await send({ type: "prompt.submit", id: "t2", text: "say done" });
       await server.idle();
       assert.equal(events.find((e) => e.type === "turn.result" && e.turn_id === "t2")?.turn_id, "t2");
@@ -117,7 +117,7 @@ describe("SidecarServer: capability negotiation", () => {
       await send({ type: "initialize", id: "i2", client: CLIENT, protocol_min: 3, protocol_max: 2 });
       assert.equal(events.at(-1).code, "BAD_REQUEST");
       await send({ type: "initialize", id: "i3", client: CLIENT });
-      assert.equal(events.at(-1).type, "initialized");
+      assert.equal(events.some((event) => event.type === "initialized" && event.id === "i3"), true);
     });
   });
 
@@ -126,7 +126,7 @@ describe("SidecarServer: capability negotiation", () => {
       await send({ type: "prompt.submit", id: "t1", text: "work" });
       await waitForEvent(events, (e) => e.type === "session.state" && e.busy === true);
       await send({ type: "initialize", id: "i1", client: CLIENT });
-      assert.equal(events.at(-1).type, "initialized");
+      assert.equal(events.some((event) => event.type === "initialized" && event.id === "i1"), true);
       assert.equal(events.some((e) => e.type === "turn.result"), false, "the turn is still running");
       await server.idle();
       assert.equal(events.find((e) => e.type === "turn.result")?.turn.execution, "COMPLETED");
@@ -153,7 +153,7 @@ describe("SidecarServer: the experimental gate", () => {
       assert.equal(server.requireExperimental("x.test", "g1"), false);
       assert.deepEqual(events.at(-1), { v: 1, type: "error", id: "g1", code: "EXPERIMENTAL_DISABLED", message: "x.test is experimental: send initialize with experimental: true before using it." });
       await send({ type: "initialize", id: "i1", client: CLIENT, experimental: true });
-      assert.deepEqual(events.at(-1), { v: 1, type: "initialized", id: "i1", protocol: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: ["x.test"] });
+      assert.deepEqual(events.findLast((event) => event.type === "initialized"), { v: 1, type: "initialized", id: "i1", protocol: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: ["x.test"] });
       const before = events.length;
       assert.equal(server.requireExperimental("x.test", "g2"), true);
       assert.equal(events.length, before, "an enabled feature passes the gate silently");
@@ -167,7 +167,7 @@ describe("SidecarServer: the experimental gate", () => {
     for (const experimental of [undefined, false]) {
       await withSidecar(async ({ server, events, send }) => {
         await send({ type: "initialize", id: "i1", client: CLIENT, ...(experimental === undefined ? {} : { experimental }) });
-        assert.deepEqual(events.at(-1).experimental, []);
+        assert.deepEqual(events.findLast((event) => event.type === "initialized")?.experimental, []);
         assert.equal(server.requireExperimental("x.test", "g1"), false);
         assert.equal(events.at(-1).code, "EXPERIMENTAL_DISABLED");
       }, offered);

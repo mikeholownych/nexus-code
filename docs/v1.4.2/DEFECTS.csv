@@ -278,13 +278,13 @@ D276,High,70,DR137,D,1809,OPEN,,,,,,,,,,,
 D277,Medium,70,DR137,D,1810,OPEN,,,,,,,,,,,
 D278,High,71,DR138,D,1818,OPEN,,,,,,,,,,,
 D279,Medium,71,DR138,D,1819,OPEN,,,,,,,,,,,
-D280,Medium,71,DR139,D,1825,OPEN,,,,,,,,,,,
-D281,High,72,DR140,D,1833,OPEN,,,,,,,,,,,
-D282,High,72,DR140,D,1834,OPEN,,,,,,,,,,,
-D283,High,73,DR141,D,1842,OPEN,,,,,,,,,,,
-D284,High,73,DR141,D,1843,OPEN,,,,,,,,,,,
-D285,Medium,73,DR141,D,1844,OPEN,,,,,,,,,,,
-D286,Medium,73,DR142,D,1850,OPEN,,,,,,,,,,,
+D280,Medium,71,DR139,D,1825,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:38,DEFECT_REMEDIATION_PLAN.md DR139,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; integrated receipt limitations retained,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
+D281,High,72,DR140,D,1833,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_lifecycle.test.ts:491,DEFECT_REMEDIATION_PLAN.md DR140,bdcd07f67e5f8558e93094cb3b82ea77e8730ed3,Composition PASS: explicit cancelled resume refused; combined suite FAIL,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
+D282,High,72,DR140,D,1834,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_lifecycle.test.ts,DEFECT_REMEDIATION_PLAN.md DR140,bdcd07f67e5f8558e93094cb3b82ea77e8730ed3,Source implementation present; full lifecycle suite FAIL,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
+D283,High,73,DR141,D,1842,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:104,DEFECT_REMEDIATION_PLAN.md DR141,a9d27bf33c64ad109158b23e243f21ae7436ef8f,Node 24 focused PASS; scheduler and goal verdict distinguished,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
+D284,High,73,DR141,D,1843,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:14,DEFECT_REMEDIATION_PLAN.md DR141,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; explicit negative flags rejected,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
+D285,Medium,73,DR141,D,1844,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_verification.test.ts,DEFECT_REMEDIATION_PLAN.md DR141,a6ae3166a0f8ece92093023d8059c3200221a743,Manual distinguishes feature and hard requirement verification; review pending,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
+D286,Medium,73,DR142,D,1850,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:57,DEFECT_REMEDIATION_PLAN.md DR142,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; pending and accepted descopes preserved,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
 D287,High,74,DR143,C,1858,OPEN,,,,,,,,,,,
 D288,Medium,74,DR143,C,1859,OPEN,,,,,,,,,,,
 D289,Medium,74,DR144,C,1865,OPEN,,,,,,,,,,,

@@ -661,6 +661,8 @@ fn render_live_inner(
                 .collect();
             let posture = format_posture_summary(state);
             let data = InspectorData {
+                goal: state.goal.as_ref(),
+                goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
                 plan: &plan,
                 files: &files,
                 gate: &state.gate,
@@ -801,8 +803,14 @@ fn render_live_inner(
             );
         }
         Some(Overlay::Detail(detail)) => {
-            (layout.overlay_rows, layout.overlay_limit) =
-                render_detail(frame, transcript_area, detail, &state.workspace);
+            (layout.overlay_rows, layout.overlay_limit) = if let Some(child) =
+                state.child_detail.as_ref()
+                && child.key.child == detail.evidence
+            {
+                render_child_detail(frame, transcript_area, detail, child)
+            } else {
+                render_detail(frame, transcript_area, detail, &state.workspace)
+            };
         }
         Some(Overlay::Receipt(panel)) => {
             (layout.overlay_rows, layout.overlay_limit) =
@@ -1212,6 +1220,59 @@ fn render_review(
                     ));
                 }
 
+                if !session.hunk.anchors.is_empty()
+                    || session.hunk.edits.iter().any(|e| e["state"] == "applied")
+                {
+                    let open = session
+                        .hunk
+                        .feedback
+                        .iter()
+                        .filter(|f| f["state"] == "open")
+                        .count();
+                    let comments = session
+                        .hunk
+                        .feedback
+                        .iter()
+                        .filter(|f| f["kind"] == "comment")
+                        .count();
+                    head.extend(wrap_line(Line::from(Span::styled(
+                        format!("Hunks: [C] comment [R] reject [P] preview [U] undo · {open} open · {comments} comments"),
+                        muted,
+                    )), inner_width));
+                }
+                if let Some((_, text)) = &session.hunk.comment {
+                    head.extend(wrap_line(
+                        Line::from(Span::styled(
+                            format!(
+                                "Comment: {} [enter] save [esc] cancel",
+                                diff_view::safe_text(text)
+                            ),
+                            muted,
+                        )),
+                        inner_width,
+                    ));
+                }
+                if session.hunk.confirmation.is_some() {
+                    head.extend(wrap_line(
+                        Line::from(Span::styled("[y] apply inverse patch [n] cancel", muted)),
+                        inner_width,
+                    ));
+                }
+                for item in &session.hunk.feedback {
+                    if item["state"] == "open" || item["kind"] == "comment" {
+                        let msg = format!(
+                            "{} hunk {} {} {}",
+                            item["path"].as_str().unwrap_or(""),
+                            item["index"].as_u64().unwrap_or(0) + 1,
+                            item["kind"].as_str().unwrap_or(""),
+                            item["message"].as_str().unwrap_or("")
+                        );
+                        head.extend(wrap_line(
+                            Line::from(Span::styled(diff_view::safe_text(&msg), muted)),
+                            inner_width,
+                        ));
+                    }
+                }
                 if let Some((tone, msg)) = &session.banner {
                     let tone_color = match tone {
                         Tone::Good => theme::PASS,
@@ -2463,6 +2524,87 @@ fn duration(ms: u64) -> String {
 }
 
 /// Draws a tool call's full record; returns the rows available to it and the largest useful scroll.
+fn render_child_detail(
+    frame: &mut Frame,
+    area: Rect,
+    detail: &Detail,
+    child: &crate::protocol::child_detail::ChildDetail,
+) -> (usize, usize) {
+    let muted = Style::default().fg(MUTED);
+    let rect = modal(area, area.width, area.height);
+    let block = modal_block(" Delegate detail ").title_bottom(panel_keys());
+    let inner = block.inner(rect);
+    frame.render_widget(Clear, rect);
+    frame.render_widget(block, rect);
+    let pinned = inner.height.min(4);
+    let heading = Rect {
+        height: pinned,
+        ..inner
+    };
+    let body = Rect {
+        y: inner.y + pinned,
+        height: inner.height - pinned,
+        ..inner
+    };
+    let decision = |kind: &str| child.decisions.get(kind).map_or("Loading", String::as_str);
+    let header = vec![
+        Line::styled(
+            format!(
+                "Delegate · {} · {}",
+                diff_view::safe_text(&detail.subject),
+                diff_view::safe_text(decision("status"))
+            ),
+            Style::default().add_modifier(Modifier::BOLD),
+        ),
+        Line::styled(
+            format!("Gate: {}", diff_view::safe_text(decision("gate"))),
+            muted,
+        ),
+        Line::styled(
+            format!("Waiver: {}", diff_view::safe_text(decision("waiver"))),
+            muted,
+        ),
+        Line::styled(
+            if child.lost {
+                "History gap · earlier events omitted"
+            } else {
+                "Live delegate history"
+            },
+            muted,
+        ),
+    ];
+    frame.render_widget(Paragraph::new(header), heading);
+    let mut lines = Vec::new();
+    for (kind, title) in [
+        ("inputs", "Authorized inputs and hydration"),
+        ("rules", "Active rules and reasons"),
+        ("approval", "Approval"),
+    ] {
+        lines.push(Line::styled(
+            title,
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        for line in decision(kind).lines() {
+            lines.push(Line::raw(diff_view::safe_text(line)));
+        }
+        lines.push(Line::default());
+    }
+    lines.push(Line::styled(
+        "Tool timeline",
+        Style::default().add_modifier(Modifier::BOLD),
+    ));
+    for event in &child.events {
+        if event.kind == "tool" || event.kind == "progress" {
+            lines.push(Line::raw(format!(
+                "{} · {}",
+                event.seq,
+                diff_view::safe_text(&event.text)
+            )));
+        }
+    }
+    scroll_body(frame, body, lines, detail.scroll)
+}
+
 fn render_detail(
     frame: &mut Frame,
     area: Rect,
@@ -2890,6 +3032,22 @@ fn format_posture_summary(state: &LiveState) -> String {
         if let Some(profile) = p.profile_to_show() {
             parts.push(profile.trim_start_matches(':').to_string());
         }
+    }
+    if !s.role_routes.is_empty() {
+        let routes = s
+            .role_routes
+            .iter()
+            .map(|route| {
+                format!(
+                    "{}={}/{}",
+                    route.role,
+                    route.provider.as_deref().unwrap_or("default"),
+                    route.model
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("routes {routes}"));
     }
     parts.join(" · ")
 }
@@ -6054,6 +6212,40 @@ mod tests {
     }
 
     #[test]
+    fn dx3_child_panel_pins_gate_and_waiver_at_supported_widths() {
+        use crate::protocol::child_detail::{ChildDetail, ChildKey, ChildSnapshot};
+        let mut state = ready();
+        let key = ChildKey {
+            session: "s".into(),
+            parent: "p".into(),
+            child: "e1".into(),
+        };
+        let mut child = ChildDetail::new(key.clone());
+        let snapshot: ChildSnapshot = serde_json::from_value(serde_json::json!({
+            "session": key.session, "parent": key.parent, "child": key.child,
+            "seq": 5, "lost": true, "events": [],
+            "decisions": {"status":"running","gate":"blocked","waiver":"none","inputs":"scope A","rules":"rule A"}
+        })).unwrap();
+        assert!(child.snapshot(snapshot));
+        state.child_detail = Some(child);
+        state.overlay = Some(Overlay::Detail(Detail {
+            evidence: "e1".into(),
+            request: "d1".into(),
+            tool: "spawn_subagent".into(),
+            subject: "reviewer".into(),
+            record: Loaded::Waiting,
+            scroll: 0,
+        }));
+        for width in [85, 119, 120, 140] {
+            let screen = draw(&state, width, 24);
+            assert_shows(
+                &screen,
+                &["Delegate", "Gate: blocked", "Waiver: none", "History gap"],
+            );
+        }
+    }
+
+    #[test]
     fn empty_session_shows_identity_status_and_composer_only() {
         let screen = draw(&ready(), 100, 24);
         assert_shows(
@@ -7712,10 +7904,11 @@ mod tests {
         feed(
             &mut state,
             &[
-                r#"{"v":1,"type":"session.state","workspace":"/w/aihost","workspace_name":"aihost","model":"engineering/b0","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"context_tokens":49600,"context_limit":131072}"#,
+                r#"{"v":1,"type":"session.state","workspace":"/w/aihost","workspace_name":"aihost","model":"engineering/b0","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"context_tokens":49600,"context_limit":131072,"role_routes":[{"role":"planning","provider":"fixture","model":"planner-v1","revision":"r1"}]}"#,
                 r#"{"v":1,"type":"assistant.delta","turn_id":"t1","text":"Done."}"#,
             ],
         );
+        assert!(format_posture_summary(&state).contains("routes planning=fixture/planner-v1"));
         let mut ui = LivePresentation::default();
         ui.record_turn(
             Some("r1"),

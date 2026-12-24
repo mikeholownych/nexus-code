@@ -1,3 +1,4 @@
+import { captureChildMemory, withChildMemory, parseDistillation, mergeChildFindings, childMemoryEntries, childMemoryAllowsWrite, assertChildMemoryCurrent, hasChildMemoryContext } from "./child_memory.js";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
 import { HarnessConfig } from "../types.js";
@@ -24,6 +25,8 @@ import { snapshot } from "../file_diff.js";
 import pc from "picocolors";
 import { collectMaterialDependencies } from "../material_deps.js";
 import { DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFingerprint, RESUMED_WINDOW_REASON } from "./agent_support.js";
+import type { ConfirmHandler } from "./agent_support.js";
+import { refreshChildGate } from "./child_detail_gate.js";
 import type { AutonomousAgent } from "../agent.js";
 import type { KnowledgeGraph } from "../knowledge.js";
 import { ROLE_PROFILES, isReadOnlyRole, roleToolAllowList, type AgentRole } from "./roles.js";
@@ -87,6 +90,25 @@ export function createManageKnowledgeHandler(knowledge: KnowledgeGraph) {
   return async (args: any) => {
     try {
       const action = args?.action || "list";
+      const inherited = childMemoryEntries();
+      if (hasChildMemoryContext()) {
+        if (inherited === undefined) return { success: false, output: "", error: "Child memory workspace does not match the inherited scope." };
+        if (action === "set" || action === "delete" || !childMemoryAllowsWrite()) {
+          return { success: false, output: "", error: "Child memory is read-only; ask the parent to review a structured memory candidate." };
+        }
+        const entries = inherited.map(({ key, value, category }) => ({ key, value, category }));
+        if (action === "get") {
+          const entry = entries.find(item => item.key === (args.key || ""));
+          return { success: true, output: JSON.stringify({ found: Boolean(entry), entry }) };
+        }
+        if (action === "query") {
+          const query = String(args.key || args.value || "").toLowerCase();
+          const selected = entries.filter(item => (!args.category || item.category === args.category) &&
+            (!query || item.key.toLowerCase().includes(query) || item.value.toLowerCase().includes(query)));
+          return { success: true, output: JSON.stringify({ total: selected.length, entries: selected }) };
+        }
+        return { success: true, output: JSON.stringify({ total: entries.length, entries }) };
+      }
       if (action === "set") {
         return {
           success: false,
@@ -733,12 +755,14 @@ export function setupSpineHandlersImpl(this: any): void {
   this.spine.registerHandler("spawn_subagent", async (args: any, context: any) => {
     const ready = prepareTransient.call(this, args, context);
     if ("error" in ready) return ready;
-    const { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants } = ready;
+    const { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, memory } = ready;
     const dispatch = activeDelegate.get(this);
     if (dispatch && dispatch.snapshot !== ready.snapshot) {
       return { success: false, output: "", error: "Delegate inputs changed after preparation. Retry the group." };
     }
     if (this.activeTurn?.controller.signal.aborted) return {success:false, output:"", error:"Parent turn cancelled"};
+    try { if (memory.entries.length) assertChildMemoryCurrent(memory); }
+    catch { return { success: false, output: "", error: "Subagent memory scope changed before launch. Prepare a fresh delegation." }; }
     const releaseDelegationSlot = acquireTransientDelegationSlot(limits.maxActiveChildren);
     if (!releaseDelegationSlot) return { success: false, output: "", error: "Subagent not started: the active delegated-child limit is full." };
     if (limits.maxInferenceSteps !== undefined) {
@@ -780,9 +804,48 @@ export function setupSpineHandlersImpl(this: any): void {
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
-      const report = await subagent.runSubagent(subPrompt, this.activeTurn?.onConfirm, delegatedController.signal);
+      const child = randomUUID(), attempt = randomUUID();
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = memory.entries.length ? `
+Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (400 characters maximum), and evidence_ref (a parent recorded operation reference). Return [] if none.` : "";
+      const dispatchId = dispatch?.dispatch;
+      const detail = (kind: import("../protocol.js").ChildKind, text: string) => {
+        if (dispatchId !== undefined) this.observer?.onChildDetail?.({ dispatch: dispatchId, kind, text });
+      };
+      const gate = () => { if (dispatchId !== undefined) refreshChildGate(subagentConfig.workspace, detail); };
+      gate();
+      detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
+      detail("status", "running");
+      subagent.setObserver({
+        onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
+          const subject = e.args.path ?? e.args.file_path;
+          detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
+        },
+        onToolEnd: (e: { tool: string; success: boolean; denied?: boolean }) => {
+          detail("tool", `${e.tool} · ${e.denied ? "denied" : e.success ? "succeeded" : "failed"}`);
+          gate();
+        },
+        onActivity: (e: { phase: string; step: number }) => detail("progress", `${e.phase} · step ${e.step}`),
+      });
+      const confirm: ConfirmHandler | undefined = this.activeTurn?.onConfirm;
+      const childConfirm: ConfirmHandler | undefined = confirm && (async (...args) => {
+        detail("approval", `Approval pending for ${args[0]}`);
+        const approved = await confirm(...args);
+        detail("approval", `${approved ? "Approved" : "Declined"}: ${args[0]}`);
+        return approved;
+      });
+      const reportPromise = withChildMemory(memory, () => subagent.runSubagent(subPrompt + instruction, childConfirm, delegatedController.signal));
+      // These references describe the actual child system message and its inclusion reasons.
+      const sources = subagent.getSystemPromptContextSources?.() as import("./context_inventory.js").ContextSourceItemInput[] | undefined;
+      detail("rules", sources?.filter(s => s.sourceType === "project_rules").map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included");
+      const report = await reportPromise;
+      if (report.completed && !delegatedController.signal.aborted && instruction) {
+        try { mergeChildFindings(memory.workspace, memory, parseDistillation(report.summary, binding)); }
+        catch { /* Malformed child output cannot change parent knowledge. */ }
+      }
       const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
       completed = subResult.completed;
+      detail("status", subResult.completed ? "completed" : subResult.reason ?? "failed");
       needsInput = !!subResult.needsInput?.length;
       this.ui.stopSpinner(subResult.completed);
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
@@ -1344,6 +1407,19 @@ export function prepareTransient(this: TransientHost, args: unknown, context: { 
       : {}),
   };
 
-  const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared])).digest("hex");
-  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, derivedDiff: !!prepared.base };
+  const rawMemoryScope = requestedInputs.authorized_scope;
+  const memoryPaths = typeof rawMemoryScope === "string" && rawMemoryScope.trim()
+    ? rawMemoryScope.split(/[\r\n,]+/).map(value => value.trim()).filter(Boolean).map(value => {
+        if (value === ".") return "*";
+        return path.isAbsolute(value) && (value === workspace || value.startsWith(workspace + path.sep))
+          ? path.relative(workspace, value).split(path.sep).join("/") : value;
+      })
+    : [];
+  const memory = captureChildMemory(workspace, profile, cache, {
+    paths: memoryPaths,
+    stage: profile === "tester" ? "test" : "dev",
+    tools: delegatedToolAllowList,
+  });
+  const snapshot = createHash("sha256").update(JSON.stringify([workspace, prepared, memory.id])).digest("hex");
+  return { limits, profile, subPrompt, subagentConfig, inheritedWorktreeScope, delegatedToolAllowList, delegatedAuthorityGrants, snapshot, memory, requestedInputs, derivedDiff: !!prepared.base };
 }

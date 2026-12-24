@@ -29,7 +29,7 @@ const DRIVER = `
   const resources = [{ id: "r1", provider: new URL(endpoint).origin, endpoint, model: "m", capabilities: ["tools"], rank: 0 }];
   const store = new OperationStore(workspace, stateDir);
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", approvalMode: "auto", fullAccess: true },
+    baseConfig: { endpoint, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", sandbox: "auto", approvalMode: "auto", fullAccess: true },
     createAgent: (config, depth, opts) => {
       const agent = new AutonomousAgent(config, depth, undefined, opts);
       agent.stateManager = new DurableStateManager({ baseDir: stateDir, workspacePaths: [agent.primaryWorkspacePathIdentity] });
@@ -94,9 +94,8 @@ test("SI-7 / G-AI-5: a SIGKILL during a non-idempotent tool call is never silent
   fs.mkdirSync(home, { recursive: true });
   const stateDir = path.join(root, "tasks");
   const workspace = makeRepo({ "README.md": "base\n" });
-  const counter = path.join(root, "counter.txt");
-  const commandPid = path.join(root, "command.pid");
-  const command = `echo $$ > '${commandPid}'; echo ran >> '${counter}'; exec sleep 20`;
+  const counter = path.join(workspace, "counter.txt");
+  const command = `echo ran >> '${counter}'; exec sleep 20`;
   const gw: Gateway = await startGateway((n) =>
     n === 1
       ? { kind: "tools", calls: [{ name: "run_command", args: { command } }] }
@@ -179,7 +178,6 @@ test("SI-7 / G-AI-5: a SIGKILL during a non-idempotent tool call is never silent
     assert.equal(JSON.parse(fs.readFileSync(taskFile(), "utf8")).unverifiedChangesPending, true);
   } finally {
     for (const child of children) await reap(child);
-    try { process.kill(Number(fs.readFileSync(commandPid, "utf8").trim()), "SIGKILL"); } catch {}
     await gw.close();
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });

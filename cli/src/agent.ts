@@ -1,9 +1,10 @@
+import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
-import { LocalLlmClient, operatorSetting } from "./client.js";
+import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ModelRoutingRole, ToolCall, ToolDefinition } from "./types.js";
+import { createRoleClient, LocalLlmClient, operatorSetting } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
 import { ToolRegistry, createToolRegistry } from "./core/tool_registry.js";
@@ -64,7 +65,8 @@ import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/dura
 import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
-import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
 import type { SessionApprovalSink } from "./core/denied_approvals.js";
@@ -354,6 +356,8 @@ export class AutonomousAgent {
   private inheritedWorktreeScope?: { workspace: string; requireSandbox: true };
   private plannerClient: LocalLlmClient;
   private coderClient: LocalLlmClient;
+  private roleClients = new Map<ModelRoutingRole, LocalLlmClient>();
+  private activeInferenceRoute?: NonNullable<InferenceContextManifest["roleRoute"]>;
   private cognitiveRoutingEnabled: boolean = false;
   private activeTier: "planner" | "coder" = "planner";
   private tierStats = { plannerTurns: 0, coderTurns: 0 };
@@ -541,8 +545,17 @@ export class AutonomousAgent {
       throw new Error("Subagent workspace does not match its inherited worktree authority.");
     }
     const ws = config.workspace || process.cwd();
-    this.client = new LocalLlmClient(config);
-    if (config.plannerModel || config.coderModel) {
+    for (const role of Object.keys(config.roleRoutes ?? {}) as ModelRoutingRole[]) {
+      const client = createRoleClient(config, role);
+      if (client) this.roleClients.set(role, client);
+    }
+    const agentRoute: Partial<Record<NonNullable<HarnessConfig["role"]>, ModelRoutingRole>> = {
+      researcher: "search", architect: "planning", implementer: "coding", tester: "coding", reviewer: "goal_review",
+    };
+    const selectedRole = config.role ? agentRoute[config.role] : undefined;
+    this.client = (selectedRole ? this.roleClients.get(selectedRole) : undefined) ?? new LocalLlmClient(config);
+    const hasCognitiveRole = !config.role && Boolean(config.plannerModel || config.coderModel || this.roleClients.has("planning") || this.roleClients.has("coding"));
+    if (hasCognitiveRole) {
       this.cognitiveRoutingEnabled = true;
       // Role binding: a role's own provider, else its own (legacy) endpoint, else the main connection's provider.
       const plannerConfig: HarnessConfig = {
@@ -562,8 +575,8 @@ export class AutonomousAgent {
         apiKey: config.coderApiKey || config.apiKey,
         credentialOrigin: config.coderApiKey ? credentialOriginOf(config.coderEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
       };
-      this.plannerClient = new LocalLlmClient(plannerConfig, { role: "planner" });
-      this.coderClient = new LocalLlmClient(coderConfig, { role: "coder" });
+      this.plannerClient = this.roleClients.get("planning") ?? (config.plannerModel ? new LocalLlmClient(plannerConfig, { role: "planner" }) : this.client);
+      this.coderClient = this.roleClients.get("coding") ?? (config.coderModel ? new LocalLlmClient(coderConfig, { role: "coder" }) : this.client);
     } else {
       this.plannerClient = this.client;
       this.coderClient = this.client;
@@ -1600,6 +1613,17 @@ export class AutonomousAgent {
     return this.cognitiveRoutingEnabled;
   }
 
+  /** A role route is resolved once from operator configuration and never falls through to another role. */
+  public getRoleClient(role: ModelRoutingRole): LocalLlmClient | undefined {
+    return this.roleClients.get(role);
+  }
+
+  /** Effective operator route metadata for status surfaces. Credentials and headers are intentionally omitted. */
+  public getEffectiveRoleRoutes(): Array<{ role: ModelRoutingRole; provider?: string; model: string; revision?: string }> {
+    return (Object.entries(this.config.roleRoutes ?? {}) as Array<[ModelRoutingRole, NonNullable<HarnessConfig["roleRoutes"]>[ModelRoutingRole]]>)
+      .flatMap(([role, route]) => route ? [{ role, provider: route.provider, model: route.model, revision: route.revision }] : []);
+  }
+
   public selectCognitiveClient(step: number, recentMessages: ChatMessage[]): { client: LocalLlmClient; tier: "planner" | "coder" } {
     if (!this.cognitiveRoutingEnabled) {
       return { client: this.client, tier: "planner" };
@@ -1928,6 +1952,8 @@ export class AutonomousAgent {
     );
     this.activeProviderRecovery = recovery?.providerRecovery ?? null;
     this.inferenceContextManifests = markInterruptedInferenceManifestsUnknown((recovery?.inferenceContextManifests ?? []).filter(isInferenceContextManifest).slice(-24));
+    const routeChanged = revalidateInferenceContextRoutes(this.inferenceContextManifests, this.config.roleRoutes ?? {});
+    if (routeChanged && this.objective) invalidateContextEvidence(this.objective, "operator model route changed while the session was paused; prior context evidence requires revalidation");
     this.inferenceContextSequence = this.inferenceContextManifests.reduce((max, manifest) => Math.max(max, manifest.sequence), 0);
     this.recoveredOperation = recovery?.operation;
     this.untrustedRecoveredBaseline = recovery?.changeBaseline ?? undefined;
@@ -2301,6 +2327,10 @@ export class AutonomousAgent {
     this.observer = observer;
   }
 
+  public getObserver(): AgentObserver | undefined {
+    return this.observer;
+  }
+
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
     return this.completionSummary;
   }
@@ -2507,6 +2537,7 @@ export class AutonomousAgent {
     authorizedDisclosureOrigins?: string[];
   }): void {
     const previous = this.client;
+    const hadRoleRoutes = Boolean(Object.keys(this.config.roleRoutes ?? {}).length);
     Object.assign(this.config, {
       provider: target.provider,
       endpoint: target.endpoint,
@@ -2515,9 +2546,12 @@ export class AutonomousAgent {
       credentialOrigin: target.credentialOrigin,
       authorizedDisclosureOrigins: target.authorizedDisclosureOrigins ?? this.config.authorizedDisclosureOrigins,
       fallbackEndpoints: target.provider ? undefined : this.config.fallbackEndpoints,
+      roleRoutes: undefined,
     });
     const next = new LocalLlmClient(this.config, { boundary: previous.getBoundary(), taskId: previous.getTaskId(), sessionId: previous.getSessionId() });
     this.client = next;
+    this.roleClients.clear();
+    if (hadRoleRoutes && this.objective) invalidateContextEvidence(this.objective, "inference route changed during the session; prior context evidence requires revalidation");
     this.plannerClient = next;
     this.coderClient = next;
     this.cognitiveRoutingEnabled = false;
@@ -2574,6 +2608,12 @@ export class AutonomousAgent {
       requirements: reviewCtx.requirements,
       validation: reviewCtx.validation,
     });
+    if (scope === "session") {
+      try {
+        const feedback = listHunkFeedback(this.config.workspace, this.sessionDiff);
+        snapshot.hunkFeedback = { ...feedback, anchors: feedback.anchors.map(({ id, path, index }) => ({ id, path, index })) };
+      } catch { /* Hunk actions require a provable Git candidate and protected journal. */ }
+    }
     const engineeringReview = this.getEngineeringReviewStore().buildDiffAnnotationSummary(snapshot);
     if (engineeringReview) {
       snapshot.engineeringReview = engineeringReview;
@@ -2583,7 +2623,32 @@ export class AutonomousAgent {
         } catch {}
       }
     }
+    if (options.writeArtifact && snapshot.snapshotPath) {
+      writePrivateFile(snapshot.snapshotPath, JSON.stringify(snapshot));
+    }
     return snapshot;
+  }
+
+  /** Invalidate current proof after an approved hunk write, including when undo restores old bytes. */
+  public noteHunkMutation(): void {
+    this.mutationSeq++;
+    if (this.objective) {
+      invalidateVerified(this.objective, "Hunk edit changed the workspace");
+      invalidateValidationChecks(this.objective, "Hunk edit changed the workspace");
+      invalidateContextEvidence(this.objective, "Hunk edit changed the workspace");
+    }
+    this.setUnverifiedChanges(true);
+    this.verificationEvidence = undefined;
+    this.activeValidationReceipt = undefined;
+    this.candidateTracker.invalidateReceipts("Hunk edit changed the workspace");
+    reloadRulesConfigForWorkspace(this.config);
+    const reserves = this.getContextReserves();
+    const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+      ...(this.config.rules ? { rules: this.config.rules } : {}),
+      readOnly: Boolean(this.config.readOnly),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.total),
+    });
+    if (rules.contextLimitReached) throw new RulesContextLimitError(rules.warnings);
   }
 
   /** Run an independent, read-only, policy-isolated engineering review over the current change. */
@@ -4287,6 +4352,9 @@ export class AutonomousAgent {
    * came from; nothing is recorded when the call fails or returns nothing. Returns whether anything was recorded.
    */
   private async recordFindings(client: LocalLlmClient, step: number, source: ChatMessage[], removed: string[], signal?: AbortSignal): Promise<boolean> {
+    // Search extraction is a distinct optional route; an unconfigured role keeps the established caller route.
+    client = this.roleClients.get("search") ?? client;
+    if (this.roleClients.has("search")) await this.refreshCapabilities(client, "search role", false, signal);
     const wanted = new Set(removed.filter((key) => !this.distilledObservations.has(key)));
     const unseen = new Set(this.unseenToolResults(source));
     const callKeys = new Map<string, string>();
@@ -4430,6 +4498,7 @@ export class AutonomousAgent {
       outputAllowance: reserves.completion,
       outputAllowanceSource: this.capabilities?.outputSource ?? (this.config.completionReserveTokens ? "operator" : "client_default_or_unknown"),
       toolResponseReserve: reserves.toolResponse,
+      ...(this.activeInferenceRoute ? { roleRoute: this.activeInferenceRoute } : {}),
     });
     this.inferenceContextManifests = retainInferenceContextManifest(this.inferenceContextManifests, manifest);
     if (!this.persistInferenceContextManifests()) {
@@ -4897,6 +4966,8 @@ export class AutonomousAgent {
     }
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
+    // A configured memory route is used only when the operator explicitly asks for model-assisted compaction.
+    const summaryClient = await this.compactionClient(useLlm, signal);
 
     if (useLlm) {
       try {
@@ -4917,7 +4988,7 @@ export class AutonomousAgent {
           this.messages = original;
           this.pendingCompaction = undefined;
         }
-        const res = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
+        const res = await this.submitGenAiRequest(summaryClient, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => summaryClient.chatCompletion(request, [], requestId, signal, "compaction")));
         if (typeof res.content === "string" && res.content.trim()) {
           // CX-3: a second bounded call checks the model's summary against the gating requirements before it is used.
           const verdict = await this.probeCompactionSummary(res.content.trim(), signal);
@@ -4947,6 +5018,14 @@ export class AutonomousAgent {
       if (!(err instanceof CompactionCommitError)) throw err;
       return { ok: false, durable: false, message: err.outcome.message + llmNote, outcome: err.outcome };
     }
+  }
+
+  private async compactionClient(useLlm: boolean, signal?: AbortSignal): Promise<LocalLlmClient> {
+    if (!useLlm) return this.client;
+    const memoryClient = this.roleClients.get("memory");
+    if (!memoryClient) return this.client;
+    await this.refreshCapabilities(memoryClient, "memory role", false, signal);
+    return memoryClient;
   }
 
   /**
@@ -5067,6 +5146,41 @@ export class AutonomousAgent {
   private isSubmissionTail(from: number): boolean {
     const tail = this.messages.slice(from);
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
+  }
+
+  private prefixSourceRevision?: string;
+  private prefixPromptDigest?: string;
+
+  /** Revalidate persisted or previously assembled policy before each main request. */
+  private refreshPromptPrefix(): string {
+    const trusted = isWorkspaceTrusted(this.config.workspace);
+    // Normal CLI configurations retain the operator flags needed to reload rules settings.
+    if (this.isolatedSystemPrompt === undefined && this.config.rulesFlags !== undefined) {
+      reloadRulesConfigForWorkspace(this.config);
+    }
+    const reserves = this.getContextReserves();
+    const rules = this.isolatedSystemPrompt !== undefined || this.config.rulesConfigError ? undefined
+      : resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+    const knowledge = this.isolatedSystemPrompt === undefined ? this.knowledge?.exportPromptSection() : undefined;
+    const revision = createHash("sha256").update(JSON.stringify([
+      trusted, Boolean(this.config.readOnly), rules?.generation, rules?.prompt, this.config.rulesConfigError,
+      knowledge, this.role, Boolean(this.objective?.requirements.length), this.isolatedSystemPrompt,
+    ])).digest("hex");
+    const first = this.messages[0];
+    const currentDigest = first?.role === "system" && typeof first.content === "string"
+      ? createHash("sha256").update(first.content).digest("hex") : undefined;
+    if (revision !== this.prefixSourceRevision || !currentDigest || currentDigest !== this.prefixPromptDigest) {
+      const prompt = this.buildSystemPrompt();
+      const replacement: ChatMessage = { role: "system", content: prompt };
+      this.messages = first?.role === "system" ? [replacement, ...this.messages.slice(1)] : [replacement, ...this.messages];
+      this.prefixSourceRevision = revision;
+      this.prefixPromptDigest = createHash("sha256").update(prompt).digest("hex");
+    }
+    return revision;
   }
 
   private buildSystemPrompt(): string {
@@ -5324,8 +5438,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   private setDefaultModel(model: string): void {
     this.config.model = model;
     this.client.setModel(model);
-    if (this.plannerClient !== this.client && !this.config.plannerModel) this.plannerClient.setModel(model);
-    if (this.coderClient !== this.client && !this.config.coderModel) this.coderClient.setModel(model);
+    if (this.plannerClient !== this.client && !this.config.plannerModel && !this.config.roleRoutes?.planning) this.plannerClient.setModel(model);
+    if (this.coderClient !== this.client && !this.config.coderModel && !this.config.roleRoutes?.coding) this.coderClient.setModel(model);
   }
 
   /**
@@ -5519,6 +5633,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         clients.add(this.plannerClient);
         clients.add(this.coderClient);
       }
+      for (const client of this.roleClients.values()) clients.add(client);
       // After a resume the hosts probe right after restoring: inside an endpoint's provider window nothing is sent to
       // it. The resumed turn waits it out and re-probes through live recovery, so no warning is lost. Such an endpoint
       // is unknown to the gate (never a definitive failure); the others are probed as usual.
@@ -5958,7 +6073,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let assistantMessage: ChatMessage;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
+      const prefixRevision = this.refreshPromptPrefix();
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
+      activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       try {
         // Subagent inference uses the selected connection's advertised limits too; after the first discovery the depth
         // guard prevents nested workers from repeatedly reading the same catalog.
@@ -6037,6 +6154,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let inputState = state;
       for (const call of parsed.toolCalls) {
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
@@ -6145,6 +6263,15 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   private async submitGenAiRequest<T>(client: LocalLlmClient, requestId: string, submit: () => Promise<T>): Promise<T> {
+    const previousRoute = this.activeInferenceRoute;
+    const roleEntry = [...this.roleClients.entries()].find(([, roleClient]) => roleClient === client);
+    const configuredRoute = roleEntry ? this.config.roleRoutes?.[roleEntry[0]] : undefined;
+    this.activeInferenceRoute = configuredRoute ? {
+      role: roleEntry![0],
+      ...(configuredRoute.provider ? { provider: configuredRoute.provider } : {}),
+      model: configuredRoute.model,
+      ...(configuredRoute.revision ? { revision: configuredRoute.revision } : {}),
+    } : undefined;
     let providerName = "unknown";
     let requestModel = this.config.model;
     try {
@@ -6161,11 +6288,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const response = await submit();
-      this.safeEndTraceSpan(span, "ok");
+      this.safeEndTraceSpan(span, "ok", promptPrefixTraceAttributes(client.getPromptPrefixMeasurement?.()));
       return response;
     } catch (error) {
       this.safeEndTraceSpan(span, "error");
       throw error;
+    } finally {
+      this.activeInferenceRoute = previousRoute;
     }
   }
 

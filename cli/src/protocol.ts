@@ -29,17 +29,19 @@ export const MAX_PROTOCOL_NUMBER = 65_535;
 export const MAX_CLIENT_FIELD = 100;
 
 /**
- * Stable features of this sidecar, announced in `hello` and `initialized`. Each name is the `type` of a command a
- * client may send beyond the minimal set every sidecar handles (`prompt.submit`, `cancel`, `approve`, `deny`,
- * `shutdown`), so a client checks `capabilities.includes(type)` before it sends that command. Sorted; a name is
- * never removed or given a new meaning within a protocol version.
+ * Stable features announced in `hello` and `initialized`. Command names identify commands beyond the minimal
+ * set (`prompt.submit`, `cancel`, `approve`, `deny`, `shutdown`). `goal.progress` announces the optional
+ * `session.state.goal` snapshot. Names are sorted and retain their meaning within a protocol version.
  */
 export const SIDECAR_CAPABILITIES = [
   /** `answer`: the operator's decision on a question a turn ended BLOCKED / NEEDS_INPUT with. */
   "answer",
   /** `checkpoint.choice`: the answer to a `checkpoint.choice.request` event. */
   "checkpoint.choice",
+  "child.subscribe",
+  "child.unsubscribe",
   "gate.status",
+  "goal.progress",
   /** `model.select`: switch model between turns; answered with `model.result`. */
   "model.select",
   /** `models.list`: providers and models; answered with `models.catalog`. */
@@ -120,7 +122,19 @@ export interface TurnUsage {
   costUsd?: number;
 }
 
+export type ChildKey = { session: string; parent: string; child: string };
+export type ChildKind = "progress" | "tool" | "rules" | "inputs" | "gate" | "waiver" | "approval" | "status";
+export type ChildEvent = ChildKey & { seq: number; kind: ChildKind; text: string };
+export type ChildSnapshot = ChildKey & {
+  seq: number;
+  lost: boolean;
+  events: ChildEvent[];
+  decisions: { rules?: string; inputs?: string; gate?: string; waiver?: string; approval?: string; status?: string };
+};
+
 export type SidecarEvent =
+  | { type: "child.detail"; event: ChildEvent }
+  | { type: "child.snapshot"; snapshot: ChildSnapshot }
   | {
       type: "hello";
       /** The version the sidecar speaks by default. */
@@ -148,6 +162,7 @@ export type SidecarEvent =
       workspace: string;
       workspace_name: string;
       gate_status?: boolean;
+      goal?: import("./goal_projection.js").GoalProgressSnapshot | null;
       session_files?: {
         total: number; added: number | null; removed: number | null;
         files: {path: string; added: number | null; removed: number | null}[];
@@ -164,6 +179,8 @@ export type SidecarEvent =
       context_tokens?: number;
       context_limit?: number;
       endpoint_kind?: "local" | "cloud";
+      /** Credential-free configured role routes (older sidecars omit this field). */
+      role_routes?: Array<{ role: "planning" | "coding" | "search" | "memory" | "shell_summary" | "goal_review"; provider?: string; model: string; revision?: string }>;
       posture?: {
         mode: "auto" | "review" | "read-only";
         sandbox: string;
@@ -304,6 +321,8 @@ export type SidecarEvent =
   | { type: "model.result"; id: string; success: boolean; message: string };
 
 export type SidecarCommand =
+  | { type: "child.subscribe"; key: ChildKey }
+  | { type: "child.unsubscribe"; key: ChildKey }
   /**
    * Optional negotiation, answered with `initialized` (or `error` / `UNSUPPORTED_PROTOCOL` when the ranges share no
    * version). A client that never sends it gets the behaviour of protocol 1 as first published. `protocol_min` and
@@ -460,6 +479,13 @@ export function parseCommand(line: string): SidecarCommand {
       const command = msg.command;
       if (typeof command !== "string" || !command.trim()) throw new ProtocolError("slash requires command", requestId);
       return { type: "slash", id: requestId, command, args: typeof msg.args === "string" ? msg.args : "" };
+    }
+    case "child.subscribe":
+    case "child.unsubscribe": {
+      const key = msg.key as Record<string, unknown> | undefined;
+      if (!key || ![key.session, key.parent, key.child].every(v => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 160))
+        throw new ProtocolError("Child detail requires a bounded session, parent and child key");
+      return { type: msg.type, key: { session: key.session as string, parent: key.parent as string, child: key.child as string } };
     }
     case "tool.detail": {
       const requestId = requireId("tool.detail");

@@ -730,6 +730,8 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 |---|---|---|---|
 | `approve` | command | exposed | SidecarClient sends this command with `always: false`. |
 | `cancel` | command | exposed | SidecarClient sends this command. |
+| `child.subscribe` | command | not-exposed | SidecarClient does not send this command; child detail subscriptions are available to protocol clients. |
+| `child.unsubscribe` | command | not-exposed | SidecarClient does not send this command. |
 | `deny` | command | exposed | SidecarClient sends this command. |
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
@@ -753,6 +755,8 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `approval.request` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `assistant.delta` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `checkpoint.choice.request` | event | observable | SidecarClient emits this event and cancels the turn. An embedder cannot answer it (Q20, decided 2026-12-09). |
+| `child.detail` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `child.snapshot` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `error` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `file.diff` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `hello` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |

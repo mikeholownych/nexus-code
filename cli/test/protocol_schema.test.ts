@@ -75,6 +75,7 @@ test("messages built to the current types validate", () => {
   assert.deepEqual(check({ v: 1, type: "tool.end", turn_id: "t1", call_id: "c1", tool: "run_command", success: true, summary: "ok", lines: 1, evidence: "e1", exit_code: null }, "event"), []);
   assert.deepEqual(check({ v: 1, type: "receipt", id: "r1", sections: [{ title: "Last turn", rows: [["result", "ok"]] }] }, "event"), []);
   assert.deepEqual(check({ v: 1, type: "session.state", workspace: "/w", workspace_name: "w", model: "m", mode: "review", git: null, busy: true }, "event"), []);
+  assert.deepEqual(check({ v: 1, type: "session.state", workspace: "/w", workspace_name: "w", model: "m", mode: "review", git: null, busy: true, role_routes: [{ role: "planning", provider: "fixture", model: "planner-v1", revision: "r1" }] }, "event"), []);
   assert.deepEqual(check({ v: 1, type: "checkpoint.choice", id: "c1", choice: "retry" }, "command"), []);
   // Capability negotiation: the hello a current sidecar sends, initialize with and without its optional fields, and the answer.
   assert.deepEqual(check({ v: 1, type: "hello", protocol: 1, pid: 42, commands: [], protocol_min: 1, protocol_max: 1, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] }, "event"), []);
@@ -123,9 +124,16 @@ test("parseCommand handles exactly the command variants the schema publishes", (
   assert.ok(handled.includes("initialize"));
 });
 
-test("every announced capability is a published command type, and the list is sorted and unique", () => {
+test("announced capabilities describe published commands or the goal state feature", () => {
   const commands = variantTypes("SidecarCommand");
-  for (const capability of SIDECAR_CAPABILITIES) assert.ok(commands.includes(capability), `${capability} is a command type`);
+  for (const capability of SIDECAR_CAPABILITIES) {
+    if (capability === "goal.progress") {
+      const state = schema.$defs.SidecarEvent.oneOf.find((variant: Schema) => variant.properties.type.const === "session.state");
+      assert.ok(state?.properties.goal, "goal.progress announces the optional session.state goal snapshot");
+    } else {
+      assert.ok(commands.includes(capability), `${capability} is a command type`);
+    }
+  }
   assert.deepEqual([...SIDECAR_CAPABILITIES], [...new Set<string>(SIDECAR_CAPABILITIES)].sort());
   assert.ok(PROTOCOL_MIN <= PROTOCOL_VERSION && PROTOCOL_VERSION <= PROTOCOL_MAX, "the default version lies in the announced range");
   assert.deepEqual(EXPERIMENTAL_FEATURES, ["receipt.verify", "session.resume"]);

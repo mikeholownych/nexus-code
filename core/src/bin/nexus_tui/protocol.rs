@@ -1,6 +1,9 @@
 //! Client side of the Nexus sidecar protocol v1 (`cli/src/protocol.ts`). The sidecar is the authority on every
 //! outcome; these types carry what it reports and nothing more.
 use serde::{Deserialize, Serialize};
+
+#[path = "child_detail.rs"]
+pub mod child_detail;
 use serde_json::Value;
 use std::fmt;
 
@@ -26,6 +29,16 @@ pub struct PostureInfo {
     pub profile: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RoleRouteInfo {
+    pub role: String,
+    pub model: String,
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub revision: Option<String>,
+}
+
 impl PostureInfo {
     /// The profile to show beside the sandbox text, or none when the text already says it or there is nothing to add
     /// (an unconfined session with the sandbox off, or the legacy `none` text).
@@ -37,6 +50,53 @@ impl PostureInfo {
             return None;
         }
         Some(profile)
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct GoalProgress {
+    pub session: String,
+    pub goal: String,
+    pub generation: u64,
+    pub sequence: u64,
+    pub phase: String,
+    pub status: String,
+    pub stop: Option<String>,
+    pub turns: u64,
+    pub turn_limit: Option<u64>,
+    pub turns_remaining: Option<u64>,
+    pub checks_passed: u64,
+    pub checks_total: u64,
+    pub checks: String,
+    pub review: String,
+    pub tokens_used: Option<u64>,
+    pub tokens_reserved: u64,
+    pub tokens_remaining: Option<u64>,
+    pub token_limit: Option<u64>,
+    pub deadline_ms: Option<u64>,
+    pub gate: String,
+}
+
+impl GoalProgress {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session.as_str())
+            && self.goal.starts_with("goal-")
+            && self.goal.len() <= 80
+            && self.session.len() <= 160
+            && self.checks_passed <= self.checks_total
+            && self.checks_total <= 256
+            && [
+                &self.phase,
+                &self.status,
+                &self.checks,
+                &self.review,
+                &self.gate,
+            ]
+            .iter()
+            .all(|s| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            && self.stop.as_ref().is_none_or(|s| {
+                s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
     }
 }
 
@@ -252,6 +312,12 @@ fn turn_saved_by_default() -> bool {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Event {
+    #[serde(rename = "child.detail")]
+    ChildDetail { event: child_detail::ChildEvent },
+    #[serde(rename = "child.snapshot")]
+    ChildSnapshot {
+        snapshot: child_detail::ChildSnapshot,
+    },
     #[serde(rename = "hello")]
     Hello {
         protocol: u64,
@@ -300,6 +366,8 @@ pub enum Event {
         #[serde(default)]
         gate_status: bool,
         #[serde(default)]
+        goal: Option<Box<GoalProgress>>,
+        #[serde(default)]
         plan: Vec<PlanPhase>,
         session_files: Option<SessionFiles>,
         workspace_name: String,
@@ -321,6 +389,9 @@ pub enum Event {
         context_limit: Option<u64>,
         #[serde(default)]
         endpoint_kind: Option<String>,
+        /// Credential-free route metadata from newer sidecars.
+        #[serde(default)]
+        role_routes: Vec<RoleRouteInfo>,
     },
     #[serde(rename = "assistant.delta")]
     AssistantDelta { turn_id: String, text: String },
@@ -567,6 +638,10 @@ pub struct ClientInfo {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Command {
+    #[serde(rename = "child.subscribe")]
+    ChildSubscribe { key: child_detail::ChildKey },
+    #[serde(rename = "child.unsubscribe")]
+    ChildUnsubscribe { key: child_detail::ChildKey },
     /// Optional capability negotiation, answered with `initialized`. The live view does not send it in this
     /// release (it accepts or refuses the sidecar from `hello` alone); the variant fixes the bytes a client sends,
     /// checked against the shared golden corpus.
@@ -773,6 +848,8 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
+                role_routes: vec![],
             })
         );
         assert_eq!(
@@ -800,6 +877,8 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
+                role_routes: vec![],
             })
         );
         // SB-1: the effective sandbox profile is an additive, optional field of the posture.
@@ -828,6 +907,8 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
+                role_routes: vec![],
             })
         );
         assert_eq!(
@@ -850,8 +931,14 @@ mod tests {
                 context_tokens: Some(1200),
                 context_limit: Some(32768),
                 endpoint_kind: Some("cloud".into()),
+                goal: None,
+                role_routes: vec![],
             })
         );
+        assert!(matches!(
+            parse_event(r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"auto","git":null,"busy":false,"role_routes":[{"role":"planning","provider":"fixture","model":"planner","revision":"r1"}]}"#),
+            Ok(Event::SessionState { role_routes, .. }) if role_routes == vec![RoleRouteInfo { role: "planning".into(), provider: Some("fixture".into()), model: "planner".into(), revision: Some("r1".into()) }]
+        ));
         assert!(matches!(
             parse_event(
                 r#"{"v":1,"type":"session.state","workspace":"/w","workspace_name":"w","model":"m","mode":"review","git":null,"busy":true}"#
@@ -1653,6 +1740,20 @@ mod tests {
     fn command_representatives() -> Vec<Command> {
         let id = || "c1".to_string();
         vec![
+            Command::ChildSubscribe {
+                key: child_detail::ChildKey {
+                    session: "s1".into(),
+                    parent: "p1".into(),
+                    child: "e1".into(),
+                },
+            },
+            Command::ChildUnsubscribe {
+                key: child_detail::ChildKey {
+                    session: "s1".into(),
+                    parent: "p1".into(),
+                    child: "e1".into(),
+                },
+            },
             Command::Initialize {
                 id: id(),
                 client: ClientInfo {
