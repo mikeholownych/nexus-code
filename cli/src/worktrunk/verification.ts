@@ -1,3 +1,4 @@
+import { hunkSealProblem, hunkQualificationEpoch, hunkQualificationProblem, withHunkVerificationGuard } from "../core/hunk_feedback.js";
 /**
  * Verification records for named-worktree merges.
  *
@@ -111,7 +112,7 @@ function macMatches(key: Buffer, record: VerificationRecord): boolean {
 /** Pathspec of `.nexus/` (sessions, knowledge, worktrees): unstaged after `add -A` so it never reaches a backup, a receipt or an automatic commit. */
 export const NEXUS_STATE_PATH = ":(top).nexus";
 
-export interface WorkingState { head: string; tree: string; dirty: boolean }
+export interface WorkingState { head: string; tree: string; dirty: boolean; hunkEpoch?: string }
 
 /**
  * Configuration and index flags that make Git skip or misread a modification, overridden for the strict snapshot:
@@ -277,7 +278,9 @@ export function captureVerificationState(workspace: string): WorkingState | unde
   try {
     const entry = currentEntry(openRepo(workspace));
     if (!entry || entry.isMain || !entry.branch) return undefined;
-    return certifiableState(entry.path);
+    const state = certifiableState(entry.path);
+    const hunkEpoch = hunkQualificationEpoch(entry.path);
+    return state ? { ...state, ...(hunkEpoch ? { hunkEpoch } : {}) } : undefined;
   } catch {
     return undefined;
   }
@@ -289,6 +292,12 @@ export function captureVerificationState(workspace: string): WorkingState | unde
  * an edit made while the verifier ran was not tested. Never throws.
  */
 export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
+  try {
+    return withHunkVerificationGuard(workspace, expected?.hunkEpoch, () => recordVerificationUnderGuard(workspace, verifier, expected, home));
+  } catch { return false; }
+}
+
+function recordVerificationUnderGuard(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
   try {
     const repo = openRepo(workspace);
     const entry = currentEntry(repo);
@@ -354,7 +363,7 @@ export function hasVerification(registry: Registry, branch: string, state: Worki
 }
 
 export type GateReason = "match" | "absent" | "stale_head" | "wrong_tree" | "signature_invalid"
-  | "key_unavailable" | "registry_unreadable" | "not_a_worktree";
+  | "key_unavailable" | "registry_unreadable" | "not_a_worktree" | "hunk_feedback_open";
 
 function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string, matched?: (mac: string) => void): GateReason {
   let key: Buffer | undefined;
@@ -406,6 +415,7 @@ export function inspectGate(cwd: string, branch?: string, home = operatorConfigH
   const entry = branch === undefined ? currentEntry(repo) : repo.entries.find(item => item.branch === branch);
   if (!entry?.branch || entry.isMain || entry.prunable) return result("not_a_worktree");
   const state = workingState(entry.path, statusOf(entry.path).total > 0, true);
+  if (hunkSealProblem(entry.path) || hunkQualificationProblem(entry.path)) return result("hunk_feedback_open", entry.branch, state);
   const { registry, warning } = readRegistry(repo.commonDir);
   if (warning) return result("registry_unreadable", entry.branch, state);
   const record = registry.waivers?.slice().reverse().find(w => w.branch === entry.branch && w.head === state.head &&

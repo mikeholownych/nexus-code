@@ -1212,6 +1212,59 @@ fn render_review(
                     ));
                 }
 
+                if !session.hunk.anchors.is_empty()
+                    || session.hunk.edits.iter().any(|e| e["state"] == "applied")
+                {
+                    let open = session
+                        .hunk
+                        .feedback
+                        .iter()
+                        .filter(|f| f["state"] == "open")
+                        .count();
+                    let comments = session
+                        .hunk
+                        .feedback
+                        .iter()
+                        .filter(|f| f["kind"] == "comment")
+                        .count();
+                    head.extend(wrap_line(Line::from(Span::styled(
+                        format!("Hunks: [C] comment [R] reject [P] preview [U] undo · {open} open · {comments} comments"),
+                        muted,
+                    )), inner_width));
+                }
+                if let Some((_, text)) = &session.hunk.comment {
+                    head.extend(wrap_line(
+                        Line::from(Span::styled(
+                            format!(
+                                "Comment: {} [enter] save [esc] cancel",
+                                diff_view::safe_text(text)
+                            ),
+                            muted,
+                        )),
+                        inner_width,
+                    ));
+                }
+                if session.hunk.confirmation.is_some() {
+                    head.extend(wrap_line(
+                        Line::from(Span::styled("[y] apply inverse patch [n] cancel", muted)),
+                        inner_width,
+                    ));
+                }
+                for item in &session.hunk.feedback {
+                    if item["state"] == "open" || item["kind"] == "comment" {
+                        let msg = format!(
+                            "{} hunk {} {} {}",
+                            item["path"].as_str().unwrap_or(""),
+                            item["index"].as_u64().unwrap_or(0) + 1,
+                            item["kind"].as_str().unwrap_or(""),
+                            item["message"].as_str().unwrap_or("")
+                        );
+                        head.extend(wrap_line(
+                            Line::from(Span::styled(diff_view::safe_text(&msg), muted)),
+                            inner_width,
+                        ));
+                    }
+                }
                 if let Some((tone, msg)) = &session.banner {
                     let tone_color = match tone {
                         Tone::Good => theme::PASS,

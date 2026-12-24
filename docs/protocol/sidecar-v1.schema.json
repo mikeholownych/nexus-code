@@ -430,6 +430,7 @@
     "GateReason": {
       "enum": [
         "absent",
+        "hunk_feedback_open",
         "key_unavailable",
         "match",
         "not_a_worktree",
