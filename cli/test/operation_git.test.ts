@@ -1578,6 +1578,64 @@ test("DR221 D442: an integration path that is a different repository is refused"
   assert.throws(() => ensureIntegrationWorktree(p, state), /integration worktree/);
 });
 
+test("DR222 D443: a unit checkout switched to another branch is not handed to the executor", () => {
+  const { ops } = freshOps("dr222-switched");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "dirty.txt"), "retry me\n");
+  assert.equal(ops.prepareUnit(unit("u1")).reused, true, "a dirty retry on the recorded branch is kept");
+  git(prep.workspace, ["checkout", "-q", "-b", "side"]);
+  assert.throws(() => ops.prepareUnit(unit("u1")), /recorded branch/);
+  git(prep.workspace, ["checkout", "-q", "--detach"]);
+  assert.throws(() => ops.prepareUnit(unit("u1")), /recorded branch/);
+  assert.equal(fs.readFileSync(path.join(prep.workspace, "dirty.txt"), "utf8"), "retry me\n");
+});
+
+test("DR222 D443: the runner dispatches nothing into a switched unit checkout", async () => {
+  const root = repo();
+  const state = isolatedState([{ id: "u1" }], root);
+  const prep = new OperationGit(plan(root, state.id), state.git!).prepareUnit(state.units[0]);
+  git(prep.workspace, ["checkout", "-q", "-b", "side"]);
+  let calls = 0;
+  const executor: WorkUnitExecutor = { async run() { calls++; return completed(); } };
+  await new OperationRunner(state, { executor: assuranceExecutor(executor), clock: clock(), persist: () => {} }).run();
+  assert.equal(calls, 0);
+  assert.match(JSON.stringify(state.blocked ?? state.units[0].blocked), /recorded branch/);
+});
+
+test("DR222 D444: a branch nobody recorded is left alone and a fresh one starts from the integration tip", async () => {
+  const { root, p, state, ops } = freshOps("dr222-unowned");
+  const unowned = `nexus/op-${p.key}/${gitSlug("u1")}`;
+  git(root, ["checkout", "-q", "-b", unowned]);
+  fs.writeFileSync(path.join(root, "unrelated.txt"), "not this operation's work\n");
+  git(root, ["add", "unrelated.txt"]);
+  git(root, ["commit", "-qm", "unrelated"]);
+  const unownedTip = git(root, ["rev-parse", "HEAD"]);
+  git(root, ["checkout", "-q", "main"]);
+
+  const prep = ops.prepareUnit(unit("u1"));
+  assert.notEqual(prep.branch, unowned);
+  assert.equal(state.units.u1.baseCommit, ops.currentTip());
+  assert.equal((await ops.integrate(unit("u1"), completed())).kind, "nothing");
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "unrelated.txt")), false);
+  assert.equal(git(root, ["rev-parse", unowned]), unownedTip);
+
+  // A recorded retry whose directory vanished resumes its own branch.
+  fs.rmSync(prep.workspace, { recursive: true, force: true });
+  delete state.units.u1.integratedCommit;
+  assert.equal(ops.prepareUnit(unit("u1")).branch, prep.branch);
+});
+
+test("DR222 D444: an interrupted creation is refused until the operator removes it, and its branch is not adopted", () => {
+  const { root, p, state, ops } = freshOps("dr222-interrupted");
+  const prep = ops.prepareUnit(unit("u1"));
+  delete state.units.u1; // the process ended between `worktree add` and the state being saved
+  assert.throws(() => ops.prepareUnit(unit("u1")), /not recorded.*git worktree remove/);
+  git(root, ["worktree", "remove", prep.workspace]);
+  const again = ops.prepareUnit(unit("u1"));
+  assert.notEqual(again.branch, prep.branch);
+  assert.equal(git(root, ["rev-parse", "--verify", `refs/heads/${prep.branch}`]), p.baseCommit);
+});
+
 test("DR221 D442: an integration branch reset to before the base commit is refused", async () => {
   const root = repo();
   fs.writeFileSync(path.join(root, "later.txt"), "later\n");
@@ -1614,6 +1672,14 @@ test("DR221 D442: a clone with identical history at the integration path is not 
   }
 });
 
+test("DR222 D444: allocation skips every taken suffix, not only the first", () => {
+  const { root, p, ops } = freshOps("dr222-suffix");
+  const unowned = `nexus/op-${p.key}/${gitSlug("u1")}`;
+  for (const name of [unowned, `${unowned}-2`, `${unowned}-3`]) git(root, ["branch", name]);
+  const prep = ops.prepareUnit(unit("u1"));
+  assert.equal(prep.branch, `${unowned}-4`);
+  assert.equal(git(prep.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), `${unowned}-4`);
+});
 test("DR221 D443: a checkout switched to another branch while integration is under way moves neither branch and returns no receipt", async () => {
   const { root, p, ops } = freshOps("dr221-late-switch");
   const prep = ops.prepareUnit(unit("u1"));
@@ -1670,4 +1736,18 @@ test("DR221 D443: a merge that lands on another branch than the integration bran
   const result = await ops.integrate(unit("u1"), completed());
   assert.equal(result.kind, "failed");
   assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+});
+
+test("DR222 D443: a recorded unit path that now holds another repository's checkout of the same branch is not reused", () => {
+  const { root, ops } = freshOps("dr222-foreign");
+  const prep = ops.prepareUnit(unit("u1"));
+  const other = repo();
+  fs.renameSync(prep.workspace, `${prep.workspace}.moved`);
+  git(other, ["worktree", "add", "-q", "-b", prep.branch, prep.workspace]); // a genuine linked checkout of another repository, same branch name
+  assert.notEqual(
+    fs.realpathSync(git(prep.workspace, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+    fs.realpathSync(git(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"])),
+    "the stand-in really belongs to another repository",
+  );
+  assert.throws(() => ops.prepareUnit(unit("u1")), /not a linked checkout of the operation's repository/);
 });
