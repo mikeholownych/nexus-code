@@ -61,7 +61,10 @@ jobs:
       - run: node desktop/scripts/ci-environment.mjs
       - name: Linux test prerequisites
         if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap openssh-server xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
+          bash scripts/ensure-ci-bubblewrap.sh
       - name: Windows containment helper
         if: runner.os == 'Windows'
         shell: bash
@@ -144,7 +147,10 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
       - name: Install prerequisites
-        run: sudo apt-get update && sudo apt-get install -y bubblewrap openssh-server xvfb
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
+          bash scripts/ensure-ci-bubblewrap.sh
       - name: Build and verify SDK and Desktop
         shell: bash
         run: |
