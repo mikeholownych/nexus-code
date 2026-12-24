@@ -45,6 +45,23 @@ export interface ChatMessage {
    * sessions and never sent to a provider; text that merely looks like a note is the operator's.
    */
   harness?: "skill-note" | "note";
+  /**
+   * Internal provenance for the first system message: UTF-16 code-unit offsets (JavaScript string lengths/slices) of
+   * the generated memory Prefix span and the point where one belongs. Kept in saved conversations so resume edits only
+   * that generated section, never rules; never sent to a provider.
+   */
+  memoryPromptProvenance?: MemoryPromptProvenance;
+}
+
+export interface MemoryPromptProvenance {
+  /** SHA-256 of the exact system prompt string this provenance describes. */
+  promptDigest: string;
+  /** UTF-16 code-unit offset where the generated memory section starts (including its leading newline). */
+  memoryStart: number;
+  /** UTF-16 code-unit offset just after the generated memory section (after its trailing newline). */
+  memoryEnd: number;
+  /** UTF-16 code-unit offset where a generated memory section belongs when none is present. */
+  insertAt: number;
 }
 
 export interface ToolParameterProperty {
