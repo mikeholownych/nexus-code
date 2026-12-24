@@ -223,8 +223,7 @@ const QUALITY_REVIEWER_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "secu
 const QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX = "Paused before dispatch by operation inference admission: ";
 
 function latestQualityReview(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun | undefined {
-  return record.reviewRuns.filter((run) => run.role === role)
-    .reduce<QualityReviewRun | undefined>((latest, run) => !latest || Date.parse(run.startedAt) >= Date.parse(latest.startedAt) ? run : latest, undefined);
+  return record.reviewRuns.filter((run) => run.role === role).at(-1);
 }
 
 export class OperationRunner {
@@ -307,6 +306,15 @@ export class OperationRunner {
       }
       this.activeBudgetController = undefined;
     }
+  }
+
+  /** Cancels an operation that is already at a durable safe boundary, without starting its scheduler. */
+  cancelAtSafeBoundary(): DurableOperationState {
+    if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED") return this.state;
+    if (this.state.units.some((unit) => unit.status === "RUNNING")) {
+      throw new Error(`operation ${this.state.id} has an unsettled work unit; reconcile it before cancellation`);
+    }
+    return this.cancelled();
   }
 
   /** Starts or conservatively recovers the operation's active wall-time interval. */
@@ -1569,8 +1577,7 @@ export class OperationRunner {
     for (const required of checks) {
       const definition = definitions.find((candidate) => candidate.id === required.checkId);
       if (!definition) return this.qualityReviewFailure(unit, `trusted verification definition '${required.checkId}' is missing`);
-      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId)
-        .reduce<QualityCheckRun | undefined>((current, run) => !current || Date.parse(run.startedAt) >= Date.parse(current.startedAt) ? run : current, undefined);
+      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId).at(-1);
       if (latest) {
         if (latest.outcome === "PENDING") {
           try {
@@ -2197,7 +2204,17 @@ export class OperationRunner {
     const receipts = this.state.integrations ?? [];
     for (const receipt of receipts) {
       const unit = this.state.units.find((candidate) => candidate.id === receipt.unitId);
-      if (!unit || unit.status !== "RUNNING") continue;
+      if (!unit || (unit.status !== "RUNNING" && unit.status !== "RUNNABLE")) continue;
+      const frozen = this.state.git?.units[unit.id]?.frozenCandidate;
+      if (frozen && frozen.candidateRevision !== receipt.commit) {
+        this.scheduler.block(unit, {
+          cause: "INTEGRATION_FAILED",
+          reason: "a durable integration receipt does not match this unit's frozen candidate",
+          question: `${unit.title} has a receipt for a different candidate. Inspect the operation history before retrying or stopping.`,
+          options: [{ label: "stop the operation", action: { kind: "cancel_operation" } }],
+        });
+        continue;
+      }
       unit.status = "COMPLETE";
       if (this.git?.unitState(unit.id)) delete this.git.unitState(unit.id)!.pendingIntegration;
       unit.result = {
@@ -2221,7 +2238,7 @@ export class OperationRunner {
     for (const unit of this.state.units) {
       const gitUnit = this.state.git.units[unit.id];
       const pending = gitUnit?.pendingIntegration;
-      if (!pending || !gitUnit.frozenCandidate || unit.status !== "RUNNING" || unit.pendingDecision || unit.dropped) continue;
+      if (!pending || !gitUnit.frozenCandidate || (unit.status !== "RUNNING" && unit.status !== "RUNNABLE") || unit.pendingDecision || unit.dropped) continue;
       const result: Extract<UnitRunResult, { kind: "completed" }> = {
         kind: "completed",
         summary: pending.summary,
@@ -2268,7 +2285,10 @@ export class OperationRunner {
   private cancelled(): DurableOperationState {
     this.scheduler.cancel();
     this.reportPreservedWorktrees();
-    this.git?.disposeAllUnits();
+    const pending = Object.entries(this.state.git?.units ?? {})
+      .filter(([, unit]) => Boolean(unit.pendingIntegration && unit.frozenCandidate))
+      .map(([unitId]) => unitId);
+    this.git?.disposeAllUnits(pending);
     this.save();
     return this.state;
   }
@@ -2448,8 +2468,9 @@ function reconcileExistingDriver(
   resumeAfterDecision: boolean | undefined,
   runnerOpts: Omit<DriveOptions, "store" | "signal" | "entry" | "prepare" | "resumeAfterDecision">,
 ): DurableOperationState | undefined {
-  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   refuseLiveForeignDriver(state);
+  if (state.blocked?.decisions?.some((decision) => decision.unitId === "*") && resumeAfterDecision !== true) return state;
+  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   pauseForStaleDriver(state);
   if (hasStaleDriverPause(state)) {
     const reviewFailure = settleStaleQualityReviews(state, store);
@@ -2526,7 +2547,7 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
     if (state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
     else clearDriver(state);
     const result = await new OperationRunner(state, { ...runnerOpts, store, persist: (s) => store.save(s) }).run(signal);
-    if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED") {
+    if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED" || result.status === "WAITING") {
       clearDriver(result);
       store.save(result);
     }

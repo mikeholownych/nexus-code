@@ -79,6 +79,7 @@ async function ownAttempt(paths: RunnerPaths, id: string): Promise<{ job: JobRec
 function createOperation(job: JobRecord, spec: OperationSpec, config: HarnessConfig, remainingMs: number): DurableOperationState {
   const policy = mergeOperationPolicy(config.operationPolicy, spec.policy) as Partial<OperationPolicy> | undefined;
   const state = newOperation(job.operationId, spec.objective, spec.units, normalizeResources(spec, config, createOperationAccountIdentity(credentialStorageHome())), Date.now(), policy);
+  state.discoverCatalog = spec.discoverCatalog ?? false;
   // An in-process wait must not outlive the job.
   if (Number.isFinite(remainingMs)) state.policy.maxWaitMs = Math.max(1, Math.min(state.policy.maxWaitMs ?? Infinity, remainingMs));
   if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
@@ -180,6 +181,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
         workspace: config.workspace,
         executor: new AgentWorkUnitExecutor({
           baseConfig: config,
+          discoverCatalog: spec.discoverCatalog === true,
           createAgent: (agentConfig, depth, agentOptions) => {
             const agent = new AutonomousAgent(agentConfig, depth, undefined, { durable: true, role: agentOptions?.role, unitId: agentOptions?.unitId });
             agent.setApprovalPolicy(new UnattendedApprovalPolicy(job.policy));
