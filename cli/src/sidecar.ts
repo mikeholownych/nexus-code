@@ -88,6 +88,7 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
   if (name === "review" || name === "rules") return true;
+  if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -1781,6 +1782,7 @@ export class SidecarServer {
       context_tokens: facts.context_tokens,
       context_limit: facts.context_limit,
       endpoint_kind: facts.endpoint_kind,
+      ...(agent.getEffectiveRoleRoutes?.().length ? { role_routes: agent.getEffectiveRoleRoutes() } : {}),
       posture: {
         mode: facts.mode,
         sandbox: config.dangerouslyBypassApprovalsAndSandbox ? "dangerously_bypassed" : sandboxPostureText(sandboxInput),
@@ -1801,6 +1803,10 @@ export class SidecarServer {
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
   if (name === "rules") return true;
+  if (name === "memory") {
+    const value = args.trim().toLowerCase();
+    return value === "" || /^(?:list|show)(?:\s|$)/.test(value);
+  }
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");
   if (name === "diff") {
     const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";

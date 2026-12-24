@@ -43,6 +43,23 @@ export interface ChatMessage {
    * sessions and never sent to a provider; text that merely looks like a note is the operator's.
    */
   harness?: "skill-note" | "note";
+  /**
+   * Internal provenance for the first system message: UTF-16 code-unit offsets (JavaScript string lengths/slices) of
+   * the generated memory Prefix span and the point where one belongs. Kept in saved conversations so resume edits only
+   * that generated section, never rules; never sent to a provider.
+   */
+  memoryPromptProvenance?: MemoryPromptProvenance;
+}
+
+export interface MemoryPromptProvenance {
+  /** SHA-256 of the exact system prompt string this provenance describes. */
+  promptDigest: string;
+  /** UTF-16 code-unit offset where the generated memory section starts (including its leading newline). */
+  memoryStart: number;
+  /** UTF-16 code-unit offset just after the generated memory section (after its trailing newline). */
+  memoryEnd: number;
+  /** UTF-16 code-unit offset where a generated memory section belongs when none is present. */
+  insertAt: number;
 }
 
 export interface ToolParameterProperty {
@@ -152,6 +169,8 @@ export interface HarnessConfig {
   coderModel?: string;       // Ultra-fast surgical implementation model (e.g. Qwen 2.5 Coder 32B @ 150 tok/s)
   coderEndpoint?: string;    // Dedicated endpoint for coder model
   coderApiKey?: string;      // API key for coder model
+  /** Operator-owned inference routes, resolved from [routing.roles] in nexus.toml. Keys never enter session events. */
+  roleRoutes?: Partial<Record<ModelRoutingRole, ModelRoute>>;
   tdd?: boolean;             // Enforce strict RED-GREEN-REFACTOR protocol
   role?: "researcher" | "architect" | "implementer" | "tester" | "reviewer"; // Specialized agent role
   provider?: string;         // Cloud provider id (see providers.ts); undefined = the appliance/endpoint path
@@ -185,6 +204,19 @@ export interface HarnessConfig {
   }>;
   /** Execute one model/tool cycle and pause deterministically for operator confirmation (WP-1106). */
   step?: boolean;
+}
+
+export type ModelRoutingRole = "planning" | "coding" | "search" | "memory" | "shell_summary" | "goal_review";
+
+/** A validated route to an operator-registered provider. apiKey is process-local and must never be serialized. */
+export interface ModelRoute {
+  provider?: string;
+  endpoint: string;
+  model: string;
+  /** Non-secret identity of the endpoint/model binding, persisted with request evidence. */
+  revision?: string;
+  apiKey?: string;
+  credentialOrigin?: string;
 }
 
 export interface ExecutionResult {

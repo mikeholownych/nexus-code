@@ -2894,6 +2894,22 @@ fn format_posture_summary(state: &LiveState) -> String {
             parts.push(profile.trim_start_matches(':').to_string());
         }
     }
+    if !s.role_routes.is_empty() {
+        let routes = s
+            .role_routes
+            .iter()
+            .map(|route| {
+                format!(
+                    "{}={}/{}",
+                    route.role,
+                    route.provider.as_deref().unwrap_or("default"),
+                    route.model
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(",");
+        parts.push(format!("routes {routes}"));
+    }
     parts.join(" · ")
 }
 
@@ -7769,10 +7785,11 @@ mod tests {
         feed(
             &mut state,
             &[
-                r#"{"v":1,"type":"session.state","workspace":"/w/aihost","workspace_name":"aihost","model":"engineering/b0","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"context_tokens":49600,"context_limit":131072}"#,
+                r#"{"v":1,"type":"session.state","workspace":"/w/aihost","workspace_name":"aihost","model":"engineering/b0","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"context_tokens":49600,"context_limit":131072,"role_routes":[{"role":"planning","provider":"fixture","model":"planner-v1","revision":"r1"}]}"#,
                 r#"{"v":1,"type":"assistant.delta","turn_id":"t1","text":"Done."}"#,
             ],
         );
+        assert!(format_posture_summary(&state).contains("routes planning=fixture/planner-v1"));
         let mut ui = LivePresentation::default();
         ui.record_turn(
             Some("r1"),

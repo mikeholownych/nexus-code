@@ -2301,6 +2301,38 @@
               "description": "The same facts the REPL /status reports (gate I-3).",
               "type": "boolean"
             },
+            "role_routes": {
+              "description": "Credential-free configured role routes (older sidecars omit this field).",
+              "type": "array",
+              "items": {
+                "type": "object",
+                "properties": {
+                  "model": {
+                    "type": "string"
+                  },
+                  "provider": {
+                    "type": "string"
+                  },
+                  "revision": {
+                    "type": "string"
+                  },
+                  "role": {
+                    "enum": [
+                      "coding",
+                      "goal_review",
+                      "memory",
+                      "planning",
+                      "search",
+                      "shell_summary"
+                    ]
+                  }
+                },
+                "required": [
+                  "model",
+                  "role"
+                ]
+              }
+            },
             "session": {
               "description": "The id the session is saved under (shown so it can be resumed or referred to).",
               "type": "string"
