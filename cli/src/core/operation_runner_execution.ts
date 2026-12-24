@@ -642,7 +642,7 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
             .map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included";
           if (text !== lastRules) { lastRules = text; detail("rules", text); }
         };
-        agent.setObserver?.({
+        agent.addObserver?.({
           onActivity: e => { rules(); detail("progress", `${e.phase} · step ${e.step}`); },
           onToolStart: e => {
             rules();

@@ -825,7 +825,7 @@ export function setupSpineHandlersImpl(this: any): void {
       gate();
       detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
       detail("status", "running");
-      subagent.setObserver({
+      subagent.addObserver({
         onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
           const subject = e.args.path ?? e.args.file_path;
           detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
