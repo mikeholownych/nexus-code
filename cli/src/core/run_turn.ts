@@ -351,7 +351,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
 
     const historyBeforeSubmission = this.messages.length;
     if (!skipPromptSubmission) {
-this.memoryTurnStartIndex = historyBeforeSubmission;
+      this.memoryTurnStartIndex = historyBeforeSubmission;
       const userMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
@@ -359,19 +359,6 @@ this.memoryTurnStartIndex = historyBeforeSubmission;
       this.messages.push(userMessage);
       this.pendingTurnMessage = userMessage;
       this.memoryTurnStartMarker = userMessage;
-        role: "user",
-        content: effectiveUserContent,
-<<<<<<< HEAD
-      };
-      this.messages.push(userMessage);
-      this.pendingTurnMessage = userMessage;
-||||||| merged common ancestors
-      });
-=======
-      };
-      this.messages.push(operatorMessage);
-      this.memoryTurnStartMarker = operatorMessage;
->>>>>>> origin/release/v1.4.2
       // Skills whose descriptions fit this message, written once right after it and never moved: every later
       // request extends the earlier ones, so the provider's prefix cache survives each new prompt.
       const skillNote = this.skillNoteFor(taskPrompt);
