@@ -19,6 +19,7 @@ import {
   stateDigest,
   textOf,
   wireToolId,
+  withSystemNotice,
   type NativeFinish,
   type NativeRequest,
   type NativeRequestInput,
@@ -72,7 +73,7 @@ export function buildBedrockRequest(input: NativeRequestInput): NativeRequest {
     if (m.role === "system") {
       const t = textOf(m.content);
       if (!seenNonSystem) { if (t) system.push({ text: t }); }
-      else if (t) push("user", [{ text: `[System notice]\n${t}` }]);
+      else if (t) push("user", [{ text: withSystemNotice(t) }]);
       continue;
     }
     seenNonSystem = true;
