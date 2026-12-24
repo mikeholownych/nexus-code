@@ -428,3 +428,52 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
     }
   });
 });
+
+test("Batch 2: registered completion handler enforces review, decisions and required checks", async () => {
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const { createLedger } = await import("../src/core/objective.js");
+  const { registerPlannedCheck, recordValidationCheck, recordHumanReviewDecision, setHumanReviewRequirement,
+    recordTaskDecision, resolveTaskDecision, computeValidationFingerprint } = await import("../src/core/task_contract.js");
+  const fs = await import("node:fs");
+  const repo = makeRepo();
+  const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:9/v1", model: "m", maxSteps: 5,
+    temperature: 0, workspace: repo, shell: "bash", operationVerificationOwned: true } as HarnessConfig);
+  try {
+    const l = createLedger("1. Feature one\n2. Feature two");
+    for (const r of l.requirements) r.status = "verified";
+    (agent as any).objective = l;
+    const handler = agent.getSpine().getHandler("task_completed")! as any;
+    const complete = () => handler({ summary: "done" }, {});
+    assert.equal((await complete()).success, true);
+    setHumanReviewRequirement(l, true);
+    assert.equal((await complete()).success, false);
+    recordHumanReviewDecision(l, "changes_requested", "fix");
+    assert.equal((await complete()).success, false);
+    recordHumanReviewDecision(l, "approved");
+    assert.equal((await complete()).success, true);
+    setHumanReviewRequirement(l, true);
+    assert.equal((await complete()).success, false);
+    recordHumanReviewDecision(l, "approved");
+    const decision = recordTaskDecision(l, "Choose mode");
+    assert.equal((await complete()).success, false);
+    resolveTaskDecision(l, decision.id, "A");
+    const plan = registerPlannedCheck(l, { command: "verify", required: true, source: "operator" });
+    assert.equal((await complete()).success, false);
+    const fp = computeValidationFingerprint(repo).diffFingerprint;
+    const base = { command: "verify", cwd: repo, worktreePath: repo, environmentProfile: "test",
+      startedAt: new Date().toISOString(), required: true, stale: false, diffFingerprint: fp, attemptNumber: 1, plannedCheckId: plan.id };
+    for (const outcome of ["failed", "cancelled", "timed_out", "unknown", "skipped", "running"] as const) {
+      l.validationChecks = [];
+      recordValidationCheck(l, { ...base, checkId: outcome, outcome });
+      assert.equal((await complete()).success, false, outcome);
+    }
+    l.validationChecks = [];
+    recordValidationCheck(l, { ...base, checkId: "unknown", outcome: "unknown" });
+    recordValidationCheck(l, { ...base, checkId: "pass", outcome: "passed" });
+    assert.equal((await complete()).success, false, "uninspected unknown remains");
+    recordValidationCheck(l, { ...base, checkId: "pass", outcome: "passed", retryOf: "unknown" });
+    assert.equal((await complete()).success, true);
+    l.validationChecks![1].stale = true;
+    assert.equal((await complete()).success, false);
+  } finally { agent.shutdown(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

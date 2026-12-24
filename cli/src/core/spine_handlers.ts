@@ -36,6 +36,8 @@ import { evaluateCapabilityAvailability } from "./capability_availability.js";
 import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST, type AuthorityGrant } from "./authority.js";
 import {
   buildEnvironmentProfile,
+  completionObligationBlockers,
+  validationExecutionContext,
   computeValidationFingerprint,
   invalidateValidationChecks,
   recordValidationCheck,
@@ -172,21 +174,6 @@ export function setupSpineHandlersImpl(this: any): void {
             `Finish the open ones and record evidence with update_requirements (implemented/verified). ` +
             `A requirement that cannot be done here must be marked blocked or descoped with the reason; ` +
             `a blocked task is not completed — end with a final message stating the blocker instead of calling task_completed.`,
-        };
-      }
-      // V132-13: block completion while required validation checks are still running or unknown,
-      // or while open task-level user decisions or required human review remain unresolved.
-      const activeOrUnknownChecks = (this.objective.validationChecks ?? []).filter(
-        (c: any) => c.outcome === "starting" || c.outcome === "running" || c.outcome === "unknown",
-      );
-      if (activeOrUnknownChecks.length > 0) {
-        const list = activeOrUnknownChecks.map((c: any) => `${c.checkId} [${c.outcome}] ${c.command}`).join("\n  ");
-        return {
-          success: false,
-          output: "",
-          error:
-            `Not complete: validation check(s) are still running or have an unknown outcome:\n  ${list}\n` +
-            `Poll running checks to completion or inspect/reconcile unknown checks before calling task_completed.`,
         };
       }
       const openDecisions = (this.objective.contract?.decisions ?? []).filter((d: any) => d.status === "open");
@@ -450,7 +437,8 @@ export function setupSpineHandlersImpl(this: any): void {
               // Read after the run: the verifier's own command is not a change to its inputs.
               mutationSeq: this.mutationSeq,
               external: externalInputsFingerprint(this.config.workspace),
-              status: testRes.success ? "PASSED" : testRes.timedOut ? "TIMED_OUT" : "FAILED",
+              status: testsAndTypesPass ? "PASSED" : testRes.timedOut ? "TIMED_OUT" : "FAILED",
+              ...(testRes.timedOut ? { deadlineSecs } : {}),
               isDeliverableBound,
               ...(independence ? { independent: independence.independent } : {}),
               filtered: isFilteredVerifierCommand(verifierCommand),
@@ -465,9 +453,10 @@ export function setupSpineHandlersImpl(this: any): void {
                 ? undefined
                 : attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed });
               const boundCheck = recordValidationCheck(this.objective, {
-                checkId: `chk-verify-${Date.now().toString(36)}-${(this.objective.validationChecks?.length ?? 0) + 1}`,
+                checkId: `chk-verify-${randomUUID()}`,
                 ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
                 command: verifierCommand,
+                executionContextKey: validationExecutionContext(this.config.shell, this.getEffectiveSandboxSetting?.() ?? this.config.sandbox),
                 cwd: this.config.workspace,
                 environmentProfile: buildEnvironmentProfile({
                   shell: this.config.shell,
@@ -477,6 +466,7 @@ export function setupSpineHandlersImpl(this: any): void {
                 startedAt: new Date(verifierStartedAt).toISOString(),
                 endedAt: new Date().toISOString(),
                 durationMs: Math.max(0, Date.now() - verifierStartedAt),
+                ...(testRes.timedOut ? { deadlineSecs } : {}),
                 ...(typeof testRes.exitCode === "number" ? { exitCode: testRes.exitCode } : {}),
                 outcome: testsAndTypesPass ? "passed" : testRes.timedOut ? "timed_out" : "failed",
                 required: true,
@@ -715,6 +705,10 @@ export function setupSpineHandlersImpl(this: any): void {
     if (this.objective && (this.depth === 0 || this.role === "implementer" || this.role === "tester")) {
       const unmet = unmetObligationsMessage(this.objective);
       if (unmet) return { success: false, output: "", error: unmet };
+      const blockers = completionObligationBlockers({
+        ledger: this.objective, workspace: this.config.workspace, tracker: this.candidateTracker,
+      });
+      if (blockers.length) return { success: false, output: "", error: `Not complete: ${blockers.join("\n")}` };
     }
     this.completionSummary = { summary: args.summary || "Task completed.", notes: args.notes };
     return {

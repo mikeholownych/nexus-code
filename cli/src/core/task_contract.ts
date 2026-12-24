@@ -17,7 +17,7 @@
  *                        no unresolved blocker or pending required human review
  *   partially_complete - some criteria satisfied with valid evidence, remaining work explicit
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -89,6 +89,8 @@ export interface TaskDecisionRecord {
 export interface PlannedValidationCheck {
   id: string;
   command: string;
+  /** Digest of the exact command; display text may be redacted or clipped. */
+  commandKey?: string;
   cwd?: string;
   required: boolean;
   criteriaIds?: string[];
@@ -108,6 +110,8 @@ export interface TaskContractMetadata {
   humanReviewStatus?: "pending" | "approved" | "changes_requested";
   humanReviewNote?: string;
   humanReviewedAt?: string;
+  reviewHistory?: Array<{ status: "approved" | "changes_requested"; note?: string; at: string }>;
+  correctionHistory?: Record<string, { count: number; diffs: string[] }>;
 }
 
 export interface ValidationCheckRecord {
@@ -116,11 +120,14 @@ export interface ValidationCheckRecord {
   taskId?: string;
   sessionId?: string;
   command: string;
+  commandKey?: string;
+  executionContextKey?: string;
   cwd: string;
   environmentProfile: string;
   startedAt: string;
   endedAt?: string;
   durationMs?: number;
+  deadlineSecs?: number;
   exitCode?: number | null;
   signal?: string | null;
   outcome: ValidationCheckOutcome;
@@ -173,6 +180,10 @@ export interface CorrectionAttemptRecord {
   attemptId: string;
   checkId: string;
   command: string;
+  commandKey?: string;
+  executionContextKey?: string;
+  cwd?: string;
+  environmentProfile?: string;
   exitCode?: number | null;
   failureClassification: ValidationFailureClassification;
   failureSignature: string;
@@ -198,6 +209,7 @@ export interface ValidationFingerprintSnapshot {
   branch?: string;
   headSha?: string;
   candidateId: string;
+  available: boolean;
   externalFingerprint: string;
   diffFingerprint: string;
   relevantFileHashes?: Record<string, string>;
@@ -287,6 +299,56 @@ function sha256Hex(text: string | Buffer): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
+/** Identity never depends on the redacted, normalized or truncated display command. */
+export function validationCommandKey(command: string): string {
+  return sha256Hex(command);
+}
+
+export function validationExecutionContext(shell: string | undefined, sandbox: boolean | string | undefined): string {
+  return sha256Hex(JSON.stringify([shell || "bash", sandbox ?? false]));
+}
+
+export function isOutsideWorkspace(relative: string): boolean {
+  return relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative);
+}
+
+function checkCommandKey(check: { command: string; commandKey?: string; checkId?: string; id?: string }): string {
+  // Legacy display strings cannot prove the identity of a clipped command.
+  return check.commandKey ?? `legacy:${check.checkId ?? check.id ?? "unbound"}`;
+}
+
+function logicalCheckKey(check: ValidationCheckRecord): string {
+  return JSON.stringify([checkCommandKey(check), path.resolve(check.cwd), check.executionContextKey ?? check.environmentProfile,
+    check.required, validationSubjectKey(check)]);
+}
+
+function validationSubjectKey(check: ValidationCheckRecord): string {
+  return JSON.stringify([check.plannedCheckId ?? null, [...(check.criteriaIds ?? [])].sort(), [...(check.relevantFiles ?? [])].sort()]);
+}
+
+function matchesPlan(check: ValidationCheckRecord, plan: PlannedValidationCheck): boolean {
+  return (!check.plannedCheckId || check.plannedCheckId === plan.id) &&
+    checkCommandKey(check) === checkCommandKey(plan) &&
+    path.resolve(check.cwd) === path.resolve(check.worktreePath, plan.cwd ?? ".") &&
+    (!plan.required || check.required);
+}
+
+/** Keep live checks and uninspected unknown outcomes even when another run has the same command. */
+export function activeValidationChecks(checks: readonly ValidationCheckRecord[]): ValidationCheckRecord[] {
+  const active: ValidationCheckRecord[] = [];
+  for (const check of checks) {
+    const key = logicalCheckKey(check);
+    for (let i = active.length - 1; i >= 0; i--) {
+      const prior = active[i];
+      if (logicalCheckKey(prior) !== key || prior.outcome === "running" || prior.outcome === "starting") continue;
+      if (prior.outcome === "unknown" && check.retryOf !== prior.checkId) continue;
+      if (check.outcome !== "starting" && check.outcome !== "running") active.splice(i, 1);
+    }
+    active.push(check);
+  }
+  return active;
+}
+
 function clipText(text: string, max: number): string {
   return text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`;
 }
@@ -313,10 +375,17 @@ function sanitizeLine(text: string, maxChars = 300): string {
 function safeFileHash(workspace: string, relPath: string): string {
   const resolved = path.resolve(workspace, relPath);
   const rel = path.relative(workspace, resolved);
-  if (rel.startsWith("..") || path.isAbsolute(rel)) return "outside_workspace";
+  if (isOutsideWorkspace(rel)) return "outside_workspace";
   try {
+    let ancestor = resolved;
+    while (!fs.existsSync(ancestor)) {
+      const parent = path.dirname(ancestor);
+      if (parent === ancestor) return "unreadable";
+      ancestor = parent;
+    }
+    if (isOutsideWorkspace(path.relative(fs.realpathSync(workspace), fs.realpathSync(ancestor)))) return "outside_workspace";
     const stat = fs.lstatSync(resolved);
-    if (stat.isSymbolicLink()) return `symlink:${sha256Hex(fs.readlinkSync(resolved))}`;
+    if (stat.isSymbolicLink()) return "unsupported";
     if (!stat.isFile()) return "not_a_file";
     const data = fs.readFileSync(resolved);
     return `file:${sha256Hex(data)}`;
@@ -400,11 +469,12 @@ export function computeValidationFingerprint(
   })();
   const git = gitMetadata(canonicalWs);
   let candidateId: string;
+  let available = true;
   try {
     candidateId = tracker.computeCandidateIdentitySync(canonicalWs).candidateId;
   } catch {
-    // Fallback deterministic directory hash for workspaces where candidate traversal fails.
-    candidateId = `fallback:${sha256Hex(`${canonicalWs}\0${git.headSha ?? "no-head"}`)}`;
+    candidateId = "unavailable";
+    available = false;
   }
   const externalFingerprint = externalInputsFingerprint(canonicalWs);
   let relevantFileHashes: Record<string, string> | undefined;
@@ -413,15 +483,15 @@ export function computeValidationFingerprint(
     for (const file of [...new Set(relevantFiles)].sort()) {
       const normalized = file.replace(/\\/g, "/");
       relevantFileHashes[normalized] = safeFileHash(canonicalWs, normalized);
+      if (!/^(?:file:[a-f0-9]{64}|absent)$/.test(relevantFileHashes[normalized])) available = false;
     }
   }
-  const diffFingerprint = sha256Hex(
+  const diffFingerprint = available ? sha256Hex(
     JSON.stringify({
-      candidateId,
+      ...(relevantFileHashes ? { relevantFileHashes } : { candidateId }),
       externalFingerprint,
-      ...(relevantFileHashes ? { relevantFileHashes } : {}),
     }),
-  );
+  ) : "unavailable";
   return {
     workspacePath: canonicalWs,
     repositoryId: git.repositoryId,
@@ -429,6 +499,7 @@ export function computeValidationFingerprint(
     ...(git.branch ? { branch: git.branch } : {}),
     ...(git.headSha ? { headSha: git.headSha } : {}),
     candidateId,
+    available,
     externalFingerprint,
     diffFingerprint,
     ...(relevantFileHashes ? { relevantFileHashes } : {}),
@@ -504,9 +575,16 @@ export function recordTaskDecision(
   opts: { blockingCriteria?: string[]; id?: string; at?: string } = {},
 ): TaskDecisionRecord {
   const contract = ensureTaskContract(ledger);
-  const id = opts.id || `D${contract.decisions.length + 1}`;
-  const existing = contract.decisions.find((d) => d.id === id);
-  if (existing) return existing;
+  const ids = contract.decisions.map((d) => d.id.toLowerCase());
+  if (new Set(ids).size !== ids.length) throw new Error("Ambiguous decision IDs; reconcile the ledger first.");
+  let n = 1;
+  while (ids.includes(`d${n}`)) n++;
+  const id = opts.id || `D${n}`;
+  const existing = contract.decisions.find((d) => d.id.toLowerCase() === id.toLowerCase());
+  if (existing) {
+    if (existing.question !== sanitizeLine(question, 400)) throw new Error(`Decision ID ${id} is already used.`);
+    return existing;
+  }
   const record: TaskDecisionRecord = {
     id,
     question: sanitizeLine(question, 400),
@@ -525,7 +603,8 @@ export function resolveTaskDecision(
   at = nowIso(),
 ): TaskDecisionRecord | undefined {
   const contract = ensureTaskContract(ledger);
-  const found = contract.decisions.find((d) => d.id.toLowerCase() === decisionId.toLowerCase());
+  const matches = contract.decisions.filter((d) => d.id.toLowerCase() === decisionId.toLowerCase());
+  const found = matches.length === 1 ? matches[0] : undefined;
   if (!found) return undefined;
   found.status = "decided";
   found.decision = sanitizeLine(decision, 500);
@@ -538,10 +617,16 @@ export function registerPlannedCheck(
   check: Omit<PlannedValidationCheck, "id"> & { id?: string },
 ): PlannedValidationCheck {
   const contract = ensureTaskContract(ledger);
+  const commandKey = validationCommandKey(check.command);
   const cleanCmd = sanitizeLine(check.command, 600);
-  const existing = contract.plannedChecks.find(
-    (c) => (check.id && c.id === check.id) || (c.command === cleanCmd && (c.cwd ?? "") === (check.cwd ?? "")),
-  );
+  const ids = contract.plannedChecks.map((c) => c.id.toLowerCase());
+  if (new Set(ids).size !== ids.length) throw new Error("Ambiguous planned check IDs; reconcile the ledger first.");
+  const byId = check.id ? contract.plannedChecks.find((c) => c.id.toLowerCase() === check.id!.toLowerCase()) : undefined;
+  const same = (c: PlannedValidationCheck) =>
+    (c.commandKey ? c.commandKey === commandKey : c.command === check.command && check.command.length < 600) &&
+    (c.cwd ?? "") === (check.cwd ?? "");
+  if (byId && !same(byId)) throw new Error(`Planned check ID ${check.id} is already used for another command or directory.`);
+  const existing = byId ?? contract.plannedChecks.find(same);
   if (existing) {
     existing.required = existing.required || check.required;
     if (check.criteriaIds?.length) {
@@ -552,9 +637,12 @@ export function registerPlannedCheck(
     }
     return existing;
   }
+  let n = 1;
+  while (ids.includes(`c${n}`)) n++;
   const planned: PlannedValidationCheck = {
-    id: check.id || `C${contract.plannedChecks.length + 1}`,
+    id: check.id || `C${n}`,
     command: cleanCmd,
+    commandKey,
     ...(check.cwd ? { cwd: check.cwd } : {}),
     required: check.required,
     ...(check.criteriaIds?.length ? { criteriaIds: [...new Set(check.criteriaIds)] } : {}),
@@ -569,8 +657,10 @@ export function registerPlannedCheck(
 export function setHumanReviewRequirement(ledger: ObjectiveLedger, required: boolean, note?: string): void {
   const contract = ensureTaskContract(ledger);
   contract.humanReviewRequired = required;
-  if (required && !contract.humanReviewStatus) {
+  if (required && contract.humanReviewStatus !== "pending") {
     contract.humanReviewStatus = "pending";
+    delete contract.humanReviewedAt;
+    delete contract.humanReviewNote;
   }
   if (note) contract.humanReviewNote = sanitizeLine(note, 300);
 }
@@ -583,9 +673,11 @@ export function recordHumanReviewDecision(
 ): void {
   const contract = ensureTaskContract(ledger);
   contract.humanReviewRequired = true;
+  (contract.reviewHistory ??= []).push({ status, ...(note ? { note: sanitizeLine(note, 300) } : {}), at });
   contract.humanReviewStatus = status;
   contract.humanReviewedAt = at;
   if (note) contract.humanReviewNote = sanitizeLine(note, 300);
+  else delete contract.humanReviewNote;
 }
 
 // ---------------------------------------------------------------------------
@@ -601,6 +693,7 @@ export function recordValidationCheck(
   const checks = ledger.validationChecks!;
   const sanitized: ValidationCheckRecord = {
     ...input,
+    commandKey: input.commandKey ?? validationCommandKey(input.command),
     command: sanitizeLine(input.command, 600),
     ...(input.outputExcerpt !== undefined
       ? { outputExcerpt: sanitizeDiagnosticText(input.outputExcerpt, MAX_CHECK_EXCERPT_BYTES) }
@@ -613,11 +706,12 @@ export function recordValidationCheck(
   };
 
   // If the workspace mutated while the check was running, a pass is immediately stale.
-  if (sanitized.mutatedDuringRun && sanitized.outcome === "passed" && !sanitized.stale) {
+  if ((sanitized.mutatedDuringRun || sanitized.diffFingerprint === "unavailable") && sanitized.outcome === "passed" && !sanitized.stale) {
     sanitized.stale = true;
     sanitized.staleReason =
       sanitized.staleReason ||
-      "Workspace diff changed while this validation check was running; result cannot prove the post-mutation state.";
+      (sanitized.diffFingerprint === "unavailable" ? "Workspace fingerprint is unavailable." :
+        "Workspace diff changed while this validation check was running; result cannot prove the post-mutation state.");
     sanitized.invalidatedAt = sanitized.invalidatedAt ?? nowIso();
   }
 
@@ -627,6 +721,13 @@ export function recordValidationCheck(
   } else {
     checks.push(sanitized);
   }
+  if (sanitized.outcome !== "starting" && sanitized.outcome !== "running") {
+    for (const attempt of ledger.correctionAttempts ?? []) {
+      if (attempt.checkId !== sanitized.checkId && attempt.result !== "resolved") {
+        bindCorrectionRerun(ledger, attempt.attemptId, sanitized);
+      }
+    }
+  }
 
   // Trim old excerpts to keep persisted state compact.
   if (checks.length > MAX_RETAINED_CHECK_EXCERPTS) {
@@ -635,7 +736,9 @@ export function recordValidationCheck(
     }
   }
   if (checks.length > MAX_VALIDATION_CHECKS) {
-    ledger.validationChecks = checks.slice(-MAX_VALIDATION_CHECKS);
+    const active = new Set(activeValidationChecks(checks).filter((c) => c.required || c.outcome === "unknown" || c.outcome === "running" || c.outcome === "starting").map((c) => c.checkId));
+    for (const attempt of ledger.correctionAttempts ?? []) if (attempt.result !== "resolved") active.add(attempt.checkId);
+    ledger.validationChecks = checks.filter((c, i) => i >= checks.length - MAX_VALIDATION_CHECKS || active.has(c.checkId));
   }
   return sanitized;
 }
@@ -709,6 +812,9 @@ export function reconcileValidationStaleness(
 
   for (const check of checks) {
     if (check.outcome !== "passed" || check.stale) continue;
+    const scoped = check.relevantFiles?.length
+      ? computeValidationFingerprint(workspace, check.relevantFiles, opts.tracker)
+      : current;
     if (check.mutatedDuringRun) {
       check.stale = true;
       check.staleReason = "Workspace mutated while validation check was executing.";
@@ -716,21 +822,10 @@ export function reconcileValidationStaleness(
       invalidatedCheckIds.push(check.checkId);
       continue;
     }
-    if (check.relevantFileHashes && Object.keys(check.relevantFileHashes).length > 0) {
-      const driftedFiles: string[] = [];
-      for (const [relPath, expectedHash] of Object.entries(check.relevantFileHashes)) {
-        const liveHash = safeFileHash(current.workspacePath, relPath);
-        if (liveHash !== expectedHash) driftedFiles.push(relPath);
-      }
-      if (driftedFiles.length > 0) {
-        check.stale = true;
-        check.staleReason = `Relevant file(s) changed after validation passed: ${driftedFiles.slice(0, 5).join(", ")}`;
-        check.invalidatedAt = at;
-        invalidatedCheckIds.push(check.checkId);
-      }
-    } else if (check.diffFingerprint !== current.diffFingerprint) {
+    if (!scoped.available || check.diffFingerprint === "unavailable" || check.diffFingerprint !== scoped.diffFingerprint) {
       check.stale = true;
-      check.staleReason = `Workspace diff changed after validation passed (validated ${check.diffFingerprint.slice(0, 12)}, current ${current.diffFingerprint.slice(0, 12)}).`;
+      check.staleReason = !scoped.available ? "Workspace fingerprint is unavailable." :
+        `Workspace diff changed after validation passed (validated ${check.diffFingerprint.slice(0, 12)}, current ${scoped.diffFingerprint.slice(0, 12)}).`;
       check.invalidatedAt = at;
       invalidatedCheckIds.push(check.checkId);
     }
@@ -744,11 +839,13 @@ export function reconcileValidationStaleness(
     at,
     (req) => {
       const freshScoped = checks.some(
-        (c) => c.outcome === "passed" && !c.stale && c.criteriaIds?.includes(req.id),
+        (c) => c.outcome === "passed" && !c.stale && c.criteriaIds?.includes(req.id) &&
+          (!isHardRequirement(req) || Boolean(req.verifierSource === "operator" && req.verifier && checkCommandKey(c) === validationCommandKey(req.verifier))),
       );
       if (freshScoped) return true;
       if (!req.verifiedBy) return false;
-      return req.verifiedBy.inputs === current.candidateId;
+      if (isHardRequirement(req) && (!req.verifier || req.verifiedBy.command !== req.verifier || req.verifierSource !== "operator")) return false;
+      return current.available && req.verifiedBy.inputs === current.candidateId;
     },
   );
 
@@ -831,7 +928,7 @@ export function recordValidationFailureAndPlanCorrection(
           : "candidate_failed");
 
   const failureSignature = computeFailureSignature({
-    command: check.command,
+    command: checkCommandKey(check),
     failureClassification: classification,
     exitCode: check.exitCode,
     failingTests: check.failingTests,
@@ -853,8 +950,14 @@ export function recordValidationFailureAndPlanCorrection(
       ? extractEvidenceLinkedFiles(opts.workspace, `${check.failedCheck ?? ""}\n${check.outputExcerpt ?? ""}`, opts.nexusModifiedFiles)
       : [];
 
-  const sameSignaturePrior = attempts.filter((a) => a.failureSignature === failureSignature);
-  const sameStateTried = sameSignaturePrior.some(
+  const historyKey = sha256Hex(JSON.stringify([failureSignature, path.resolve(check.cwd), check.executionContextKey ?? check.environmentProfile]));
+  const history = ensureTaskContract(ledger).correctionHistory ??= {};
+  const priorHistory = history[historyKey];
+  const sameSignaturePrior = attempts.filter((a) => a.failureSignature === failureSignature &&
+    (!a.cwd || path.resolve(a.cwd) === path.resolve(check.cwd)) &&
+    (!a.environmentProfile || a.environmentProfile === check.environmentProfile));
+  const priorCount = priorHistory?.count ?? sameSignaturePrior.length;
+  const sameStateTried = Boolean(priorHistory?.diffs.includes(check.diffFingerprint)) || sameSignaturePrior.some(
     (a) => a.beforeDiffFingerprint === check.diffFingerprint && a.result !== "resolved",
   );
 
@@ -881,12 +984,12 @@ export function recordValidationFailureAndPlanCorrection(
     disposition = "stop_dead_end";
     result = "dead_end";
     nextStepReason = `The same failure signature (${failureSignature}) already occurred on diff ${check.diffFingerprint.slice(0, 12)}; do not rerun without new evidence or a workspace change.`;
-  } else if (sameSignaturePrior.length >= maxRetries) {
+  } else if (priorCount >= maxRetries) {
     disposition = "stop_dead_end";
     result = "dead_end";
     nextStepReason = `Reached bounded retry limit (${maxRetries}) for failure signature ${failureSignature} on '${check.command}'; stop and escalate to user.`;
   } else if (classification === "timeout") {
-    disposition = sameSignaturePrior.length >= 1 ? "user_blocker" : "investigate";
+    disposition = priorCount >= 1 ? "user_blocker" : "investigate";
     result = disposition === "user_blocker" ? "blocked" : "pending";
     nextStepReason =
       disposition === "user_blocker"
@@ -895,13 +998,17 @@ export function recordValidationFailureAndPlanCorrection(
   } else {
     disposition = "bounded_fix";
     result = "pending";
-    nextStepReason = `Attempt bounded fix (${sameSignaturePrior.length + 1}/${maxRetries}) for '${check.command}' and rerun validation against the new diff.`;
+    nextStepReason = `Attempt bounded fix (${priorCount + 1}/${maxRetries}) for '${check.command}' and rerun validation against the new diff.`;
   }
 
   const record: CorrectionAttemptRecord = {
-    attemptId: `fix-${attempts.length + 1}-${check.checkId.slice(-6)}`,
+    attemptId: `fix-${randomUUID()}`,
     checkId: check.checkId,
     command: sanitizeLine(check.command, 400),
+    commandKey: checkCommandKey(check),
+    executionContextKey: check.executionContextKey,
+    cwd: check.cwd,
+    environmentProfile: check.environmentProfile,
     ...(check.exitCode !== undefined ? { exitCode: check.exitCode } : {}),
     failureClassification: classification,
     failureSignature,
@@ -918,8 +1025,12 @@ export function recordValidationFailureAndPlanCorrection(
   };
 
   attempts.push(record);
+  history[historyKey] = {
+    count: Math.min(priorCount + 1, maxRetries + 1),
+    diffs: [...new Set([...(priorHistory?.diffs ?? sameSignaturePrior.map((a) => a.beforeDiffFingerprint)), check.diffFingerprint])].slice(-(maxRetries + 1)),
+  };
   if (attempts.length > MAX_CORRECTION_ATTEMPTS) {
-    ledger.correctionAttempts = attempts.slice(-MAX_CORRECTION_ATTEMPTS);
+    ledger.correctionAttempts = attempts.filter((a, i) => i >= attempts.length - MAX_CORRECTION_ATTEMPTS || a.result !== "resolved");
   }
   return record;
 }
@@ -932,8 +1043,22 @@ export function bindCorrectionRerun(
   opts: { attemptedFixSummary?: string; at?: string } = {},
 ): CorrectionAttemptRecord | undefined {
   const attempts = ledger.correctionAttempts ?? [];
-  const target = attempts.find((a) => a.attemptId === attemptId);
+  const matches = attempts.filter((a) => a.attemptId === attemptId);
+  const target = matches.length === 1 ? matches[0] : undefined;
   if (!target) return undefined;
+  const checks = ledger.validationChecks ?? [];
+  const originalIndex = checks.findIndex((c) => c.checkId === target.checkId);
+  const rerunIndex = checks.findIndex((c) => c.checkId === rerunCheck.checkId);
+  const original = checks[originalIndex];
+  const recorded = checks[rerunIndex];
+  if (!original || !recorded || rerunIndex <= originalIndex ||
+      checkCommandKey(original) !== checkCommandKey(recorded) ||
+      path.resolve(original.cwd) !== path.resolve(recorded.cwd) ||
+      (original.executionContextKey ?? original.environmentProfile) !== (recorded.executionContextKey ?? recorded.environmentProfile) || original.required !== recorded.required ||
+      validationSubjectKey(original) !== validationSubjectKey(recorded) ||
+      (original.outcome === "unknown" && recorded.retryOf !== original.checkId) ||
+      recorded.outcome !== rerunCheck.outcome || recorded.diffFingerprint !== rerunCheck.diffFingerprint ||
+      recorded.stale || recorded.diffFingerprint === "unavailable") return undefined;
   const at = opts.at ?? nowIso();
   target.rerunCheckId = rerunCheck.checkId;
   target.afterDiffFingerprint = rerunCheck.diffFingerprint;
@@ -988,7 +1113,8 @@ export function assertTaskCompletionInvariants(report: TaskCompletionReport): Ta
     if (report.checks.running.length > 0) {
       throw new TaskCompletionInvariantError("status=complete cannot have running validation checks");
     }
-    if (report.checks.failed.length > 0 || report.checks.cancelledTimedOutUnknown.length > 0) {
+    if (report.checks.failed.some((c) => c.required) ||
+        report.checks.cancelledTimedOutUnknown.some((c) => c.required || c.outcome === "unknown")) {
       throw new TaskCompletionInvariantError("status=complete cannot have unresolved failed/cancelled/timed_out/unknown checks");
     }
     if (report.checks.notRunOrSkipped.some((c) => c.required)) {
@@ -1073,7 +1199,13 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
       });
       currentDiffFingerprint = reconciled.current.diffFingerprint;
     } catch {
-      // If workspace is inaccessible, keep recorded state without fabricating freshness.
+      for (const check of ledger.validationChecks ?? []) {
+        if (check.outcome === "passed") {
+          check.stale = true;
+          check.staleReason = "Workspace reconciliation failed.";
+        }
+      }
+      invalidateVerified(ledger, "workspace reconciliation failed", generatedAt);
     }
   } else if (input.workspace) {
     try {
@@ -1089,12 +1221,7 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
 
   // Deduplicate latest state per logical check key (plannedCheckId or command+cwd) so a later
   // fresh passing rerun supersedes an earlier failed/stale run in active blockers while keeping history.
-  const latestByKey = new Map<string, ValidationCheckRecord>();
-  for (const check of allChecks) {
-    const key = check.plannedCheckId || `${check.command}\u0000${check.cwd}`;
-    latestByKey.set(key, check);
-  }
-  const latestChecks = [...latestByKey.values()];
+  const latestChecks = activeValidationChecks(allChecks);
 
   const passedFresh: ValidationCheckRecord[] = [];
   const running: ValidationCheckRecord[] = [];
@@ -1127,7 +1254,7 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
 
   // Account for planned checks that have never been executed yet.
   for (const planned of plannedChecks) {
-    const match = allChecks.find((c) => c.plannedCheckId === planned.id) ?? latestCheckForCommand(allChecks, planned.command, planned.cwd);
+    const match = latestChecks.find((c) => matchesPlan(c, planned));
     if (!match) {
       notRunOrSkipped.push({
         id: planned.id,
@@ -1146,20 +1273,21 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
     changes.nexusChanges.length > 0 ||
     changes.mixedChanges.length > 0 ||
     Boolean(input.lastTurn?.unverifiedChangesPending);
-  const hasAnyFreshGlobalPass = passedFresh.some((c) => !c.criteriaIds || c.criteriaIds.length === 0);
 
   for (const req of ledger?.requirements ?? []) {
     const kind = req.kind ?? "feature";
+    const applicable = (c: ValidationCheckRecord) => isHardRequirement(req)
+      ? Boolean(req.verifierSource === "operator" && req.verifier && c.criteriaIds?.includes(req.id) && checkCommandKey(c) === validationCommandKey(req.verifier))
+      : Boolean(c.criteriaIds?.includes(req.id) || !c.criteriaIds?.length);
     const blockingDecision = openDecisions.find(
       (d) => !d.blockingCriteria || d.blockingCriteria.length === 0 || d.blockingCriteria.includes(req.id),
     );
-    const freshCheckForReq =
-      passedFresh.find((c) => c.criteriaIds?.includes(req.id)) ??
-      (hasAnyFreshGlobalPass ? passedFresh.find((c) => !c.criteriaIds || c.criteriaIds.length === 0) : undefined);
-    const staleCheckForReq = stale.find((c) => c.criteriaIds?.includes(req.id));
-    const failedCheckForReq = [...failed, ...cancelledTimedOutUnknown].find((c) => c.criteriaIds?.includes(req.id));
+    const freshCheckForReq = passedFresh.find(applicable);
+    const staleCheckForReq = stale.find(applicable);
+    const failedCheckForReq = [...failed, ...cancelledTimedOutUnknown].find(applicable);
 
     const evidence: string[] = [...req.evidence];
+    if (isHardRequirement(req) && req.operatorAccepted === true) evidence.push("explicit operator acceptance");
     if (freshCheckForReq) {
       const line = `check ${freshCheckForReq.checkId}: ${freshCheckForReq.command} PASSED on ${freshCheckForReq.diffFingerprint.slice(0, 12)}`;
       if (!evidence.includes(line)) evidence.push(line);
@@ -1184,7 +1312,13 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
     } else if (req.status === "verified") {
       // Verified is only trusted if not invalidated by stale check or mismatched fingerprint.
       const verifiedByStale = Boolean(staleCheckForReq && !freshCheckForReq);
-      if (verifiedByStale) {
+      const validHardBinding = !isHardRequirement(req) || req.operatorAccepted === true ||
+        (req.verifierSource === "operator" && Boolean(req.verifier) &&
+          (req.verifiedBy?.command === req.verifier || Boolean(freshCheckForReq)));
+      if (!validHardBinding) {
+        status = "implemented_unverified";
+        blocker = "Constraint requires its own verifier or explicit operator acceptance.";
+      } else if (verifiedByStale) {
         status = "stale";
         blocker = staleCheckForReq?.staleReason || "Verification evidence is stale after workspace edit.";
       } else {
@@ -1192,14 +1326,19 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
       }
     } else if (req.status === "implemented") {
       const wasInvalidated = Boolean(req.note && /^verification invalidated:/i.test(req.note)) || Boolean(staleCheckForReq);
-      if (wasInvalidated && !freshCheckForReq) {
+      if (isHardRequirement(req) && req.operatorAccepted === true) {
+        status = "completed_with_evidence";
+      } else if (wasInvalidated && !freshCheckForReq) {
         status = "stale";
         blocker = req.note || staleCheckForReq?.staleReason || "Prior validation became stale after workspace change.";
-      } else if (isHardRequirement(req) && req.operatorAccepted !== true) {
+      } else if (isHardRequirement(req) && (!req.verifier || req.verifierSource !== "operator")) {
         status = "implemented_unverified";
         blocker = `${kind} requires its bound verifier to pass or explicit operator acceptance.`;
       } else if (freshCheckForReq && !failedCheckForReq) {
         status = "completed_with_evidence";
+      } else if (isHardRequirement(req)) {
+        status = "implemented_unverified";
+        blocker = `${kind} requires its bound verifier to pass or explicit operator acceptance.`;
       } else if (!workspaceMutated && req.evidence.some((e) => (req.evidenceSources?.[e] ?? "model") === "tool")) {
         status = "completed_with_evidence";
       } else {
@@ -1229,6 +1368,9 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
   // Collect explicit blockers and risks.
   const blockers: string[] = [];
   const risks: string[] = [];
+  if (currentDiffFingerprint === "unavailable") blockers.push("Workspace fingerprint is unavailable; revalidate before claiming completion.");
+  const planIds = plannedChecks.map((p) => p.id.toLowerCase());
+  if (new Set(planIds).size !== planIds.length) blockers.push("Ambiguous planned validation check IDs require reconciliation.");
 
   if (input.currentOperation && (["in_flight", "outcome_unknown", "interrupted"].includes(input.currentOperation.status) || input.currentOperation.outcomeUnknown === true)) {
     blockers.push(
@@ -1259,14 +1401,12 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
   }
   for (const c of stale) {
     if (c.required) {
-      risks.push(`Required check '${c.command}' (${c.checkId}) is stale: ${c.staleReason ?? "workspace changed after pass"}.`);
+      blockers.push(`Required check '${c.command}' (${c.checkId}) is stale: ${c.staleReason ?? "workspace changed after pass"}.`);
     }
   }
   const deadEnds = corrections.filter((a) => a.disposition === "stop_dead_end" || a.disposition === "user_blocker");
   for (const dead of deadEnds) {
-    // Only block if not subsequently resolved by a fresh pass on the same command.
-    const latest = latestCheckForCommand(allChecks, dead.command);
-    if (!latest || latest.outcome !== "passed" || latest.stale) {
+    if (dead.result !== "resolved") {
       blockers.push(`Correction ${dead.attemptId} (${dead.disposition}): ${dead.nextStepReason}`);
     }
   }
@@ -1392,6 +1532,21 @@ export function deriveTaskCompletionReport(input: DeriveTaskCompletionInput): Ta
   };
 
   return assertTaskCompletionInvariants(report);
+}
+
+/** Shared completion gate for the handler and the turn exit after verification has settled. */
+export function completionObligationBlockers(input: DeriveTaskCompletionInput): string[] {
+  const report = deriveTaskCompletionReport(input);
+  const issues = [...report.blockers];
+  for (const c of [...report.checks.running, ...report.checks.failed, ...report.checks.stale,
+    ...report.checks.cancelledTimedOutUnknown]) {
+    if (c.required || c.outcome === "running" || c.outcome === "starting" || c.outcome === "unknown")
+      issues.push(`Check ${c.checkId} is ${c.stale ? "stale" : c.outcome}.`);
+  }
+  for (const c of report.checks.notRunOrSkipped) if (c.required) issues.push(`Required check ${c.id} is ${c.status}.`);
+  if (report.humanReview.required && report.humanReview.status !== "approved")
+    issues.push(`Human review is ${report.humanReview.status}.`);
+  return [...new Set(issues)];
 }
 
 /** Formats a TaskCompletionReport into a concise, honest terminal handoff report. */

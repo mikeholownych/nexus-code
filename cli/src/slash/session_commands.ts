@@ -83,8 +83,16 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
     const taskId = host.sessionId();
     try {
       await agent.getValidationCommandManager().recoverChecks(taskId, host.app.getConfig().workspace, ledger);
-      host.saveSession();
-    } catch {}
+    } catch {
+      return reply("requirements", wantsJson
+        ? JSON.stringify({ canClaimComplete: false, error: "Validation recovery failed; recorded evidence may be stale." })
+        : "Validation recovery failed; recorded evidence may be stale. Completion cannot be claimed.", false);
+    }
+    try { host.saveSession(); } catch {
+      return reply("requirements", wantsJson
+        ? JSON.stringify({ canClaimComplete: false, error: "Recovered validation state could not be saved." })
+        : "Recovered validation state could not be saved. Completion cannot be claimed.", false);
+    }
     const report = agent.getTaskCompletionReport(true);
     if (!report) return reply("requirements", "No objective is being tracked yet.", false);
     if (wantsJson) return reply("requirements", JSON.stringify(report, null, 2));
@@ -143,18 +151,40 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
       );
       return reply("requirements", lines.length ? lines.join("\n") : "No validation checks recorded for this task.");
     }
-    if (sub === "add" && ids.length >= 2) {
-      const planned = registerPlannedCheck(ledger, { command: ids.slice(1).join(" "), required: true, source: "operator" });
+    const commandMatch = /^\s*check[ \t]+(?:add|run)[ \t]+([^\r\n]+)$/.exec(args);
+    if ((sub === "add" || sub === "run" || sub === "retry") && /[\r\n]/.test(args)) {
+      return reply("requirements", "Multiline validation commands are not supported.", false);
+    }
+    if (sub === "add" && commandMatch) {
+      const planned = registerPlannedCheck(ledger, { command: commandMatch[1], required: true, source: "operator" });
       host.saveSession();
       return reply("requirements", `Registered required validation check ${planned.id}: ${planned.command}`);
     }
-    if (sub === "run" && ids.length >= 2) {
-      const command = ids.slice(1).join(" ");
+    if ((sub === "run" && commandMatch) || sub === "retry") {
+      const retry = sub === "retry" ? /^\s*check[ \t]+retry[ \t]+([^ \t]+)[ \t]+--[ \t]+([^\r\n]+)$/.exec(args) : undefined;
+      if (sub === "retry" && !retry) return reply("requirements", "Usage: /requirements check retry <id> -- <exact command>", false);
+      const command = retry?.[2] ?? commandMatch![1];
+      if (command.startsWith("--")) return reply("requirements", "Retry options are separate from the command; use check retry <id> -- <exact command>.", false);
+      let prior: ReturnType<typeof manager.loadCheck>;
+      if (retry) {
+        const { validationCommandKey } = await import("../core/task_contract.js");
+        prior = manager.loadCheck(taskId, retry[1]);
+        if (!prior || prior.commandKey !== validationCommandKey(command) ||
+            !["unknown", "failed", "timed_out", "cancelled"].includes(prior.outcome)) {
+          return reply("requirements", "The command does not match an eligible recorded check; inspect the check first.", false);
+        }
+        const confirm = host.confirm(signal);
+        if (!confirm || !await confirm("validation_retry", { checkId: prior.checkId, command: prior.command, cwd: prior.cwd }, signal, { requireOperatorDecision: true })) {
+          return reply("requirements", "Validation retry cancelled.", false);
+        }
+      }
       const res = await manager.startCheck({
         taskId,
         sessionId: taskId,
         workspace,
         command,
+        ...(prior ? { cwd: prior.cwd, plannedCheckId: prior.plannedCheckId, criteriaIds: prior.criteriaIds,
+          relevantFiles: prior.relevantFiles, retryCheckId: prior.checkId, allowRetryAfterUnknown: true, forceRerun: true } : {}),
         sandbox: agent.getEffectiveSandboxSetting(),
         required: true,
         waitMs: 500,
@@ -170,12 +200,13 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
       );
     }
     if (sub === "poll" && ids[1]) {
-      const polled = manager.pollCheck(taskId, ids[1], { workspace, ledger });
+      if (ids[2] && !/^\d+$/.test(ids[2])) return reply("requirements", "Poll cursor must be a nonnegative byte offset.", false);
+      const polled = manager.pollCheck(taskId, ids[1], { workspace, ledger, fromOffset: Number(ids[2] ?? 0) });
       host.saveSession();
       const statusLabel = polled.record.outcome === "passed" && polled.record.stale ? "STALE" : polled.record.outcome.toUpperCase();
       return reply(
         "requirements",
-        `${polled.record.checkId} [${statusLabel}] alive=${polled.alive} eof=${polled.eof}${polled.chunk ? `\n${polled.chunk}` : ""}`,
+        `${polled.record.checkId} [${statusLabel}] alive=${polled.alive} eof=${polled.eof} nextOffset=${polled.nextOffset}${polled.chunk ? `\n${polled.chunk}` : ""}`,
       );
     }
     if (sub === "cancel" && ids[1]) {
@@ -188,10 +219,10 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
       host.saveSession();
       return reply(
         "requirements",
-        `Recovered ${rec.checks.length} check(s): running=${rec.stillRunning.length}, settled=${rec.settled.length}, unknown=${rec.unknown.length}, stale=${rec.invalidatedStale.length}.`,
+        `Recovered ${rec.checks.length} check(s): running=${rec.stillRunning.length}, newly settled=${rec.settled.length}, outstanding unknown=${rec.unknown.length}, newly stale=${rec.invalidatedStale.length}.`,
       );
     }
-    return reply("requirements", "Usage: /requirements check list|add <cmd>|run <cmd>|poll <id>|cancel <id>|recover", false);
+    return reply("requirements", "Usage: /requirements check list|add <cmd>|run <cmd>|retry <id> -- <cmd>|poll <id> [offset]|cancel <id>|recover", false);
   }
   if (verb === "clear") {
     const dropped = host.app.getAgent().clearObjective();

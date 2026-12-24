@@ -3,7 +3,7 @@ import { activeDelegate } from "./delegation_preflight.js";
  * The extracted argument, admission, execution, and post-execution phases of `dispatchToolCallImpl`.
  * These helpers preserve the caller's side-effect order; the dispatcher coordinates their results.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { ToolCall } from "../types.js";
 import { type EffectClass } from "./capabilities.js";
@@ -31,7 +31,7 @@ import {
   skillIntegrityMode,
 } from "./skill_activation.js";
 import { FILE_EDIT_TOOLS, describeChange, editTarget, snapshot } from "../file_diff.js";
-import { hasExecutedTests, isFilteredVerifierCommand, isVerifierDeliverableBound } from "../tester.js";
+import { hasExecutedTests, isFilteredVerifierCommand, isVerifierDeliverableBound, verifierTimeoutSecs } from "../tester.js";
 import type { ConfirmHandler } from "./agent_support.js";
 import {
   failedCheckFrom,
@@ -42,6 +42,8 @@ import {
 } from "./objective.js";
 import {
   buildEnvironmentProfile,
+  completionObligationBlockers,
+  validationExecutionContext,
   computeValidationFingerprint,
   invalidateValidationChecks,
   recordValidationCheck,
@@ -1258,9 +1260,10 @@ function recordRunTestsValidationEvidence(
           executorFailed: parsed.executorFailed === true,
         });
     const checkRecord = recordValidationCheck(agent.objective, {
-      checkId: `chk-tests-${Date.now().toString(36)}-${(agent.objective.validationChecks?.length ?? 0) + 1}`,
+      checkId: `chk-tests-${randomUUID()}`,
       ...(agent.currentTaskId ? { taskId: agent.currentTaskId } : {}),
       command: parsed.command,
+      executionContextKey: validationExecutionContext(agent.config.shell, agent.getEffectiveSandboxSetting?.() ?? agent.config.sandbox),
       cwd: agent.config.workspace,
       environmentProfile: buildEnvironmentProfile({
         shell: agent.config.shell,
@@ -1272,6 +1275,7 @@ function recordRunTestsValidationEvidence(
       durationMs: Math.max(0, receipt.durationMs ?? 0),
       ...(typeof parsed.exitCode === "number" ? { exitCode: parsed.exitCode } : {}),
       outcome: passed ? (filtered ? "partial" : "passed") : parsed.timedOut === true ? "timed_out" : "failed",
+      ...(parsed.timedOut === true ? { deadlineSecs: verifierTimeoutSecs(agent.config.verifierTimeoutSecs) } : {}),
       required: !filtered,
       repositoryId: fp.repositoryId,
       worktreePath: fp.workspacePath,
@@ -1336,8 +1340,22 @@ function recordPostEditDiffAndInvalidation(
   } catch {}
 }
 
+function enforceCompletionObligations(agent: any, toolName: string, receipt: ExecutionReceipt): ExecutionReceipt {
+  if (toolName !== "task_completed" || !receipt.success || !agent.objective ||
+      !(agent.depth === 0 || agent.role === "implementer" || agent.role === "tester")) return receipt;
+  const blockers = completionObligationBlockers({ ledger: agent.objective, workspace: agent.config.workspace, tracker: agent.candidateTracker });
+  if (!blockers.length) return receipt;
+  agent.completionSummary = undefined;
+  return { ...receipt, success: false, output: "", error: `Not complete: ${blockers.join("\n")}` };
+}
+
+function verificationAttemptStatus(passed: boolean, timedOut: boolean): "PASSED" | "TIMED_OUT" | "FAILED" {
+  return passed ? "PASSED" : timedOut ? "TIMED_OUT" : "FAILED";
+}
+
 export async function afterToolCall(agent: any, state: ExecutedToolCall): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
-  const { call, currentStep, toolName, args, dispatch, receipt, diffTarget, before } = state;
+  const { call, currentStep, toolName, args, dispatch, diffTarget, before } = state;
+  let receipt = enforceCompletionObligations(agent, toolName, state.receipt);
   await agent.pluginManager.notifyToolResult(toolName, {
     success: receipt.success,
     output: receipt.output,
@@ -1373,7 +1391,8 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
           isDeliverableBound,
           ...(judged ? { independent: judged !== "needs-copy" && judged.independent } : {}),
           filtered,
-          status: parsed.passed === true && receipt.success && hasExecuted ? "PASSED" : "FAILED",
+          status: verificationAttemptStatus(parsed.passed === true && receipt.success && hasExecuted, parsed.timedOut === true),
+          ...(parsed.timedOut === true ? { deadlineSecs: verifierTimeoutSecs(agent.config.verifierTimeoutSecs) } : {}),
           ...(parsed.passed === true ? {} : { failedCheck: failedCheckFrom(`${rawOutput}\n${receipt.error ?? ""}`), ...attemptEvidence(`${rawOutput}\n${receipt.error ?? ""}`, typeof parsed.exitCode === "number" ? parsed.exitCode : undefined, { timedOut: parsed.timedOut === true, executorFailed: parsed.executorFailed === true }) }),
         }, undefined, rawOutput);
         recordRunTestsValidationEvidence(agent, parsed, receipt, rawOutput, hasExecuted, filtered);
