@@ -87,6 +87,8 @@ export interface InferenceContextManifest {
   sessionId?: string;
   taskId?: string;
   workspace?: string;
+  /** Non-secret route identity used to decide whether restored request evidence still applies. */
+  roleRoute?: { role: string; provider?: string; model: string; revision?: string };
   sequence: number;
   status: "dispatching" | "response_received" | "unknown_effect" | "not_dispatched";
   coverage: "complete" | "partial";
@@ -124,6 +126,7 @@ export function buildInferenceContextManifest(input: {
   outputAllowanceSource: string;
   toolResponseReserve: number;
   requestEstimateTokens?: number;
+  roleRoute?: InferenceContextManifest["roleRoute"];
 }): InferenceContextManifest {
   const capturedAt = input.capturedAt ?? new Date().toISOString();
   const coverageGaps: string[] = [];
@@ -157,6 +160,7 @@ export function buildInferenceContextManifest(input: {
     capturedAt: metadataText(capturedAt, 80),
     ...(input.taskId ? { taskId: metadataText(input.taskId, 200) } : {}),
     ...(input.workspace ? { workspace: metadataText(input.workspace, 1000) } : {}),
+    ...(input.roleRoute ? { roleRoute: { role: metadataText(input.roleRoute.role, 40), ...(input.roleRoute.provider ? { provider: metadataText(input.roleRoute.provider, 80) } : {}), model: metadataText(input.roleRoute.model, 256), ...(input.roleRoute.revision ? { revision: metadataText(input.roleRoute.revision, 64) } : {}) } } : {}),
     sequence: Math.max(0, Math.floor(input.sequence)),
     status: input.status ?? "dispatching",
     coverage: coverageGaps.length ? "partial" : "complete",
@@ -179,6 +183,25 @@ export function retainInferenceContextManifest(manifests: readonly InferenceCont
   return [...manifests.filter((item) => item.id !== manifest.id), manifest].slice(-MAX_INFERENCE_MANIFESTS);
 }
 
+/** Mark restored request records incomplete when their operator-selected role route no longer matches. */
+export function revalidateInferenceContextRoutes(
+  manifests: InferenceContextManifest[],
+  routes: Readonly<Record<string, { provider?: string; model: string; revision?: string } | undefined>>,
+): boolean {
+  let changed = false;
+  const configured = Object.keys(routes).length > 0;
+  for (const manifest of manifests) {
+    if (!manifest.roleRoute && !configured) continue;
+    const current = manifest.roleRoute ? routes[manifest.roleRoute.role] : undefined;
+    const matches = Boolean(manifest.roleRoute && current && manifest.roleRoute.revision === current.revision && manifest.roleRoute.provider === current.provider && manifest.roleRoute.model === current.model);
+    if (matches || manifest.coverageGaps.includes("role route changed on resume")) continue;
+    manifest.coverageGaps = [...manifest.coverageGaps, "role route changed on resume"].slice(0, 20);
+    manifest.coverage = "partial";
+    changed = true;
+  }
+  return changed;
+}
+
 /** A process restart during dispatch cannot prove whether the provider acted on the request. */
 export function markInterruptedInferenceManifestsUnknown(manifests: readonly InferenceContextManifest[]): InferenceContextManifest[] {
   return manifests.map((manifest) => manifest.status === "dispatching" ? { ...manifest, status: "unknown_effect" } : manifest);
@@ -192,13 +215,14 @@ export function isInferenceContextManifest(value: unknown): value is InferenceCo
     const keys = Object.keys(object);
     return required.every((key) => keys.includes(key)) && keys.every((key) => required.includes(key) || optional.includes(key));
   };
-  return exactKeys(manifest, ["schemaVersion", "id", "capturedAt", "sequence", "status", "coverage", "coverageGaps", "messages", "tools", "budget"], ["sessionId", "taskId", "workspace"]) &&
+  return exactKeys(manifest, ["schemaVersion", "id", "capturedAt", "sequence", "status", "coverage", "coverageGaps", "messages", "tools", "budget"], ["sessionId", "taskId", "workspace", "roleRoute"]) &&
+    (manifest.roleRoute === undefined || Boolean(manifest.roleRoute && typeof manifest.roleRoute === "object" && exactKeys(manifest.roleRoute, ["role", "model"], ["provider", "revision"]) && ["planning", "coding", "search", "memory", "shell_summary", "goal_review"].includes(manifest.roleRoute.role) && safe(manifest.roleRoute.role, 40) && safe(manifest.roleRoute.model, 256) && (manifest.roleRoute.provider === undefined || safe(manifest.roleRoute.provider, 80)) && (manifest.roleRoute.revision === undefined || safe(manifest.roleRoute.revision, 64)))) &&
     Boolean(manifest.tools && typeof manifest.tools === "object" && exactKeys(manifest.tools, ["count", "estimatedTokens", "schemaRefs", "omitted"])) &&
     Boolean(manifest.budget && typeof manifest.budget === "object" && exactKeys(manifest.budget, ["requestEstimateTokens", "tokenSource", "contextLimit", "contextLimitSource", "outputAllowance", "outputAllowanceSource", "toolResponseReserve"])) &&
     manifest.schemaVersion === 1 && /^ctxreq_[0-9a-f-]{36}$/.test(manifest.id) && safe(manifest.capturedAt, 80) &&
     (manifest.sessionId === undefined || safe(manifest.sessionId, 200)) && (manifest.taskId === undefined || safe(manifest.taskId, 200)) && (manifest.workspace === undefined || safe(manifest.workspace, 1000)) &&
     Number.isSafeInteger(manifest.sequence) && manifest.sequence >= 0 && ["dispatching", "response_received", "unknown_effect", "not_dispatched"].includes(manifest.status) &&
-    ["complete", "partial"].includes(manifest.coverage) && Array.isArray(manifest.coverageGaps) && manifest.coverageGaps.length <= 20 && manifest.coverageGaps.every((gap) => ["message references capped at 4096", "tool schema references capped at 256"].includes(gap)) && manifest.coverage === (manifest.coverageGaps.length ? "partial" : "complete") &&
+    ["complete", "partial"].includes(manifest.coverage) && Array.isArray(manifest.coverageGaps) && manifest.coverageGaps.length <= 20 && manifest.coverageGaps.every((gap) => ["message references capped at 4096", "tool schema references capped at 256", "role route changed on resume"].includes(gap)) && manifest.coverage === (manifest.coverageGaps.length ? "partial" : "complete") &&
     Array.isArray(manifest.messages) && manifest.messages.length <= MAX_MANIFEST_MESSAGES && manifest.messages.every((item, index) => item && exactKeys(item, ["position", "role", "sourceRef", "estimatedTokens"]) && item.position === index && ["system", "user", "assistant", "tool"].includes(item.role) && item.sourceRef === `request:message:${index}` && Number.isFinite(item.estimatedTokens) && item.estimatedTokens >= 0) &&
     Boolean(Number.isSafeInteger(manifest.tools.count) && manifest.tools.count >= 0 && Number.isFinite(manifest.tools.estimatedTokens) && manifest.tools.estimatedTokens >= 0 && Number.isSafeInteger(manifest.tools.omitted) && manifest.tools.omitted >= 0 && Array.isArray(manifest.tools.schemaRefs) && manifest.tools.schemaRefs.length <= MAX_MANIFEST_TOOL_REFS && manifest.tools.schemaRefs.length + manifest.tools.omitted === manifest.tools.count && manifest.tools.schemaRefs.every((ref, index) => ref === `request:tool-schema:${index}`)) &&
     Boolean(manifest.budget && Number.isFinite(manifest.budget.requestEstimateTokens) && manifest.budget.requestEstimateTokens >= 0 && manifest.budget.tokenSource === "client_estimate" && Number.isFinite(manifest.budget.contextLimit) && manifest.budget.contextLimit > 0 && ["advertised", "operator", "operator_capped_by_advertised", "snapshot", "client_default", "client_default_or_unknown"].includes(manifest.budget.contextLimitSource) && Number.isFinite(manifest.budget.outputAllowance) && manifest.budget.outputAllowance >= 0 && ["advertised", "operator", "operator_capped_by_advertised", "snapshot", "client_default", "client_default_or_unknown"].includes(manifest.budget.outputAllowanceSource) && Number.isFinite(manifest.budget.toolResponseReserve) && manifest.budget.toolResponseReserve >= 0);

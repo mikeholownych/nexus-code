@@ -164,6 +164,8 @@ export type SidecarEvent =
       context_tokens?: number;
       context_limit?: number;
       endpoint_kind?: "local" | "cloud";
+      /** Credential-free configured role routes (older sidecars omit this field). */
+      role_routes?: Array<{ role: "planning" | "coding" | "search" | "memory" | "shell_summary" | "goal_review"; provider?: string; model: string; revision?: string }>;
       posture?: {
         mode: "auto" | "review" | "read-only";
         sandbox: string;
