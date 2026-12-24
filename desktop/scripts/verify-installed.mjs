@@ -22,7 +22,11 @@ try {
   let executable;
   if (process.platform === "linux") {
     execFileSync(artifact, ["--appimage-extract"], { cwd: tmp, stdio: "pipe", maxBuffer: 16 * 1024 * 1024 });
-    executable = path.join(tmp, "squashfs-root", "AppRun");
+    const extracted = path.join(tmp, "squashfs-root");
+    const helpers = execFileSync("find", [extracted, "-type", "f", "-name", "chrome-sandbox"], { encoding: "utf8" }).trim().split("\n").filter(Boolean);
+    if (helpers.length !== 1) throw new Error("Missing or ambiguous Chromium sandbox helper");
+    execFileSync("bash", [path.resolve("scripts/ci-chrome-sandbox.sh"), helpers[0]], { stdio: "inherit" });
+    executable = path.join(extracted, "AppRun");
   } else if (process.platform === "darwin") {
     mount = path.join(tmp, "mount"); await fs.mkdir(mount);
     execFileSync("hdiutil", ["attach", "-readonly", "-nobrowse", "-mountpoint", mount, artifact]);

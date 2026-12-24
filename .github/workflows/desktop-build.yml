@@ -176,4 +176,5 @@ jobs:
           npm --prefix desktop run typecheck
           NEXUS_DESKTOP_LARGE_FIXTURE=1 npm --prefix desktop test
           npm --prefix desktop run electron:install
+          bash desktop/scripts/ci-chrome-sandbox.sh desktop/node_modules/electron/dist/chrome-sandbox
           xvfb-run -a npm --prefix desktop run test:accessibility
