@@ -23,12 +23,13 @@ function App() {
   const [workspaceKey, setWorkspaceKey] = useState("");
   const [workspaceUri, setWorkspaceUri] = useState("");
   const [remote, setRemote] = useState(false);
+  const [hostLabel, setHostLabel] = useState("Local");
   const [connecting, setConnecting] = useState(false);
   const [busy, setBusy] = useState(false);
   async function refresh() { setProfiles(await call<Profile[]>(api.listProfiles())); }
   useEffect(() => {
     void refresh().catch(e => setStatus(String(e)));
-    return api.onDisconnected(() => { setRoot(""); setRemote(false); setPosture(null); setStatus("Connection lost"); });
+    return api.onDisconnected(() => { setRoot(""); setRemote(false); setHostLabel("Local"); setPosture(null); setStatus("Connection lost"); });
   }, []);
   async function run(fn: () => Promise<void>) {
     setBusy(true);
@@ -49,7 +50,7 @@ function App() {
           setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("local:" + result.display); setPosture(result.posture); setStatus("Local workspace connected");
         })}>Open local folder</button>
         {root && <><p className="path">{root}</p><button disabled={busy} onClick={() => void run(async () => {
-          await call(api.close()); setRoot(""); setRemote(false); setPosture(null); setStatus("Disconnected");
+          await call(api.close()); setRoot(""); setRemote(false); setHostLabel("Local"); setPosture(null); setStatus("Disconnected");
         })}>Disconnect</button></>}
         {connecting && <button onClick={() => { void call(api.close()).catch(() => {}); }}>Cancel connection</button>}
         <h2>SSH hosts</h2>
@@ -67,7 +68,7 @@ function App() {
               setConnecting(true); setStatus("Connecting");
               try {
                 const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.connectProfile(p.id));
-                setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("ssh:" + p.id + ":" + result.display); setRemote(true); setPosture(result.posture); setStatus("SSH workspace connected");
+                setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("ssh:" + p.id + ":" + result.display); setRemote(true); setHostLabel(p.name + " (" + p.host + ")"); setPosture(result.posture); setStatus("SSH workspace connected");
               } finally { setConnecting(false); }
             })}>Connect</button>
             <button disabled={busy} onClick={() => setEditing(p)}>Edit</button>
@@ -92,7 +93,7 @@ function App() {
   return <main>
     <header><strong>Nexus Desktop</strong><span role="status">{status}</span>
       <button onClick={() => void run(async () => { await call(api.newWindow()); })}>New window</button></header>
-    <Workbench connected={!!root} display={root} root={workspaceUri} workspaceKey={workspaceKey} switchWorktree={async path => {
+    <Workbench connected={!!root} hostLabel={hostLabel} display={root} root={workspaceUri} workspaceKey={workspaceKey} switchWorktree={async path => {
       try {
         const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.switchWorktree(path));
         setWorkspaceKey(k => k.slice(0, k.length - root.length) + result.display);

@@ -22,6 +22,62 @@ function diffSides(patch: string): { before: string; after: string } | null {
 }
 const show = (v: unknown) => typeof v === "string" ? v : v == null ? "Unknown" : String(v);
 
+function VerifyPanel({ disabled, report }: { disabled: boolean; report(s: string): void }) {
+  const [language, setLanguage] = useState<"typescript" | "rust">("typescript");
+  const [targets, setTargets] = useState<Output<"tests.discover">["targets"]>([]);
+  const [target, setTarget] = useState("");
+  const [output, setOutput] = useState("");
+  const [status, setStatus] = useState("Not run");
+  const stream = useRef<{ id: string; off: () => void } | null>(null);
+  const starting = useRef(false);
+  const mounted = useRef(true);
+  useEffect(() => () => {
+    mounted.current = false;
+    const s = stream.current; stream.current = null;
+    if (s) { s.off(); cancel(s.id); }
+  }, []);
+  async function discover() {
+    try {
+      const r = await feature("tests.discover", { language });
+      setTargets(r.targets); setTarget(""); setStatus(r.partial ? "Discovery is partial" : "Targets discovered");
+    } catch (e) { report(String(e)); }
+  }
+  async function run() {
+    if (stream.current || starting.current || !target) return;
+    starting.current = true;
+    setOutput(""); setStatus("Starting");
+    try {
+      const r = await feature("tests.run", { targetId: target });
+      if (!mounted.current) { cancel(r.stream); return; }
+      const s = { id: r.stream, off: () => {} }, decoder = new TextDecoder();
+      stream.current = s; setStatus("Running");
+      s.off = listen(r.stream, ({ data, terminal }) => {
+        if (data) {
+          ack(r.stream, data);
+          const text = decoder.decode(data, { stream: true });
+          setOutput(v => (v + text).slice(-16000));
+        } else {
+          s.off(); if (stream.current === s) stream.current = null;
+          setStatus(terminal === "complete" ? "Test process passed; refresh the gate for receipt status" : "Test failed or stopped");
+        }
+      });
+    } catch (e) { setStatus("Unavailable"); report(String(e)); }
+    finally { starting.current = false; }
+  }
+  return <section className="card"><h3>Verify with a test target</h3>
+    <label>Language<select value={language} disabled={disabled} onChange={e => {
+      setLanguage(e.target.value as typeof language); setTargets([]); setTarget("");
+    }}><option value="typescript">TypeScript</option><option value="rust">Rust</option></select></label>
+    <button disabled={disabled} onClick={() => void discover()}>Discover targets</button>
+    <label>Target<select disabled={disabled} value={target} onChange={e => setTarget(e.target.value)}>
+      <option value="">Select a target</option>{targets.map(t => <option key={t.id} value={t.id}>{t.label}</option>)}
+    </select></label>
+    <button disabled={disabled || !target || !!stream.current} onClick={() => void run()}>Run selected test</button>
+    {stream.current && <button onClick={() => { if (stream.current) cancel(stream.current.id); }}>Stop test</button>}
+    <p role="status">{status}</p><pre>{output}</pre>
+  </section>;
+}
+
 export function AgentPanel({ connected, root, host, documents, report }: {
   connected: boolean; root: string; host: string; documents: Record<string, BufferView>; report(s: string): void;
 }) {
@@ -46,6 +102,11 @@ export function AgentPanel({ connected, root, host, documents, report }: {
   const [busy, setBusy] = useState(false);
   const [inspect, setInspect] = useState(false);
   const [expanded, setExpanded] = useState<string[]>([]);
+  const [child, setChild] = useState<{ title: string; events: Event[]; lost: boolean; decisions: Record<string, string> }>();
+  const childStream = useRef<{ stream: string; off: () => void } | null>(null);
+  const childRequest = useRef(0);
+  const childFocus = useRef<HTMLElement | null>(null);
+  const childPanel = useRef<HTMLElement | null>(null);
   const active = useRef<{ turn: string; stream: string; off: () => void } | null>(null);
   const submitting = useRef(false);
   const draftKey = "nexus.agent.draft:" + host + ":" + root;
@@ -57,6 +118,9 @@ export function AgentPanel({ connected, root, host, documents, report }: {
     try { setPrompt(localStorage.getItem(draftKey) ?? ""); } catch { setPrompt(""); }
     if (connected) void run(refresh);
     return () => {
+      childRequest.current++;
+      const c = childStream.current; childStream.current = null;
+      if (c) { c.off(); cancel(c.stream); }
       const a = active.current; active.current = null;
       if (a) { a.off(); cancel(a.stream); }
     };
@@ -124,6 +188,54 @@ export function AgentPanel({ connected, root, host, documents, report }: {
       });
     } finally { submitting.current = false; if (!active.current) setBusy(false); }
   }
+  function closeChild() {
+    childRequest.current++;
+    const c = childStream.current; childStream.current = null;
+    if (c) { c.off(); cancel(c.stream); }
+    setChild(undefined); requestAnimationFrame(() => childFocus.current?.focus());
+  }
+  async function inspectChild(e: Event) {
+    const request = ++childRequest.current;
+    const old = childStream.current;
+    if (old) { old.off(); cancel(old.stream); childStream.current = null; }
+    childFocus.current = document.activeElement as HTMLElement;
+    const title = show(e.profile) + " · " + show(e.call_id);
+    try {
+      const r = await feature("agent.childOpen", { turnId: e.turnId, callId: String(e.call_id) });
+      if (request !== childRequest.current) { cancel(r.stream); return; }
+      const c = { stream: r.stream, off: () => {} };
+      childStream.current = c;
+      setChild({ title, events: [], lost: false, decisions: {} });
+      requestAnimationFrame(() => childPanel.current?.focus());
+      c.off = listen(r.stream, ({ data, terminal }) => {
+        if (childStream.current !== c) return;
+        if (!data) {
+          c.off(); childStream.current = null;
+          if (terminal !== "complete") setChild(v => v && ({ ...v, lost: true }));
+          return;
+        }
+        ack(r.stream, data);
+        try {
+          const value = JSON.parse(new TextDecoder().decode(data)) as Event;
+          setChild(v => {
+            if (!v) return v;
+            if (value.type === "gap") return { ...v, lost: true };
+            if (value.type === "snapshot") return { ...v, events: [], lost: v.lost || value.lost === true,
+              decisions: (value.decisions ?? {}) as Record<string, string> };
+            if (value.type === "event") return { ...v, events: [...v.events.slice(-127), value] };
+            return v;
+          });
+        } catch { setChild(v => v && ({ ...v, lost: true })); }
+      });
+    } catch {
+      if (request !== childRequest.current) return;
+      const d = await feature("agent.child", { turnId: e.turnId, callId: String(e.call_id) });
+      if (request !== childRequest.current) return;
+      setChild({ title: title + " · " + d.status + " (summary only)", lost: true, decisions: {},
+        events: [{ type: "summary", turnId: e.turnId, inputs: d.inputs, output: d.output, effectsUnknown: d.effectsUnknown }] });
+      requestAnimationFrame(() => childPanel.current?.focus());
+    }
+  }
   async function answer(decision: "approve" | "deny") {
     const a = approval; if (!a) return;
     setApproval(undefined);
@@ -146,7 +258,9 @@ export function AgentPanel({ connected, root, host, documents, report }: {
     <p>Model: {info?.model ?? "Unknown"} · Route: {info?.route ? info.route.provider + "/" + info.route.model : "Unknown"}</p>
     <p>Context: {info?.contextTokens ?? "Unknown"} / {info?.contextLimit ?? "Unknown"}</p>
     <p>Limit: {info?.steps ?? "Unknown"} steps · {info?.minutes ?? "Unknown"} minutes</p>
-    <p>Role routes: {catalog?.current ? "Shared session route" : "Unknown"} · Child details depend on host events</p>
+    <details><summary>Role routes</summary>{info?.routes.map(r => <p key={r.role}>
+      {r.role}: {r.model ? (r.provider ? r.provider + "/" : "") + r.model : "Unknown or unconfigured"}
+      {r.revision && " · " + r.revision}</p>)}</details>
     <button disabled={!connected || busy} onClick={() => void run(async () => {
       const c = await feature("agent.models", {}); setCatalog(c); setRoute("");
     })}>Refresh model list</button>
@@ -154,13 +268,14 @@ export function AgentPanel({ connected, root, host, documents, report }: {
       await feature("agent.resetRoute", {}); setCatalog(undefined); setRoute(""); await refresh();
     })}>Reset route to host default</button><label>Model route<select value={route} onChange={e => setRoute(e.target.value)}>
       <option value="">Select route</option>{catalog.models.map((m, i) => <option key={i} value={String(i)}>{m.provider} / {m.model}</option>)}
-    </select></label><button disabled={busy || route === "" || catalog.stale} onClick={() => void run(async () => {
+    </select></label><button disabled={busy || route === ""} onClick={() => void run(async () => {
       await feature("agent.route", catalog.models[Number(route)]); await refresh();
-    })}>Apply route</button>{catalog.stale && <p>Model list is incomplete.</p>}</>}
+    })}>Apply route</button>{catalog.stale && <p>Some model entries may be stale or incomplete. Only current providers can be selected.</p>}</>}
     {!!info?.history.length && <details><summary>Restored history</summary>{info.history.map((h, i) => <p key={i}><b>{h.role}</b> {h.text}</p>)}</details>}
     <label>Intent<select value={intent} disabled={busy} onChange={e => setIntent(e.target.value as typeof intent)}>
       <option value="plan">Plan</option><option value="execute" disabled={!info?.execution}>Execute</option><option value="verify">Verify</option>
     </select></label>
+    {intent === "verify" && <VerifyPanel disabled={!connected || busy} report={report} />}
     <small>Changing intent may restart the sidecar and restore the session. Verify inspects evidence; refresh the gate for current status.</small>
     <div className="actions"><button disabled={!connected || busy} onClick={() => setPicker(!picker)}>Attach context</button></div>
     {picker && <div className="card"><label>Find files<input value={query} onChange={e => setQuery(e.target.value)} /></label>
@@ -196,11 +311,14 @@ export function AgentPanel({ connected, root, host, documents, report }: {
     <p>Usage: input {show(usage?.inputTokens)} · output {show(usage?.outputTokens)} · USD {show(usage?.costUsd)}</p>
     {!!children.length && <details><summary>Child agents ({children.length})</summary>{children.map((c, i) =>
       <div key={i}><p>Parent {c.turnId} → {show(c.call_id)} · {show(c.profile)} · {show(c.subject)}</p>
-        <button onClick={() => void run(async () => {
-          const d = await feature("agent.child", { turnId: c.turnId, callId: String(c.call_id) });
-          setPreview({ type: "child", turnId: c.turnId, path: d.profile + " · " + d.status,
-            preview: "Inputs: " + d.inputs + "\nOutput: " + d.output + (d.effectsUnknown ? "\nEffects unknown" : "") });
-        })}>Inspect child</button></div>)}</details>}
+        <button onClick={() => void run(() => inspectChild(c))}>Inspect child</button></div>)}</details>}
+    {child && <section className="card childInspect" tabIndex={-1} ref={childPanel} aria-label="Child agent details"
+      onKeyDown={e => { if (e.key === "Escape") { e.stopPropagation(); closeChild(); } }}>
+      <h3>{child.title}</h3>{child.lost && <p role="status">History may be incomplete</p>}
+      {Object.entries(child.decisions).map(([k, v]) => <p key={k}><b>{k}</b> {v}</p>)}
+      <ol className="timeline">{child.events.map((e, i) => <li key={i}>{show(e.kind ?? e.type)} · {show(e.text ?? e.output)}</li>)}</ol>
+      <button onClick={closeChild}>Close child details</button>
+    </section>}
     <h3>Ordered timeline</h3><ol className="timeline">{events.map((e, i) => <li key={i}>
       <button onClick={() => setExpanded(v => v.includes(String(i)) ? v.filter(x => x !== String(i)) : [...v, String(i)])}>{e.type}</button>
       {expanded.includes(String(i)) && <pre>{JSON.stringify(e, null, 2)}</pre>}
@@ -216,6 +334,8 @@ export function AgentPanel({ connected, root, host, documents, report }: {
       {receipt && <><p>Turn {receipt.turnId} · Receipt {show(receipt.receiptId)}</p>
         <p>Execution: {receipt.execution}</p><p>Outcome: {receipt.outcome}</p>
         <p>Verifier: {show(receipt.verifier)} · Timestamp: {show(receipt.timestamp)}</p>
+        <p>Workspace {receipt.scope.workspaceId} · Generation {receipt.scope.generation}</p>
+        <p>Gate at capture: {receipt.gateValid === null ? "Unknown" : receipt.gateValid ? "HMAC-SHA256 match" : "Not current"} · HEAD {show(receipt.head)} · Tree {show(receipt.tree)} · Digest {show(receipt.gateDigest)}</p>
         <p>Flight chain: {receipt.chain}</p>{receipt.sections.map((s, i) => <details key={i}><summary>{s.title}</summary>
           {s.rows.map(([k, v], j) => <p key={j}><b>{k}</b> {v}</p>)}</details>)}</>}
       <h3>Current gate</h3>{gate ? <p>{gate.valid ? "Authenticated match" : "Not current"} · {gate.reason} · HEAD {show(gate.head)} · Tree {show(gate.tree)} · Receipt digest {show(gate.receiptDigest)} · {gate.checkedAt}</p> : <p>Not refreshed</p>}

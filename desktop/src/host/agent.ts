@@ -6,7 +6,9 @@ import * as fs from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { z } from "zod";
 import { DesktopError } from "../contracts/protocol.js";
-import type { Attachment, DecisionScope } from "../contracts/agent.js";
+import { roles, type Attachment, type DecisionScope } from "../contracts/agent.js";
+import { ChildWatch, type ChildKey } from "./child-watch.js";
+import { safe } from "./redact.js";
 import type { StreamRegistry } from "../contracts/streams.js";
 import type { Workspace } from "./workspace.js";
 import type { Files } from "./files.js";
@@ -14,11 +16,7 @@ import type { Posture } from "../sandbox/adapter.js";
 
 const exec = promisify(execFile);
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
-const safe = (s: string, n = 4000) => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "")
-  .replace(/[\x00-\x08\x0b-\x1f\x7f]/g, "")
-  .replace(/(bearer\s+)[^\s"'<>]+/gi, "$1[REDACTED]")
-  .replace(/((?:api[_-]?key|token|password|secret|authorization)\s*["']?\s*[:=]\s*["']?)[^\s"',;}]+/gi, "$1[REDACTED]")
-  .replace(/\b(?:sk|ghp|github_pat)[-_][A-Za-z0-9_-]{12,}/g, "[REDACTED]").slice(0, n);
+
 
 type Event = { type: string; [key: string]: unknown };
 type Approval = Event & { id: string; turn_id: string; tool: string; subject: string; preview: string; review: unknown };
@@ -36,7 +34,8 @@ type Sdk = {
   shutdown(): Promise<unknown>;
 };
 type Pending = { scope: DecisionScope; fingerprint: string; review: unknown; resolve: (v: "approve" | "deny") => void; expires: number };
-type RecordView = { turnId: string; receiptId: string | null; execution: string; outcome: string; verifier: string | null; timestamp: string | null; chain: string; sections: { title: string; rows: [string, string][] }[] };
+type RecordView = { scope: { workspaceId: string; generation: string }; head: string | null; tree: string | null;
+  gateDigest: string | null; gateValid: boolean | null; turnId: string; receiptId: string | null; execution: string; outcome: string; verifier: string | null; timestamp: string | null; chain: string; sections: { title: string; rows: [string, string][] }[] };
 type Turn = { id: string; abort: AbortController; pending?: Pending; sdkId?: string; context: Attachment[]; fingerprint: string };
 const eventSchema = z.object({ type: z.string() }).passthrough();
 
@@ -55,10 +54,15 @@ export class Agent {
   private history: { role: string; text: string }[] = [];
   private current?: Turn;
   private turns = new Map<string, RecordView>();
-  private children = new Map<string, { turnId: string; evidence: string; profile: string; status: string; effectsUnknown: boolean; connection: string }>();
+  private children = new Map<string, { turnId: string; evidence: string; profile: string; status: string; effectsUnknown: boolean; connection: string; key: ChildKey | null }>();
+  private watches = new Set<ChildWatch>();
+  private routes: { role: typeof roles[number]; provider: string | null; model: string | null; revision: string | null }[] =
+    roles.map(role => ({ role, provider: null, model: null, revision: null }));
   private hunks = new Map<string, { turnId: string; path: string; uri: string | null; revision: string | null; digest: string; preview: string; truncated: boolean }>();
   private operations = new Set<string>();
   private selected?: Model;
+  private catalogAt = 0;
+  private freshProviders = new Set<string>();
   private catalog?: { models: Model[]; current: Model | null; stale: boolean };
   private requests = new Map<string, { resolve: (e: Event) => void; reject: (e: Error) => void; timer: NodeJS.Timeout }>();
   private closed = false;
@@ -104,10 +108,12 @@ export class Agent {
       client.on("event", event as (...args: never[]) => void);
       client.on("protocol-error", (() => {
         this.current?.abort.abort(); this.settlePending();
+        for (const watch of [...this.watches]) watch.close();
       }) as (...args: never[]) => void);
       client.on("exit", (() => {
         if (this.child !== child) return;
         this.current?.abort.abort(); this.settlePending();
+        for (const watch of [...this.watches]) watch.close();
         this.client = undefined; this.child = undefined; this.mode = undefined;
         for (const r of this.requests.values()) { clearTimeout(r.timer); r.reject(new Error("Disconnected")); }
         this.requests.clear();
@@ -151,9 +157,24 @@ export class Agent {
   private negotiated: string[] = [];
   private observe(e: Event) {
     this.publish?.(e);
+    if (e.type === "child.detail" || e.type === "child.snapshot") {
+      for (const watch of this.watches) watch.accept(e.type, e.type === "child.detail" ? e.event : e.snapshot);
+    }
     if (e.type === "session.state" && typeof e.workspace === "string" &&
       path.resolve(e.workspace) === path.resolve(this.workspace.displayPath)) {
+      const routesSchema = z.array(z.object({ role: z.enum(roles), provider: z.string().max(500).optional(),
+        model: z.string().max(500), revision: z.string().max(500).optional() })).max(6);
+      const routes = routesSchema.safeParse(e.role_routes ?? []);
+      this.routes = roles.map(role => {
+        const route = routes.success ? routes.data.find(r => r.role === role) : undefined;
+        return { role, provider: route?.provider ? safe(route.provider, 500) : null,
+          model: route?.model ? safe(route.model, 500) : null, revision: route?.revision ? safe(route.revision, 500) : null };
+      });
       const session = typeof e.session === "string" && /^[\w-]{1,96}$/.test(e.session) ? e.session : null;
+      if (this.state.session && session !== this.state.session) {
+        for (const watch of [...this.watches]) watch.close();
+        this.children.clear();
+      }
       this.state = { session, model: typeof e.model === "string" ? safe(e.model, 500) : null,
         contextTokens: typeof e.context_tokens === "number" ? e.context_tokens : null,
         contextLimit: typeof e.context_limit === "number" && e.context_limit > 0 ? e.context_limit : null };
@@ -164,6 +185,9 @@ export class Agent {
         const v = z.object({ role: z.string(), text: z.string() }).safeParse(m);
         return v.success ? [{ role: safe(v.data.role, 40), text: safe(v.data.text) }] : [];
       });
+    }
+    if (e.type === "error" && typeof e.id === "string" && e.id.startsWith("child:")) {
+      for (const watch of [...this.watches]) if (e.id === "child:" + watch.key.child) watch.close();
     }
     if (typeof e.id === "string") {
       const r = this.requests.get(e.id);
@@ -190,7 +214,7 @@ export class Agent {
   }
   async info() {
     if (!this.client && !this.current && !this.controlling) await this.connect("read-only").catch(() => {});
-    return { scope: this.workspace.scope, sessions: [...this.sessions], session: this.state.session, model: this.state.model,
+    return { scope: this.workspace.scope, routes: this.routes, sessions: [...this.sessions], session: this.state.session, model: this.state.model,
       route: this.catalog?.current ?? null, contextTokens: this.state.contextTokens, contextLimit: this.state.contextLimit,
       steps: this.steps, minutes: this.minutes, capabilities: this.negotiated, execution: this.executableAllowed, history: this.history };
   }
@@ -200,15 +224,20 @@ export class Agent {
     await this.connect("review");
     if (!this.negotiated.includes("models.list")) throw new DesktopError("unavailable", "Model discovery unavailable");
     const e = await this.wire("models.list", {});
-    const parsed = z.object({ models: z.array(z.object({ provider: z.string().max(500), id: z.string().max(500) })).max(10000),
+    const parsed = z.object({ providers: z.array(z.object({ id: z.string().max(500), connected: z.boolean(),
+      status: z.string().max(50) })).max(1000), models: z.array(z.object({ provider: z.string().max(500), id: z.string().max(500) })).max(10000),
       current: z.object({ provider: z.string().max(500), model: z.string().max(500) }) }).safeParse(e);
     if (!parsed.success) throw new DesktopError("invalid", "Invalid model catalog");
+    this.catalogAt = Date.now();
+    this.freshProviders = new Set(parsed.data.providers.filter(p => p.connected && p.status === "ok").map(p => p.id));
     this.catalog = { models: parsed.data.models.slice(0, 1000).map(m => ({ provider: m.provider, model: m.id })),
-      current: parsed.data.current, stale: parsed.data.models.length > 1000 };
+      current: parsed.data.current, stale: parsed.data.models.length > 1000 || parsed.data.providers.some(p => p.connected && p.status !== "ok") };
     return this.catalog;
   }
   route(model: Model) { return this.control(() => this.routeInternal(model)); }
   private async routeInternal(model: Model) {
+    if (Date.now() - this.catalogAt > 60000 || !this.freshProviders.has(model.provider))
+      throw new DesktopError("denied", "Model catalog is stale or provider unavailable");
     if (this.current || !this.catalog?.models.some(m => m.provider === model.provider && m.model === model.model))
       throw new DesktopError("denied", "Refresh the model catalog first");
     await this.connect("review");
@@ -244,7 +273,7 @@ export class Agent {
   restore(session: string) { return this.control(() => this.restoreInternal(session)); }
   private async restoreInternal(session: string) {
     if (this.current) throw new DesktopError("conflict", "Turn active");
-    await this.connect("read-only");
+    await this.connect(this.selected ? "review" : "read-only");
     if (!this.negotiated.includes("session.resume")) throw new DesktopError("unavailable", "Resume unavailable");
     const previous = this.state.session;
     this.history = []; this.state.session = session;
@@ -365,7 +394,8 @@ export class Agent {
         if (event.tool === "spawn_subagent" && typeof event.call_id === "string" && typeof event.evidence === "string") {
           const key = turn.id + ":" + event.call_id;
           if (type === "tool.start") {
-            this.children.set(key, { turnId: turn.id, evidence: event.evidence, profile: safe(String(event.profile ?? "unknown"), 500), status: "running", effectsUnknown: false, connection: this.connection });
+            this.children.set(key, { turnId: turn.id, evidence: event.evidence, profile: safe(String(event.profile ?? "unknown"), 500), status: "running", effectsUnknown: false, connection: this.connection,
+              key: this.state.session ? { session: this.state.session, parent: event.call_id, child: event.evidence } : null });
             if (this.children.size > 200) this.children.delete(this.children.keys().next().value!);
           } else {
             const child = this.children.get(key);
@@ -440,8 +470,8 @@ export class Agent {
         if (result.saved === true && this.state.session) this.resumable = this.state.session;
         const usage = z.object({ inputTokens: z.number().nonnegative().optional(), outputTokens: z.number().nonnegative().optional(),
           costUsd: z.number().nonnegative().optional() }).safeParse(result.usage);
-        const outcome = result.turn as { execution?: unknown; outcome?: unknown } | undefined;
-        const record: RecordView = { turnId: turn.id, receiptId: typeof result.receipt_id === "string" ? safe(result.receipt_id, 500) : null,
+        const outcome = result.turn as { execution?: unknown; outcome?: unknown; finishedAt?: unknown } | undefined;
+        const record: RecordView = { scope: this.workspace.scope, head: null, tree: null, gateDigest: null, gateValid: null, turnId: turn.id, receiptId: typeof result.receipt_id === "string" ? safe(result.receipt_id, 500) : null,
           execution: typeof outcome?.execution === "string" ? safe(outcome.execution, 100) : "unknown",
           outcome: typeof outcome?.outcome === "string" ? safe(outcome.outcome, 100) : "unknown", verifier: null, timestamp: null, chain: "unavailable", sections: [] };
         try {
@@ -453,6 +483,16 @@ export class Agent {
           record.timestamp = verifier?.rows.find(([k]) => k === "at")?.[1] ?? null;
           if (this.negotiated.includes("receipt.verify")) record.chain = safe((await client.verifyReceiptChain()).verdict.status, 100);
         } catch { /* Missing evidence remains unknown. */ }
+        const finishedAt = outcome?.finishedAt;
+        if (!record.timestamp && typeof finishedAt === "string" && Number.isFinite(Date.parse(finishedAt))) record.timestamp = finishedAt;
+        if (this.negotiated.includes("gate.status")) {
+          try {
+            const { status } = await client.gateStatus(this.workspace.displayPath);
+            const field = (v: unknown) => typeof v === "string" ? safe(v, 500) : null;
+            record.head = field(status.head); record.tree = field(status.tree); record.gateDigest = field(status.receipt_digest);
+            record.gateValid = status.valid === true && record.gateDigest !== null;
+          } catch { /* A worktree gate may be unavailable. */ }
+        }
         this.turns.set(turn.id, record);
         if (this.turns.size > 100) this.turns.delete(this.turns.keys().next().value!);
         emit({ type: "result", turnId: turn.id, receiptId: record.receiptId, execution: record.execution, outcome: record.outcome,
@@ -481,6 +521,21 @@ export class Agent {
     const timer = setTimeout(() => { if (this.current === turn) void this.disconnect(); }, 5000);
     timer.unref();
     return { stopped: true };
+  }
+  childOpen(turnId: string, callId: string) {
+    const child = this.children.get(turnId + ":" + callId);
+    if (!child?.key || child.key.session !== this.state.session || child.connection !== this.connection ||
+      !this.negotiated.includes("child.subscribe") || !this.negotiated.includes("child.unsubscribe") ||
+      this.watches.size >= 4) throw new DesktopError("unavailable", "Live child details unavailable");
+    const stream = this.streams.open(this.workspace.scope);
+    const send = (type: "child.subscribe" | "child.unsubscribe", key: ChildKey) => {
+      if (!this.child?.stdin?.writable) throw new DesktopError("disconnected", "Sidecar disconnected");
+      this.child.stdin.write(JSON.stringify({ v: 1, type, key }) + "\n");
+    };
+    const watch = new ChildWatch(child.key, stream, send, () => this.watches.delete(watch));
+    this.watches.add(watch);
+    try { watch.open(); } catch (e) { watch.close(); throw e; }
+    return { stream: stream.id };
   }
   async childDetail(turnId: string, callId: string) {
     const child = this.children.get(turnId + ":" + callId);
@@ -512,13 +567,15 @@ export class Agent {
     }));
     return JSON.stringify({ version: 1, turnId: r.turnId, receiptId: r.receiptId ? hash(r.receiptId) : null,
       execution, outcome, flightChain: ["intact", "broken", "unchained"].includes(r.chain) ? r.chain : "unknown",
-      verifier: "redacted", timestamp: r.timestamp && Number.isFinite(Date.parse(r.timestamp)) ? r.timestamp : null,
+      verifier: "redacted", gateAtCapture: { valid: r.gateValid, head: r.head && /^[a-f0-9]{40,64}$/.test(r.head) ? r.head : null,
+        tree: r.tree && /^[a-f0-9]{40,64}$/.test(r.tree) ? r.tree : null,
+        digest: r.gateDigest && /^[a-f0-9]{64}$/.test(r.gateDigest) ? r.gateDigest : null }, timestamp: r.timestamp && Number.isFinite(Date.parse(r.timestamp)) ? r.timestamp : null,
       hunks, sections: r.sections.map(s => ({ rows: s.rows.length })) }, null, 2);
   }
   gate() { return this.control(() => this.gateInternal()); }
   private async gateInternal() {
     if (this.current) throw new DesktopError("conflict", "Turn active");
-    await this.connect("read-only");
+    if (!this.client) await this.connect("read-only");
     if (!this.negotiated.includes("gate.status")) throw new DesktopError("unavailable", "Gate inspection unavailable");
     const { status: s } = await this.client!.gateStatus(this.workspace.displayPath);
     const field = (v: unknown) => typeof v === "string" ? safe(v, 500) : null;
@@ -527,6 +584,7 @@ export class Agent {
       receiptDigest: field(s.receipt_digest) };
   }
   private async disconnect() {
+    for (const watch of [...this.watches]) watch.close();
     const client = this.client; this.client = undefined; this.child = undefined; this.mode = undefined;
     if (client) await client.shutdown().catch(() => {});
   }

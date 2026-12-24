@@ -21,8 +21,8 @@ function Resize({ label, value, min, max, change }: { label: string; value: numb
   return <label className="resize" title={label}><span className="srOnly">{label}</span>
     <input type="range" aria-label={label} min={min} max={max} value={value} onChange={e => change(Number(e.target.value))} /></label>;
 }
-export function Workbench({ connected, root, workspaceKey, hosts, policy, report, switchWorktree, display }: {
-  connected: boolean; root: string; display: string; workspaceKey: string; switchWorktree(path: string): Promise<void>; hosts: ReactNode; policy: ReactNode; report(s: string): void;
+export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, policy, report, switchWorktree, display }: {
+  connected: boolean; root: string; display: string; hostLabel: string; workspaceKey: string; switchWorktree(path: string): Promise<void>; hosts: ReactNode; policy: ReactNode; report(s: string): void;
 }) {
   const [layout, setLayout] = useState(() => readLayout());
   const [layoutKey, setLayoutKey] = useState("");
@@ -297,7 +297,7 @@ export function Workbench({ connected, root, workspaceKey, hosts, policy, report
             }} report={report} />}
         </div>}
       </section>
-      {layout.agent && <aside className="inspector" aria-label="Execution inspector">{policy}{<AgentPanel connected={connected} root={workspaceKey} host={display} documents={docs} report={report} />}
+      {layout.agent && <aside className="inspector" aria-label="Execution inspector">{policy}{<AgentPanel connected={connected} root={workspaceKey} host={hostLabel + (display ? " · " + display : "")} documents={docs} report={report} />}
         <Resize label="Inspector width" value={layout.right} min={240} max={600} change={v => resize("right", v)} />
       </aside>}
     </div>

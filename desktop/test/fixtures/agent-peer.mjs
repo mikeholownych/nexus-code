@@ -1,14 +1,19 @@
 import { createInterface } from "node:readline";
 const root = process.argv[process.argv.indexOf("-w") + 1];
 const send = e => process.stdout.write(JSON.stringify({ v: 1, ...e }) + "\n");
-const state = () => send({ type: "session.state", workspace: root, session: "session-one", model: "fixture", context_tokens: 10, context_limit: 100 });
+const state = () => send({ type: "session.state", workspace: root, session: "session-one", model: "fixture", context_tokens: 10, context_limit: 100, role_routes: [{ role: "planning", provider: "local", model: "planner", revision: "r1" }] });
 let turnId = "sdk-turn";
 const result = () => send({ type: "turn.result", turn_id: turnId, saved: true, receipt_id: "receipt-one",
   turn: { execution: "completed", outcome: "passed" }, usage: { inputTokens: 3 } });
 send({ type: "hello", protocol: 1 }); state();
 createInterface({ input: process.stdin }).on("line", line => {
   const e = JSON.parse(line);
-  if (e.type === "initialize") send({ type: "initialized", id: e.id, protocol: 1, capabilities: ["models.list", "model.select", "gate.status", "tool.detail"], experimental: ["session.resume", "receipt.verify"] });
+  if (e.type === "child.subscribe") {
+    const event = { ...e.key, seq: 1, kind: "status", text: "running" };
+    send({ type: "child.snapshot", snapshot: { ...e.key, seq: 1, lost: false, events: [event], decisions: { status: "running" } } });
+    send({ type: "child.detail", event: { ...e.key, seq: 2, kind: "tool", text: "reading" } });
+  }
+  if (e.type === "initialize") send({ type: "initialized", id: e.id, protocol: 1, capabilities: ["models.list", "model.select", "gate.status", "tool.detail", "child.subscribe", "child.unsubscribe"], experimental: ["session.resume", "receipt.verify"] });
   if (e.type === "session.resume") {
     if (e.session === "invalid") { send({ type: "error", id: e.id, code: "NOT_FOUND", message: "Not found" }); return; }
     send({ type: "session.resumed", id: e.id, session: e.session });
@@ -21,7 +26,7 @@ createInterface({ input: process.stdin }).on("line", line => {
   if (e.type === "prompt.submit") { turnId = e.id; e.type = "fixture.prompt"; }
   if (e.type === "approve" || e.type === "deny") result();
   if (e.type === "shutdown") process.exit(0);
-  if (e.type === "models.list") send({ type: "models.catalog", id: e.id, models: [{ provider: "local", id: "fixture" }], current: { provider: "local", model: "fixture" } });
+  if (e.type === "models.list") send({ type: "models.catalog", id: e.id, providers: [{ id: "local", connected: true, status: "ok" }], models: [{ provider: "local", id: "fixture" }], current: { provider: "local", model: "fixture" } });
   if (e.type === "model.select") send({ type: "model.result", id: e.id, success: true });
   if (e.type === "fixture.prompt") {
     send({ type: "activity", turn_id: turnId, phase: "planning", step: 1 });

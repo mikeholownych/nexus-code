@@ -82,6 +82,7 @@ export function serve(): void {
     "agent.models": p => { requireScope(p as Scope); return agent.models(); },
     "agent.route": p => { const v = p as Scope & { provider: string; model: string }; requireScope(v); return agent.route({ provider: v.provider, model: v.model }); },
     "agent.resetRoute": p => { requireScope(p as Scope); return agent.resetRoute(); },
+    "agent.childOpen": p => { const v = p as Scope & { turnId: string; callId: string }; requireScope(v); return agent.childOpen(v.turnId, v.callId); },
     "agent.child": p => { const v = p as Scope & { turnId: string; callId: string }; requireScope(v); return agent.childDetail(v.turnId, v.callId); },
     "agent.hunk": p => { const v = p as Scope & { turnId: string; hunkId: string }; requireScope(v); return agent.hunk(v.turnId, v.hunkId); },
     "agent.restore": p => { const v = p as Scope & { session: string }; requireScope(v); return agent.restore(v.session); },

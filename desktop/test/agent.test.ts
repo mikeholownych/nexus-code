@@ -44,7 +44,7 @@ async function setup() {
     }
     throw new Error("Missing event: " + type);
   };
-  return { root, workspace, agent, events, wait, cleanup: async () => {
+  return { root, workspace, agent, streams, events, wait, cleanup: async () => {
     await agent.close(); streams.close(); files.close(); await fs.rm(temp, { recursive: true, force: true });
   } };
 }
@@ -54,6 +54,7 @@ test("scoped approvals reject stale trees and duplicate answers", async () => {
   try {
     const info = await f.agent.info();
     assert.equal(info.contextTokens, 10);
+    assert.equal(info.routes.find(r => r.role === "planning")?.model, "planner");
     const turn = await f.agent.submit("execute", "approve me", [], "operation-one");
     const a = await f.wait("approval");
     const scope = { turnId: turn.turnId, requestId: String(a.requestId), actionDigest: String(a.actionDigest) };
@@ -79,6 +80,9 @@ test("pins changes, reports unknown usage and restores only scoped sessions", as
     await f.wait("result");
     assert.equal((await f.agent.hunk(turn.turnId, String(diff.hunkId))).current, true);
     assert.equal((await f.agent.childDetail(turn.turnId, "child-one")).profile, "reviewer");
+    const child = f.agent.childOpen(turn.turnId, "child-one");
+    await f.wait("snapshot");
+    f.streams.cancel(f.workspace.scope, child.stream);
     await assert.rejects(f.agent.childDetail("foreign", "child-one"));
     await fs.writeFile(path.join(f.root, "file.txt"), "changed\n");
     assert.equal((await f.agent.hunk(turn.turnId, String(diff.hunkId))).current, false);

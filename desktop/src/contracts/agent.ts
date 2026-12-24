@@ -6,13 +6,15 @@ const input = <T extends z.ZodRawShape>(shape: T) => z.object({ ...scope, ...sha
 const out = <T extends z.ZodRawShape>(shape: T) => z.object(shape).strict();
 const label = z.string().max(500);
 const model = out({ provider: label, model: label });
+export const roles = ["planning", "coding", "search", "memory", "shell_summary", "goal_review"] as const;
+const roleRoute = out({ role: z.enum(roles), provider: label.nullable(), model: label.nullable(), revision: label.nullable() });
 const digest = z.string().regex(/^[a-f0-9]{64}$/);
 export const attachment = out({ uri: z.string().startsWith("nexus-fs://").max(8192), revision: digest,
   unsaved: z.boolean(), selection: z.string().max(16000).optional() });
 export const decisionScope = out({ turnId: id, requestId: id, actionDigest: digest });
 export const agentOperations = {
   "agent.info": { input: input({}), output: out({ sessions: z.array(id).max(100), session: id.nullable(),
-    model: label.nullable(), route: model.nullable(), contextTokens: z.number().nonnegative().nullable(),
+    model: label.nullable(), routes: z.array(roleRoute).max(6), route: model.nullable(), contextTokens: z.number().nonnegative().nullable(),
     contextLimit: z.number().positive().nullable(), steps: z.number().int().positive(), minutes: z.number().positive(),
     capabilities: z.array(label).max(100), scope: out(scope), execution: z.boolean(), history: z.array(out({ role: label, text: z.string().max(4000) })).max(100) }) },
   "agent.models": { input: input({}), output: out({ models: z.array(model).max(1000), current: model.nullable(), stale: z.boolean() }) },
@@ -26,12 +28,14 @@ export const agentOperations = {
   "agent.waiver": { input: input({ ...decisionScope.shape, reason: z.string().min(1).max(1024) }), output: out({ available: z.literal(false) }) },
   "agent.gate": { input: input({}), output: out({ valid: z.boolean(), reason: label, head: label.nullable(), tree: label.nullable(),
     branch: label.nullable(), checkedAt: label, receiptDigest: label.nullable() }) },
+  "agent.childOpen": { input: input({ turnId: id, callId: id }), output: out({ stream: id }) },
   "agent.child": { input: input({ turnId: id, callId: id }), output: out({ profile: label, status: label,
     inputs: z.string().max(4000), output: z.string().max(4000), effectsUnknown: z.boolean() }) },
   "agent.hunk": { input: input({ turnId: id, hunkId: id }), output: out({ path: label, revision: digest.nullable(),
     digest, preview: z.string().max(12000), truncated: z.boolean(), current: z.boolean() }) },
   "agent.inspectReceipt": { input: input({ turnId: id }), output: out({ turnId: id, receiptId: label.nullable(),
     execution: label, outcome: label, verifier: label.nullable(), timestamp: label.nullable(),
+    scope: out(scope), head: label.nullable(), tree: label.nullable(), gateDigest: label.nullable(), gateValid: z.boolean().nullable(),
     chain: label, sections: z.array(out({ title: label, rows: z.array(z.tuple([label, z.string().max(2000)])).max(100) })).max(30) }) },
   "agent.export": { input: input({ turnId: id }), output: out({ preview: z.string().max(200000) }) },
 } as const;

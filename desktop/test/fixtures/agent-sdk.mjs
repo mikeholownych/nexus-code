@@ -16,7 +16,7 @@ export class SidecarClient extends EventEmitter {
     child.once("exit", () => this.emit("exit"));
   }
   send(e) { this.child.stdin.write(JSON.stringify(e) + "\n"); }
-  async initialize() { return { capabilities: ["models.list", "model.select", "gate.status", "tool.detail"], experimental: ["session.resume", "receipt.verify"] }; }
+  async initialize() { return { capabilities: ["models.list", "model.select", "gate.status", "tool.detail", "child.subscribe", "child.unsubscribe"], experimental: ["session.resume", "receipt.verify"] }; }
   async resumeSession(session) {
     if (session === "invalid") throw new Error("Not found");
     this.emit("event", { type: "history", session, messages: [{ role: "user", text: "restored" }] });
