@@ -876,6 +876,13 @@ pub fn card_lines(card: &DiffCard, pal: &Palette, ctx: &CardContext<'_>) -> Vec<
             ));
         }
     }
+    if card.truncated {
+        lines.extend(meta_rows(
+            geo,
+            pal,
+            "output limit reached — run `git diff` in the workspace for the rest",
+        ));
+    }
     let more = card.total_diff_lines().saturating_sub(shown.len());
     if more > 0 {
         let hunks_shown = last_hunk.map_or(0, |h| h + 1);
@@ -1589,7 +1596,7 @@ mod tests {
     }
 
     #[test]
-    fn git_headers_give_added_deleted_renamed_and_binary_files_and_the_cut_marker_is_kept() {
+    fn git_headers_give_added_deleted_renamed_and_binary_files_and_literal_marker_is_kept() {
         let text = "diff --git a/old.txt b/new.txt\nsimilarity index 90%\nrename from old.txt\nrename to new.txt\n\
 diff --git a/img.png b/img.png\nBinary files a/img.png and b/img.png differ\n\
 diff --git a/gone.txt b/gone.txt\ndeleted file mode 100644\n--- a/gone.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n\\ No newline at end of file\n\
@@ -1617,8 +1624,11 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
             patch.files[2].hunks[0].lines[0].no_eol,
             "the marker after the counts are met applies to the last line"
         );
-        assert_eq!(patch.files[3].hunks[0].lines[0].text, "fn main() {}");
-        assert_eq!(patch.truncated.as_deref(), Some("…[truncated 900 chars]"));
+        assert_eq!(
+            patch.files[3].hunks[0].lines[0].text,
+            "fn main() {}…[truncated 900 chars]"
+        );
+        assert!(patch.truncated.is_none());
     }
 
     #[test]
@@ -1856,6 +1866,55 @@ diff --git a/new.rs b/new.rs\nnew file mode 100644\n--- /dev/null\n+++ b/new.rs\
         );
         assert_eq!(rows[0].width(), 60);
         assert!(text_of(&rows[1]).contains("no newline at end of file"));
+    }
+
+    #[test]
+    fn card_reports_transport_clipping_without_interpreting_literal_suffixes() {
+        let card = DiffCard {
+            evidence: "e1".into(),
+            path: "f.txt".into(),
+            kind: "modified".into(),
+            added: 1,
+            removed: 1,
+            preview: parse("--- a/f.txt\n+++ b/f.txt\n@@ -1 +1 @@\n-old\n+new…[truncated 5 chars]"),
+            truncated: false,
+            total_lines: 1,
+            diff_lines: Some(2),
+            hunks: Some(1),
+            note: None,
+            full_path: None,
+        };
+        let pal = palette(Depth::TrueColor);
+        let ctx = CardContext {
+            width: 100,
+            glyph: ("✓", theme::PASS),
+            selected: None,
+            review_hint: "review",
+        };
+        let literal: Vec<_> = card_lines(&card, &pal, &ctx).iter().map(text_of).collect();
+        assert!(
+            literal
+                .iter()
+                .any(|line| line.contains("new…[truncated 5 chars]"))
+        );
+        assert!(
+            !literal
+                .iter()
+                .any(|line| line.contains("output limit reached"))
+        );
+        let clipped = DiffCard {
+            truncated: true,
+            ..card
+        };
+        let rendered: Vec<_> = card_lines(&clipped, &pal, &ctx)
+            .iter()
+            .map(text_of)
+            .collect();
+        assert!(
+            rendered
+                .iter()
+                .any(|line| line.contains("output limit reached"))
+        );
     }
 
     #[test]

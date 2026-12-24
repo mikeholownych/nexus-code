@@ -99,7 +99,7 @@ impl FilePatch {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Patch {
     pub files: Vec<FilePatch>,
-    /// The sidecar's cut marker (`…[truncated N chars]`) when the text was cut to a limit.
+    /// Optional out-of-band truncation information. Text parsing never infers it from file content.
     pub truncated: Option<String>,
 }
 
@@ -148,16 +148,7 @@ pub fn parse(text: &str) -> Patch {
     let mut owed = (0u32, 0u32);
     let mut next = (0u32, 0u32);
     for raw in text.split('\n') {
-        let mut line = raw;
-        if let Some(at) = raw.find("…[truncated ")
-            && raw.ends_with(" chars]")
-        {
-            patch.truncated = Some(raw[at..].to_string());
-            line = &raw[..at];
-            if line.is_empty() {
-                continue;
-            }
-        }
+        let line = raw;
         if owed != (0, 0)
             && let Some(file) = current.as_mut()
             && let Some(hunk) = file.hunks.last_mut()
@@ -271,4 +262,20 @@ pub fn parse(text: &str) -> Patch {
     }
     patch.files.extend(current);
     patch
+}
+
+#[cfg(test)]
+mod literal_marker_tests {
+    use super::parse;
+    #[test]
+    fn marker_like_content_remains_literal_in_each_hunk_kind() {
+        let patch = parse(
+            "--- a/a\n+++ b/a\n@@ -1,2 +1,2 @@\n context…[truncated 5 chars]\n-old…[truncated 6 chars]\n+new…[truncated 7 chars]\n",
+        );
+        let lines = &patch.files[0].hunks[0].lines;
+        assert_eq!(lines[0].text, "context…[truncated 5 chars]");
+        assert_eq!(lines[1].text, "old…[truncated 6 chars]");
+        assert_eq!(lines[2].text, "new…[truncated 7 chars]");
+        assert!(patch.truncated.is_none());
+    }
 }

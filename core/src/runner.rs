@@ -495,6 +495,7 @@ mod registry {
     #[derive(Default)]
     struct State {
         launching: HashSet<String>,
+        starting_services: HashSet<String>,
         running: HashMap<String, Running>,
         /// Groups still alive after their command returned (a `server &` the command started).
         lingering: HashSet<libc::pid_t>,
@@ -631,23 +632,29 @@ mod registry {
         }
     }
 
+    pub(super) struct ServiceReservation(String);
+    impl Drop for ServiceReservation {
+        fn drop(&mut self) {
+            state().lock().unwrap().starting_services.remove(&self.0);
+        }
+    }
+
+    pub(super) fn reserve_service(name: &str) -> Result<ServiceReservation, String> {
+        let mut st = state().lock().unwrap();
+        if st
+            .services
+            .get(name)
+            .is_some_and(|service| alive(service.pgid))
+            || !st.starting_services.insert(name.to_owned())
+        {
+            return Err(format!("Background service '{name}' already exists"));
+        }
+        st.services.remove(name);
+        Ok(ServiceReservation(name.to_owned()))
+    }
+
     pub fn register_service(name: &str, pgid: libc::pid_t, command: &str) {
         let mut st = state().lock().unwrap();
-        if let Some(old) = st.services.remove(name) {
-            if alive(old.pgid) && old.pgid != pgid {
-                // A replacement can arrive during startup cancellation. Share
-                // its escalation owner just as shutdown does.
-                let mut pending = Vec::new();
-                if st
-                    .running
-                    .values()
-                    .find(|run| run.pgid == old.pgid)
-                    .is_none_or(|run| run.begin_cancel(false, &mut pending))
-                {
-                    cancel_groups(&[old.pgid], Duration::from_millis(500), pending);
-                }
-            }
-        }
         st.services.insert(
             name.to_string(),
             ServiceInfo {
@@ -1076,11 +1083,29 @@ fn run_command_inner(
 }
 
 fn run_with_startup_wait(
-    args: RunCommandArgs,
+    mut args: RunCommandArgs,
     base_dir: &Path,
     key: Option<&str>,
     wait: impl FnOnce(&mut std::process::Child, Duration) -> std::io::Result<()>,
 ) -> Result<RunCommandResult, String> {
+    if args.background {
+        if args.pty {
+            return Err("Background commands cannot use PTY".into());
+        }
+        if args
+            .service_name
+            .as_deref()
+            .is_none_or(|name| name.trim().is_empty())
+        {
+            return Err("Background commands require a nonblank service_name".into());
+        }
+        args.service_name = args
+            .service_name
+            .as_deref()
+            .map(|name| name.trim().to_owned());
+        #[cfg(not(unix))]
+        return Err("Background services are unsupported on this platform".into());
+    }
     if let Some(reason) = is_dangerous_command(&args.command) {
         return Err(format!(
             "Destructive-command tripwire: Command blocked by safety guard ({reason}): '{}'",
@@ -1185,6 +1210,14 @@ fn run_with_startup_wait(
 
     #[cfg(unix)]
     let admission = registry::admit_launch(key)?;
+    #[cfg(unix)]
+    let service_reservation = if args.background {
+        Some(registry::reserve_service(
+            args.service_name.as_deref().unwrap().trim(),
+        )?)
+    } else {
+        None
+    };
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to execute '{}' via {shell_name}: {e}", args.command))?;
@@ -1213,9 +1246,11 @@ fn run_with_startup_wait(
     #[cfg(unix)]
     if args.background {
         if let Some(ref sname) = args.service_name {
-            registry::register_service(sname, pgid, &args.command);
+            registry::register_service(sname.trim(), pgid, &args.command);
         }
     }
+    #[cfg(unix)]
+    drop(service_reservation);
 
     let foreground = std::sync::Arc::new(Foreground::default());
     #[cfg(unix)]
@@ -2694,6 +2729,89 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn service_requests_validate_and_preserve_live_owner() {
+        let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
+        let dir =
+            std::env::temp_dir().join(format!("nexus-service-validation-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let marker = dir.join("started");
+        let command = format!("touch '{}'", marker.display());
+        for (name, pty) in [
+            (None, false),
+            (Some(" ".into()), false),
+            (Some("svc".into()), true),
+        ] {
+            let result = run_command(
+                RunCommandArgs {
+                    command: command.clone(),
+                    background: true,
+                    service_name: name,
+                    pty,
+                    ..Default::default()
+                },
+                &dir,
+            );
+            assert!(result.is_err());
+            assert!(!marker.exists());
+        }
+        let start = || {
+            run_command(
+                RunCommandArgs {
+                    command: "exec sleep 5".into(),
+                    background: true,
+                    service_name: Some("exclusive-svc".into()),
+                    ..Default::default()
+                },
+                &dir,
+            )
+        };
+        let first = start().unwrap();
+        assert_eq!(first.exit_code, Some(0));
+        assert!(start().is_err());
+        assert!(
+            list_services()
+                .iter()
+                .any(|service| service.name == "exclusive-svc")
+        );
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let workers: Vec<_> = (0..2)
+            .map(|_| {
+                let barrier = barrier.clone();
+                let dir = dir.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    run_command(
+                        RunCommandArgs {
+                            command: "exec sleep 5".into(),
+                            background: true,
+                            service_name: Some("concurrent-svc".into()),
+                            ..Default::default()
+                        },
+                        &dir,
+                    )
+                    .is_ok()
+                })
+            })
+            .collect();
+        assert_eq!(
+            workers
+                .into_iter()
+                .map(|worker| worker.join().unwrap())
+                .filter(|ok| *ok)
+                .count(),
+            1
+        );
+        assert!(
+            list_services()
+                .iter()
+                .any(|service| service.name == "concurrent-svc")
+        );
+        registry::end_all(Duration::from_millis(500));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn background_startup_preserves_exit_and_signal_status() {
         let _guard = TEST_MUTEX.lock().unwrap_or_else(|e| e.into_inner());
         for (command, expected) in [
@@ -2705,6 +2823,7 @@ mod tests {
                 RunCommandArgs {
                     command: command.into(),
                     background: true,
+                    service_name: Some("early-status-service".into()),
                     ..Default::default()
                 },
                 &std::env::current_dir().unwrap(),

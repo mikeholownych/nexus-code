@@ -317,3 +317,9 @@ for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
     assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
   });
 }
+
+test("installer checks complete reported versions and platform identity", () => {
+  assert.match(source, /PACKAGE_VERSION_REPORTED" = "\$NORMALIZED_VERSION"/);
+  assert.match(source, /asset\?\.archive === archive && asset\.os === platformOs && asset\.arch === platformArch/);
+  assert.match(source, /"cli", "core", "tui", "harness"/);
+});
