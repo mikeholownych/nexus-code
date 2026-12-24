@@ -65,6 +65,14 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
           bash scripts/ensure-ci-bubblewrap.sh
+          bash desktop/scripts/ci-bubblewrap.sh
+      - name: Configure Linux sandbox
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y build-essential meson ninja-build pkg-config libcap-dev
+          bash scripts/ensure-ci-bubblewrap.sh
+          bash desktop/scripts/ci-bubblewrap.sh
       - name: Windows containment helper
         if: runner.os == 'Windows'
         shell: bash
@@ -146,11 +154,13 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: ${{ matrix.node }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
       - name: Install prerequisites
         run: |
           sudo apt-get update
           sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
           bash scripts/ensure-ci-bubblewrap.sh
+          bash desktop/scripts/ci-bubblewrap.sh
       - name: Build and verify SDK and Desktop
         shell: bash
         run: |
@@ -158,6 +168,8 @@ jobs:
           export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
           npm ci --prefix cli
           npm --prefix cli run build
+          cargo build --release --locked --manifest-path core/Cargo.toml
+          export NEXUS_CORE_BIN="$PWD/core/target/release/harness-core"
           (cd cli && node --import tsx --test test/scoped_waiver.test.ts test/protocol_parity.test.ts test/sidecar_client.test.ts test/nexus_client_turns.test.ts test/nexus_client_lifecycle.test.ts)
           npm ci --prefix desktop
           npm --prefix desktop run build
