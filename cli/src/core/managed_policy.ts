@@ -25,8 +25,8 @@ import { PLUGIN_PERMISSION_KINDS, type PluginPermission } from "./plugin_manifes
  * not list, so a newer policy is never half-understood: upgrade Nexus first, then roll out the policy. Each version is
  * recorded in docs/protocol/POLICY_VERSIONS.json.
  */
-export const POLICY_SCHEMA_VERSION = 2;
-export const SUPPORTED_POLICY_SCHEMA_VERSIONS: readonly number[] = [1, POLICY_SCHEMA_VERSION];
+export const POLICY_SCHEMA_VERSION = 3;
+export const SUPPORTED_POLICY_SCHEMA_VERSIONS: readonly number[] = [1, 2, POLICY_SCHEMA_VERSION];
 
 /** The effects a policy can require a human decision for. */
 export type HumanEffect = "exec" | "write_workspace" | "egress";
@@ -45,6 +45,8 @@ export interface ApprovalPolicy {
   disable_yes?: boolean;
   /** Full access is unavailable, whatever asks for it. */
   disable_full_access?: boolean;
+  /** Permit explicitly reviewed, single-action waivers in operator policy. */
+  scoped_waivers?: boolean;
   /** Effects that always need a human decision, also under full access. */
   require_human?: HumanEffect[];
 }
@@ -200,6 +202,7 @@ export const POLICY_KEYS = {
     disable_auto: BOOL,
     disable_yes: BOOL,
     disable_full_access: BOOL,
+    scoped_waivers: { ...BOOL, sinceVersion: 3 },
     require_human: union(oneOf(HUMAN_EFFECTS), "effects"),
   },
   verification: {
@@ -524,6 +527,7 @@ export interface EffectivePolicy {
     disable_yes: Decided<boolean>;
     disable_full_access: Decided<boolean>;
     require_human: EffectiveList;
+    scoped_waivers: Decided<boolean>;
   };
   verification: {
     /** The floor; undefined when no tier sets one. */
@@ -653,6 +657,15 @@ export function mergePolicies(system?: PolicyTier, user?: PolicyTier, project?: 
       disable_yes: decideBool(tiers, "approval", "disable_yes", "strict"),
       disable_full_access: decideBool(tiers, "approval", "disable_full_access", "strict"),
       require_human: decideUnion(tiers, "approval", "require_human"),
+      // Repository policy can never authorize an exception. An explicit operator denial wins.
+      scoped_waivers: (() => {
+        const operator = tiers.filter(t => t.name !== "project");
+        const denied = operator.find(t => own(t, "approval", "scoped_waivers") === false);
+        const allowed = operator.find(t => own(t, "approval", "scoped_waivers") === true);
+        return { value: !!allowed && !denied && !decideBool(tiers, "approval", "strict").value &&
+          decideUnion(tiers, "approval", "require_human").values.length === 0,
+          source: denied ? sourceOf(denied, "approval.scoped_waivers") : allowed ? sourceOf(allowed, "approval.scoped_waivers") : defaultSource("approval.scoped_waivers") };
+      })(),
     },
     verification: {
       mode: decideEnum<VerificationFloor>(tiers, "verification", "mode", POLICY_KEYS.verification.mode.values),

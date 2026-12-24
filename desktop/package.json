@@ -15,11 +15,12 @@
     "typecheck": "tsc --noEmit",
     "test": "node --import tsx --test test/*.test.ts",
     "start": "node scripts/start.mjs",
-    "package": "npm run build && node scripts/package.mjs",
+    "package": "npm run build && node scripts/package.mjs && node scripts/installer-evidence.mjs",
     "smoke": "node scripts/smoke.mjs",
     "prepackage": "node scripts/check-staging.mjs",
     "pretest": "npm run build",
-    "electron:install": "node scripts/install-electron.mjs"
+    "electron:install": "node scripts/install-electron.mjs",
+    "test:accessibility": "node scripts/test-accessibility.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "0.11.0",

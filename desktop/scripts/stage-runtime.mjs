@@ -50,6 +50,7 @@ if (platform === "win32") {
 if (platform === "linux") {
   if (!values.landlock) throw new Error("Linux Landlock helper required");
   await fs.copyFile(values.landlock, path.join(out, "landlock-helper"));
+  await fs.copyFile(path.join(here, "../dist/pty-guard"), path.join(out, "pty-guard"));
 }
 await fs.mkdir(path.join(out, "cli"));
 for (const file of ["package.json", "package-lock.json", "LICENSE", "dist"]) await fs.cp(path.join(values.cli, file), path.join(out, "cli", file), { recursive: true });
@@ -98,7 +99,7 @@ async function walk(dir, prefix = "") {
     if (st.isDirectory()) await walk(full, rel);
     else if (st.isFile()) {
       if (!/^[a-zA-Z0-9_@./-]+$/.test(rel)) throw new Error("Unsupported inventory path");
-      const executable = ["node", "node.exe", "harness-core", "harness-core.exe", "NexusContainment.exe", "landlock-helper"].includes(rel) || Boolean(st.mode & 0o111);
+      const executable = ["node", "node.exe", "harness-core", "harness-core.exe", "NexusContainment.exe", "landlock-helper", "pty-guard"].includes(rel) || Boolean(st.mode & 0o111);
       const bytes = await fs.readFile(full);
       files.push({ path: rel, sha256: createHash("sha256").update(bytes).digest("hex"), size: bytes.length, executable });
     } else throw new Error("Runtime contains a link or special file: " + rel);

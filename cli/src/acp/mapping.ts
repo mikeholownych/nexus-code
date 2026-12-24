@@ -78,6 +78,8 @@ export const SIDECAR_EVENT_DISPOSITION: Record<SidecarEvent["type"], { dispositi
   initialized: { disposition: "consumed", why: "session start: the answer to the adapter's own initialize" },
   "session.resumed": { disposition: "consumed", why: "experimental session resume acknowledgement is followed by history replay and current state" },
   "gate.status.result": { disposition: "dropped", why: "Only the requesting sidecar client consumes gate status" },
+  "waiver.result": { disposition: "dropped", why: "Scoped waiver reviews are not exposed over ACP" },
+  "waiver.disposition": { disposition: "dropped", why: "Scoped waiver dispositions are not exposed over ACP" },
   "receipt.verify.result": { disposition: "dropped", why: "flight-recorder integrity is exposed only on the sidecar protocol, not ACP" },
   "session.state": { disposition: "mapped", why: "sessionId and _meta posture of session/new and session/load (postureFromState)" },
   "assistant.delta": { disposition: "mapped", why: "agent_message_chunk (assistantDeltaToUpdate)" },

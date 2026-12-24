@@ -2139,7 +2139,7 @@ impl LiveState {
                     diff: false,
                 });
             }
-            Event::Unknown => {}
+            Event::WaiverResult { .. } | Event::WaiverDisposition { .. } | Event::Unknown => {}
         }
     }
 

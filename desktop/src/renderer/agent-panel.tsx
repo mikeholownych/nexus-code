@@ -94,6 +94,8 @@ export function AgentPanel({ connected, root, host, documents, report }: {
   const [picker, setPicker] = useState(false);
   const [events, setEvents] = useState<Event[]>([]);
   const [approval, setApproval] = useState<Approval>();
+  const [waiverReason, setWaiverReason] = useState("");
+  const [waiverReview, setWaiverReview] = useState<{ reviewId: string; expiresAt: number }>();
   const [turn, setTurn] = useState("");
   const [receipt, setReceipt] = useState<Receipt>();
   const [gate, setGate] = useState<Gate>();
@@ -176,7 +178,7 @@ export function AgentPanel({ connected, root, host, documents, report }: {
             const e = JSON.parse(new TextDecoder().decode(data)) as Event;
             if (e.turnId !== result.turnId) return;
             setEvents(old => [...old.slice(-199), e]);
-            if (e.type === "approval") setApproval(e as Approval);
+            if (e.type === "approval") { setWaiverReview(undefined); setWaiverReason(""); setApproval(e as Approval); }
             if (e.type === "result" || e.type === "error") setApproval(undefined);
           } catch { report("Invalid agent event; refresh session."); }
         } else {
@@ -240,6 +242,18 @@ export function AgentPanel({ connected, root, host, documents, report }: {
     const a = approval; if (!a) return;
     setApproval(undefined);
     await feature("agent.answer", { turnId: a.turnId, requestId: a.requestId, actionDigest: a.actionDigest, decision });
+  }
+  async function requestWaiver() {
+    const a = approval; if (!a || !waiverReason.trim()) return;
+    const result = await feature("agent.waiver", { turnId: a.turnId, requestId: a.requestId, actionDigest: a.actionDigest, reason: waiverReason });
+    setWaiverReview(result);
+  }
+  async function decideWaiver(decision: "grant" | "deny") {
+    const a = approval; if (!a || !waiverReview) return;
+    const result = await feature("agent.waiverDecide", { turnId: a.turnId, requestId: a.requestId, actionDigest: a.actionDigest,
+      reviewId: waiverReview.reviewId, decision });
+    setApproval(undefined); setWaiverReview(undefined); setWaiverReason("");
+    report("Waiver " + result.decision + " · Receipt " + result.receiptId);
   }
   const children = events.filter(e => e.type === "tool.start" && e.tool === "spawn_subagent");
   const review = approval?.review as { kind?: string; before?: string | null; after?: string | null; patch?: string | null; command?: string | null; text?: string | null; truncated?: boolean } | undefined;
@@ -306,7 +320,13 @@ export function AgentPanel({ connected, root, host, documents, report }: {
       {review?.truncated && <p>Preview truncated</p>}
       <button onClick={() => void run(() => answer("approve"))}>Approve once</button>
       <button onClick={() => void run(() => answer("deny"))}>Deny</button>
-      <button disabled title="Host policy does not offer scoped waivers">Waiver unavailable</button>
+      {approval.waiverAvailable === true ? <section aria-label="Scoped waiver">
+        {waiverReview ? <><p>Review {waiverReview.reviewId} for this action only.</p>
+          <button onClick={() => void run(() => decideWaiver("grant"))}>Grant waiver once</button>
+          <button onClick={() => void run(() => decideWaiver("deny"))}>Deny waiver</button></> :
+          <><label>Waiver reason<input value={waiverReason} maxLength={1024} onChange={e => setWaiverReason(e.target.value)} /></label>
+          <button disabled={!waiverReason.trim()} onClick={() => void run(requestWaiver)}>Request waiver review</button></>}
+      </section> : <p>Scoped waiver unavailable</p>}
     </div>}
     <p>Usage: input {show(usage?.inputTokens)} · output {show(usage?.outputTokens)} · USD {show(usage?.costUsd)}</p>
     {!!children.length && <details><summary>Child agents ({children.length})</summary>{children.map((c, i) =>

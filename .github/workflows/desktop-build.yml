@@ -3,6 +3,9 @@ on:
   pull_request:
     paths:
       - 'desktop/**'
+      - 'cli/src/**'
+      - 'cli/test/scoped_waiver.test.ts'
+      - 'scripts/**'
       - '.github/workflows/desktop-build.yml'
   workflow_dispatch:
 permissions:
@@ -94,6 +97,7 @@ jobs:
         env:
           CSC_IDENTITY_AUTO_DISCOVERY: 'false'
           NEXUS_DESKTOP_TEST_PACKAGE: '1'
+          NEXUS_INSTALLER_SIGNING_KEY: ${{ runner.temp }}/desktop-test-signing/key.pem
         run: npm --prefix desktop run package
       - name: Linux packaged launch
         if: runner.os == 'Linux'
@@ -101,3 +105,58 @@ jobs:
       - name: Native packaged launch
         if: runner.os != 'Linux'
         run: node desktop/scripts/ci-smoke.mjs
+      - name: Verify installed candidate
+        shell: bash
+        env:
+          NEXUS_DESKTOP_TEST_PACKAGE: '1'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node scripts/verify-installed.mjs
+          else
+            node scripts/verify-installed.mjs
+          fi
+        working-directory: desktop
+      - name: Upload candidate and signed evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-installer-${{ matrix.runner }}
+          path: |
+            desktop/out/*.AppImage
+            desktop/out/*.dmg
+            desktop/out/*.exe
+            desktop/out/*.json
+            desktop/out/*.sig
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove ephemeral signing material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/desktop-test-signing"
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22.22.2, 24.11.1]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805da76410c181273ba90b1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install prerequisites
+        run: sudo apt-get update && sudo apt-get install -y bubblewrap openssh-server xvfb
+      - name: Build and verify SDK and Desktop
+        shell: bash
+        run: |
+          export HOME="$(mktemp -d)"
+          export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
+          npm ci --prefix cli
+          npm --prefix cli run build
+          (cd cli && node --import tsx --test test/scoped_waiver.test.ts test/protocol_parity.test.ts test/sidecar_client.test.ts test/nexus_client_turns.test.ts test/nexus_client_lifecycle.test.ts)
+          npm ci --prefix desktop
+          npm --prefix desktop run build
+          npm --prefix desktop run lint
+          npm --prefix desktop run typecheck
+          NEXUS_DESKTOP_LARGE_FIXTURE=1 npm --prefix desktop test
+          npm --prefix desktop run electron:install
+          xvfb-run -a npm --prefix desktop run test:accessibility

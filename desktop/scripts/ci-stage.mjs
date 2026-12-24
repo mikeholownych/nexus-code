@@ -55,4 +55,4 @@ if (process.argv.includes("--export-linux")) {
     execFileSync(process.execPath, ["desktop/scripts/archive-remote.mjs", unpacked, path.join(remote, "linux-" + arch)], { cwd: root, stdio: "inherit" });
   }
 }
-await fs.rm(dir, { recursive: true, force: true });
+if (process.argv.includes("--export-linux")) await fs.rm(dir, { recursive: true, force: true });

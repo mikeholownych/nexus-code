@@ -89,7 +89,8 @@ export function serve(): void {
     "agent.submit": p => { const v = p as Scope & { intent: Parameters<Agent["submit"]>[0]; prompt: string; files: Parameters<Agent["submit"]>[2]; operationId: string }; requireScope(v); return agent.submit(v.intent, v.prompt, v.files, v.operationId); },
     "agent.answer": p => { const v = p as Scope & { turnId: string; requestId: string; actionDigest: string; decision: "approve" | "deny" }; requireScope(v); return agent.answer({ turnId: v.turnId, requestId: v.requestId, actionDigest: v.actionDigest }, v.decision); },
     "agent.stop": p => { const v = p as Scope & { turnId: string }; requireScope(v); return agent.stop(v.turnId); },
-    "agent.waiver": p => { requireScope(p as Scope); return { available: false }; },
+    "agent.waiver": p => { const v = p as Scope & Parameters<Agent["requestWaiver"]>[0] & { reason: string }; requireScope(v); return agent.requestWaiver(v, v.reason); },
+    "agent.waiverDecide": p => { const v = p as Scope & Parameters<Agent["decideWaiver"]>[0] & { reviewId: string; decision: "grant" | "deny" }; requireScope(v); return agent.decideWaiver(v, v.reviewId, v.decision); },
     "agent.gate": p => { requireScope(p as Scope); return agent.gate(); },
     "agent.inspectReceipt": p => { const v = p as Scope & { turnId: string }; requireScope(v); return agent.receipt(v.turnId); },
     "agent.export": p => {
@@ -161,7 +162,7 @@ export function serve(): void {
     if (Date.now() - lastHeartbeat > LIMITS.leaseMs) shutdown(1);
   }, LIMITS.heartbeatMs);
   function shutdown(code: number): void {
-    clearInterval(timer); server.close(); for (const s of searches.values()) s.abort(); files?.close(); tools?.close(); void agent?.close(); closing = true;
+    clearInterval(timer); server.close(); for (const s of searches.values()) s.abort(); files?.close(); terminals?.close(); tools?.close(); void agent?.close(); closing = true;
     process.stdin.destroy(); process.stdout.end(() => process.exit(code));
   }
   process.stdin.on("data", (chunk: Buffer) => {

@@ -119,3 +119,34 @@ test("execution is blocked without qualified host posture", async () => {
   try { await assert.rejects(agent.submit("execute", "write", [], "blocked-one"), /sandbox unavailable/); }
   finally { await agent.close(); streams.close(); files.close(); await f.cleanup(); }
 });
+
+
+test("waiver review and disposition stay bound to the current workspace action", async () => {
+  const f = await setup();
+  try {
+    const turn = await f.agent.submit("execute", "waiver", [], "waiver-operation");
+    const a = await f.wait("approval");
+    assert.equal(a.waiverAvailable, true);
+    const scope = { turnId: turn.turnId, requestId: String(a.requestId), actionDigest: String(a.actionDigest) };
+    await assert.rejects(f.agent.requestWaiver({ ...scope, turnId: "foreign" }, "reason"), /stale/);
+    const review = await f.agent.requestWaiver(scope, "reason");
+    await assert.rejects(f.agent.requestWaiver(scope, "again"), /already/);
+    await assert.rejects(f.agent.decideWaiver(scope, "foreign", "grant"), /stale/);
+    const receipt = await f.agent.decideWaiver(scope, review.reviewId, "grant");
+    assert.equal(receipt.receiptId, "receipt-waiver");
+    await assert.rejects(f.agent.decideWaiver(scope, review.reviewId, "grant"), /stale/);
+    await f.wait("result");
+  } finally { await f.cleanup(); }
+});
+
+test("waiver cannot grant after the target changes", async () => {
+  const f = await setup();
+  try {
+    const turn = await f.agent.submit("execute", "waiver", [], "waiver-stale");
+    const a = await f.wait("approval");
+    const scope = { turnId: turn.turnId, requestId: String(a.requestId), actionDigest: String(a.actionDigest) };
+    const review = await f.agent.requestWaiver(scope, "reason");
+    await fs.writeFile(path.join(f.root, "file.txt"), "external change");
+    await assert.rejects(f.agent.decideWaiver(scope, review.reviewId, "grant"), /Workspace changed/);
+  } finally { await f.cleanup(); }
+});

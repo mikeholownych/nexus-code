@@ -32,7 +32,10 @@ createInterface({ input: process.stdin }).on("line", line => {
     send({ type: "activity", turn_id: turnId, phase: "planning", step: 1 });
     send({ type: "tool.start", turn_id: turnId, tool: "spawn_subagent", call_id: "child-one", evidence: "e1", profile: "reviewer", subject: "review" });
     send({ type: "file.diff", turn_id: turnId, path: "file.txt", preview: "@@ -1 +1 @@\n-old\n+new", truncated: false });
-    if (e.text.includes("approve me")) send({ type: "approval.request", id: "approval-one", turn_id: turnId, tool: "write_file", subject: "file.txt", preview: "change", review: { kind: "command", command: "fixture" } });
+    if (e.text.includes("waiver")) send({ type: "approval.request", id: "approval-one", turn_id: turnId, tool: "write_file", subject: "file.txt", preview: "change",
+      review: { kind: "command", command: "fixture" }, scoped_waiver: { scope: { hostId: "host", workspaceId: "ws", generation: "gen",
+        turnId, requestId: "approval-one", actionDigest: "a".repeat(64) }, expiresAt: Date.now() + 120000 } });
+    else if (e.text.includes("approve me")) send({ type: "approval.request", id: "approval-one", turn_id: turnId, tool: "write_file", subject: "file.txt", preview: "change", review: { kind: "command", command: "fixture" } });
     else result();
   }
   if (e.type === "fixture.answer") result();

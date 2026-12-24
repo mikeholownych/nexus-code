@@ -45,7 +45,13 @@ function createWindow(): void {
         const os = await import("node:os");
         const fs = await import("node:fs/promises");
         const temp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus smoke "));
-        try { await probe.local(temp); } finally { await probe.close(); await fs.rm(temp, { recursive: true, force: true }); }
+        try {
+          await probe.local(temp);
+          if (app.isPackaged) {
+            const runtime = await probe.checkRuntime();
+            if (runtime.sdk !== 3 || runtime.sidecar !== 1) throw new Error("Bundled runtime handshake failed");
+          }
+        } finally { await probe.close(); await fs.rm(temp, { recursive: true, force: true }); }
         console.log("NEXUS_DESKTOP_SMOKE_OK"); app.quit();
       }).catch(() => { app.exit(1); });
     });

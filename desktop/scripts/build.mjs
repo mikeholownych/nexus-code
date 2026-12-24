@@ -1,7 +1,9 @@
 import { build } from "esbuild";
 import * as fs from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 const root = new URL("../", import.meta.url);
-process.chdir(root.pathname);
+process.chdir(fileURLToPath(root));
 await fs.mkdir("dist", { recursive: true });
 const common = { bundle: true, sourcemap: false, logLevel: "info" };
 await Promise.all([
@@ -13,3 +15,5 @@ await Promise.all([
 ]);
 await fs.copyFile("src/renderer/renderer.html", "dist/renderer.html");
 await fs.copyFile("src/renderer/renderer.css", "dist/shell.css");
+
+if (process.platform === "linux") execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "packaging/linux-helper/pty-guard.c", "-o", "dist/pty-guard"]);

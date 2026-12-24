@@ -15,11 +15,14 @@ import type { Files } from "./files.js";
 import type { Posture } from "../sandbox/adapter.js";
 
 const exec = promisify(execFile);
+const scopeOf = ({ turnId, requestId, actionDigest }: DecisionScope): DecisionScope => ({ turnId, requestId, actionDigest });
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 
 type Event = { type: string; [key: string]: unknown };
-type Approval = Event & { id: string; turn_id: string; tool: string; subject: string; preview: string; review: unknown };
+type WaiverScope = { hostId: string; workspaceId: string; generation: string; turnId: string; requestId: string; actionDigest: string };
+type Approval = Event & { id: string; turn_id: string; tool: string; subject: string; preview: string; review: unknown;
+  scoped_waiver?: { scope: WaiverScope; expiresAt: number } };
 type Model = { provider: string; model: string };
 type Sdk = {
   hello?: { protocol: number; capabilities?: string[]; experimental?: string[] };
@@ -31,9 +34,11 @@ type Sdk = {
   gateStatus(cwd: string): Promise<{ status: Record<string, unknown> }>;
   receipt(): Promise<{ sections: { title: string; rows: [string, string][] }[] }>;
   verifyReceiptChain(): Promise<{ verdict: { status: string } }>;
+  requestScopedWaiver(scope: WaiverScope, reason: string): Promise<{ reviewId: string; expiresAt: number }>;
+  decideScopedWaiver(scope: WaiverScope, reviewId: string, decision: "grant" | "deny"): Promise<{ receiptId: string; decision: "grant" | "deny" }>;
   shutdown(): Promise<unknown>;
 };
-type Pending = { scope: DecisionScope; fingerprint: string; review: unknown; resolve: (v: "approve" | "deny") => void; expires: number };
+type Pending = { waiver?: WaiverScope; reviewId?: string; scope: DecisionScope; fingerprint: string; review: unknown; resolve: (v: "approve" | "deny") => void; expires: number };
 type RecordView = { scope: { workspaceId: string; generation: string }; head: string | null; tree: string | null;
   gateDigest: string | null; gateValid: boolean | null; turnId: string; receiptId: string | null; execution: string; outcome: string; verifier: string | null; timestamp: string | null; chain: string; sections: { title: string; rows: [string, string][] }[] };
 type Turn = { id: string; abort: AbortController; pending?: Pending; sdkId?: string; context: Attachment[]; fingerprint: string };
@@ -333,9 +338,41 @@ export class Agent {
     const p = this.current?.pending;
     if (p) { this.current!.pending = undefined; p.resolve("deny"); }
   }
+  private pendingWaiver(scope: DecisionScope) {
+    const turn = this.current, pending = turn?.pending;
+    if (!turn || !pending || !pending.waiver || pending.expires <= Date.now() || hash(scopeOf(scope)) !== hash(pending.scope) ||
+      turn.abort.signal.aborted || !this.client) throw new DesktopError("conflict", "Waiver is stale or unavailable");
+    return { turn, pending, client: this.client };
+  }
+  async requestWaiver(scope: DecisionScope, reason: string) {
+    const { turn, pending, client } = this.pendingWaiver(scope);
+    if (pending.reviewId) throw new DesktopError("conflict", "Waiver already requested");
+    pending.reviewId = "pending";
+    try {
+      if (await this.actionFingerprint(turn.context, pending.review) !== pending.fingerprint || turn.pending !== pending)
+        throw new DesktopError("conflict", "Workspace changed");
+      const result = await client.requestScopedWaiver(pending.waiver!, reason);
+      if (turn.pending !== pending) throw new DesktopError("conflict", "Waiver is stale");
+      pending.reviewId = result.reviewId;
+      return result;
+    } catch (e) { pending.reviewId = undefined; throw e; }
+  }
+  async decideWaiver(scope: DecisionScope, reviewId: string, decision: "grant" | "deny") {
+    const { turn, pending, client } = this.pendingWaiver(scope);
+    if (pending.reviewId !== reviewId) throw new DesktopError("conflict", "Waiver review is stale");
+    turn.pending = undefined;
+    try {
+      if (await this.actionFingerprint(turn.context, pending.review) !== pending.fingerprint || this.current !== turn ||
+        turn.abort.signal.aborted || Date.now() >= pending.expires) throw new DesktopError("conflict", "Workspace changed");
+      const result = await client.decideScopedWaiver(pending.waiver!, reviewId, decision);
+      // The sidecar has already settled the action. The SDK suppresses the ordinary answer.
+      pending.resolve("deny");
+      return result;
+    } catch (e) { pending.resolve("deny"); throw e; }
+  }
   async answer(scope: DecisionScope, decision: "approve" | "deny") {
     const turn = this.current, p = turn?.pending;
-    if (!turn || !p || p.expires < Date.now() || hash(scope) !== hash(p.scope))
+    if (!turn || !p || p.expires < Date.now() || hash(scopeOf(scope)) !== hash(p.scope))
       throw new DesktopError("conflict", "Approval is stale");
     // Consume before awaiting: repeated clicks cannot race the recheck.
     turn.pending = undefined;
@@ -449,7 +486,13 @@ export class Agent {
             if (this.current !== turn || turn.abort.signal.aborted) return "deny";
             const scope: DecisionScope = { turnId: turn.id, requestId: randomUUID(), actionDigest: hash([this.workspace.scope, turn.id, a.id, a.tool, a.subject, a.preview, a.review, fingerprint]) };
             return new Promise<"approve" | "deny">(resolve => {
-              turn.pending = { scope, fingerprint, review: a.review, resolve, expires: Date.now() + 120000 };
+              const offered = a.scoped_waiver;
+              const waiver = offered && this.negotiated.includes("waiver.scoped") &&
+                typeof offered.expiresAt === "number" && offered.expiresAt > Date.now() &&
+                offered.scope?.turnId === a.turn_id && offered.scope?.requestId === a.id &&
+                /^[a-f0-9]{64}$/.test(offered.scope?.actionDigest ?? "") ? offered.scope : undefined;
+              turn.pending = { scope, fingerprint, review: a.review, resolve, waiver,
+                expires: Math.min(Date.now() + 120000, waiver ? offered!.expiresAt : Infinity) };
               const timer = setTimeout(() => { if (turn.pending?.scope === scope) this.settlePending(); }, 120000);
               const original = turn.pending.resolve;
               turn.pending.resolve = v => { clearTimeout(timer); original(v); };
@@ -462,7 +505,7 @@ export class Agent {
                 truncated: review.data.truncated === true || (review.data.before?.length ?? 0) > 6000 || (review.data.after?.length ?? 0) > 6000 ||
                   (review.data.patch?.length ?? 0) > 12000 } : null;
               emit({ type: "approval", ...scope, review: display, tool: safe(a.tool, 100), target: safe(a.subject, 1000),
-                preview: safe(a.preview, 12000), policy: "Host review required", expires: turn.pending.expires });
+                preview: safe(a.preview, 12000), policy: "Host review required", waiverAvailable: !!waiver, expires: turn.pending.expires });
             });
           } });
         await pipeline;

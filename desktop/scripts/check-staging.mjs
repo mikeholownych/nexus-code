@@ -1,3 +1,4 @@
+import { verifyStagedDirectory, verifyStagedArchive } from "./verify-staged.mjs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
 import { createHash, createPublicKey, verify } from "node:crypto";
@@ -19,7 +20,10 @@ async function check(dir, expectedPlatform, expectedArch, prefix = "") {
   if (m.version !== 1 || m.protocol !== 1 || m.desktop !== "1.4.2" || m.platform !== expectedPlatform || m.arch !== expectedArch) throw new Error("Target mismatch");
   return m;
 }
-const local = await check(path.join(root, "local"), process.platform, process.arch);
+const local = await verifyStagedDirectory(path.join(root, "local"), trust, {
+  platform: process.platform, arch: process.arch, desktop: "1.4.2"
+});
+await check(path.join(root, "local"), process.platform, process.arch);
 for (const f of local.files) {
   const full = path.join(root, "local", f.path);
   if (!/^[a-zA-Z0-9_@./-]+$/.test(f.path) || f.path.split("/").some(s => !s || s === "." || s === "..") || await fs.realpath(full) !== full) throw new Error("Invalid path");
@@ -39,6 +43,7 @@ for (const arch of ["x64", "arm64"]) {
   if (!verify(null, bytes, key, sig)) throw new Error("Invalid remote signature");
   const m = JSON.parse(bytes);
   if (m.platform !== "linux" || m.arch !== arch || m.protocol !== 1 || m.desktop !== "1.4.2") throw new Error("Invalid remote target");
-  await fs.access(prefix + ".tar");
+  await verifyStagedArchive(prefix, trust, { platform: "linux", arch, desktop: local.desktop,
+    sourceCommit: local.sourceCommit, nodeVersion: local.nodeVersion });
 }
 console.log("Signed staging inputs verified");

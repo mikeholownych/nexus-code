@@ -178,18 +178,19 @@ permission_allow = ["hooks", "skills"]
 
 This admits packages that request hooks, skills, or both. It refuses a package that also requests `mcp`, `tools`, or
 `verifiers`. The allowlist controls package installation; `plugins.allow` separately controls which plugin files may be
-imported. Policy schema 1 files remain valid, but cannot use `permission_allow`.
+imported. Policy schema 1 files remain valid, but cannot use `permission_allow`. Scoped waivers require schema 3.
 
 ## Keys
 
-`schema_version` is required as a root key in both managed files. This build reads policy schema versions 1 and 2.
+`schema_version` is required as a root key in both managed files. This build reads policy schema versions 1, 2 and 3.
 Everything else is optional. Unknown tables and unknown keys are errors. `plugins.permission_allow` was added in version 2.
 
 | Key | Type | Merge | Meaning |
 |---|---|---|---|
-| `schema_version` | whole number | none | The version of the format. This build supports `1` and `2`. |
+| `schema_version` | whole number | none | The version of the format. This build supports `1`, `2` and `3`. |
 | `approval.strict` | boolean | OR | Shorthand for the next three together. |
 | `approval.disable_auto` | boolean | OR | Approval mode `auto` is unavailable, whatever asks for it (`--mode auto`, `NEXUS_APPROVAL_MODE=auto`, `/mode auto`, an "always" answer). |
+| `approval.scoped_waivers` | boolean | Operator opt-in | System or user policy can permit single-action reviewed waivers in a qualified sandbox. Explicit operator denial, strict approval and required human effects prohibit waivers. Project policy cannot authorize them. Requires schema version 3. |
 | `approval.disable_yes` | boolean | OR | `-y` / `--yes` is unavailable. |
 | `approval.disable_full_access` | boolean | OR | Full access is unavailable, whatever asks for it. |
 | `approval.require_human` | array of `"exec"`, `"write_workspace"`, `"egress"` | union | These effects always need a human decision, also under full access. |
@@ -232,7 +233,7 @@ A complete example:
 
 ```toml
 # Fleet policy, engineering laptops.
-schema_version = 2
+schema_version = 3
 
 [approval]
 strict = true
@@ -240,6 +241,7 @@ strict = true
 disable_auto = true
 disable_yes = true
 disable_full_access = true
+scoped_waivers = false
 require_human = ["egress"]
 
 [verification]

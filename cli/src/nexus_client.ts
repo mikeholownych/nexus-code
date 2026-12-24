@@ -1,3 +1,4 @@
+import type { WaiverScope } from "./core/scoped_waiver.js";
 /**
  * SDK-1 slice (i): NexusClient session lifecycle over SidecarClient.
  * Importing this module has no side effects. `connect()` is the only entry that spawns a sidecar,
@@ -211,6 +212,20 @@ export class NexusClient implements AsyncDisposable {
     } catch (error) {
       throw this.fromTurn(error);
     }
+  }
+
+  /** Request an operator review for the current scoped action. */
+  requestScopedWaiver(scope: WaiverScope, reason: string) {
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    if (!this.negotiatedExperimental.has("waiver.scoped")) throw new NexusClientError("EXPERIMENTAL_DISABLED", "Scoped waivers were not negotiated");
+    return this.sidecar.requestScopedWaiver(scope, reason);
+  }
+
+  /** Record a single-use disposition for the reviewed action. */
+  decideScopedWaiver(scope: WaiverScope, reviewId: string, decision: "grant" | "deny") {
+    if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
+    if (!this.negotiatedExperimental.has("waiver.scoped")) throw new NexusClientError("EXPERIMENTAL_DISABLED", "Scoped waivers were not negotiated");
+    return this.sidecar.decideScopedWaiver(scope, reviewId, decision);
   }
 
   /** Returns the sidecar's evidence receipt unchanged. */

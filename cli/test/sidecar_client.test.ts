@@ -209,7 +209,7 @@ test("a checkpoint choice is never made for the embedder: the turn is cancelled"
 test("the client has no raw send: its public methods are the documented ones", () => {
   const methods = Object.getOwnPropertyNames(SidecarClient.prototype).filter((name) => name !== "constructor").sort();
   const internal = ["answerApproval", "failInput", "failOutput", "keepStderr", "nextId", "onExit", "request", "runPrompt", "settle", "takeLine", "write"];
-  assert.deepEqual(methods.filter((name) => !internal.includes(name)), ["cancel", "gateStatus", "hello", "initialize", "off", "on", "pid", "prompt", "receipt", "resumeSession", "shutdown", "stderrTail", "verifyReceiptChain"]);
+  assert.deepEqual(methods.filter((name) => !internal.includes(name)), ["cancel", "decideScopedWaiver", "gateStatus", "hello", "initialize", "off", "on", "pid", "prompt", "receipt", "requestScopedWaiver", "resumeSession", "shutdown", "stderrTail", "verifyReceiptChain"]);
 });
 
 test("a closed or failed child input rejects requests instead of leaving them pending", async () => {
@@ -473,4 +473,31 @@ test("the same project with no approval handler: the command is denied, nothing 
   assert.ok(run.written.some((command) => command.type === "deny"));
   assert.equal(run.written.some((command) => command.type === "approve"), false);
   assert.deepEqual(run.exit, { code: 0, signal: null });
+});
+
+test("scoped waiver wire decisions reserve the current approval and suppress ordinary answers", async () => {
+  const fake = fakeChild(), client = new SidecarClient(fake.child);
+  const scope = { hostId: "host", workspaceId: "workspace", generation: "g1", turnId: "lib-1",
+    requestId: "approval-1", actionDigest: "a".repeat(64) };
+  let settle!: (v: "deny") => void;
+  const turn = client.prompt("test", { onApproval: () => new Promise(resolve => { settle = resolve; }) });
+  await tick();
+  await fake.say({ ...approvalRequest("approval-1", "lib-1"), scoped_waiver: { scope, expiresAt: Date.now() + 60000 } });
+  await assert.rejects(client.requestScopedWaiver({ ...scope, generation: "other" }, "reason"), isClientError("NO_PENDING_APPROVAL"));
+  const review = client.requestScopedWaiver(scope, "reason");
+  await tick();
+  const request = fake.commands().at(-1);
+  assert.equal(request.type, "waiver.request");
+  await fake.say({ type: "waiver.result", id: request.id, reviewId: "review", expiresAt: Date.now() + 60000 });
+  assert.equal((await review).reviewId, "review");
+  const decision = client.decideScopedWaiver(scope, "review", "grant");
+  await tick();
+  const command = fake.commands().at(-1);
+  assert.equal(command.type, "waiver.decide");
+  await assert.rejects(client.decideScopedWaiver(scope, "review", "grant"), isClientError("NO_PENDING_APPROVAL"));
+  await fake.say({ type: "waiver.disposition", id: command.id, receiptId: "receipt", decision: "grant" });
+  assert.equal((await decision).receiptId, "receipt");
+  settle("deny"); await tick();
+  assert.equal(fake.commands().filter((c: any) => c.type === "approve" || c.type === "deny").length, 0);
+  await fake.say(turnResult("lib-1")); await turn;
 });

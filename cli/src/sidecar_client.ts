@@ -1,3 +1,4 @@
+import { validWaiverScope, type WaiverScope } from "./core/scoped_waiver.js";
 /**
  * PF-4: a client for the Nexus sidecar, for a program that embeds Nexus. The sidecar is always a separate process
  * (`sidecar.ts`): it takes the client lease, recovers a pending restore, loads managed policy and applies the approval
@@ -146,7 +147,7 @@ export class SidecarClient {
     id: string;
     onApproval?: ApprovalHandler;
     signal?: AbortSignal;
-    pendingApproval?: { id: string; settled: boolean };
+    pendingApproval?: { id: string; settled: boolean; scope?: WaiverScope };
     approvalTail: Promise<void>;
     turnEnd: AbortController;
   };
@@ -308,6 +309,32 @@ export class SidecarClient {
     return this.shutdownPromise;
   }
 
+  /** Request a review for the current action. The sidecar decides policy and scope. */
+  requestScopedWaiver(scope: WaiverScope, reason: string): Promise<EventOf<"waiver.result">> {
+    if (!validWaiverScope(scope) || !reason.trim() || reason.length > 1024)
+      return Promise.reject(new SidecarClientError("BAD_REQUEST", "Invalid waiver request"));
+    const pending = this.activePrompt?.pendingApproval;
+    if (!pending?.scope || pending.settled || !["hostId", "workspaceId", "generation", "turnId", "requestId", "actionDigest"].every(
+      k => pending.scope![k as keyof WaiverScope] === scope[k as keyof WaiverScope]))
+      return Promise.reject(new SidecarClientError("NO_PENDING_APPROVAL", "No matching pending action"));
+    const id = this.nextId();
+    return this.request({ type: "waiver.request", id, scope, reason }, id, "waiver.result");
+  }
+
+  async decideScopedWaiver(scope: WaiverScope, reviewId: string, decision: "grant" | "deny"): Promise<EventOf<"waiver.disposition">> {
+    const pending = this.activePrompt?.pendingApproval;
+    if (!validWaiverScope(scope) || !pending?.scope || !["hostId", "workspaceId", "generation", "turnId", "requestId", "actionDigest"].every(k => pending.scope![k as keyof WaiverScope] === scope[k as keyof WaiverScope]) || pending.settled)
+      throw new SidecarClientError("NO_PENDING_APPROVAL", "No matching pending action");
+    // Reserve the decision before awaiting, so concurrent answers cannot race.
+    pending.settled = true;
+    const id = this.nextId();
+    try { return await this.request({ type: "waiver.decide", id, scope, reviewId, decision }, id, "waiver.disposition"); }
+    catch (e) {
+      if (this.activePrompt?.pendingApproval === pending) this.write({ type: "deny", id: pending.id });
+      throw e;
+    }
+  }
+
   private nextId(): string {
     return `lib-${++this.seq}`;
   }
@@ -430,7 +457,8 @@ export class SidecarClient {
       this.write({ type: "deny", id: request.id });
       return;
     }
-    const pending = { id: request.id, settled: false };
+    const pending: { id: string; settled: boolean; scope?: WaiverScope } = { id: request.id, settled: false,
+      ...(validWaiverScope(request.scoped_waiver?.scope) ? { scope: request.scoped_waiver.scope } : {}) };
     prompt.pendingApproval = pending;
     let onAbort: (() => void) | undefined;
     let onTurnEnd: (() => void) | undefined;

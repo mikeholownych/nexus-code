@@ -1,3 +1,4 @@
+import { validWaiverScope, type WaiverScope } from "./core/scoped_waiver.js";
 /**
  * Nexus sidecar protocol v1: newline-delimited JSON between the Ratatui client (parent) and the
  * Node agent sidecar (child). The sidecar projects agent state; it never asks the client to decide outcomes.
@@ -63,7 +64,7 @@ export const SIDECAR_CAPABILITIES = [
  * `EXPERIMENTAL_DISABLED` unless the client sent `initialize` with `experimental: true`, until a conformance suite
  * has run against two real clients (docs/v1.3.0/PLAN.md, principle 8); then its name moves to SIDECAR_CAPABILITIES.
  */
-export const EXPERIMENTAL_FEATURES: readonly string[] = ["receipt.verify", "session.resume"];
+export const EXPERIMENTAL_FEATURES: readonly string[] = ["receipt.verify", "session.resume", "waiver.scoped"];
 export const MAX_TEXT_FIELD = 8000;
 /**
  * Longest clipboard text `/paste` puts into the composer, and the limit of the `slash.result` composer field. It keeps
@@ -232,7 +233,10 @@ export type SidecarEvent =
       /** The operator declined the call at its approval prompt (never set for a policy refusal). The call did not run. */
       denied?: true;
     }
-  | { type: "approval.request"; id: string; turn_id: string; tool: string; subject: string; preview: string; review: ApprovalReview }
+  | { type: "approval.request"; id: string; turn_id: string; tool: string; subject: string; preview: string; review: ApprovalReview;
+      scoped_waiver?: { scope: WaiverScope; expiresAt: number } }
+  | { type: "waiver.result"; id: string; reviewId: string; expiresAt: number }
+  | { type: "waiver.disposition"; id: string; receiptId: string; decision: "grant" | "deny" }
   | { type: "checkpoint.choice.request"; id: string; turn_id: string; message: string }
   | {
       type: "turn.result";
@@ -317,6 +321,8 @@ export type SidecarCommand =
   | { type: "prompt.submit"; id: string; text: string }
   /** Operator guidance for the work in progress (see SteerStatus). */
   | { type: "steer"; id: string; text: string }
+  | { type: "waiver.request"; id: string; scope: WaiverScope; reason: string }
+  | { type: "waiver.decide"; id: string; scope: WaiverScope; reviewId: string; decision: "grant" | "deny" }
   | { type: "cancel" }
   | { type: "approve"; id: string; always: boolean }
   | { type: "deny"; id: string }
@@ -436,6 +442,20 @@ export function parseCommand(line: string): SidecarCommand {
       const text = msg.text;
       if (typeof text !== "string" || !text.trim()) throw new ProtocolError("steer requires non-empty text", requestId);
       return { type: "steer", id: requestId, text };
+    }
+    case "waiver.request": {
+      const requestId = requireId("waiver.request");
+      if (Object.keys(msg).some(k => !["v", "type", "id", "scope", "reason"].includes(k)) ||
+        !validWaiverScope(msg.scope) || typeof msg.reason !== "string" || !msg.reason.trim() || msg.reason.length > 1024)
+        throw new ProtocolError("Invalid scoped waiver request", requestId);
+      return { type: "waiver.request", id: requestId, scope: msg.scope, reason: msg.reason };
+    }
+    case "waiver.decide": {
+      const requestId = requireId("waiver.decide");
+      if (Object.keys(msg).some(k => !["v", "type", "id", "scope", "reviewId", "decision"].includes(k)) ||
+        !validWaiverScope(msg.scope) || typeof msg.reviewId !== "string" || !/^[A-Za-z0-9_-]{1,96}$/.test(msg.reviewId) ||
+        (msg.decision !== "grant" && msg.decision !== "deny")) throw new ProtocolError("Invalid scoped waiver decision", requestId);
+      return { type: "waiver.decide", id: requestId, scope: msg.scope, reviewId: msg.reviewId, decision: msg.decision };
     }
     case "cancel":
       return { type: "cancel" };

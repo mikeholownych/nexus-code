@@ -1,3 +1,4 @@
+import { Modal } from "./modal.js";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Output } from "../contracts/protocol.js";
 import { feature, listen, ack, cancel, newId, pathOf } from "./api.js";
@@ -34,7 +35,6 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
   const [tree, setTree] = useState<Record<string, Output<"fs.list">["entries"]>>({});
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [palette, setPalette] = useState(false);
-  const focusReturn = useRef<HTMLElement | null>(null);
   const [quick, setQuick] = useState(false); const [quickText, setQuickText] = useState("");
   const [includeIgnored, setIncludeIgnored] = useState(false);
   const [query, setQuery] = useState(""); const [replacement, setReplacement] = useState("");
@@ -152,11 +152,10 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
     if (split === uri) setSplit("");
   }
   function showDialog(commands: boolean) {
-    focusReturn.current = document.activeElement as HTMLElement;
     setQuick(!commands); setPalette(commands);
   }
   function closeDialog() {
-    setQuick(false); setPalette(false); requestAnimationFrame(() => focusReturn.current?.focus());
+    setQuick(false); setPalette(false);
   }
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
@@ -301,23 +300,19 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
         <Resize label="Inspector width" value={layout.right} min={240} max={600} change={v => resize("right", v)} />
       </aside>}
     </div>
-    {palette && <div className="overlay" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}>
-      <div className="dialog" role="dialog" aria-modal="true" aria-label="Commands">
-        {(["files", "search", "git", "hosts"] as const).map((v, i) => <button key={v} autoFocus={i === 0} onClick={() => {
+    {palette && <Modal label="Commands" close={closeDialog}>
+        {(["files", "search", "git", "hosts"] as const).map(v => <button key={v} onClick={() => {
           setActivity(v); setLayout(l => ({ ...l, explorer: true })); closeDialog();
         }}>Show {v}</button>)}
         <button onClick={() => { closeDialog(); showDialog(false); }}>Quick open</button>
         <button onClick={() => { setLayout(l => ({ ...l, bottom: !l.bottom })); closeDialog(); }}>Toggle output</button>
         <button onClick={closeDialog}>Cancel</button>
-      </div>
-    </div>}
-    {quick && <div className="overlay" onKeyDown={e => { if (e.key === "Escape") closeDialog(); }}>
-      <div className="dialog" role="dialog" aria-modal="true" aria-label="Quick open">
-        <label>Find loaded file<input autoFocus value={quickText} onChange={e => setQuickText(e.target.value)} /></label>
+    </Modal>}
+    {quick && <Modal label="Quick open" close={closeDialog}>
+        <label>Find loaded file<input value={quickText} onChange={e => setQuickText(e.target.value)} /></label>
         {quickEntries.map(e =>
           <button key={e.uri} onClick={() => { closeDialog(); safe(() => open(e.uri)); }}>{pathOf(e.uri)}</button>)}
         <button onClick={closeDialog}>Cancel</button>
-      </div>
-    </div>}
+    </Modal>}
   </div>;
 }

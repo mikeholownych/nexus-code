@@ -64,6 +64,12 @@ export class Terminals {
       args = ["--pty-job", "--parent", String(process.pid), "--", executable, ...args];
       executable = this.windowsHelper;
     }
+    if (process.platform === "linux") {
+      // The guard execs the shell after installing a parent-death signal.
+      const guard = typeof __dirname === "string" ? path.join(__dirname, "pty-guard") : path.resolve("dist/pty-guard");
+      args = ["--parent", String(process.pid), "--", executable, ...args];
+      executable = guard;
+    }
     let proc: pty.IPty;
     try { proc = pty.spawn(executable, args, { name: "xterm-256color", cols, rows, cwd: this.workspace.displayPath, env: { ...process.env }, useConpty: true }); }
     catch { throw new DesktopError("unavailable", "Terminal or task executable unavailable"); }
@@ -82,6 +88,7 @@ export class Terminals {
     });
     return { stream: stream.id };
   }
+  close(): void { for (const session of [...this.sessions.values()]) session.stream.end("cancelled"); }
   input(id: string, data: string) {
     const s = this.sessions.get(id);
     if (!s) throw new DesktopError("denied", "Foreign terminal");
