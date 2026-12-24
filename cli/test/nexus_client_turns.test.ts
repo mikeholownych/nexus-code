@@ -321,3 +321,58 @@ test("a stream read to completion frees the turn slot before the loop returns", 
   assert.equal((await second).execution, "INTERRUPTED");
   await f.client.close();
 });
+
+test("deliverable identity is captured at connection and every result owns its copy", async () => {
+  const f = fixture();
+  const files = ["first.txt"];
+  let forwarded: readonly string[] | undefined;
+  const options = { workspace: "/w", deliverableFiles: files };
+  const client = createNexusClientWithSpawner(options, async opts => {
+    forwarded = opts.deliverableFiles;
+    return f.sidecar;
+  });
+  await client.connect();
+  options.deliverableFiles = ["next.txt"];
+  files[0] = "changed.txt";
+  assert.deepEqual(forwarded, ["first.txt"]);
+  const run = async () => {
+    const pending = client.runTask("work");
+    await tick();
+    const command = f.commands().filter(c => c.type === "prompt.submit").at(-1);
+    await f.say(resultEvent(command.id));
+    return pending;
+  };
+  const first = await run();
+  assert.deepEqual(first.deliverableFiles, ["first.txt"]);
+  first.deliverableFiles.push("other.txt");
+  assert.deepEqual((await run()).deliverableFiles, ["first.txt"]);
+  await client.close();
+  const absent = fixture();
+  await absent.client.connect();
+  const pending = absent.client.runTask("work");
+  await tick();
+  await absent.say(resultEvent(absent.commands().find(c => c.type === "prompt.submit").id));
+  assert.deepEqual((await pending).deliverableFiles, []);
+  await absent.client.close();
+});
+
+test("gate inspection during a turn requires a valid versioned result", async () => {
+  const f = fixture();
+  await f.say({ type: "hello", protocol: 1, pid: 4000, commands: [], capabilities: ["gate.status"] });
+  await f.client.connect();
+  const turn = f.client.runTask("work");
+  await tick();
+  const gate = { schema_version: 1, valid: false, reason: "absent", branch: null, head: null, tree: null, checked_at: "now" };
+  for (const status of [undefined, { ...gate, valid: "false" }, { ...gate, schema_version: 2 }, gate, { ...gate, valid: true, reason: "match" }]) {
+    const pending = f.client.gateStatus({ cwd: "/w" });
+    const result = pending.then(v => v, e => e);
+    const command = f.commands().filter(c => c.type === "gate.status").at(-1);
+    await f.say({ type: "gate.status.result", id: command.id, status });
+    const value = await result;
+    if (status && typeof status.valid === "boolean" && status.schema_version === 1) assert.deepEqual(value, status);
+    else assert.ok(value instanceof NexusClientError && value.code === "PROTOCOL_ERROR");
+  }
+  await f.say(resultEvent(f.commands().find(c => c.type === "prompt.submit").id));
+  await turn;
+  await f.client.close();
+});

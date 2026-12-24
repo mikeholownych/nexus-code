@@ -37,6 +37,7 @@ function fakeChild() {
   } as unknown as SidecarChild;
   return {
     child,
+    error: () => process_.emit("error", new Error("signal failed")),
     signals,
     stdout,
     stderr,
@@ -281,6 +282,7 @@ test("the child exiting rejects what is pending, reports exit once, and later ca
   const receipt = client.receipt().catch((error) => error);
   await tick();
   await fake.exit(1);
+  fake.stdout.end();
   assert.ok(isClientError("CHILD_EXITED")(await turn));
   assert.ok(isClientError("CHILD_EXITED")(await receipt));
   assert.deepEqual(exits, [{ code: 1, signal: null }]);
@@ -473,4 +475,125 @@ test("the same project with no approval handler: the command is denied, nothing 
   assert.ok(run.written.some((command) => command.type === "deny"));
   assert.equal(run.written.some((command) => command.type === "approve"), false);
   assert.deepEqual(run.exit, { code: 0, signal: null });
+});
+
+test("checkpoint cancellation belongs to the active prompt and happens once", async () => {
+  const f = fakeChild();
+  const client = new SidecarClient(f.child);
+  await f.say({ type: "checkpoint.choice.request", id: "idle", turn_id: "lib-1", message: "choose" });
+  const first = client.prompt("one");
+  await f.say({ type: "checkpoint.choice.request", id: "stale", turn_id: "old", message: "choose" });
+  assert.equal(f.commands().filter(c => c.type === "cancel").length, 0);
+  for (let i = 0; i < 2; i++) await f.say({ type: "checkpoint.choice.request", id: "c", turn_id: "lib-1", message: "choose" });
+  assert.equal(f.commands().filter(c => c.type === "cancel").length, 1);
+  await f.say(turnResult("lib-1"));
+  await first;
+  const second = client.prompt("two");
+  await f.say({ type: "checkpoint.choice.request", id: "c", turn_id: "lib-1", message: "late" });
+  assert.equal(f.commands().filter(c => c.type === "cancel").length, 1);
+  await f.say(turnResult("lib-2"));
+  await second;
+});
+
+test("prompt removes the originally registered signal on success, rejection and shutdown", async () => {
+  const { getEventListeners } = await import("node:events");
+  for (const outcome of ["success", "error", "exit"]) {
+    const f = fakeChild();
+    const client = new SidecarClient(f.child);
+    const original = new AbortController();
+    const replacement = new AbortController();
+    const opts = { signal: original.signal };
+    const pending = client.prompt("one", opts);
+    const settled = pending.then(() => undefined, () => undefined);
+    opts.signal = replacement.signal;
+    if (outcome === "success") await f.say(turnResult("lib-1"));
+    else if (outcome === "error") await f.say({ type: "error", id: "lib-1", code: "INTERNAL", message: "failed" });
+    else { await f.exit(0); f.stdout.end(); }
+    await settled;
+    assert.equal(getEventListeners(original.signal, "abort").length, 0);
+    if (outcome !== "exit") {
+      const next = client.prompt("two");
+      original.abort();
+      assert.equal(f.commands().filter(c => c.type === "cancel").length, 0);
+      await f.say(turnResult("lib-2"));
+      await next;
+    }
+  }
+});
+
+test("method replies validate their contents and preserve extra fields", async () => {
+  const f = fakeChild();
+  const client = new SidecarClient(f.child);
+  const gate = { schema_version: 1, valid: false, reason: "absent", branch: null, head: null, tree: null, checked_at: "now" };
+  const cases: Array<[() => Promise<unknown>, string, Record<string, unknown>, boolean]> = [
+    [() => client.receipt(), "receipt", {}, false],
+    [() => client.receipt(), "receipt", { sections: [{ title: "x", rows: [["a"]] }] }, false],
+    [() => client.receipt(), "receipt", { sections: [], extra: true }, true],
+    [() => client.verifyReceiptChain(), "receipt.verify.result", {}, false],
+    [() => client.verifyReceiptChain(), "receipt.verify.result", { verdict: { status: "other", records: 1 } }, false],
+    [() => client.verifyReceiptChain(), "receipt.verify.result", { verdict: { status: "broken", records: 1 } }, false],
+    [() => client.verifyReceiptChain(), "receipt.verify.result", { verdict: { status: "unchained", records: 1 } }, true],
+    [() => client.verifyReceiptChain(), "receipt.verify.result", { verdict: { status: "broken", records: 1, at: 0, problem: "edited", detail: "bad" } }, true],
+    [() => client.gateStatus("/w"), "gate.status.result", {}, false],
+    [() => client.gateStatus("/w"), "gate.status.result", { status: { ...gate, valid: "yes" } }, false],
+    [() => client.gateStatus("/w"), "gate.status.result", { status: { ...gate, schema_version: 2 } }, false],
+    [() => client.gateStatus("/w"), "gate.status.result", { status: gate }, true],
+    [() => client.gateStatus("/w"), "gate.status.result", { status: { ...gate, valid: true, reason: "match" } }, true],
+  ];
+  for (const [call, type, fields, valid] of cases) {
+    const pending = call();
+    const result = pending.then(v => v, e => e);
+    const id = f.commands().at(-1).id;
+    await f.say({ type, id, ...fields });
+    const value = await result;
+    if (valid) assert.deepEqual(value, { v: 1, type, id, ...fields });
+    else assert.ok(isClientError("PROTOCOL_ERROR")(value));
+  }
+});
+
+test("output close settles requests; exit drains final replies and stderr errors are harmless", async () => {
+  for (const order of ["close", "exit-first", "unterminated", "error"]) {
+    const f = fakeChild();
+    const client = new SidecarClient(f.child);
+    const pending = client.receipt().then(v => v, e => e);
+    f.stderr.emit("error", new Error("diagnostics unavailable"));
+    const reply = JSON.stringify({ v: 1, type: "receipt", id: "lib-1", sections: [] });
+    if (order === "exit-first" || order === "unterminated") {
+      await f.exit(0);
+      f.stdout.end(reply + (order === "exit-first" ? "\n" : ""));
+    } else if (order === "error") {
+      f.stdout.emit("error", new Error("broken"));
+      f.stdout.destroy();
+    } else f.stdout.destroy();
+    const result = await pending;
+    if (order === "exit-first" || order === "unterminated") assert.equal((result as any).type, "receipt");
+    else {
+      assert.ok(isClientError("CHILD_EXITED")(result));
+      await assert.rejects(client.receipt(), isClientError("CHILD_EXITED"));
+    }
+  }
+});
+
+test("aborting a started sidecar escalates and shares shutdown ownership", { timeout: 30000 }, async () => {
+  const repo = makeRepo({
+    "hold.mjs": [
+      "process.on('SIGTERM', () => {});",
+      "process.stdin.resume(); setInterval(() => {}, 1000);",
+      "process.stdout.write(JSON.stringify({v:1,type:'hello',protocol:1,pid:process.pid,commands:[]}) + '\\n');",
+    ].join("\n"),
+  });
+  const controller = new AbortController();
+  let pid: number | undefined;
+  try {
+    const client = await spawnSidecar({ workspace: repo, sidecarScript: repo + "/hold.mjs", signal: controller.signal });
+    pid = client.pid;
+    assert.ok(pid);
+    controller.abort();
+    const exit = await client.shutdown();
+    assert.equal(exit.signal, "SIGKILL");
+    assert.equal(processGone(pid), true);
+  } finally {
+    if (pid && !processGone(pid)) process.kill(pid, "SIGKILL");
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });

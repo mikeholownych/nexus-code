@@ -92,7 +92,7 @@ export interface SpawnSidecarOptions {
   readyTimeoutMs?: number;
 }
 
-export type SidecarClientErrorCode = ErrorCode | "ABORTED" | "CHILD_EXITED" | "CLOSED" | "SPAWN_FAILED" | "TIMEOUT";
+export type SidecarClientErrorCode = ErrorCode | "ABORTED" | "CHILD_EXITED" | "CLOSED" | "SPAWN_FAILED" | "TIMEOUT" | "PROTOCOL_ERROR";
 
 export class SidecarClientError extends Error {
   constructor(public readonly code: SidecarClientErrorCode, message: string) {
@@ -124,8 +124,39 @@ type ClientCommand = Exclude<SidecarCommand, { type: "approve" }> | { type: "app
 interface Pending {
   /** The event type that answers the request. */
   answer: SidecarEvent["type"];
+  valid(event: Record<string, unknown>): boolean;
   resolve(event: any): void;
   reject(error: Error): void;
+}
+
+const record = (v: unknown): v is Record<string, unknown> => !!v && typeof v === "object" && !Array.isArray(v);
+const natural = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 0;
+const nullableString = (v: unknown) => v === null || typeof v === "string";
+/** @internal Shared validation for method-specific SDK replies. */
+export function validReply(command: SidecarCommand, event: Record<string, unknown>): boolean {
+  switch (command.type) {
+    case "session.resume": return event.session === command.session && typeof event.session === "string" && event.session.length > 0;
+    case "receipt": return Array.isArray(event.sections) && event.sections.every((s: unknown) =>
+      record(s) && typeof s.title === "string" && (s.note === undefined || typeof s.note === "string") &&
+      Array.isArray(s.rows) && s.rows.every((r: unknown) => Array.isArray(r) && r.length === 2 && r.every(x => typeof x === "string")));
+    case "receipt.verify": {
+      const v = event.verdict;
+      if (!record(v) || !natural(v.records)) return false;
+      if (v.status === "unchained") return true;
+      if (v.status === "intact") return v.head === undefined || (record(v.head) && natural(v.head.seq) &&
+        typeof v.head.prev === "string" && /^[0-9a-f]{64}$/.test(v.head.prev) && typeof v.head.hash === "string" && /^[0-9a-f]{64}$/.test(v.head.hash));
+      return v.status === "broken" && natural(v.at) && typeof v.problem === "string" && ["edited", "out_of_order", "unlinked"].includes(v.problem) && typeof v.detail === "string";
+    }
+    case "gate.status": {
+      const s = event.status;
+      return record(s) && s.schema_version === 1 && typeof s.valid === "boolean" &&
+        typeof s.reason === "string" && ["match", "absent", "stale_head", "wrong_tree", "signature_invalid", "key_unavailable", "registry_unreadable", "not_a_worktree"].includes(s.reason) &&
+        s.valid === (s.reason === "match") &&
+        nullableString(s.branch) && nullableString(s.head) && nullableString(s.tree) && typeof s.checked_at === "string" &&
+        (s.receipt_digest === undefined || typeof s.receipt_digest === "string");
+    }
+    default: return true;
+  }
 }
 
 interface ClientEvents {
@@ -147,6 +178,7 @@ export class SidecarClient {
     onApproval?: ApprovalHandler;
     signal?: AbortSignal;
     pendingApproval?: { id: string; settled: boolean };
+    choiceCancelled?: boolean;
     approvalTail: Promise<void>;
     turnEnd: AbortController;
   };
@@ -155,6 +187,9 @@ export class SidecarClient {
   private inputFailure?: SidecarClientError;
   private outputFailure?: SidecarClientError;
   private shutdownPromise?: Promise<SidecarExit>;
+  private drainTimer?: NodeJS.Timeout;
+  private resumeUnconfirmed = false;
+  private resuming = false;
 
   /** `spawnSidecar` constructs the client; a caller normally does not. */
   constructor(private readonly child: SidecarChild) {
@@ -166,17 +201,29 @@ export class SidecarClient {
       }
     };
     child.stdout?.on("data", (chunk: Buffer) => take(reader.push(chunk)));
-    child.stdout?.on("end", () => {
+    let outputEnded = false;
+    const endOutput = (): void => {
+      if (outputEnded) return;
+      outputEnded = true;
       take(reader.end());
       this.failOutput();
-    });
+    };
+    child.stdout?.on("end", endOutput);
+    child.stdout?.on("close", endOutput);
     child.stdout?.on("error", (error: Error) => this.failOutput(error));
     child.stderr?.on("data", (chunk: Buffer) => this.keepStderr(chunk));
+    child.stderr?.on("error", () => { /* Diagnostic pipe loss does not invalidate protocol traffic. */ });
+    if (!child.stdout) this.failOutput();
     // A write after the child closed its end (EPIPE) rejects pending requests instead of hanging them or
     // becoming an uncaught error in the embedder.
     child.stdin?.on("error", (error: Error) => this.failInput(error));
     child.once("exit", (code, signal) => this.onExit({ code, signal }));
-    child.once("error", () => this.onExit({ code: null, signal: null }));
+    const onChildError = (): void => {
+      if (child.pid === undefined) this.onExit({ code: null, signal: null });
+      // A started process remains owned until its exit is observed; signal attempts may also emit errors.
+      else child.once("error", onChildError);
+    };
+    child.once("error", onChildError);
   }
 
   /** The sidecar's `hello`; set before `spawnSidecar` resolves. */
@@ -221,6 +268,8 @@ export class SidecarClient {
    * or exits first.
    */
   async prompt(text: string, options: PromptOptions = {}): Promise<EventOf<"turn.result">> {
+    if (this.resuming) throw new SidecarClientError("BUSY", "session resume is in progress");
+    if (this.resumeUnconfirmed) throw new SidecarClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
     if (options.signal?.aborted) throw new SidecarClientError("ABORTED", "the prompt was aborted before it was sent");
     const id = this.nextId();
@@ -233,17 +282,18 @@ export class SidecarClient {
     };
     this.activePrompt = active;
     const onAbort = (): void => {
+      if (this.activePrompt !== active) return;
       if (active.pendingApproval && !active.pendingApproval.settled) {
         active.pendingApproval.settled = true;
         this.write({ type: "deny", id: active.pendingApproval.id });
       }
       this.cancel();
     };
-    options.signal?.addEventListener("abort", onAbort, { once: true });
+    active.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       return await this.request({ type: "prompt.submit", id, text }, id, "turn.result");
     } finally {
-      options.signal?.removeEventListener("abort", onAbort);
+      active.signal?.removeEventListener("abort", onAbort);
       active.turnEnd.abort();
       if (active.pendingApproval && !active.pendingApproval.settled) {
         active.pendingApproval.settled = true;
@@ -260,9 +310,17 @@ export class SidecarClient {
   }
 
   /** Resumes one existing session on this sidecar; the server returns NOT_FOUND for an unknown id. */
-  resumeSession(session: string): Promise<EventOf<"session.resumed">> {
+  async resumeSession(session: string): Promise<EventOf<"session.resumed">> {
+    if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is running");
+    if (this.resuming) throw new SidecarClientError("BUSY", "session resume is in progress");
+    this.resuming = true;
+    this.resumeUnconfirmed = true;
     const id = this.nextId();
-    return this.request({ type: "session.resume", id, session }, id, "session.resumed");
+    try {
+      const result = await this.request({ type: "session.resume", id, session }, id, "session.resumed");
+      this.resumeUnconfirmed = false;
+      return result;
+    } finally { this.resuming = false; }
   }
 
   gateStatus(cwd: string, branch?: string): Promise<EventOf<"gate.status.result">> {
@@ -286,11 +344,17 @@ export class SidecarClient {
    * SIGKILL 5 s later. Only the child itself is signalled. Resolves with how it exited; safe to call more than once.
    */
   shutdown(options: { graceMs?: number } = {}): Promise<SidecarExit> {
-    this.shutdownPromise ??= new Promise<SidecarExit>((resolve) => {
+    this.shutdownPromise ??= new Promise<SidecarExit>((resolve, reject) => {
       if (this.exited) return resolve(this.exited);
+      const signal = (sig: NodeJS.Signals): void => {
+        try { this.child.kill(sig); } catch { /* Exit must still be observed. */ }
+      };
       let timer: NodeJS.Timeout = setTimeout(() => {
-        this.child.kill("SIGTERM");
-        timer = setTimeout(() => this.child.kill("SIGKILL"), KILL_AFTER_TERM_MS);
+        signal("SIGTERM");
+        timer = setTimeout(() => {
+          signal("SIGKILL");
+          timer = setTimeout(() => reject(new SidecarClientError("CHILD_EXITED", "could not confirm sidecar termination after SIGKILL")), KILL_AFTER_TERM_MS);
+        }, KILL_AFTER_TERM_MS);
       }, options.graceMs ?? 10_000);
       this.emitter.once("exit", (exit) => {
         clearTimeout(timer);
@@ -309,10 +373,10 @@ export class SidecarClient {
   private request<T extends SidecarEvent["type"]>(command: ClientCommand, id: string, answer: T): Promise<EventOf<T>> {
     return new Promise<EventOf<T>>((resolve, reject) => {
       if (this.inputFailure) return reject(this.inputFailure);
-      if (this.outputFailure) return reject(this.outputFailure);
       if (this.exited || this.shutdownPromise) return reject(new SidecarClientError("CLOSED", "the sidecar has exited or is shutting down"));
+      if (this.outputFailure) return reject(this.outputFailure);
       if (!this.child.stdin?.writable) return reject(new SidecarClientError("CLOSED", "the sidecar input is closed"));
-      this.pending.set(id, { answer, resolve, reject });
+      this.pending.set(id, { answer, resolve, reject, valid: event => validReply(command, event) });
       const failure = this.write(command);
       if (failure) {
         this.pending.delete(id);
@@ -343,6 +407,8 @@ export class SidecarClient {
   }
 
   private failOutput(error?: Error): SidecarClientError {
+    if (this.drainTimer) clearTimeout(this.drainTimer);
+    this.drainTimer = undefined;
     this.outputFailure ??= new SidecarClientError("CHILD_EXITED", error
       ? `the sidecar output failed: ${error.message}`
       : "the sidecar closed its output before answering");
@@ -389,7 +455,12 @@ export class SidecarClient {
     }
     // No choice is granted on the embedder's behalf (the others drop the rollback checkpoint or persist sensitive
     // content): the turn is cancelled, which the sidecar takes as the choice "cancel", instead of waiting for ever.
-    else if (event.type === "checkpoint.choice.request") this.cancel();
+    else if (event.type === "checkpoint.choice.request") {
+      if (this.activePrompt?.id === event.turn_id && !this.activePrompt.choiceCancelled) {
+        this.activePrompt.choiceCancelled = true;
+        this.cancel();
+      }
+    }
     else this.settle(event);
     this.emitter.emit("event", event);
   }
@@ -403,7 +474,8 @@ export class SidecarClient {
       waiting.reject(new SidecarClientError(event.code, String(event.message)));
     } else if (event.type === waiting.answer) {
       this.pending.delete(id);
-      waiting.resolve(event);
+      if (!waiting.valid(event as unknown as Record<string, unknown>)) waiting.reject(new SidecarClientError("PROTOCOL_ERROR", `invalid ${event.type} response`));
+      else waiting.resolve(event);
     }
   }
 
@@ -474,9 +546,8 @@ export class SidecarClient {
   private onExit(exit: SidecarExit): void {
     if (this.exited) return;
     this.exited = exit;
-    const error = new SidecarClientError("CHILD_EXITED", `the sidecar exited (${exit.signal ?? `code ${exit.code}`}) before it answered`);
-    for (const waiting of this.pending.values()) waiting.reject(error);
-    this.pending.clear();
+    // stdout can still contain the final reply after the process exit event.
+    if (!this.outputFailure && this.pending.size) this.drainTimer = setTimeout(() => this.failOutput(), 1000);
     this.emitter.emit("exit", exit);
   }
 }
@@ -506,6 +577,7 @@ export async function spawnSidecar(options: SpawnSidecarOptions): Promise<Sideca
     throw Object.assign(new SidecarClientError("ABORTED", "the sidecar start was aborted"), { stderrTail: "" });
   }
   const { node, args } = sidecarCommand(options);
+  const signal = options.signal;
   const child = spawn(node, args, { stdio: ["pipe", "pipe", "pipe"], env: options.env });
   const client = new SidecarClient(child);
   return new Promise<SidecarClient>((resolve, reject) => {
@@ -521,19 +593,19 @@ export async function spawnSidecar(options: SpawnSidecarOptions): Promise<Sideca
       if (settled) return;
       settled = true;
       stopWaitingTimers();
-      options.signal?.removeEventListener("abort", onAbortDuringStart);
+      signal?.removeEventListener("abort", onAbortDuringStart);
       client.off("event", onEvent).off("exit", onExit);
       if (error) reject(Object.assign(error, { stderrTail: client.stderrTail }));
       else resolve(client);
     };
     const onEvent = (event: SidecarEvent): void => {
       if (event.type !== "hello" || failure) return;
-      if (options.signal) {
+      if (signal) {
         const onAbortAfterStart = (): void => {
-          child.kill("SIGTERM");
+          void client.shutdown({ graceMs: 0 }).catch(() => { /* termination failure is available through shutdown */ });
         };
-        options.signal.addEventListener("abort", onAbortAfterStart, { once: true });
-        client.on("exit", () => options.signal?.removeEventListener("abort", onAbortAfterStart));
+        signal.addEventListener("abort", onAbortAfterStart, { once: true });
+        client.on("exit", () => signal.removeEventListener("abort", onAbortAfterStart));
       }
       finish();
     };
@@ -558,7 +630,7 @@ export async function spawnSidecar(options: SpawnSidecarOptions): Promise<Sideca
       failure = new SidecarClientError("TIMEOUT", "the sidecar did not say hello in time");
       child.kill("SIGKILL");
     }, options.readyTimeoutMs ?? 30_000);
-    options.signal?.addEventListener("abort", onAbortDuringStart, { once: true });
+    signal?.addEventListener("abort", onAbortDuringStart, { once: true });
     client.on("event", onEvent).on("exit", onExit);
   });
 }

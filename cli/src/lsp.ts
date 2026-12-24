@@ -2,6 +2,7 @@ import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { createHash } from "node:crypto";
 import { pathToFileURL, fileURLToPath } from "node:url";
 import { buildMcpEnvironment } from "./mcp.js";
 import { MAX_DIAGNOSTIC_MESSAGE, MAX_DIAGNOSTIC_RECORDS, UNTRUSTED_FENCE_END, UNTRUSTED_FENCE_START, fenceUntrusted, sanitizeDiagnosticMessage } from "./diagnostics.js";
@@ -349,12 +350,13 @@ interface DiagnosticList {
 
 /** `toModel`: a range as the server counts it, to the model's unit (`LspClient.incoming`). */
 function toDiagnostics(items: any[], toModel: (range: LspRange) => LspRange): DiagnosticList {
-  const rank = (d: any): number => (d?.severity >= 1 && d?.severity <= 4 ? d.severity - 1 : SEVERITIES.indexOf(LSP_DEFAULT_SEVERITY));
+  const severity = (d: any): number => Number.isInteger(d?.severity) && d.severity >= 1 && d.severity <= 4 ? d.severity : 1;
+  const rank = (d: any): number => severity(d) - 1;
   // Over the bound, the most severe are the ones kept (in the server's order among equals): the first fifty hints must not hide the error after them.
   const kept = items.length > LSP_MAX_DIAGNOSTICS ? [...items].sort((a, b) => rank(a) - rank(b)).slice(0, LSP_MAX_DIAGNOSTICS) : items;
   const list = kept.map((d: any): LspDiagnostic => ({
     range: toModel(toRange(d?.range) ?? NO_RANGE),
-    severity: SEVERITIES[d?.severity - 1] ?? LSP_DEFAULT_SEVERITY,
+    severity: SEVERITIES[rank(d)] ?? LSP_DEFAULT_SEVERITY,
     message: String(d?.message ?? "").slice(0, LSP_MAX_DIAGNOSTIC_TEXT),
     source: typeof d?.source === "string" ? d.source.slice(0, LSP_MAX_LABEL) : undefined,
     ...(typeof d?.code === "number" ? { code: d.code } : d?.code !== undefined && d?.code !== null ? { code: String(d.code).slice(0, LSP_MAX_LABEL) } : {}),
@@ -660,6 +662,7 @@ export class LspClient {
   private answered = false;
   /** Tokens of the server's work-done progress that has begun and not ended (with the sequence number at their begin), and when progress last changed. */
   private progressActive: Map<string, number> = new Map();
+  private progressOverflow = false;
   /** The highest sequence number at which a progress cycle that has since ended began: the server finished work it started after every change up to it. */
   private progressSettledSeq = 0;
   /** Progress cycles that have ended. Nothing resets it or `lastProgressAt`: a query compares them with its own document's change, so syncing another document cannot take a waiting query's evidence away. */
@@ -729,7 +732,7 @@ export class LspClient {
    * happens (null: not before the server says more).
    */
   private readiness(now: number): { ready: boolean; detail: string; at: number | null } {
-    if (this.progressActive.size > 0) return { ready: false, detail: "work-done progress in flight", at: null };
+    if (this.progressOverflow || this.progressActive.size > 0) return { ready: false, detail: "work-done progress in flight", at: null };
     if (this.progressEnded > 0) {
       const at = this.lastProgressAt + this.t.quietMs;
       return now >= at ? { ready: true, detail: "its progress has ended", at } : { ready: false, detail: "its progress has just ended", at };
@@ -806,6 +809,9 @@ export class LspClient {
    * there, the process cannot be executed, it exits first, or it does not answer in time (it is then killed).
    */
   public async start(): Promise<void> {
+    this.progressActive.clear();
+    this.progressOverflow = false;
+    this.progressEnded = this.progressSettledSeq = this.lastProgressAt = 0;
     if (this.stopping) {
       this.releaseAdmissionLease();
       throw this.notRunning(); // stopped before it was started (the manager was closed while this start waited its turn)
@@ -1032,13 +1038,16 @@ export class LspClient {
           continue;
         }
         if (msg.method === "$/progress" && msg.params) {
-          const token = String(msg.params.token).slice(0, LSP_MAX_LABEL);
+          const value = msg.params.token;
+          if (typeof value !== "string" && !Number.isSafeInteger(value)) continue;
+          const token = typeof value === "string" ? "s:" + createHash("sha256").update(value).digest("hex") : "n:" + value;
           const kind = msg.params.value?.kind;
           if (kind === "begin") {
             // Work that begins after a quiet spell is a new analysis; phases that follow one another are one.
             if (this.progressActive.size === 0 && this.progressEnded > 0 && Date.now() - this.lastProgressAt >= this.t.quietMs) this.busySince = Date.now();
             // Beyond the bound a new token is not tracked; the ones that are keep the server "in progress".
             if (this.progressActive.size < LSP_MAX_PROGRESS_TOKENS || this.progressActive.has(token)) this.progressActive.set(token, this.seq);
+            else this.progressOverflow = true; // Unknown outstanding tokens require a restart to establish readiness.
           } else if (kind === "end") {
             this.progressSettledSeq = Math.max(this.progressSettledSeq, this.progressActive.get(token) ?? 0);
             if (this.progressActive.delete(token)) this.progressEnded++;
@@ -1332,7 +1341,7 @@ export class LspClient {
    */
   private settledAt(listSeq: number): number | null {
     if (this.awaitProgress) {
-      return this.progressSettledSeq >= this.lastChangeSeq && this.progressActive.size === 0 ? this.lastProgressAt + this.t.quietMs : null;
+      return !this.progressOverflow && this.progressSettledSeq >= this.lastChangeSeq && this.progressActive.size === 0 ? this.lastProgressAt + this.t.quietMs : null;
     }
     if (this.unevidencedSeq > listSeq) return null;
     for (const doc of this.documents.values()) if (doc.changedSeq > listSeq && !doc.diagnostics) return null;
@@ -1347,7 +1356,7 @@ export class LspClient {
    *    the post-edit settle has passed since the change.
    */
   private analysedAt(doc: OpenDocument): number | null {
-    if (this.progressActive.size > 0 || this.progressEnded === 0) return null;
+    if (this.progressOverflow || this.progressActive.size > 0 || this.progressEnded === 0) return null;
     const quietAt = this.lastProgressAt + this.t.quietMs;
     if (doc.changedSeq === 0 || this.progressSettledSeq >= doc.changedSeq) return quietAt;
     return Math.max(quietAt, doc.changedAt + this.t.editSettleMs);
@@ -1624,19 +1633,25 @@ export class LspClient {
       const link = typeof item?.targetUri === "string";
       const uri = link ? item.targetUri : item?.uri;
       const range = toRange(link ? (item.targetSelectionRange ?? item.targetRange) : item?.range);
-      if (typeof uri === "string" && range) distinct.set(JSON.stringify([uri, range]), { uri, range });
+      if (typeof uri === "string" && range) {
+        let key = uri;
+        try { key = path.resolve(fileURLToPath(uri)); } catch { /* Non-file URIs retain their identity. */ }
+        distinct.set(JSON.stringify([key, range]), { uri, range });
+      }
     }
     const realWorkspace = realOrNull(this.workspacePath);
     const texts = new Map<string, string | null>();
     const list = new Map<string, LspTarget>();
-    for (const { uri, range: sent } of [...distinct.values()].slice(0, LSP_MAX_DEFINITION_TARGETS)) {
+    // Bound filesystem resolution separately from the number of displayed locations.
+    for (const { uri, range: sent } of [...distinct.values()].slice(0, LSP_MAX_DEFINITION_TARGETS * 16)) {
       const { where, inside } = this.place(uri, realWorkspace);
       let approximate = false;
       const range = this.incoming(this.targetText(uri, sent, inside, texts), () => (approximate = true))(sent);
       const target: LspTarget = { ...where, line: range.start.line + 1, column: range.start.character + 1, endLine: range.end.line + 1, endColumn: range.end.character + 1, ...(approximate ? { approximate: true } : {}) };
       list.set(JSON.stringify(target), target); // two spellings of one file are one target
     }
-    return { list: [...list.values()], omitted: Math.max(0, distinct.size - LSP_MAX_DEFINITION_TARGETS) };
+    const targets = [...list.values()];
+    return { list: targets.slice(0, LSP_MAX_DEFINITION_TARGETS), omitted: Math.max(0, targets.length - LSP_MAX_DEFINITION_TARGETS) + Math.max(0, distinct.size - LSP_MAX_DEFINITION_TARGETS * 16) };
   }
 
   /** An empty list with `notReady` null: the server answered and has nothing to go to from this position. */
