@@ -17,3 +17,12 @@ await fs.copyFile("src/renderer/renderer.html", "dist/renderer.html");
 await fs.copyFile("src/renderer/renderer.css", "dist/shell.css");
 
 if (process.platform === "linux") execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "packaging/linux-helper/pty-guard.c", "-o", "dist/pty-guard"]);
+
+// npm publishes the macOS PTY helper without executable bits.
+if (process.platform === "darwin") {
+  for (const helper of ["node_modules/node-pty/build/Release/spawn-helper",
+    `node_modules/node-pty/prebuilds/darwin-${process.arch}/spawn-helper`]) {
+    try { await fs.chmod(helper, 0o755); }
+    catch (error) { if (error.code !== "ENOENT") throw error; }
+  }
+}

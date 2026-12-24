@@ -53,7 +53,7 @@ function createWindow(): void {
           }
         } finally { await probe.close(); await fs.rm(temp, { recursive: true, force: true }); }
         console.log("NEXUS_DESKTOP_SMOKE_OK"); app.quit();
-      }).catch(() => { app.exit(1); });
+      }).catch(error => { console.error("Desktop smoke failed", error); app.exit(1); });
     });
   }
 }

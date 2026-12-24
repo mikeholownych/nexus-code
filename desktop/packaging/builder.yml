@@ -3,7 +3,7 @@ productName: Nexus Desktop
 executableName: Nexus Desktop
 # Native PTY binaries belong to the separately staged Node runtime.
 npmRebuild: false
-artifactName: Nexus-Desktop-${version}-${arch}.${ext}
+artifactName: Nexus-Desktop-${version}-${env.NEXUS_DESKTOP_ARCH}.${ext}
 directories:
   output: out
 files:
