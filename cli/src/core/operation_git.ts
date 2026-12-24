@@ -74,6 +74,44 @@ function gitResult(cwd: string, args: string[]): { ok: boolean; stdout: string; 
 
 export { gitSlug } from "../worktrunk/paths.js";
 
+/**
+ * Drop the registration of one checkout of ours whose directory is gone, so it can be added again. Never `git worktree
+ * prune`: that also drops every other checkout that is only away for a moment (a moved folder, an unmounted volume).
+ */
+function forgetMissingWorktree(repoRoot: string, worktree: string): void {
+  if (!fs.existsSync(worktree)) gitResult(repoRoot, ["worktree", "remove", "--force", worktree]);
+}
+
+/** Whether `worktree` is itself (not a folder inside) a linked checkout of the repository at `repoRoot`. Throws when Git cannot say. */
+function isLinkedCheckoutOf(repoRoot: string, worktree: string): boolean {
+  const commonDir = (cwd: string, pin: string[]) =>
+    fs.realpathSync(git(cwd, [...pin, "rev-parse", "--path-format=absolute", "--git-common-dir"]));
+  const pin = trustedGitArgs(worktree);
+  const top = fs.realpathSync(git(worktree, [...pin, "rev-parse", "--show-toplevel"]));
+  return top === fs.realpathSync(worktree) && commonDir(worktree, pin) === commonDir(repoRoot, []);
+}
+
+/** Why the integration path is not this repository's checkout of the operation branch; undefined when it is. */
+function integrationCheckoutProblem(plan: OperationGitPlan): string | undefined {
+  try {
+    const worktree = plan.integrationWorktree;
+    if (!isLinkedCheckoutOf(plan.repoRoot, worktree)) {
+      return "the integration worktree is not a linked checkout of the operation's repository";
+    }
+    const pin = trustedGitArgs(worktree);
+    const head = gitResult(worktree, [...pin, "symbolic-ref", "--quiet", "HEAD"]);
+    if (head.stdout.trim() !== `refs/heads/${plan.integrationBranch}`) {
+      return `the integration worktree is not on the integration branch ${plan.integrationBranch}; check that branch out there again`;
+    }
+    if (!gitResult(worktree, [...pin, "--no-replace-objects", "merge-base", "--is-ancestor", plan.baseCommit, "HEAD"]).ok) {
+      return "the integration branch no longer contains the operation's base commit; restore the branch";
+    }
+    return undefined;
+  } catch (error) {
+    return `the integration worktree cannot be used: ${error instanceof Error ? error.message : String(error)}`;
+  }
+}
+
 export interface OperationGitPlan {
   key: string;
   repoRoot: string;
@@ -174,7 +212,15 @@ function evidenceFields(evidence: IntegrationEvidence): Pick<IntegrationReceipt,
 export function ensureIntegrationWorktree(plan: OperationGitPlan, state: OperationGitState, options: { hasHistory?: boolean } = {}): void {
   const branchExists = gitResult(plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${plan.integrationBranch}`]).ok;
   const worktreeExists = fs.existsSync(plan.integrationWorktree);
-  if (branchExists && worktreeExists) return;
+  if (branchExists && worktreeExists) {
+    const problem = integrationCheckoutProblem(plan);
+    if (problem) throw new Error(problem);
+    return;
+  }
+  if (branchExists && !gitResult(plan.repoRoot, ["merge-base", "--is-ancestor", plan.baseCommit, `refs/heads/${plan.integrationBranch}`]).ok) {
+    // The checkout is about to be recreated from this branch: it must still be this operation's.
+    throw new Error("the integration branch no longer contains the operation's base commit; restore the branch");
+  }
   if (!branchExists && worktreeExists) {
     throw new Error("the integration worktree exists but its branch is gone; restore the branch or remove the worktree");
   }
@@ -187,7 +233,7 @@ export function ensureIntegrationWorktree(plan: OperationGitPlan, state: Operati
   ensureGitExclude(plan.repoRoot);
   fs.mkdirSync(plan.baseDir, { recursive: true });
   // A missing worktree with the branch still present is repaired in place (the branch is the source of truth).
-  gitResult(plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
+  forgetMissingWorktree(plan.repoRoot, plan.integrationWorktree);
   const added = branchExists
     ? gitResult(plan.repoRoot, ["worktree", "add", plan.integrationWorktree, plan.integrationBranch])
     : gitResult(plan.repoRoot, ["worktree", "add", "-b", plan.integrationBranch, plan.integrationWorktree, plan.baseCommit]);
@@ -426,7 +472,7 @@ export class OperationGit {
       const removed = this.inIntegration(["worktree", "remove", "--force", root]);
       if (!removed.ok) throw new Error(`could not unregister candidate-check worktree: ${removed.stderr.trim()}`);
     }
-    this.inIntegration(["worktree", "prune", "--expire", "now"]);
+    forgetMissingWorktree(this.plan.repoRoot, root);
   }
 
   private qualityCheckWorktreePath(runId: string): string {
@@ -641,6 +687,8 @@ export class OperationGit {
    * continues on the same files; an operator restart throws the old worktree and branch away first.
    */
   prepareUnit(unit: WorkUnit, options: { restart?: boolean; snapshotOf?: string; snapshotRun?: string; ownerId?: string } = {}): UnitGitPreparation {
+    const problem = integrationCheckoutProblem(this.plan);
+    if (problem) throw new Error(problem);
     const recorded = this.state.units[unit.id];
     const branch = recorded?.branch ?? `nexus/op-${this.plan.key}/${gitSlug(unit.id)}`;
     const worktree = recorded?.worktree ?? path.join(this.plan.baseDir, "units", gitSlug(unit.id));
@@ -655,10 +703,10 @@ export class OperationGit {
     let snapshot = restart && options.snapshotOf ? this.snapshotCandidate(options.snapshotOf) : undefined;
     let restartBranch = branch;
     if (restart) {
-      // The worktree may be gone while its registration survives; prune before deleting the branch, or `branch -D`
+      // The worktree may be gone while its registration survives; drop that before deleting the branch, or `branch -D`
       // refuses and the restart silently resumes the old work.
       this.removeWorktree(recorded!.worktree);
-      gitResult(this.plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
+      forgetMissingWorktree(this.plan.repoRoot, recorded!.worktree);
       gitResult(this.plan.repoRoot, ["branch", "-D", recorded!.branch]);
     }
 
@@ -689,14 +737,9 @@ export class OperationGit {
     const add = () => branchExists
       ? gitResult(this.plan.repoRoot, ["worktree", "add", worktree, restartBranch])
       : gitResult(this.plan.repoRoot, ["worktree", "add", "-b", restartBranch, worktree, startPoint]);
-    // A worktree directory that disappeared outside Nexus leaves a registration behind; prune it, then add.
-    gitResult(this.plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
-    let added = add();
-    if (!added.ok && /already registered|missing but already registered/i.test(added.stderr)) {
-      gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", worktree]);
-      gitResult(this.plan.repoRoot, ["worktree", "prune", "--expire", "now"]);
-      added = add();
-    }
+    // A worktree directory that disappeared outside Nexus leaves a registration behind; drop it, then add.
+    forgetMissingWorktree(this.plan.repoRoot, worktree);
+    const added = add();
     if (!added.ok) throw new Error(`cannot create a worktree for ${unit.id}: ${added.stderr.trim() || "git worktree add failed"}`);
 
     const baseCommit = branchExists
@@ -751,6 +794,9 @@ export class OperationGit {
         },
       };
     }
+    // Before anything reads or moves the integration HEAD: a switched checkout would receive (and could be reset by) this merge.
+    const checkoutProblem = integrationCheckoutProblem(this.plan);
+    if (checkoutProblem) return { kind: "failed", reason: `${checkoutProblem}; nothing was merged` };
     const worktreeMissing = !fs.existsSync(entry.worktree);
     const recoveredCommit = worktreeMissing ? this.mergedUnitCommit(entry) : undefined;
     if (worktreeMissing && !recoveredCommit) {
@@ -870,6 +916,9 @@ export class OperationGit {
       // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
       // the candidate between the commit and merge steps.
       : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, commit];
+    // The checkout was verified earlier, before checks and status reads ran: confirm it again, on the expected tip, at the write.
+    const target = integrationCheckoutProblem(this.plan) ?? (this.currentTip() === tip ? undefined : "the integration tip moved");
+    if (target) return { kind: "failed", reason: `${target}; nothing was merged` };
     const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
     if (!merged.ok) {
       if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
@@ -880,6 +929,8 @@ export class OperationGit {
       return { kind: "conflict", files: conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
     }
 
+    const advanceProblem = this.integrationAdvanceProblem(tip);
+    if (advanceProblem) return { kind: "failed", reason: advanceProblem };
     const mergedTip = this.currentTip();
     const takeover = this.verificationTakeover(unit, tip, mergedTip, earlier);
     if (takeover) {
@@ -1126,6 +1177,17 @@ export class OperationGit {
       return { ok: false, reason: "integration verification changed the integration worktree" };
     }
     return { ok: true };
+  }
+
+  /** After a merge Git called successful: the integration branch itself, not another ref or the index, must hold the new tip. */
+  private integrationAdvanceProblem(before: string): string | undefined {
+    const problem = integrationCheckoutProblem(this.plan);
+    if (problem) return `${problem}; the merge did not land on the integration branch`;
+    const branch = gitResult(this.plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${this.plan.integrationBranch}^{commit}`]).stdout.trim();
+    if (!branch || branch === before || branch !== this.currentTip()) {
+      return "the integration branch did not advance to the merge (a squash or other inherited merge setting, or a concurrent change); inspect the integration worktree";
+    }
+    return undefined;
   }
 
   private restoreIntegration(commit: string): string | undefined {

@@ -1504,3 +1504,170 @@ test("V132-05 Blocker #1: missing unit worktree gitdir fails closed in missingWo
     /missing or corrupted Git gitdir/,
   );
 });
+
+function freshOps(name: string): { root: string; p: ReturnType<typeof plan>; state: ReturnType<typeof newOperationGitState>; ops: OperationGit } {
+  const root = repo();
+  const p = plan(root, name);
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  return { root, p, state, ops: new OperationGit(p, state) };
+}
+
+test("DR221 D441: preparing, restarting and repairing never drop another checkout's registration", () => {
+  const { root, p, state, ops } = freshOps("dr221-prune");
+  const sibling = ops.prepareUnit(unit("u1"));
+  const outsideRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-outside-"));
+  const outside = path.join(outsideRoot, "wt");
+  git(root, ["worktree", "add", "-q", "-b", "operator-side", outside]);
+  // Both are displaced for a moment (an unmounted volume, a rename): their registrations must still be there afterwards.
+  fs.renameSync(sibling.workspace, `${sibling.workspace}.away`);
+  fs.renameSync(outside, `${outside}.away`);
+
+  const second = ops.prepareUnit(unit("u2"));
+  ops.prepareUnit(unit("u2"), { restart: true });
+  fs.rmSync(second.workspace, { recursive: true, force: true });
+  assert.equal(ops.prepareUnit(unit("u2")).reused, false, "the operation's own missing checkout is repaired");
+  fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+  ensureIntegrationWorktree(p, state);
+  ops.removeQualityCheckWorktree("00000000-0000-0000-0000-000000000000");
+
+  fs.renameSync(`${sibling.workspace}.away`, sibling.workspace);
+  fs.renameSync(`${outside}.away`, outside);
+  assert.equal(git(sibling.workspace, ["rev-parse", "--abbrev-ref", "HEAD"]), sibling.branch);
+  assert.equal(git(outside, ["rev-parse", "--abbrev-ref", "HEAD"]), "operator-side");
+  fs.rmSync(outsideRoot, { recursive: true, force: true });
+});
+
+for (const verified of [false, true]) {
+  for (const mode of ["another branch", "a detached HEAD"] as const) {
+    test(`DR221 D442: an integration checkout on ${mode} is refused before either ref moves (${verified ? "with" : "without"} verifiers)`, async () => {
+      const { root, p, state, ops } = freshOps("dr221-branch");
+      if (verified) state.integrationVerifiers = ["true"];
+      const prep = ops.prepareUnit(unit("u1"));
+      fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+      git(p.integrationWorktree, mode === "another branch" ? ["checkout", "-q", "-b", "elsewhere"] : ["checkout", "-q", "--detach"]);
+      fs.writeFileSync(path.join(p.integrationWorktree, "other.txt"), "other\n");
+      git(p.integrationWorktree, ["add", "other.txt"]);
+      git(p.integrationWorktree, ["commit", "-qm", "other work"]);
+      const head = git(p.integrationWorktree, ["rev-parse", "HEAD"]);
+      const intended = git(root, ["rev-parse", p.integrationBranch]);
+
+      assert.throws(() => ensureIntegrationWorktree(p, state), /integration branch/);
+      assert.throws(() => ops.prepareUnit(unit("u2")), /integration branch/);
+      const result = await ops.integrate(unit("u1"), completed());
+      assert.equal(result.kind, "failed");
+      if (result.kind === "failed") assert.match(result.reason, /integration branch/);
+      assert.equal(git(p.integrationWorktree, ["rev-parse", "HEAD"]), head);
+      assert.equal(git(root, ["rev-parse", p.integrationBranch]), intended);
+      assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "other.txt"), "utf8"), "other\n");
+      assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+
+      // Control: attached to the intended branch again, the same unit integrates.
+      git(p.integrationWorktree, ["checkout", "-q", p.integrationBranch]);
+      assert.equal((await ops.integrate(unit("u1"), completed())).kind, "integrated");
+    });
+  }
+}
+
+test("DR221 D442: an integration path that is a different repository is refused", () => {
+  const { p, state } = freshOps("dr221-foreign");
+  fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+  const foreign = repo();
+  git(foreign, ["checkout", "-q", "-b", p.integrationBranch]);
+  fs.renameSync(foreign, p.integrationWorktree);
+  assert.throws(() => ensureIntegrationWorktree(p, state), /integration worktree/);
+});
+
+test("DR221 D442: an integration branch reset to before the base commit is refused", async () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "later.txt"), "later\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "later"]);
+  const p = plan(root, "dr221-history");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(p.integrationWorktree, ["reset", "-q", "--hard", `${p.baseCommit}~1`]);
+  const rewound = git(p.integrationWorktree, ["rev-parse", "HEAD"]);
+
+  assert.throws(() => ensureIntegrationWorktree(p, state), /base commit/);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") assert.match(result.reason, /base commit/);
+  assert.equal(git(p.integrationWorktree, ["rev-parse", "HEAD"]), rewound);
+});
+
+test("DR221 D442: a clone with identical history at the integration path is not the operation's checkout", () => {
+  const { root, p, state } = freshOps("dr221-clone");
+  const copy = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-clone-"));
+  try {
+    fs.rmSync(p.integrationWorktree, { recursive: true, force: true });
+    git(root, ["worktree", "prune"]);
+    git(copy, ["clone", "-q", root, path.join(copy, "c")]);
+    git(path.join(copy, "c"), ["checkout", "-q", "-b", p.integrationBranch]);
+    fs.renameSync(path.join(copy, "c"), p.integrationWorktree);
+    assert.throws(() => ensureIntegrationWorktree(p, state), /linked checkout of the operation's repository/);
+  } finally {
+    fs.rmSync(copy, { recursive: true, force: true });
+  }
+});
+
+test("DR221 D443: a checkout switched to another branch while integration is under way moves neither branch and returns no receipt", async () => {
+  const { root, p, ops } = freshOps("dr221-late-switch");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(root, ["branch", "sibling", p.integrationBranch]);
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  let switched = false;
+  internals.inIntegration = (args) => {
+    // Just after the status read the checkout is clean, but it now stands on a sibling branch.
+    const out = run(args);
+    if (args[0] === "status" && !switched) {
+      switched = true;
+      git(p.integrationWorktree, ["checkout", "-q", "sibling"]);
+    }
+    return out;
+  };
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(switched, true);
+  assert.equal(result.kind, "failed");
+  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before, "the intended branch did not move");
+  assert.equal(git(root, ["rev-parse", "sibling"]), before, "the sibling did not move");
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+});
+
+test("DR221 D442: a missing checkout is not recreated from a branch that lost the base commit", () => {
+  const root = repo();
+  fs.writeFileSync(path.join(root, "later.txt"), "later\n");
+  git(root, ["add", "."]);
+  git(root, ["commit", "-qm", "later"]);
+  const p = plan(root, "dr221-repair");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  git(root, ["worktree", "remove", "--force", p.integrationWorktree]);
+  git(root, ["branch", "-f", p.integrationBranch, `${p.baseCommit}~1`]);
+  assert.throws(() => ensureIntegrationWorktree(p, state), /base commit/);
+  assert.equal(fs.existsSync(p.integrationWorktree), false, "nothing was recreated");
+});
+
+test("DR221 D443: a merge that lands on another branch than the integration branch returns no receipt", async () => {
+  const { root, p, ops } = freshOps("dr221-landed-elsewhere");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(root, ["branch", "sibling", p.integrationBranch]);
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    // After every earlier check, at the instant of the write, the checkout is on the sibling.
+    if (args.includes("merge") && !args.includes("--abort")) git(p.integrationWorktree, ["checkout", "-q", "sibling"]);
+    return run(args);
+  };
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+});
