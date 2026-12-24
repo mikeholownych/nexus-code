@@ -123,5 +123,10 @@
     "protocol": 1,
     "schemaSha256": "433757c5c0c468ba04457ed9d2d3920be514a88fda28d7e338d60fb9b25d7869",
     "note": "Add optional credential-free role route metadata to session.state for DX4; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "6ec782afa5903501718ca3a60c3adab1a98c511337a860d833413ebaca4ad5ad",
+    "note": "Add optional sandbox_mode and approvals_bypassed session posture fields for explicit sandbox bypass visibility; additive sidecar protocol v1 change."
   }
 ]

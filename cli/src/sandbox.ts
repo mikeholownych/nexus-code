@@ -1305,8 +1305,9 @@ export function wrapSandboxedCommand(
   const dockerSandboxAvailable = dependencies.dockerSandboxAvailable ?? (() => isSandboxAvailable("docker"));
   const seatbeltAvailable = dependencies.seatbeltAvailable ?? isSeatbeltAvailable;
   const mode = options.mode || (process.platform === "darwin" ? "seatbelt" : process.platform === "linux" ? "bwrap" : "auto");
+  const usesSeatbelt = mode === "seatbelt" || (mode === "auto" && process.platform === "darwin");
   const networkRequested = options.network !== false && (options.network === true || sandboxNetworkEnabled());
-  const absWorkspace = resolveSeatbeltWorkspace(workspace);
+  const absWorkspace = usesSeatbelt ? resolveSeatbeltWorkspace(workspace) : path.resolve(workspace);
   const shell = options.shell || "bash";
 
   if (mode === "none") {
