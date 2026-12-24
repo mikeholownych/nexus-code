@@ -519,6 +519,10 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     }
   }
   const deny: string[] = [];
+  if (linked) {
+    // Keep repository-local configuration private while retaining the linked worktree metadata Git needs.
+    deny.push(`(deny file-read* (literal ${quoteProfilePath(path.join(linked.common, "config"))}))`);
+  }
   const hardVisibilityMasks = new Set(directoriesToHide(state.root));
   const verifierMasks = new Set(directoriesToHide(undefined, options.hideDirectories));
   const visibilityMasks = new Set([...hardVisibilityMasks, ...verifierMasks]);

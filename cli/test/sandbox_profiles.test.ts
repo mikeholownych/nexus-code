@@ -492,6 +492,8 @@ test("trusted inspection reports the active managed worktree HEAD without reveal
     assert.equal(active.branch, managed.branch);
     assert.equal(active.head, expected);
     assert.doesNotMatch(listed.output, /config-sentinel/);
+    const profile = seatbeltCommand("true", managed.worktreePath)[2];
+    assert.ok(profile.includes(`(deny file-read* (literal "${path.join(repo, ".git", "config")}"))`));
     if (process.platform === "darwin") {
       const config = path.join(repo, ".git", "config");
       const launch = wrapSandboxedCommand(`cat task.txt && cat ${quoteForShell(config)}`, managed.worktreePath, { mode: "seatbelt" });
