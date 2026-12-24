@@ -3,11 +3,12 @@ import { randomUUID } from "node:crypto";
 import { DesktopError, LIMITS, operations, requestSchema, responseSchema, sameScope, eventSchema, validateInput, scopeSchema, id as wireId, type Method, type Input, type Output, type Scope } from "./protocol.js";
 
 export type Send = (message: unknown) => void;
-type Pending = { method: Method; resolve: (v: unknown) => void; reject: (e: Error) => void; cleanup: () => void };
+type Pending = { scope?: Scope; method: Method; resolve: (v: unknown) => void; reject: (e: Error) => void; cleanup: () => void };
 export class RpcClient {
   private pending = new Map<string, Pending>();
   private streams = new Map<string, { scope: Scope; seq: number; bytes: number; receive: (data: Buffer | null, terminal?: string) => void }>();
   private closed = false;
+  private early = new Map<string, { data: Buffer | null; terminal?: string }[]>();
   private retired = new Set<string>();
   private retire(id: string): void {
     if (this.retired.size >= 256) this.retired.delete(this.retired.values().next().value!);
@@ -34,14 +35,25 @@ export class RpcClient {
         cleanup(); reject(new DesktopError("timeout", "Request timed out"));
       }, LIMITS.leaseMs);
       const cleanup = () => { clearTimeout(timer); signal?.removeEventListener("abort", abort); };
-      this.pending.set(id, { method, resolve: v => resolve(v as Output<M>), reject, cleanup });
+      this.pending.set(id, { scope: params as unknown as Scope, method, resolve: v => resolve(v as Output<M>), reject, cleanup });
       signal?.addEventListener("abort", abort, { once: true });
       try { this.send({ jsonrpc: "2.0", id, method, params }); }
       catch { this.pending.delete(id); cleanup(); reject(new DesktopError("disconnected", "Send failed")); }
     });
   }
   registerStream(stream: string, scope: Scope, receive: (data: Buffer | null, terminal?: string) => void): void {
-    if (this.closed || this.streams.has(stream) || this.streams.size >= LIMITS.session / LIMITS.stream) throw new DesktopError("denied", "Invalid stream");
+    if (this.closed) throw new DesktopError("denied", "Invalid stream");
+    const queued = this.early.get(stream);
+    const existing = this.streams.get(stream);
+    if (queued && !existing) { this.early.delete(stream); for (const event of queued) receive(event.data, event.terminal); return; }
+    if (existing) {
+      if (!this.early.has(stream) || !sameScope(existing.scope, scope)) throw new DesktopError("denied", "Invalid stream");
+      existing.receive = receive;
+      const queued = this.early.get(stream)!; this.early.delete(stream);
+      for (const event of queued) receive(event.data, event.terminal);
+      return;
+    }
+    if (this.streams.size >= LIMITS.session / LIMITS.stream) throw new DesktopError("denied", "Invalid stream");
     this.streams.set(stream, { scope, seq: 0, bytes: 0, receive });
   }
   receive(message: unknown): void {
@@ -67,6 +79,16 @@ export class RpcClient {
     else {
       const result = operations[pending.method].output.safeParse(r.result);
       if (!result.success) { pending.reject(new DesktopError("invalid", "Invalid result")); throw new DesktopError("invalid", "Invalid result"); }
+      const value = result.data as unknown as { stream?: string };
+      if (value && typeof value.stream === "string" && pending.scope?.workspaceId && pending.scope?.generation) {
+        const stream = value.stream;
+        if (this.streams.has(stream) || this.streams.size >= LIMITS.session / LIMITS.stream) {
+          pending.reject(new DesktopError("overflow", "Too many streams")); return;
+        }
+        const queue: { data: Buffer | null; terminal?: string }[] = [];
+        this.early.set(stream, queue);
+        this.streams.set(stream, { scope: pending.scope, seq: 0, bytes: 0, receive: (data, terminal) => { queue.push({ data, terminal }); } });
+      }
       pending.resolve(result.data);
     }
   }
@@ -86,7 +108,7 @@ export class RpcClient {
     for (const p of this.pending.values()) { p.cleanup(); p.reject(new DesktopError("disconnected", "Connection closed")); }
     this.pending.clear(); this.retired.clear();
     for (const s of this.streams.values()) s.receive(null, "failed");
-    this.streams.clear();
+    this.streams.clear(); this.early.clear();
   }
 }
 
@@ -94,7 +116,7 @@ export type Handler = (params: unknown, signal: AbortSignal) => Promise<unknown>
 const cancelNotice = z.object({ jsonrpc: z.literal("2.0"), method: z.literal("request.cancel"), params: z.object({ id: wireId }).strict() }).strict();
 const creditNotice = z.object({ jsonrpc: z.literal("2.0"), method: z.literal("stream.credit"), params: scopeSchema.extend({ stream: wireId, bytes: z.number().int().positive().max(262144) }).strict() }).strict();
 const streamCancelNotice = z.object({ jsonrpc: z.literal("2.0"), method: z.literal("stream.cancel"), params: scopeSchema.extend({ stream: wireId }).strict() }).strict();
-interface StreamControls { credit(scope: Scope, stream: string, bytes: number): void; cancel(scope: Scope, stream: string): void; close(): void }
+interface StreamControls { activate?(stream: string): void; credit(scope: Scope, stream: string, bytes: number): void; cancel(scope: Scope, stream: string): void; close(): void }
 export class RpcServer {
   private active = new Map<string, AbortController>();
   constructor(private readonly send: Send, private readonly handlers: Partial<Record<Method, Handler>>, private readonly streams?: StreamControls) {}
@@ -120,6 +142,7 @@ export class RpcServer {
       if (controller.signal.aborted) { respondError("cancelled", "Cancelled"); return; }
       const output = operations[m].output.parse(result);
       this.send({ jsonrpc: "2.0", id, result: output });
+      if (output && typeof output === "object" && "stream" in output && typeof output.stream === "string") this.streams?.activate?.(output.stream);
     } catch (e) {
       respondError(e instanceof DesktopError ? e.reason : "unknown", e instanceof DesktopError ? e.message.slice(0, 240) : "Host operation failed");
     } finally { this.active.delete(id); }

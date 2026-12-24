@@ -49,9 +49,10 @@ static class Program
         ProcessInfo child = default;
         try {
             bool sandbox = args.Length > 0 && args[0] == "--appcontainer";
+            bool pty = args.Length > 0 && args[0] == "--pty-job";
             int separator = Array.IndexOf(args, "--");
             if (separator < 1 || separator + 1 >= args.Length) return 2;
-            if (args[0] != "--job" && !sandbox) return 2;
+            if (args[0] != "--job" && !sandbox && !pty) return 2;
             int parentIndex = Array.IndexOf(args, "--parent");
             if (parentIndex >= 0 && parentIndex + 1 < separator && int.TryParse(args[parentIndex + 1], out int pid)) {
                 IntPtr parent = OpenProcess(0x100000, false, pid);
@@ -65,7 +66,8 @@ static class Program
             startup.startup.cb = Marshal.SizeOf<StartupEx>();
             startup.startup.flags = 0x100;
             startup.startup.stdin = GetStdHandle(-10); startup.startup.stdout = GetStdHandle(-11); startup.startup.stderr = GetStdHandle(-12);
-            uint flags = 0x4 | 0x80000 | 0x08000000;
+            // A PTY child must inherit the console attached to this helper.
+            uint flags = 0x4 | 0x80000 | (pty ? 0u : 0x08000000u);
             if (sandbox) {
                 const string name = "NexusDesktopSandbox";
                 int hr = CreateAppContainerProfile(name, name, "Nexus Desktop execution sandbox", IntPtr.Zero, 0, out sid);

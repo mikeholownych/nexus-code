@@ -1,6 +1,6 @@
 import * as fs from "node:fs/promises";
 import { HostSupervisor } from "../host/supervisor.js";
-import { DesktopError, type Scope, type Output } from "../contracts/protocol.js";
+import { DesktopError, type Scope, type Output, type Input, type Method } from "../contracts/protocol.js";
 import { WorkspaceSession } from "../contracts/session.js";
 import { workspaceUri } from "../contracts/uri.js";
 import { sshLaunch } from "../ssh/transport.js";
@@ -18,15 +18,18 @@ export class Session {
   private cancellation?: AbortController;
   private epoch = 0;
   private remoteState?: { profile: Profile; jump?: Profile; ssh: string; tempRoot: string; generation: string; publicKey: string };
-  constructor(private readonly disconnected: () => void = () => {}) {}
-  async local(root: string): Promise<{ display: string; posture: Output<"workspace.open">["posture"] }> {
+  private streams = new Set<string>();
+  private worktrees = new Set<string>();
+  constructor(private readonly disconnected: () => void = () => {},
+    private readonly event: (stream: string, data: string | null, terminal?: string) => void = () => {}) {}
+  async local(root: string): Promise<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }> {
     if (this.connecting) throw new DesktopError("denied", "Connection in progress");
     const epoch = this.epoch;
     const launch = await resolveLocal();
     if (epoch !== this.epoch) throw new DesktopError("cancelled", "Connection cancelled");
     return this.open(launch, root);
   }
-  async remote(profile: Profile, jump: Profile | undefined, ssh: string, tempRoot: string): Promise<{ display: string; posture: Output<"workspace.open">["posture"] }> {
+  async remote(profile: Profile, jump: Profile | undefined, ssh: string, tempRoot: string): Promise<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }> {
     if (this.connecting || this.host || this.opening) throw new DesktopError("denied", "Window already owns a workspace");
     this.connecting = true;
     const cancellation = new AbortController(); this.cancellation = cancellation;
@@ -60,7 +63,7 @@ export class Session {
     } catch (e) { await connection.cleanup(); throw e; }
     } finally { this.connecting = false; if (this.cancellation === cancellation) this.cancellation = undefined; }
   }
-  private async open(launch: ConstructorParameters<typeof HostSupervisor>[0], root: string): Promise<{ display: string; posture: Output<"workspace.open">["posture"] }> {
+  private async open(launch: ConstructorParameters<typeof HostSupervisor>[0], root: string): Promise<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }> {
     if (this.host || this.opening) throw new DesktopError("denied", "Window already owns a workspace");
     this.opening = true;
     try {
@@ -68,18 +71,53 @@ export class Session {
       this.host = host;
       const opened = await host.open(root, true);
       this.scope = { workspaceId: opened.workspaceId, generation: opened.generation };
-      const known = ["fs.read", "health.heartbeat", "workspace.close", "runtime.check"] as const;
+      const known = ["fs.read", "health.heartbeat", "workspace.close", "runtime.check",
+        "fs.document", "fs.write", "fs.create", "fs.move", "fs.remove", "fs.list", "fs.find", "fs.observe", "search.preview", "search.cancel", "search.apply",
+        "git.inspect", "git.patch", "git.stage", "git.stageFile", "git.commit", "git.resolve", "pty.start", "pty.input", "pty.resize",
+        "language.start", "language.call", "debug.start", "debug.call", "tests.discover", "tests.run"] as const;
       this.controller = new WorkspaceSession(host.rpc, this.scope, new Set(known.filter(m => opened.hello.capabilities.includes(m))));
       void host.whenExited().then(() => {
         if (this.host === host) { void this.close(); this.disconnected(); }
       });
-      return { display: opened.displayPath, posture: opened.posture };
+      return { display: opened.displayPath, root: opened.root, posture: opened.posture };
     } catch (e) { await this.close(); throw e; }
     finally { this.opening = false; }
   }
   async read(segments: string[]) {
     if (!this.controller || !this.scope) throw new DesktopError("denied", "No workspace");
     return this.controller.request("fs.read", { uri: workspaceUri(this.scope.workspaceId, segments) });
+  }
+  async feature<M extends Exclude<Method, "host.hello" | "workspace.open">>(method: M, input: Omit<Input<M>, keyof Scope>) {
+    const controller = this.controller, scope = this.scope, host = this.host;
+    if (!controller || !scope || !host) throw new DesktopError("denied", "No workspace");
+    const result = await controller.request(method, input);
+    if (method === "git.inspect") this.worktrees = new Set((result as unknown as { worktrees: string[] }).worktrees);
+    const stream = (result as unknown as { stream?: string }).stream;
+    if (stream) {
+      this.streams.add(stream);
+      controller.stream(stream, scope, (data, terminal) => {
+        if (terminal) this.streams.delete(stream);
+        this.event(stream, data?.toString("base64") ?? null, terminal);
+      });
+    }
+    return result;
+  }
+  async switchWorktree(root: string) {
+    if (!this.worktrees.has(root)) throw new DesktopError("denied", "Unknown worktree");
+    const remote = this.remoteState;
+    await this.close();
+    try {
+      if (remote) return await this.remote({ ...remote.profile, directory: root }, remote.jump, remote.ssh, remote.tempRoot);
+      return await this.local(root);
+    } catch (e) { this.disconnected(); throw e; }
+  }
+  acknowledge(stream: string, bytes: number) {
+    if (!this.host || !this.streams.has(stream)) return;
+    this.host.rpc.acknowledge(stream, bytes);
+  }
+  cancel(stream: string) {
+    if (!this.host || !this.streams.has(stream)) return;
+    this.host.rpc.cancelStream(stream);
   }
   async rollback() {
     const state = this.remoteState;
@@ -115,6 +153,7 @@ export class Session {
     this.epoch++;
     this.cancellation?.abort();
     const host = this.host, cleanup = this.cleanup;
+    this.streams.clear(); this.worktrees.clear();
     this.controller?.close(); this.controller = undefined;
     this.host = undefined; this.scope = undefined; this.cleanup = undefined; this.remoteState = undefined;
     await host?.stop(); await cleanup?.();

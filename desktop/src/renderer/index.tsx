@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Workbench } from "./workbench.js";
 import { createRoot } from "react-dom/client";
 import type { DesktopBridge } from "../preload/index.js";
 import type { Output } from "../contracts/protocol.js";
@@ -19,15 +20,15 @@ function App() {
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [alias, setAlias] = useState("");
   const [editing, setEditing] = useState<Profile | null>(null);
-  const [file, setFile] = useState("");
-  const [text, setText] = useState("");
+  const [workspaceKey, setWorkspaceKey] = useState("");
+  const [workspaceUri, setWorkspaceUri] = useState("");
   const [remote, setRemote] = useState(false);
   const [connecting, setConnecting] = useState(false);
   const [busy, setBusy] = useState(false);
   async function refresh() { setProfiles(await call<Profile[]>(api.listProfiles())); }
   useEffect(() => {
     void refresh().catch(e => setStatus(String(e)));
-    return api.onDisconnected(() => { setRoot(""); setRemote(false); setPosture(null); setText(""); setStatus("Connection lost"); });
+    return api.onDisconnected(() => { setRoot(""); setRemote(false); setPosture(null); setStatus("Connection lost"); });
   }, []);
   async function run(fn: () => Promise<void>) {
     setBusy(true);
@@ -41,18 +42,14 @@ function App() {
     if (!editing) return;
     await call(api.saveProfile(editing)); setEditing(null); await refresh(); setStatus("Profile saved");
   }
-  return <main>
-    <header><strong>Nexus Desktop</strong><span role="status">{status}</span>
-      <button onClick={() => void run(async () => { await call(api.newWindow()); })}>New window</button></header>
-    <div className="workbench">
-      <aside aria-label="Workspace and hosts">
+  const hosts = <div className="hostPanel">      <div aria-label="Workspace and hosts">
         <h2>Workspace</h2>
         <button disabled={busy || !!root} onClick={() => void run(async () => {
-          const result = await call<{ display: string; posture: Output<"workspace.open">["posture"] }>(api.openLocal());
-          setRoot(result.display); setPosture(result.posture); setStatus("Local workspace connected");
+          const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.openLocal());
+          setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("local:" + result.display); setPosture(result.posture); setStatus("Local workspace connected");
         })}>Open local folder</button>
         {root && <><p className="path">{root}</p><button disabled={busy} onClick={() => void run(async () => {
-          await call(api.close()); setRoot(""); setRemote(false); setPosture(null); setText(""); setStatus("Disconnected");
+          await call(api.close()); setRoot(""); setRemote(false); setPosture(null); setStatus("Disconnected");
         })}>Disconnect</button></>}
         {connecting && <button onClick={() => { void call(api.close()).catch(() => {}); }}>Cancel connection</button>}
         <h2>SSH hosts</h2>
@@ -69,8 +66,8 @@ function App() {
             <button disabled={busy || !!root} onClick={() => void run(async () => {
               setConnecting(true); setStatus("Connecting");
               try {
-                const result = await call<{ display: string; posture: Output<"workspace.open">["posture"] }>(api.connectProfile(p.id));
-                setRoot(result.display); setRemote(true); setPosture(result.posture); setStatus("SSH workspace connected");
+                const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.connectProfile(p.id));
+                setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("ssh:" + p.id + ":" + result.display); setRemote(true); setPosture(result.posture); setStatus("SSH workspace connected");
               } finally { setConnecting(false); }
             })}>Connect</button>
             <button disabled={busy} onClick={() => setEditing(p)}>Edit</button>
@@ -82,29 +79,26 @@ function App() {
             <button disabled={busy} onClick={() => void run(async () => { await call(api.deleteProfile(p.id)); await refresh(); })}>Remove</button>
           </div>
         </li>)}</ul>
-      </aside>
-      <section aria-label="Editor">
-        <h1>Workbench</h1>
-        <p>{root ? "Workspace connected" : "Choose a trusted workspace to begin."}</p>
-        <form onSubmit={e => { e.preventDefault(); void run(async () => {
-          const result = await call<{ text: string }>(api.read(file.split("/"))); setText(result.text); setStatus("File loaded");
-        }); }}>
-          <label htmlFor="file">Workspace-relative file</label>
-          <input id="file" value={file} onChange={e => setFile(e.target.value)} placeholder="src/main.ts" />
-          <button disabled={!root || busy || !file}>Read file</button>
-        </form>
-        <pre tabIndex={0} aria-label="File contents">{text}</pre>
-      </section>
-      <aside aria-label="Execution policy"><h2>Execution</h2><p>{posture?.state === "sandboxed" ? "Sandboxed · " + posture.engine : "Blocked"}</p>
+      </div></div>;
+  const policy = <div aria-label="Execution policy">      <h2>Execution</h2><p>{posture?.state === "sandboxed" ? "Sandboxed · " + posture.engine : "Blocked"}</p>
         <p>{posture?.state === "blocked" ? posture.reason : "Agent execution requires a qualified sandbox."}</p>
         {remote && <button disabled={busy} onClick={() => void run(async () => {
-          const result = await call<{ display: string; posture: Output<"workspace.open">["posture"] }>(api.rollback());
-          setRoot(result.display); setPosture(result.posture); setStatus("Previous runtime connected");
+          const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.rollback());
+          setWorkspaceUri(result.root); setRoot(result.display); setPosture(result.posture); setStatus("Previous runtime connected");
         })}>Roll back runtime</button>}
         <button disabled={!root || busy} onClick={() => void run(async () => {
           await call(api.checkRuntime()); setStatus("Bundled SDK and sidecar connected");
-        })}>Check bundled runtime</button></aside>
-    </div>
+        })}>Check bundled runtime</button></div>;
+  return <main>
+    <header><strong>Nexus Desktop</strong><span role="status">{status}</span>
+      <button onClick={() => void run(async () => { await call(api.newWindow()); })}>New window</button></header>
+    <Workbench connected={!!root} display={root} root={workspaceUri} workspaceKey={workspaceKey} switchWorktree={async path => {
+      try {
+        const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.switchWorktree(path));
+        setWorkspaceKey(k => k.slice(0, k.length - root.length) + result.display);
+        setRoot(result.display); setWorkspaceUri(result.root); setPosture(result.posture); setStatus("Worktree connected");
+      } catch (e) { setStatus(String(e)); }
+    }} hosts={hosts} policy={policy} report={setStatus} />
     {editing && <div className="overlay"><form className="dialog" role="dialog" aria-modal="true" aria-label="SSH profile"
       onSubmit={e => { e.preventDefault(); void run(saveProfile); }}>
       <h2>SSH profile</h2>

@@ -1,5 +1,7 @@
 appId: org.nexuscode.desktop
 productName: Nexus Desktop
+# Native PTY binaries belong to the separately staged Node runtime.
+npmRebuild: false
 artifactName: Nexus-Desktop-${version}-${arch}.${ext}
 directories:
   output: out

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { featureOperations } from "./features.js";
 
 export const LIMITS = Object.freeze({ frame: 1024 * 1024, chunk: 48 * 1024, stream: 256 * 1024, session: 8 * 1024 * 1024, heartbeatMs: 5000, leaseMs: 30000, graceMs: 5000 });
 export const VERSION = Object.freeze({ major: 1, minor: 0 });
@@ -30,6 +31,7 @@ const stream = z.object({ stream: id }).strict();
 const turn = z.object({ ...scoped, turnId: id, requestId: id, actionDigest: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
 const scopedInput = <T extends z.ZodRawShape>(shape: T) => z.object({ ...scoped, ...shape }).strict();
 export const operations = {
+  ...featureOperations,
   "host.hello": { input: empty, output: helloSchema },
   "workspace.open": { input: z.object({ root: z.string().min(1).max(8192), trusted: z.boolean() }).strict(), output: z.object({ ...scoped, root: uri, displayPath: z.string().max(8192), posture: postureSchema }).strict() },
   "runtime.check": { input: scopeSchema, output: z.object({ sdk: z.literal(3), sidecar: z.literal(1) }).strict() },

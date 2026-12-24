@@ -5,12 +5,13 @@ import type { Send } from "./rpc.js";
 /** Credit is consumed before sending. Producers wait without buffering output. */
 export class StreamRegistry {
   private streams = new Map<string, Stream>();
-  constructor(private readonly send: Send) {}
+  constructor(private readonly send: Send, private readonly deferred = false) {}
   open(scope: Scope): Stream {
     if (this.streams.size >= LIMITS.session / LIMITS.stream) throw new DesktopError("overflow", "Too many streams");
     const stream = new Stream(scope, this.send, () => this.streams.delete(stream.id));
-    this.streams.set(stream.id, stream); return stream;
+    this.streams.set(stream.id, stream); if (!this.deferred) stream.activate(); return stream;
   }
+  activate(id: string): void { this.streams.get(id)?.activate(); }
   credit(scope: Scope, id: string, bytes: number): void {
     const stream = this.streams.get(id);
     if (!stream || !sameScope(scope, stream.scope)) throw new DesktopError("denied", "Foreign stream");
@@ -26,10 +27,23 @@ export class StreamRegistry {
 export class Stream {
   readonly id = randomUUID();
   private seq = 0;
+  private active = false;
+  private queued: unknown[] = [];
+  private expiry = setTimeout(() => { if (!this.active) { this.queued = []; this.remove(); } }, LIMITS.leaseMs);
+  private emit(message: unknown) { if (this.active) this.send(message); else this.queued.push(message); }
+  activate() {
+    if (this.active) return;
+    this.active = true; clearTimeout(this.expiry);
+    for (const msg of this.queued) this.send(msg);
+    this.queued = [];
+    if (this.ended) this.remove();
+  }
   private outstanding = 0;
   private ended = false;
   private wake?: () => void;
   private writing = false;
+  private onEnd?: () => void;
+  whenEnded(fn: () => void): void { if (this.ended) fn(); else this.onEnd = fn; }
   constructor(readonly scope: Scope, private readonly send: Send, private readonly remove: () => void) {}
   async write(data: Buffer, signal?: AbortSignal): Promise<void> {
     if (this.writing || data.length === 0 || data.length > LIMITS.chunk) throw new DesktopError("invalid", "Invalid stream write");
@@ -43,7 +57,7 @@ export class Stream {
       }
       if (this.ended || signal?.aborted) throw new DesktopError("cancelled", "Stream cancelled");
       this.outstanding += data.length;
-      this.send({ jsonrpc: "2.0", method: "stream.event", params: { ...this.scope, stream: this.id, seq: this.seq++, data: data.toString("base64") } });
+      this.emit({ jsonrpc: "2.0", method: "stream.event", params: { ...this.scope, stream: this.id, seq: this.seq++, data: data.toString("base64") } });
     } finally { this.writing = false; }
   }
   credit(bytes: number): void {
@@ -52,7 +66,7 @@ export class Stream {
   }
   end(terminal: "complete" | "cancelled" | "failed"): void {
     if (this.ended) return;
-    this.ended = true; this.wake?.(); this.remove();
-    this.send({ jsonrpc: "2.0", method: "stream.event", params: { ...this.scope, stream: this.id, seq: this.seq++, terminal } });
+    this.ended = true; this.wake?.(); if (this.active) this.remove(); this.onEnd?.();
+    this.emit({ jsonrpc: "2.0", method: "stream.event", params: { ...this.scope, stream: this.id, seq: this.seq++, terminal } });
   }
 }

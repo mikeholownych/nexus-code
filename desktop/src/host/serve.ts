@@ -4,6 +4,11 @@ import { StreamRegistry } from "../contracts/streams.js";
 import { DesktopError, LIMITS, VERSION, type Scope, type Hello } from "../contracts/protocol.js";
 import { connectReadOnlySdk } from "./sdk.js";
 import { Workspace } from "./workspace.js";
+import { Files } from "./files.js";
+import { Git } from "./git.js";
+import { Terminals } from "./terminals.js";
+import { Tools } from "./agents.js";
+import { Tests } from "./tests.js";
 import { probe, type Policy } from "../sandbox/adapter.js";
 import * as path from "node:path";
 import { existsSync } from "node:fs";
@@ -11,6 +16,9 @@ import { existsSync } from "node:fs";
 export function serve(): void {
   const decoder = new FrameDecoder();
   let workspace: Workspace | undefined;
+  let files: Files, git: Git, terminals: Terminals, tools: Tools, tests: Tests;
+  const capabilities = ["fs.document", "fs.write", "fs.create", "fs.move", "fs.remove", "fs.list", "fs.find", "fs.observe", "search.preview", "search.cancel", "search.apply", "git.inspect", "git.patch", "git.stage", "git.stageFile", "git.commit", "git.resolve", "pty.start", "pty.input", "pty.resize", "language.start", "language.call", "debug.start", "debug.call", "tests.discover", "tests.run"];
+  const searches = new Map<string, AbortController>();
   let opening = false;
   let negotiated = false;
   let lastHeartbeat = Date.now();
@@ -23,14 +31,14 @@ export function serve(): void {
     if (!workspace || closing) throw new DesktopError("denied", "Workspace unavailable");
     workspace.check(scope); return workspace;
   };
-  const streams = new StreamRegistry(send);
+  const streams = new StreamRegistry(send, true);
   const server = new RpcServer(send, {
     "host.hello": (): Hello => {
       if (negotiated) throw new DesktopError("denied", "Hello already completed");
       negotiated = true;
       return { ...VERSION, build: process.env.NEXUS_DESKTOP_BUILD || "development",
       platform: process.platform as Hello["platform"], arch: process.arch as Hello["arch"],
-      capabilities: ["workspace", "fs.read", "health.heartbeat", "workspace.close", ...(existsSync(path.join(__dirname, "cli/dist/lib.js")) ? ["runtime.check"] : [])], frame: LIMITS.frame, credit: LIMITS.stream,
+      capabilities: ["workspace", ...capabilities, "fs.read", "health.heartbeat", "workspace.close", ...(existsSync(path.join(__dirname, "cli/dist/lib.js")) ? ["runtime.check"] : [])], frame: LIMITS.frame, credit: LIMITS.stream,
       heartbeatMs: LIMITS.heartbeatMs, leaseMs: LIMITS.leaseMs,
       posture: { state: "blocked", reason: "Agent execution requires a qualified sandbox" },
     }; },
@@ -52,6 +60,10 @@ export function serve(): void {
         };
         const posture = await probe(policy, process.execPath);
         workspace = opened;
+        files = new Files(opened); git = new Git(opened);
+        const helper = path.join(__dirname, "NexusContainment.exe");
+        terminals = new Terminals(opened, streams, existsSync(helper) ? helper : process.env.NEXUS_TEST_WINDOWS_HELPER);
+        tools = new Tools(opened, files, streams); tests = new Tests(opened, files, streams);
         lastHeartbeat = Date.now();
         return { ...opened.scope, root: opened.root, displayPath: opened.displayPath, posture };
       } finally { opening = false; }
@@ -67,6 +79,57 @@ export function serve(): void {
       const v = p as Scope & { uri: string };
       return requireScope(v).read(v, v.uri);
     },
+    "fs.document": async p => { const v = p as Scope & { uri: string }; requireScope(v); return files.document(v.uri); },
+    "fs.write": async p => { const v = p as Scope & { uri: string; revision: string; text: string }; requireScope(v); return files.write(v.uri, v.revision, v.text); },
+    "fs.create": p => { const v = p as Scope & { uri: string; directory: boolean }; requireScope(v); return files.create(v.uri, v.directory); },
+    "fs.move": p => { const v = p as Scope & { uri: string; destination: string; revision: string }; requireScope(v); return files.move(v.uri, v.destination, v.revision); },
+    "fs.remove": p => { const v = p as Scope & { uri: string; revision: string }; requireScope(v); return files.remove(v.uri, v.revision); },
+    "fs.list": async p => { const v = p as Scope & { uri: string }; requireScope(v); return files.list(v.uri); },
+    "fs.find": p => { const v = p as Scope & { query: string }; requireScope(v); return files.find(v.query); },
+    "fs.observe": p => {
+      const v = p as Scope; requireScope(v);
+      const stream = streams.open(v);
+      try {
+        const stop = files.watch(() => { void stream.write(Buffer.from("rescan")).catch(() => stream.end("failed")); });
+        stream.whenEnded(stop);
+      } catch { stream.end("failed"); throw new DesktopError("unavailable", "Watcher unavailable"); }
+      return { stream: stream.id };
+    },
+    "search.preview": async p => {
+      const v = p as Scope & { root: string; query: string; includeIgnored?: boolean; operationId: string }; requireScope(v);
+      if (searches.has(v.operationId) || searches.size >= 4) throw new DesktopError("denied", "Search unavailable");
+      const abort = new AbortController(); searches.set(v.operationId, abort);
+      try { return await files.search(v.root, v.query, v.includeIgnored, abort.signal); }
+      finally { searches.delete(v.operationId); }
+    },
+    "search.cancel": p => {
+      const v = p as Scope & { operationId: string }; requireScope(v);
+      const abort = searches.get(v.operationId); abort?.abort(); return { cancelled: !!abort };
+    },
+    "search.apply": async p => {
+      const v = p as Scope & { uri: string; revision: string; query: string; replacement: string }; requireScope(v);
+      const doc = await files.document(v.uri);
+      if (doc.revision !== v.revision) throw new DesktopError("conflict", "Search result changed");
+      return files.write(v.uri, v.revision, doc.text.split(v.query).join(v.replacement));
+    },
+    "git.inspect": p => { requireScope(p as Scope); return git.inspect(); },
+    "git.patch": p => { const v = p as Scope & { path: string; staged: boolean }; requireScope(v); return git.patch(v.path, v.staged); },
+    "git.stage": p => { const v = p as Scope & { path: string; hunk: number; lines: number[]; head: string; index: string; reverse: boolean }; requireScope(v); return git.selection(v.path, v.hunk, v.lines, v.head, v.index, v.reverse); },
+    "git.stageFile": p => { const v = p as Scope & { uri: string; revision: string; head: string; index: string }; requireScope(v); return git.stageFile(files, v.uri, v.revision, v.head, v.index); },
+    "git.commit": p => { const v = p as Scope & { message: string; head: string; index: string }; requireScope(v); return git.commit(v.message, v.head, v.index); },
+    "git.resolve": async p => {
+      const v = p as Scope & { uri: string; revision: string; text: string }; requireScope(v);
+      return files.write(v.uri, v.revision, v.text);
+    },
+    "pty.start": p => { const v = p as Scope & { rows: number; cols: number; task?: Parameters<Terminals["open"]>[2] }; requireScope(v); return terminals.open(v.rows, v.cols, v.task); },
+    "pty.input": p => { const v = p as Scope & { stream: string; data: string }; requireScope(v); return terminals.input(v.stream, v.data); },
+    "pty.resize": p => { const v = p as Scope & { stream: string; rows: number; cols: number }; requireScope(v); return terminals.resize(v.stream, v.rows, v.cols); },
+    "language.start": p => { const v = p as Scope & { language: "typescript" | "rust" }; requireScope(v); return tools.language(v.language); },
+    "language.call": p => { const v = p as Scope & { stream: string; method: string; params: unknown }; requireScope(v); return tools.languageCall(v.stream, v.method, v.params); },
+    "debug.start": p => { const v = p as Scope & { language: "typescript" | "rust"; program: string; line: number }; requireScope(v); return tools.debug(v.language, v.program, v.line); },
+    "debug.call": p => { const v = p as Scope & { stream: string; command: string; args: Record<string, unknown> }; requireScope(v); return tools.debugCall(v.stream, v.command, v.args); },
+    "tests.discover": p => { const v = p as Scope & { language: "typescript" | "rust" }; requireScope(v); return tests.discover(v.language); },
+    "tests.run": p => { const v = p as Scope & { targetId: string }; requireScope(v); return tests.run(v.targetId); },
     "workspace.close": p => {
       requireScope(p as Scope); closing = true;
       setTimeout(() => shutdown(0), 50).unref();
@@ -77,7 +140,7 @@ export function serve(): void {
     if (Date.now() - lastHeartbeat > LIMITS.leaseMs) shutdown(1);
   }, LIMITS.heartbeatMs);
   function shutdown(code: number): void {
-    clearInterval(timer); server.close(); closing = true;
+    clearInterval(timer); server.close(); for (const s of searches.values()) s.abort(); files?.close(); tools?.close(); closing = true;
     process.stdin.destroy(); process.stdout.end(() => process.exit(code));
   }
   process.stdin.on("data", (chunk: Buffer) => {

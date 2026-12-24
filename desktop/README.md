@@ -1,7 +1,10 @@
 # Nexus Desktop
 
-This package implements the initial desktop shell, host protocol, local and SSH session lifecycle, runtime staging and sandbox adapters for WP00–WP05. The workbench editing and agent workflows are covered by later packages. The shell exposes workspace selection, scoped file reads, SSH profiles and a read-only bundled SDK check.
+The Desktop workbench provides local and SSH workspaces, a persistent three-zone layout, Monaco editing, file search and revision checked saves, Git review, native terminals and tasks, and language and debug bridges. Agent session workflows remain a later milestone.
 
+Use the activity rail to switch views. Ctrl/Cmd+P opens files, Ctrl/Cmd+Shift+P opens commands, Ctrl/Cmd+S saves the active buffer, Ctrl/Cmd+1 toggles the explorer, and Ctrl/Cmd+` toggles output. Ctrl/Cmd plus or minus changes zoom; Ctrl/Cmd+0 resets it. Drafts are saved locally for recovery. Resolve external conflicts in the editor before saving.
+
+Language and debug tools run on the selected host. Install and expose `typescript-language-server`, `rust-analyzer`, `js-debug-adapter`, or `lldb-dap` on that host as needed. Debug adapter support depends on the installed adapter's stdio protocol. Tasks and tests execute project code after confirmation. Git staging binds selections to the reviewed HEAD and index.
 ## Development
 
 Use Node 22 or 24 and install the locked dependencies with `npm ci` from this directory. Run `npm run electron:install` to download and verify the platform binary. Run `npm run build`, `npm run lint`, `npm run typecheck` and `npm test`. Launch with `npm start`. On Linux the enforcement tests require Bubblewrap, working user namespaces and OpenSSH server/client tools. The window smoke test requires a graphical display, or `xvfb-run -a npm run smoke` on Linux.

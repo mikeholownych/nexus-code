@@ -8,6 +8,7 @@ import * as os from "node:os";
 import { importAlias } from "../ssh/aliases.js";
 import { ProfileStore, profileSchema, scanHostKey, fingerprint } from "../ssh/profiles.js";
 import { DesktopError } from "../contracts/protocol.js";
+import { featureOperations } from "../contracts/features.js";
 
 const smoke = process.env.NEXUS_DESKTOP_SMOKE === "1" && process.argv.includes("--nexus-desktop-smoke");
 if (smoke && process.env.NEXUS_DESKTOP_SMOKE_ROOT && path.isAbsolute(process.env.NEXUS_DESKTOP_SMOKE_ROOT))
@@ -28,7 +29,8 @@ function createWindow(): void {
     webPreferences: { preload: path.join(__dirname, "preload.cjs"), contextIsolation: true, nodeIntegration: false, sandbox: true, webSecurity: true },
   });
   const id = window.webContents.id;
-  const owned = new Session(() => { if (!window.isDestroyed()) window.webContents.send("workspace.disconnected"); });
+  const owned = new Session(() => { if (!window.isDestroyed()) window.webContents.send("workspace.disconnected"); },
+    (stream, data, terminal) => { if (!window.isDestroyed()) window.webContents.send("workspace.stream", { stream, data, terminal }); });
   windows.set(id, { window, session: owned });
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", e => e.preventDefault());
@@ -78,6 +80,11 @@ app.whenReady().then(() => {
   electronSession.defaultSession.setPermissionRequestHandler((_wc, _permission, callback) => callback(false));
   electronSession.defaultSession.setPermissionCheckHandler(() => false);
   electronSession.defaultSession.on("will-download", e => e.preventDefault());
+  handle("window.zoom", (entry, arg) => {
+    const delta = z.number().int().min(-1).max(1).parse(arg);
+    const contents = entry.window.webContents;
+    contents.setZoomFactor(delta === 0 ? 1 : Math.max(0.75, Math.min(2, contents.getZoomFactor() + delta * 0.1)));
+  });
   handle("window.new", () => { createWindow(); });
   handle("workspace.local", async entry => {
     const selected = await dialog.showOpenDialog(entry.window, { properties: ["openDirectory"] });
@@ -85,6 +92,11 @@ app.whenReady().then(() => {
     const root = selected.filePaths[0];
     if (!await confirm(entry.window, "Trust this workspace?", root)) throw new DesktopError("denied", "Trust declined");
     return entry.session.local(root);
+  });
+  handle("workspace.worktree", async (entry, arg) => {
+    const root = z.string().min(1).max(8192).parse(arg);
+    if (!await confirm(entry.window, "Switch workspace to linked worktree?", root)) throw new DesktopError("cancelled", "Cancelled");
+    return entry.session.switchWorktree(root);
   });
   handle("workspace.rollback", async entry => {
     if (!entry.profile) throw new DesktopError("denied", "No remote workspace");
@@ -95,6 +107,25 @@ app.whenReady().then(() => {
   handle("workspace.checkRuntime", entry => entry.session.checkRuntime());
   handle("workspace.read", (entry, arg) => entry.session.read(z.array(z.string().max(255)).min(1).max(128).parse(arg)));
   handle("workspace.close", async entry => { await entry.session.close(); entry.profile = undefined; });
+  for (const method of Object.keys(featureOperations) as (keyof typeof featureOperations)[]) {
+    handle("feature." + method, async (entry, arg) => {
+      // The host validates the full scoped request again. Renderer cannot supply scope.
+      if (!arg || typeof arg !== "object" || "workspaceId" in arg || "generation" in arg)
+        throw new DesktopError("invalid", "Invalid feature request");
+      if (method === "fs.remove" && !await confirm(entry.window, "Delete workspace file?", "This removes the file from the execution host."))
+        throw new DesktopError("cancelled", "Cancelled");
+      if (["pty.start", "debug.start", "tests.run", "tests.discover", "language.start"].includes(method)) {
+        if (!await confirm(entry.window, "Start host process?", method + " runs on the selected execution host."))
+          throw new DesktopError("cancelled", "Cancelled");
+      }
+      return entry.session.feature(method, arg as never);
+    });
+  }
+  handle("stream.ack", (entry, arg) => {
+    const v = z.object({ stream: z.string().uuid(), bytes: z.number().int().positive().max(49152) }).strict().parse(arg);
+    entry.session.acknowledge(v.stream, v.bytes);
+  });
+  handle("stream.cancel", (entry, arg) => entry.session.cancel(z.string().uuid().parse(arg)));
   handle("profiles.list", () => profiles.list());
   handle("profiles.importAlias", async (entry, arg) => {
     const alias = z.string().regex(/^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,100}$/).parse(arg);

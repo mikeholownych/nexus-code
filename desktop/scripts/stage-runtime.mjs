@@ -30,6 +30,19 @@ await fs.mkdir(out, { recursive: true, mode: 0o700 });
 await fs.copyFile(values.node, path.join(out, platform === "win32" ? "node.exe" : "node"));
 await fs.copyFile(values.core, path.join(out, platform === "win32" ? "harness-core.exe" : "harness-core"));
 await fs.copyFile(path.join(here, "../dist/host.cjs"), path.join(out, "host.cjs"));
+// The host runs the bundled Node, not Electron. Stage its native PTY for this target.
+const ptySource = path.join(here, "../node_modules/node-pty");
+const ptyDest = path.join(out, "node_modules/node-pty");
+await fs.mkdir(ptyDest, { recursive: true });
+await fs.copyFile(path.join(ptySource, "package.json"), path.join(ptyDest, "package.json"));
+await fs.cp(path.join(ptySource, "lib"), path.join(ptyDest, "lib"), {
+  recursive: true, filter: p => !p.endsWith(".map"),
+});
+const native = platform === "linux" ? "build/Release" : "prebuilds/" + platform + "-" + arch;
+await fs.cp(path.join(ptySource, native), path.join(ptyDest, native), {
+  recursive: true, filter: p => !p.endsWith(".pdb") && !p.endsWith(".o") && !p.endsWith(".a"),
+});
+await fs.access(path.join(ptyDest, native, "pty.node"));
 if (platform === "win32") {
   if (!values.helper) throw new Error("Windows containment helper required");
   await fs.copyFile(values.helper, path.join(out, "NexusContainment.exe"));

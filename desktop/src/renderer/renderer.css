@@ -19,3 +19,47 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 20px; }
 .overlay { position: fixed; inset: 0; background: #0009; display: grid; place-items: center; }
 .dialog { background: #14171d; padding: 16px; min-width: 300px; }
 @media (max-width: 850px) { .workbench { grid-template-columns: 190px 1fr; } aside:last-child { grid-column: 1 / -1; } }
+/* Workbench */
+.shell { height: calc(100vh - 48px); overflow: hidden; }
+.zones { height: 100%; display: grid; overflow: hidden; }
+.rail { display: flex; flex-direction: column; align-items: stretch; gap: 4px; padding: 4px; background: #0a0c0f; border-right: 1px solid #262930; }
+.rail button { padding: 8px 2px; background: transparent; border-color: transparent; }
+.rail button[aria-pressed="true"], .tabs button[aria-selected="true"] { border-bottom: 2px solid #5e9eff; background: #1d2129; }
+.explorer, .inspector { min-width: 0; overflow: auto; background: #111318; border-right: 1px solid #262930; }
+.inspector { border-left: 1px solid #262930; border-right: 0; }
+.center { display: flex; flex-direction: column; padding: 0; min-width: 0; min-height: 0; overflow: hidden; }
+.toolbar, .tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; padding: 6px; border-bottom: 1px solid #262930; }
+.tabs { flex-wrap: nowrap; overflow: auto; }
+.tabs span { display: inline-flex; flex-shrink: 0; }
+.editorGrid { flex: 1; min-height: 100px; display: flex; overflow: hidden; }
+.editor { min-width: 0; min-height: 160px; flex: 1; }
+.editor + .editor { border-left: 1px solid #262930; }
+.empty { padding: 16px; color: #a0a8b4; }
+.drawer { min-height: 120px; flex-shrink: 0; overflow: auto; border-top: 1px solid #262930; }
+.terminalPane { height: calc(100% - 90px); min-height: 80px; padding: 4px; }
+.terminalPane[hidden] { display: none; }
+.treeItem { display: block; width: 100%; text-align: left; border: 0; background: transparent; overflow-wrap: anywhere; }
+.treeItem:hover { background: #1d2129; }
+.resize { display: block; color: #a0a8b4; }
+.resize input { width: 95%; padding: 0; }
+.srOnly { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+.dialog { max-height: 85vh; overflow: auto; }
+.dialog button { display: block; margin: 4px; }
+.conflict { padding: 8px; background: #30251b; }
+.conflict .editor, .review .editor { height: 200px; }
+.patchLine { display: flex; gap: 4px; white-space: pre-wrap; overflow-wrap: anywhere; font: 12px monospace; }
+.languagePanel { padding: 8px; }
+@media (max-width: 850px) {
+  .zones { position: relative; }
+  .inspector { position: absolute; right: 0; top: 0; bottom: 0; width: min(360px, 75vw); z-index: 2; }
+  .explorer { max-width: 36vw; }
+}
+@media (prefers-contrast: more) { button, input, select { border: 1px solid currentColor; } :focus-visible { outline: 3px solid #fff; } }
+@media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: 0s !important; } }
+.review { position: fixed; inset: 52px 5vw 5vh; z-index: 4; overflow: auto; padding: 12px; background: #111318; border: 1px solid #383e49; }
+.review .editor { height: 35vh; }
+.shell { display: flex; flex-direction: column; }
+.hostBar { display: flex; gap: 4px; padding: 4px; border-bottom: 1px solid #262930; }
+.zones { flex: 1; min-height: 0; height: auto; }
+.fileActions { display: flex; gap: 2px; padding-left: 8px; }
+.fileActions button { font-size: 11px; padding: 2px 4px; }
