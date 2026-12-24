@@ -13,6 +13,7 @@ export type DelegateStatus =
 export interface DelegateResult {
   profile: string;
   outcome: DelegateStatus;
+  child_id?: string;
   duration_ms?: number;
   effects_unknown?: boolean;
 }
@@ -104,4 +105,4 @@ export function prepareInputs(
 }
 
 // One sequential transient dispatch per parent. Never put prepared evidence into model arguments.
-export const activeDelegate = new WeakMap<object, { snapshot?: string; result?: DelegateResult; dispatch?: number }>();
+export const activeDelegate = new WeakMap<object, { snapshot?: string; result?: DelegateResult; dispatch?: number; childId?: string }>();

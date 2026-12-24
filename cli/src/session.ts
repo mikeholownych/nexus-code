@@ -50,6 +50,8 @@ export interface SessionData extends DurableTaskState {
   id: string;
   workspace: string;
   model: string;
+  sessionAttachments?: Record<string, string>;
+  settledTurns?: number;
 }
 
 export interface SessionIndexEntry {
@@ -262,6 +264,12 @@ export class SessionManager {
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
+      ...(Number.isSafeInteger(session.settledTurns) && session.settledTurns! >= 0 ? { settledTurns: session.settledTurns } : {}),
+      ...(session.sessionAttachments ? { sessionAttachments: Object.fromEntries(
+        Object.entries(session.sessionAttachments).filter(([id, value]) =>
+          /^[A-Za-z0-9_-]{1,128}$/.test(id) && typeof value === "string" && Buffer.byteLength(value) <= 65536
+        ).slice(0, 256),
+      ) } : {}),
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
       createdAt: session.createdAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -538,6 +546,8 @@ export class SessionManager {
           model: source.model,
           ...(source.endpoint ? { endpoint: source.endpoint } : {}),
           messages,
+          settledTurns: whole ? (source.settledTurns ?? source.contextInventory?.settledTurns ?? 0)
+            : messages.filter(message => message.role === "user" && message.settledTurn === true).length,
           ...(forkWorktree ? { worktreeBinding: {
             taskId: forkWorktree.taskId,
             worktreePath: forkWorktree.worktreePath,

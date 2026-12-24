@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { CheckpointManager } from "../src/checkpoint.js";
+import { InteractiveRepl } from "../src/repl.js";
 
 test("RH-UNDO restores only the owning turn's paths and preserves unrelated work", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "rh-undo-"));
@@ -51,6 +52,55 @@ test("RH-UNDO restores only the owning turn's paths and preserves unrelated work
     write("later", "remove");
     assert.equal(manager.restore(legacy.id).success, true);
     assert.equal(fs.existsSync(path.join(workspace, "later")), false);
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("RH-UNDO records REPL turn-owned paths through the agent observer", async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rh-undo-repl-"));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const oldHome = process.env.HOME;
+  process.env.HOME = path.join(root, "home");
+  fs.mkdirSync(process.env.HOME);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q");
+    git("config", "user.email", "test@example.invalid");
+    git("config", "user.name", "Test");
+    fs.writeFileSync(path.join(workspace, "owned"), "before");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const manager = new CheckpointManager(workspace);
+    const cp = manager.createCheckpoint("turn", { turnId: "repl_turn" });
+    fs.writeFileSync(path.join(workspace, "owned"), "after");
+    fs.writeFileSync(path.join(workspace, "unrelated"), "keep");
+    let observer: any;
+    let restoredObserver: any;
+    const repl: any = Object.create(InteractiveRepl.prototype);
+    repl.app = { getCheckpointManager: () => manager };
+    repl.activeTurnCheckpoint = { id: cp.id, turnId: "repl_turn" };
+    repl.saveCurrentSession = () => undefined;
+    const original = { onFileChange: () => undefined };
+    const agent: any = {
+      getObserver: () => original,
+      setObserver: (value: any) => { observer = value; if (value === original) restoredObserver = value; },
+      setProgressListener: () => undefined,
+      getLastTurnResult: () => undefined,
+      runTurn: async () => {
+        observer.onFileChange({ path: "owned" });
+        return { status: "Completed" };
+      },
+    };
+    repl.agent = agent;
+    await repl.runInteractiveTurn("edit");
+    assert.equal(restoredObserver, original);
+    assert.equal(manager.rollbackLast().success, true);
+    assert.equal(fs.readFileSync(path.join(workspace, "owned"), "utf8"), "before");
+    assert.equal(fs.readFileSync(path.join(workspace, "unrelated"), "utf8"), "keep");
   } finally {
     if (oldHome === undefined) delete process.env.HOME;
     else process.env.HOME = oldHome;

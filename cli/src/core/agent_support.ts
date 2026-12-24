@@ -58,10 +58,11 @@ export interface SubagentResult {
 
 export interface AgentObserver {
   /** Display only, bound to the parent's unique dispatch number. */
+  onSubagentStatus?(status: "running" | "needs_input"): void;
   onChildDetail?(event: { dispatch: number; kind: import("../protocol.js").ChildKind; text: string }): void;
   onAssistantDelta?(text: string): void;
   /** `dispatch` is unique per call within this agent; model call ids can repeat, even within one step. */
-  onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string }): void;
+  onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string; childId?: string }): void;
   onToolEnd?(event: { dispatch: number; callId: string; tool: string; success: boolean; output: string; error?: string; denied?: boolean; delegate?: import("./delegation_preflight.js").DelegateResult }): void;
   /** A tool result was labelled and fenced as suspected prompt injection (CS-7); `signals` are rule ids, never content. */
   onInjectionSuspected?(event: { tool: string; step: number; signals: string[] }): void;

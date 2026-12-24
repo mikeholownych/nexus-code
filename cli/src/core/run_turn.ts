@@ -347,10 +347,12 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
 
     const historyBeforeSubmission = this.messages.length;
     if (!skipPromptSubmission) {
-      this.messages.push({
+      const userMessage = {
         role: "user",
         content: effectiveUserContent,
-      });
+      };
+      this.messages.push(userMessage);
+      this.pendingTurnMessage = userMessage;
       // Skills whose descriptions fit this message, written once right after it and never moved: every later
       // request extends the earlier ones, so the provider's prefix cache survives each new prompt.
       const skillNote = this.skillNoteFor(taskPrompt);
@@ -1388,7 +1390,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.persistProgress({messages:true});
           continue;
         }
-        if (delegate) activeDelegate.set(this, { snapshot: delegate.snapshot });
+        if (delegate) activeDelegate.set(this, { snapshot: delegate.snapshot, childId: randomUUID() });
         turn.phase = "tool";
         turn.currentTool = toolName;
         const { receipt, shouldExit } = await this.dispatchToolCall(

@@ -801,6 +801,8 @@ export function setupSpineHandlersImpl(this: any): void {
         inheritedWorktreeScope,
         { durable: false, role: profile as AgentRole, delegatedToolAllowList, delegatedAuthorityGrants, delegatedBudget: this.delegatedBudget }
       );
+      if (dispatch?.dispatch !== undefined)
+        this.registerDelegatedSteerTarget(dispatch.dispatch, subagent, delegatedController.signal);
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
@@ -817,6 +819,7 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
       detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
       detail("status", "running");
       subagent.setObserver({
+        onSubagentStatus: (status: "running" | "needs_input") => detail("status", status),
         onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
           const subject = e.args.path ?? e.args.file_path;
           detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
@@ -845,13 +848,13 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
       }
       const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
       completed = subResult.completed;
-      detail("status", subResult.completed ? "completed" : subResult.reason ?? "failed");
       needsInput = !!subResult.needsInput?.length;
+      detail("status", timedOut ? "deadline" : parentSignal?.aborted ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed");
       this.ui.stopSpinner(subResult.completed);
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
       console.log(pc.cyan(`\n🤖 [Subagent Report Received]\n`));
       const stats = subagent.getTokenStats();
-      const subagentId = randomUUID();
+      const subagentId = dispatch?.childId ?? randomUUID();
       // V132-12: Attribute delegated subagent file mutations back to the parent session diff tracker
       // (clean attribution on completion; explicit unknown/partial provenance on cancel or failure).
       const subagentTouchedFiles: string[] = typeof subagent.getSessionDiffTracker === "function" && this.sessionDiff
@@ -896,8 +899,9 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
         error: `Subagent failed with error: ${subErr.message}`,
       };
     } finally {
+      if (dispatch?.dispatch !== undefined) this.unregisterDelegatedSteerTarget(dispatch.dispatch);
       if (dispatch) dispatch.result = {
-        profile, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
+        profile, ...(dispatch.childId ? { child_id: dispatch.childId } : {}), duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
         outcome: timedOut ? "deadline" : stoppedAt !== undefined ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed",
         effects_unknown: !completed && subagent?.turnMutations > 0,
       };

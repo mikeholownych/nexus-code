@@ -299,6 +299,7 @@ export class ApplicationCore extends EventEmitter {
       status: lifecycleStatusForTurn(finalTurn),
       lastTurn: finalTurn,
       messages,
+      settledTurns,
       contextInventory: buildSessionContextInventory({
         id: taskId, sessionId: taskId, taskId, workspace: this.config.workspace, messages, settledTurns,
         objective: this.agent.getObjective(), durableNotes: durableState.durableNotes,

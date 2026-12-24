@@ -78,7 +78,8 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
   const delegate = activeDelegate.get(this);
   if (toolName === "spawn_subagent" && delegate) delegate.dispatch = dispatch;
   const { subject, ...metadata } = toolPresentation(toolName, args);
-  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata });
+  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata,
+    ...(toolName === "spawn_subagent" && delegate?.childId ? { childId: delegate.childId } : {}) });
   this.activity("tool", { tool: toolName, ...(subject ? { subject } : {}) });
 
   const decision = decideToolCall.call(this, {
