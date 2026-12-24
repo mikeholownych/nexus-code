@@ -14,11 +14,12 @@ import { drainStreamAfterProviderError, num, ProviderStreamError, type NativeReq
 export function chatUsage(u: any): UsageReport | undefined {
   if (!u || typeof u !== "object") return undefined;
   const r: UsageReport = {};
-  if (num(u.prompt_tokens) !== undefined) r.inputTokens = u.prompt_tokens;
-  if (num(u.completion_tokens) !== undefined) r.outputTokens = u.completion_tokens;
-  if (num(u.prompt_tokens_details?.cached_tokens) !== undefined) r.cachedInputTokens = u.prompt_tokens_details.cached_tokens;
-  if (num(u.completion_tokens_details?.reasoning_tokens) !== undefined) r.reasoningTokens = u.completion_tokens_details.reasoning_tokens;
-  if (num(u.cost) !== undefined) r.costUsd = u.cost;
+  const count = (v: unknown) => typeof v === "number" && Number.isSafeInteger(v) && v >= 0;
+  if (count(u.prompt_tokens)) r.inputTokens = u.prompt_tokens;
+  if (count(u.completion_tokens)) r.outputTokens = u.completion_tokens;
+  if (count(u.prompt_tokens_details?.cached_tokens)) r.cachedInputTokens = u.prompt_tokens_details.cached_tokens;
+  if (count(u.completion_tokens_details?.reasoning_tokens)) r.reasoningTokens = u.completion_tokens_details.reasoning_tokens;
+  if (num(u.cost) !== undefined && u.cost >= 0) r.costUsd = u.cost;
   return r;
 }
 
@@ -157,7 +158,7 @@ export function chatStreamParser(onToken?: (t: string) => void): ChatStreamParse
         throw new ProviderStreamError("Received choice data after the finish_reason terminal marker", undefined, text, true);
       }
       if (chunk && typeof chunk === "object") {
-        if (chunk.usage) usage = chatUsage(chunk.usage);
+        if (chunk.usage) usage = { ...usage, ...chatUsage(chunk.usage) };
         if (typeof chunk.id === "string") id ??= chunk.id;
         if (typeof chunk.model === "string") model ??= chunk.model;
       }

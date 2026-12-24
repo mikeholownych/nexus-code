@@ -52,8 +52,15 @@ export interface SpendingLimits {
 
 export function spendingLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): SpendingLimits {
   const num = (k: string) => {
-    const v = Number(env[k]);
-    return Number.isFinite(v) && v > 0 ? v : undefined;
+    const raw = env[k]?.trim();
+    if (!raw) return undefined;
+    const v = Number(raw);
+    const decimal = /^(?:\d+(?:\.\d+)?|\.\d+)$/.test(raw);
+    if (decimal && v === 0) return undefined;
+    if (!decimal || !Number.isFinite(v) || v <= 0 || (k !== "NEXUS_CLOUD_MAX_COST_USD" && !Number.isSafeInteger(v))) {
+      throw new Error(`${k} must be a positive ${k === "NEXUS_CLOUD_MAX_COST_USD" ? "USD amount" : "whole number"} or zero to disable`);
+    }
+    return v;
   };
   return { maxRequests: num("NEXUS_CLOUD_MAX_REQUESTS"), maxTokens: num("NEXUS_CLOUD_MAX_TOKENS"), maxCostUsd: num("NEXUS_CLOUD_MAX_COST_USD") };
 }
@@ -76,7 +83,7 @@ export function providerLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): { l
       const out: SpendingLimits = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
         if (k !== "maxRequests" && k !== "maxTokens" && k !== "maxCostUsd") throw new Error(`${id}: unknown limit ${k}`);
-        if (typeof v !== "number" || !Number.isFinite(v) || v <= 0) throw new Error(`${id}.${k}: must be a positive number`);
+        if (typeof v !== "number" || !Number.isFinite(v) || v <= 0 || (k !== "maxCostUsd" && !Number.isSafeInteger(v))) throw new Error(`${id}.${k}: must be a positive ${k === "maxCostUsd" ? "number" : "whole number"}`);
         out[k] = v;
       }
       limits[id] = out;
@@ -90,8 +97,9 @@ export function providerLimitsFromEnv(env: NodeJS.ProcessEnv = process.env): { l
 /** USD for one request at the snapshot's price (per million tokens) for the model it used; undefined when no price is known. */
 function snapshotCost(providerId: string, model: string, usage: UsageReport | undefined): number | undefined {
   const price = snapshotModel(providerId, model)?.price;
-  if (!price || !usage) return undefined;
-  return ((usage.inputTokens ?? 0) * price.input + (usage.outputTokens ?? 0) * price.output) / 1_000_000;
+  if (!price || !usage || !validCount(usage.inputTokens) || !validCount(usage.outputTokens)) return undefined;
+  const cost = (usage.inputTokens * price.input + usage.outputTokens * price.output) / 1_000_000;
+  return Number.isFinite(cost) && cost >= 0 ? cost : undefined;
 }
 
 export interface UsageTotals {
@@ -126,8 +134,12 @@ function chargedInputTokens(r: InferenceReceipt): number {
 }
 
 /** A provider-reported token count; a negative or non-finite value must never shift a budget, so it counts as 0. */
+function validCount(n: number | undefined): n is number {
+  return n !== undefined && Number.isSafeInteger(n) && n >= 0;
+}
+
 function tokenCount(n: number | undefined): number {
-  return n !== undefined && Number.isFinite(n) && n > 0 ? n : 0;
+  return validCount(n) ? n : 0;
 }
 
 /** Add one cloud receipt to aggregate accounting without retaining its request-level details. */
@@ -185,7 +197,11 @@ export class UsageLedger {
   private reservedBy = new Map<string, string>();
   /** Workspaces whose `.nexus/.gitignore` has been verified by this process. */
   private readonly selfIgnored = new Set<string>();
-  limits: SpendingLimits = spendingLimitsFromEnv();
+  private globalLimitsError?: string;
+  limits: SpendingLimits = (() => {
+    try { return spendingLimitsFromEnv(); }
+    catch (error) { this.globalLimitsError = (error as Error).message; return {}; }
+  })();
   private providerLimitsConfig = providerLimitsFromEnv();
   get providerLimits(): Record<string, SpendingLimits> {
     return this.providerLimitsConfig.limits;
@@ -199,6 +215,7 @@ export class UsageLedger {
    * (scheduled work units, subagents) see each other's reservations. Returns a refusal reason, or undefined.
    */
   admit(requestId: string, estimatedTokens: number, costReported: boolean, providerId?: string, model?: string): string | undefined {
+    if (this.globalLimitsError) return this.globalLimitsError;
     if (this.providerLimitsConfig.error) return this.providerLimitsConfig.error;
     const own = providerId ? this.providerLimitsConfig.limits[providerId] : undefined;
     if (own && providerId) {
