@@ -8,7 +8,7 @@
  */
 import type { ChatMessage, ToolCall } from "../types.js";
 import type { UsageReport } from "../usage.js";
-import { drainStreamAfterProviderError, num, ProviderStreamError, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
+import { drainStreamAfterProviderError, num, ProviderStreamError, withSystemNotice, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
 
 /** Chat Completions usage (OpenRouter adds `cost`). */
 export function chatUsage(u: any): UsageReport | undefined {
@@ -22,13 +22,48 @@ export function chatUsage(u: any): UsageReport | undefined {
   return r;
 }
 
-/** OpenAI-compatible chat endpoints expect system instructions at the start of the conversation. */
-function canonicalChatMessages(messages: ChatMessage[]): ChatMessage[] {
-  const systems = messages.filter((message) => message.role === "system");
-  if (systems.length === 0 || (systems.length === 1 && messages[0] === systems[0])) return messages;
+/** Text content of a system message for the wire notice/combination. */
+function chatSystemText(message: ChatMessage): string {
+  if (typeof message.content === "string") return message.content;
+  if (Array.isArray(message.content)) {
+    return message.content.map((part: unknown) => {
+      if (typeof part === "string") return part;
+      if (part && typeof part === "object" && (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string") {
+        return (part as { text: string }).text;
+      }
+      return "";
+    }).join("");
+  }
+  return message.content == null ? "" : String(message.content);
+}
 
-  const content: any[] = [];
-  systems.forEach((message, index) => {
+/**
+ * OpenAI-compatible chat endpoints expect leading system instructions at the start of the conversation. Leading
+ * system messages are combined there; a later system message (such as session Working memory) keeps its position as
+ * a labelled user-role system notice, matching the native wire adapters.
+ */
+function canonicalChatMessages(messages: ChatMessage[]): ChatMessage[] {
+  const leading: ChatMessage[] = [];
+  const rest: ChatMessage[] = [];
+  let seenNonSystem = false;
+  for (const message of messages) {
+    if (message.role === "system") {
+      if (!seenNonSystem) {
+        leading.push(message);
+        continue;
+      }
+      const text = chatSystemText(message);
+      if (text) rest.push({ role: "user", content: withSystemNotice(text) });
+      continue;
+    }
+    seenNonSystem = true;
+    rest.push(message);
+  }
+  if (leading.length === 0) return rest;
+  if (leading.length === 1) return [leading[0]!, ...rest];
+
+  const content: unknown[] = [];
+  leading.forEach((message, index) => {
     if (index > 0) content.push({ type: "text", text: "\n\n" });
     if (typeof message.content === "string") {
       if (message.content) content.push({ type: "text", text: message.content });
@@ -38,13 +73,16 @@ function canonicalChatMessages(messages: ChatMessage[]): ChatMessage[] {
       content.push({ type: "text", text: String(message.content) });
     }
   });
-  const systemContent = content.every((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")
+  const textPart = (part: unknown): part is { type: "text"; text: string } =>
+    Boolean(part) && typeof part === "object" && !Array.isArray(part) &&
+    (part as { type?: unknown }).type === "text" && typeof (part as { text?: unknown }).text === "string";
+  const systemContent = content.every(textPart)
     ? content.map((part) => part.text).join("")
     : content;
-  const firstSystem = systems[0];
+  const firstSystem = leading[0]!;
   return [
     { ...firstSystem, role: "system", content: systemContent },
-    ...messages.filter((message) => message.role !== "system"),
+    ...rest,
   ];
 }
 
