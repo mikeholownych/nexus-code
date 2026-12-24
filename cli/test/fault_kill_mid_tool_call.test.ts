@@ -94,8 +94,8 @@ test("SI-7 / G-AI-5: a SIGKILL during a non-idempotent tool call is never silent
   fs.mkdirSync(home, { recursive: true });
   const stateDir = path.join(root, "tasks");
   const workspace = makeRepo({ "README.md": "base\n" });
-  const counter = path.join(root, "counter.txt");
-  const commandPid = path.join(root, "command.pid");
+  const counter = path.join(workspace, "counter.txt");
+  const commandPid = path.join(workspace, "command.pid");
   const command = `echo $$ > '${commandPid}'; echo ran >> '${counter}'; exec sleep 20`;
   const gw: Gateway = await startGateway((n) =>
     n === 1
