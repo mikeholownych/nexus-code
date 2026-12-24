@@ -93,7 +93,7 @@ jobs:
           npm --prefix desktop run electron:install
           npm --prefix desktop run lint
           npm --prefix desktop run typecheck
-          npm --prefix desktop test
+          NEXUS_DESKTOP_LARGE_FIXTURE=1 npm --prefix desktop test
       - name: Linux containment helper
         if: runner.os == 'Linux'
         shell: bash
@@ -161,11 +161,10 @@ jobs:
           sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
           bash scripts/ensure-ci-bubblewrap.sh
           bash desktop/scripts/ci-bubblewrap.sh
+      - run: node desktop/scripts/ci-environment.mjs
       - name: Build and verify SDK and Desktop
         shell: bash
         run: |
-          export HOME="$(mktemp -d)"
-          export XDG_CONFIG_HOME="$HOME/.config" XDG_STATE_HOME="$HOME/.local/state" XDG_CACHE_HOME="$HOME/.cache" XDG_DATA_HOME="$HOME/.local/share"
           npm ci --prefix cli
           npm --prefix cli run build
           cargo build --release --locked --manifest-path core/Cargo.toml
