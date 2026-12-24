@@ -56,6 +56,8 @@ export type { AgentExecutorOptions } from "./operation_runner_execution.js";
 
 
 export interface UnitRunContext {
+  /** Process local display events for this unit. */
+  onDelegateDetail?(kind: import("../protocol.js").ChildKind, text: string): void;
   preparedInputs?: Record<string,string>;
   signal?: AbortSignal;
   objective: string;
@@ -130,7 +132,7 @@ export interface WorkUnitExecutor {
 
 export interface OperationRunnerOptions {
   /** A process-local presentation observer. No raw inputs or inferred permission crosses this boundary. */
-  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string}): void;
+  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string; detail?: {kind: import("../protocol.js").ChildKind; text: string}}): void;
   executor: WorkUnitExecutor;
   clock?: RecoveryClock;
   persist(state: DurableOperationState): void;
@@ -923,6 +925,11 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
+      onDelegateDetail: (kind, text) => {
+        if (!unit.role) return;
+        try { this.opts.onDelegate?.({ unitId: unit.id, profile: unit.role, detail: { kind, text } }); }
+        catch { reportOperationDiagnostic(this.opts.onDiagnostic, "scheduler", "event_callback_failed"); }
+      },
       operationId: this.state.id,
       memoryBatch,
       memoryWorkspace: this.opts.workspace ?? this.state.git?.repoRoot,

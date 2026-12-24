@@ -123,5 +123,15 @@
     "protocol": 1,
     "schemaSha256": "433757c5c0c468ba04457ed9d2d3920be514a88fda28d7e338d60fb9b25d7869",
     "note": "Add optional credential-free role route metadata to session.state for DX4; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "b03e9e66a1e1d0085e1529b2231d321ba98d0e225e8866d395d2865a347e0b24",
+    "note": "Add hunk_feedback_open to gate status when an open feedback session prevents qualification; additive sidecar protocol v1 reason."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "b0d72a1cd05552ed9e2afc435594595fa31fae048910cabcd9b21afd3c79d82f",
+    "note": "Add optional keyed child detail subscriptions and bounded snapshots for DX3; additive protocol v1 change."
   }
 ]

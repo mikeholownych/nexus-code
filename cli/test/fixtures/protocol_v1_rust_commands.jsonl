@@ -1,3 +1,5 @@
+{"key":{"child":"e1","parent":"p1","session":"s1"},"type":"child.subscribe","v":1}
+{"key":{"child":"e1","parent":"p1","session":"s1"},"type":"child.unsubscribe","v":1}
 {"client":{"name":"nexus-tui","version":"1.3.0"},"experimental":false,"id":"c1","protocol_max":1,"protocol_min":1,"type":"initialize","v":1}
 {"id":"c1","text":"fix\nit","type":"prompt.submit","v":1}
 {"id":"c1","text":"use tabs","type":"steer","v":1}
