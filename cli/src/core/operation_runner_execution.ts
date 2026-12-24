@@ -20,6 +20,7 @@ import { ROLE_PROFILES, SPECIALIST_CONTRACTS, isReadOnlyRole, isSpecialistRole, 
 import { applyProviderCatalog, ResourceRegistry, type ResourceConditionRecord, type ResourceDescriptor } from "./resources.js";
 import { turnSucceeded, type InferenceFailure, type TurnResult } from "./turn.js";
 import type { InputContext, UnitRunContext, WorkUnitExecutor } from "./operation_runner.js";
+import { refreshChildGate } from "./child_detail_gate.js";
 import { reportOperationDiagnostic, type OperationDiagnosticHandler } from "./operation_runner_diagnostics.js";
 import type { ObjectiveLedger } from "./objective.js";
 import { isTestPath } from "../tester.js";
@@ -628,6 +629,32 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const { inputs: effectiveInputs, why: inputWhy } = ctx.preparedInputs ? { inputs: ctx.preparedInputs, why: {} } : this.collectSpecialistInputs(unit, ctx, config.workspace, config.authoritativeVerifierCommand?.trim() || undefined);
       const inputFailure = this.specialistInputFailure(unit, effectiveInputs, inputWhy);
       if (inputFailure) return inputFailure;
+      if (ctx.onDelegateDetail && unit.role) {
+        const detail = ctx.onDelegateDetail;
+        const gate = () => refreshChildGate(config.workspace, detail);
+        gate();
+        detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: inputWhy, inputs: effectiveInputs ?? {} }), null, 2));
+        let lastRules: string | undefined;
+        const rules = () => {
+          const sources = agent.getSystemPromptContextSources?.();
+          if (!sources) return;
+          const text = sources.filter(s => s.sourceType === "project_rules")
+            .map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included";
+          if (text !== lastRules) { lastRules = text; detail("rules", text); }
+        };
+        agent.addObserver?.({
+          onActivity: e => { rules(); detail("progress", `${e.phase} · step ${e.step}`); },
+          onToolStart: e => {
+            rules();
+            const subject = e.args.path ?? e.args.file_path;
+            detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
+          },
+          onToolEnd: e => {
+            detail("tool", `${e.tool} · ${e.denied ? "denied" : e.success ? "succeeded" : "failed"}`);
+            gate();
+          },
+        });
+      }
       // Prompts render the effective inputs (collected, then the caller's); the stored unit keeps only the caller's.
       const promptUnit: WorkUnit = effectiveInputs === unit.inputs ? unit : { ...unit, inputs: effectiveInputs };
       if (unit.agentTaskId) {

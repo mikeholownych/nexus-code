@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::models::{AuthInfo, Connect, ConnectIntent, Fetch, Picker, PickerIntent, Step};
+use crate::protocol::child_detail::{ChildDetail, ChildKey};
 use crate::protocol::{
     Catalog, Command, Event, ReceiptSection, Review, Secret, SlashSpec, hello_mismatch,
 };
@@ -789,6 +790,8 @@ impl Gate {
 }
 
 pub struct LiveState {
+    pub child_detail: Option<ChildDetail>,
+    child_stream_supported: bool,
     pub plan: Vec<crate::protocol::PlanPhase>,
     pub session_files: Option<crate::protocol::SessionFiles>,
     pub waiver: Option<crate::protocol::Waiver>,
@@ -882,6 +885,8 @@ pub struct LiveState {
 impl LiveState {
     pub fn new() -> Self {
         LiveState {
+            child_detail: None,
+            child_stream_supported: false,
             plan: Vec::new(),
             session_files: None,
             waiver: None,
@@ -1333,9 +1338,12 @@ impl LiveState {
                 commands,
                 protocol_min,
                 protocol_max,
+                capabilities,
                 ..
             } => match hello_mismatch(protocol, protocol_min, protocol_max) {
                 None => {
+                    self.child_stream_supported =
+                        capabilities.iter().any(|c| c == "child.subscribe");
                     self.commands = commands;
                     self.link = Link::Ready;
                 }
@@ -1343,6 +1351,34 @@ impl LiveState {
             },
             // Never requested (see above); a stray one changes nothing.
             Event::Initialized { .. } => {}
+            Event::ChildDetail { event } => {
+                if let Some(detail) = &mut self.child_detail {
+                    if detail.event(event) {
+                        self.outbox.push(Action::Send(Command::ChildSubscribe {
+                            key: detail.key.clone(),
+                        }));
+                    }
+                }
+            }
+            Event::ChildSnapshot { snapshot } => {
+                if let Some(detail) = &mut self.child_detail {
+                    detail.snapshot(snapshot);
+                }
+            }
+            Event::Error { id: Some(id), .. }
+                if self
+                    .child_detail
+                    .as_ref()
+                    .is_some_and(|d| id == format!("child:{}", d.key.child)) =>
+            {
+                self.child_detail = None;
+                if let Some(Overlay::Detail(panel)) = &self.overlay {
+                    self.outbox.push(Action::Send(Command::ToolDetail {
+                        id: panel.request.clone(),
+                        evidence: panel.evidence.clone(),
+                    }));
+                }
+            }
             // Only an experimental protocol client requests resume; the TUI never sends it.
             Event::SessionResumed { .. } => {}
             Event::GateStatusResult { id, status, waiver } => {
@@ -1386,6 +1422,15 @@ impl LiveState {
                 endpoint_kind,
                 role_routes,
             } => {
+                if self.session.session_id != session
+                    && let Some(child) = self.child_detail.take()
+                {
+                    self.outbox
+                        .push(Action::Send(Command::ChildUnsubscribe { key: child.key }));
+                    if matches!(self.overlay, Some(Overlay::Detail(_))) {
+                        self.overlay = None;
+                    }
+                }
                 self.session_received = true;
                 self.workspace = workspace;
                 self.plan = plan;
@@ -1785,6 +1830,10 @@ impl LiveState {
                 subject,
                 review,
             } => {
+                if let Some(child) = self.child_detail.take() {
+                    self.outbox
+                        .push(Action::Send(Command::ChildUnsubscribe { key: child.key }));
+                }
                 let lines = review_lines(review.as_ref().unwrap_or(&Review::Unknown));
                 let text: String = lines
                     .iter()
@@ -2171,6 +2220,7 @@ impl LiveState {
 
     /// The sidecar stopped or broke protocol; nothing still running can finish.
     pub fn fail(&mut self, reason: String, code: Option<i32>, stderr: Vec<String>) {
+        self.child_detail = None;
         self.waiver = None;
         self.gate = Gate::Pending;
         self.gate_request = None;
@@ -2212,6 +2262,7 @@ impl LiveState {
     }
 
     pub fn restarted(&mut self) {
+        self.child_detail = None;
         self.waiver = None;
         self.gate = Gate::Pending;
         self.gate_request = None;
@@ -2671,7 +2722,13 @@ impl LiveState {
 
     fn on_help_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q') => self.overlay = None,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q') => {
+                self.overlay = None;
+                if let Some(detail) = self.child_detail.take() {
+                    self.outbox
+                        .push(Action::Send(Command::ChildUnsubscribe { key: detail.key }));
+                }
+            }
             code => self.scroll_overlay(code),
         }
     }
@@ -4474,6 +4531,23 @@ impl LiveState {
             record: Loaded::Waiting,
             scroll: 0,
         }));
+        if self.child_stream_supported
+            && matches!(&self.overlay, Some(Overlay::Detail(d)) if d.tool == "spawn_subagent")
+            && let Some(Entry::Tool { call_id, .. }) =
+                self.selected.and_then(|i| self.transcript.get(i))
+            && let Some(session) = self.session.session_id.clone()
+            && [session.as_str(), call_id.as_str(), evidence.as_str()]
+                .iter()
+                .all(|v| !v.is_empty() && v.len() <= 160)
+        {
+            let key = ChildKey {
+                session,
+                parent: call_id.clone(),
+                child: evidence,
+            };
+            self.child_detail = Some(ChildDetail::new(key.clone()));
+            return Some(Action::Send(Command::ChildSubscribe { key }));
+        }
         Some(Action::Send(Command::ToolDetail {
             id: request,
             evidence,
@@ -4992,6 +5066,45 @@ mod tests {
         state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
         state.apply(ev(r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false}"#));
         state
+    }
+
+    #[test]
+    fn dx3_delegate_subscription_restores_focus_and_draft() {
+        let mut state = ready();
+        state.session.session_id = Some("s".into());
+        state.child_stream_supported = true;
+        type_text(&mut state, "draft");
+        state.apply(ev(r#"{"v":1,"type":"tool.start","turn_id":"t","call_id":"p","tool":"spawn_subagent","subject":"reviewer","evidence":"e1"}"#));
+        state.focus = Focus::Transcript;
+        state.selected = Some(0);
+        state.scroll_back = 17;
+        let key = ChildKey {
+            session: "s".into(),
+            parent: "p".into(),
+            child: "e1".into(),
+        };
+        assert_eq!(
+            state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::Send(Command::ChildSubscribe { key: key.clone() }))
+        );
+        state.apply(ev(r#"{"v":1,"type":"child.snapshot","snapshot":{"session":"s","parent":"p","child":"e1","seq":1,"lost":true,"events":[],"decisions":{"gate":"blocked"}}}"#));
+        state.apply(ev(r#"{"v":1,"type":"child.detail","event":{"session":"s","parent":"other","child":"e1","seq":2,"kind":"tool","text":"private"}}"#));
+        assert_eq!(state.child_detail.as_ref().unwrap().seq, 1);
+        state.apply(ev(r#"{"v":1,"type":"child.detail","event":{"session":"s","parent":"p","child":"e1","seq":3,"kind":"tool","text":"read"}}"#));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ChildSubscribe { key: key.clone() })]
+        );
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ChildUnsubscribe { key })]
+        );
+        assert_eq!(state.focus, Focus::Transcript);
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.scroll_back, 17);
+        state.focus = Focus::Composer;
+        assert!(state.composer.text().contains("draft"));
     }
 
     fn type_text(state: &mut LiveState, text: &str) {

@@ -2520,6 +2520,26 @@ export class AutonomousAgent {
     this.observer = observer;
   }
 
+  public addObserver(observer: AgentObserver | undefined): void {
+    if (!observer) return;
+    const previous = this.observer;
+    if (!previous) {
+      this.observer = observer;
+      return;
+    }
+    const combined: Record<string, unknown> = { ...previous };
+    for (const [key, next] of Object.entries(observer)) {
+      const current = combined[key];
+      combined[key] = typeof current === "function" && typeof next === "function"
+        ? (...args: unknown[]) => {
+            current.apply(previous, args);
+            next.apply(observer, args);
+          }
+        : next;
+    }
+    this.observer = combined as AgentObserver;
+  }
+
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
     return this.completionSummary;
   }
@@ -7094,6 +7114,7 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       let inputState = state;
       for (const call of parsed.toolCalls) {
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
