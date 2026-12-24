@@ -132,6 +132,8 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | `deny` | `id` | No to the pending `approval.request` with this `id`: the call does not run. `NO_PENDING_APPROVAL` when no such request is open. |
 | `answer` | `id`, `option`, `question` | The operator's decision (`option`: `approve` or `decline`) on the question a turn ended with (`question`: the 12-hex-character id in `turn.needsInput`). Recorded now, applied when the next turn reaches that decision; acknowledged with a `notice`. |
 | `checkpoint.choice` | `choice`, `id` | The answer to the pending `checkpoint.choice.request` with this `id`. `NOT_FOUND` when none is open; `BAD_REQUEST` when the choice is not offered. |
+| `child.subscribe` | `key` | Subscribe to one keyed child record; the server sends its current `child.snapshot` and subsequent `child.detail` events. |
+| `child.unsubscribe` | `key` | Stop receiving updates for this child key. |
 | `slash` | `args`, `command`, `id` | Run a command of the catalogue `hello.commands` (`command` is its name, with or without the leading slash; `args` as typed). Answered with `slash.result`. |
 | `tool.detail` | `evidence`, `id` | Ask for the full record of the tool call whose `tool.start` carried this `evidence`. Answered with the `tool.detail` event, or `NOT_FOUND`. |
 | `receipt` | `id` | Ask for the evidence receipt of the last turn. Answered with the `receipt` event. |
@@ -166,6 +168,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `detail_capped`, `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
 | `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
+| `child.detail` | `event` | One bounded event from a subscribed child, with its key, sequence, kind and text. |
+| `child.snapshot` | `snapshot` | Current bounded child history and decisions for a subscribed key. |
 | `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. Optional: `receipt_id`, `usage`. |
 | `slash.result` | `command`, `id`, `output`, `success` | Outcome of a `slash` command. Optional: `format`, `composer`, `clipboard`, `prompt` (the command started a turn whose events follow under the same id). |
 | `notice` | `text` | A message for the operator. A later notice with the same `key` replaces the earlier one. Optional: `key`, `detail`. |
@@ -207,9 +211,9 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 | Capability | The sidecar accepts |
 |---|---|
 | `answer` | `answer` |
+| `checkpoint.choice` | `checkpoint.choice`, the reply to `checkpoint.choice.request` |
 | `child.subscribe` | `child.subscribe`, answered with `child.snapshot` |
 | `child.unsubscribe` | `child.unsubscribe` |
-| `checkpoint.choice` | `checkpoint.choice`, the reply to `checkpoint.choice.request` |
 | `gate.status` | `gate.status` |
 | `model.select` | `model.select`, answered with `model.result` |
 | `models.list` | `models.list`, answered with `models.catalog` |
@@ -235,7 +239,7 @@ A real session, replayed by the test suite from `cli/test/fixtures/wire/turn.jso
 
 <!-- example: turn -->
 ```text
-S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
+S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","child.subscribe","child.unsubscribe","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 C: {"v":1,"type":"prompt.submit","id":"t1","text":"what is here?"}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
