@@ -105,6 +105,15 @@ app.whenReady().then(() => {
     return entry.session.rollback();
   });
   handle("workspace.checkRuntime", entry => entry.session.checkRuntime());
+  handle("workspace.exportEvidence", async (entry, arg) => {
+    const turnId = z.string().uuid().parse(arg);
+    const { preview } = await entry.session.feature("agent.export", { turnId });
+    const selected = await dialog.showSaveDialog(entry.window, { title: "Save redacted evidence", defaultPath: "nexus-evidence.json",
+      filters: [{ name: "JSON", extensions: ["json"] }] });
+    if (selected.canceled || !selected.filePath) throw new DesktopError("cancelled", "Cancelled");
+    await fs.writeFile(selected.filePath, preview + "\n", { mode: 0o600 });
+    return { saved: true };
+  });
   handle("workspace.read", (entry, arg) => entry.session.read(z.array(z.string().max(255)).min(1).max(128).parse(arg)));
   handle("workspace.close", async entry => { await entry.session.close(); entry.profile = undefined; });
   for (const method of Object.keys(featureOperations) as (keyof typeof featureOperations)[]) {

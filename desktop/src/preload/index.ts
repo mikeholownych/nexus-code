@@ -29,6 +29,7 @@ const bridge = {
   switchWorktree: (root: string) => ipcRenderer.invoke("workspace.worktree", root),
   rollback: () => ipcRenderer.invoke("workspace.rollback"),
   checkRuntime: () => ipcRenderer.invoke("workspace.checkRuntime"),
+  exportEvidence: (turnId: string) => ipcRenderer.invoke("workspace.exportEvidence", turnId),
   read: (segments: string[]) => ipcRenderer.invoke("workspace.read", segments),
   importAlias: (alias: string) => ipcRenderer.invoke("profiles.importAlias", alias),
   listProfiles: () => ipcRenderer.invoke("profiles.list"),

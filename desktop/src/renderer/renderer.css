@@ -63,3 +63,13 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 20px; }
 .zones { flex: 1; min-height: 0; height: auto; }
 .fileActions { display: flex; gap: 2px; padding-left: 8px; }
 .fileActions button { font-size: 11px; padding: 2px 4px; }
+
+.agentPanel { border-top: 1px solid #262930; padding-top: 12px; overflow-wrap: anywhere; }
+.agentPanel label { display: block; margin: 8px 0; }
+.agentPanel textarea, .agentPanel select, .agentPanel input { width: 100%; }
+.agentPanel textarea { min-height: 80px; resize: vertical; }
+.agentPanel .card { background: #14171d; border: 1px solid #262930; padding: 8px; margin: 8px 0; }
+.agentPanel pre, .agentPanel .dialog pre { white-space: pre-wrap; overflow: auto; max-height: 260px; }
+.agentPanel .timeline { padding-left: 22px; max-height: 300px; overflow: auto; }
+
+.agentPanel .changeCompare { height: 320px; }

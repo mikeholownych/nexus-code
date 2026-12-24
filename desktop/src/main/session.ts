@@ -1,5 +1,6 @@
 import * as fs from "node:fs/promises";
 import { HostSupervisor } from "../host/supervisor.js";
+import { agentOperations } from "../contracts/agent.js";
 import { DesktopError, type Scope, type Output, type Input, type Method } from "../contracts/protocol.js";
 import { WorkspaceSession } from "../contracts/session.js";
 import { workspaceUri } from "../contracts/uri.js";
@@ -71,7 +72,7 @@ export class Session {
       this.host = host;
       const opened = await host.open(root, true);
       this.scope = { workspaceId: opened.workspaceId, generation: opened.generation };
-      const known = ["fs.read", "health.heartbeat", "workspace.close", "runtime.check",
+      const known = [...Object.keys(agentOperations) as (keyof typeof agentOperations)[], "fs.read", "health.heartbeat", "workspace.close", "runtime.check",
         "fs.document", "fs.write", "fs.create", "fs.move", "fs.remove", "fs.list", "fs.find", "fs.observe", "search.preview", "search.cancel", "search.apply",
         "git.inspect", "git.patch", "git.stage", "git.stageFile", "git.commit", "git.resolve", "pty.start", "pty.input", "pty.resize",
         "language.start", "language.call", "debug.start", "debug.call", "tests.discover", "tests.run"] as const;

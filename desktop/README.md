@@ -1,10 +1,16 @@
 # Nexus Desktop
 
-The Desktop workbench provides local and SSH workspaces, a persistent three-zone layout, Monaco editing, file search and revision checked saves, Git review, native terminals and tasks, and language and debug bridges. Agent session workflows remain a later milestone.
+The Desktop workbench provides local and SSH workspaces, a persistent three-zone layout, Monaco editing, file search and revision checked saves, Git review, native terminals and tasks, and language and debug bridges. The agent rail provides scoped sessions, context attachments, action review, change previews and receipt inspection.
 
 Use the activity rail to switch views. Ctrl/Cmd+P opens files, Ctrl/Cmd+Shift+P opens commands, Ctrl/Cmd+S saves the active buffer, Ctrl/Cmd+1 toggles the explorer, and Ctrl/Cmd+` toggles output. Ctrl/Cmd plus or minus changes zoom; Ctrl/Cmd+0 resets it. Drafts are saved locally for recovery. Resolve external conflicts in the editor before saving.
 
 Language and debug tools run on the selected host. Install and expose `typescript-language-server`, `rust-analyzer`, `js-debug-adapter`, or `lldb-dap` on that host as needed. Debug adapter support depends on the installed adapter's stdio protocol. Tasks and tests execute project code after confirmation. Git staging binds selections to the reviewed HEAD and index.
+## Agent sessions
+
+Plan and Verify use read-only sessions. Execute requires a qualified host sandbox and reviews each action once. Changing modes can restart the sidecar and restore the saved session. Model discovery runs only on request; a selected route must be reset before switching to a read-only session. Unknown usage and unavailable child details remain labeled as such. Scoped sandbox waivers are unavailable until the host exposes an independently authorized grant.
+
+Attachments show the saved revision or the unsaved buffer being sent to the selected host. Approval checks the current workspace and target again. Receipt previews retain the reported outcome separately from execution; refreshing the gate checks the current worktree receipt. Export previews contain bounded metadata and omit raw tool output and prompts.
+
 ## Development
 
 Use Node 22 or 24 and install the locked dependencies with `npm ci` from this directory. Run `npm run electron:install` to download and verify the platform binary. Run `npm run build`, `npm run lint`, `npm run typecheck` and `npm test`. Launch with `npm start`. On Linux the enforcement tests require Bubblewrap, working user namespaces and OpenSSH server/client tools. The window smoke test requires a graphical display, or `xvfb-run -a npm run smoke` on Linux.
@@ -33,6 +39,6 @@ Main owns the native picker, trust prompts, profile store and per-window connect
 
 SSH provisioning requires Python 3 and OpenSSL on the remote Linux host. It streams the bundled archive, verifies the signed inventory and activates an immutable generation after a successful handshake. The previous generation is retained and can be verified and reconnected through the rollback action. Activation follows a successful handshake. Each active session uses one SSH stdio connection. Authentication uses the configured identity or SSH agent. Connection cancellation stops the local SSH process and the remote lease expires independently.
 
-Bubblewrap uses separate namespaces and can add Landlock restrictions. The Linux facility probe reports Landlock and unshare availability separately. Seatbelt and Windows AppContainer are probed on their execution hosts. The probe checks allowed writes, denied outside access, descendant inheritance and network denial. Sandbox posture stays blocked when enforcement cannot be observed. Agent execution remains unavailable until the later session integration binds SDK actions to the policy authority.
+Bubblewrap uses separate namespaces and can add Landlock restrictions. The Linux facility probe reports Landlock and unshare availability separately. Seatbelt and Windows AppContainer are probed on their execution hosts. The probe checks allowed writes, denied outside access, descendant inheritance and network denial. Sandbox posture stays blocked when enforcement cannot be observed. Agent execution requires a successful host probe; Windows agent execution remains blocked pending qualified integration.
 
 The source tests and development smoke do not establish signed installed qualification. Native macOS and Windows execution, signing, notarization, remote ARM qualification, and installer upgrade and removal require their respective protected environments.

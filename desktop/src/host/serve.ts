@@ -8,6 +8,8 @@ import { Files } from "./files.js";
 import { Git } from "./git.js";
 import { Terminals } from "./terminals.js";
 import { Tools } from "./agents.js";
+import { Agent } from "./agent.js";
+import { agentOperations } from "../contracts/agent.js";
 import { Tests } from "./tests.js";
 import { probe, type Policy } from "../sandbox/adapter.js";
 import * as path from "node:path";
@@ -16,8 +18,8 @@ import { existsSync } from "node:fs";
 export function serve(): void {
   const decoder = new FrameDecoder();
   let workspace: Workspace | undefined;
-  let files: Files, git: Git, terminals: Terminals, tools: Tools, tests: Tests;
-  const capabilities = ["fs.document", "fs.write", "fs.create", "fs.move", "fs.remove", "fs.list", "fs.find", "fs.observe", "search.preview", "search.cancel", "search.apply", "git.inspect", "git.patch", "git.stage", "git.stageFile", "git.commit", "git.resolve", "pty.start", "pty.input", "pty.resize", "language.start", "language.call", "debug.start", "debug.call", "tests.discover", "tests.run"];
+  let files: Files, git: Git, terminals: Terminals, tools: Tools, tests: Tests, agent: Agent;
+  const capabilities = [...Object.keys(agentOperations), "fs.document", "fs.write", "fs.create", "fs.move", "fs.remove", "fs.list", "fs.find", "fs.observe", "search.preview", "search.cancel", "search.apply", "git.inspect", "git.patch", "git.stage", "git.stageFile", "git.commit", "git.resolve", "pty.start", "pty.input", "pty.resize", "language.start", "language.call", "debug.start", "debug.call", "tests.discover", "tests.run"];
   const searches = new Map<string, AbortController>();
   let opening = false;
   let negotiated = false;
@@ -64,6 +66,7 @@ export function serve(): void {
         const helper = path.join(__dirname, "NexusContainment.exe");
         terminals = new Terminals(opened, streams, existsSync(helper) ? helper : process.env.NEXUS_TEST_WINDOWS_HELPER);
         tools = new Tools(opened, files, streams); tests = new Tests(opened, files, streams);
+        agent = new Agent(opened, files, streams, posture, __dirname);
         lastHeartbeat = Date.now();
         return { ...opened.scope, root: opened.root, displayPath: opened.displayPath, posture };
       } finally { opening = false; }
@@ -74,6 +77,23 @@ export function serve(): void {
       if (!existsSync(path.join(__dirname, "cli/dist/lib.js"))) throw new DesktopError("unavailable", "Bundled SDK unavailable");
       const sdk = await connectReadOnlySdk(__dirname, root, signal);
       try { return { sdk: 3, sidecar: sdk.protocol }; } finally { await sdk.close(); }
+    },
+    "agent.info": p => { requireScope(p as Scope); return agent.info(); },
+    "agent.models": p => { requireScope(p as Scope); return agent.models(); },
+    "agent.route": p => { const v = p as Scope & { provider: string; model: string }; requireScope(v); return agent.route({ provider: v.provider, model: v.model }); },
+    "agent.resetRoute": p => { requireScope(p as Scope); return agent.resetRoute(); },
+    "agent.child": p => { const v = p as Scope & { turnId: string; callId: string }; requireScope(v); return agent.childDetail(v.turnId, v.callId); },
+    "agent.hunk": p => { const v = p as Scope & { turnId: string; hunkId: string }; requireScope(v); return agent.hunk(v.turnId, v.hunkId); },
+    "agent.restore": p => { const v = p as Scope & { session: string }; requireScope(v); return agent.restore(v.session); },
+    "agent.submit": p => { const v = p as Scope & { intent: Parameters<Agent["submit"]>[0]; prompt: string; files: Parameters<Agent["submit"]>[2]; operationId: string }; requireScope(v); return agent.submit(v.intent, v.prompt, v.files, v.operationId); },
+    "agent.answer": p => { const v = p as Scope & { turnId: string; requestId: string; actionDigest: string; decision: "approve" | "deny" }; requireScope(v); return agent.answer({ turnId: v.turnId, requestId: v.requestId, actionDigest: v.actionDigest }, v.decision); },
+    "agent.stop": p => { const v = p as Scope & { turnId: string }; requireScope(v); return agent.stop(v.turnId); },
+    "agent.waiver": p => { requireScope(p as Scope); return { available: false }; },
+    "agent.gate": p => { requireScope(p as Scope); return agent.gate(); },
+    "agent.inspectReceipt": p => { const v = p as Scope & { turnId: string }; requireScope(v); return agent.receipt(v.turnId); },
+    "agent.export": p => {
+      const v = p as Scope & { turnId: string }; requireScope(v);
+      return { preview: agent.exportEvidence(v.turnId) };
     },
     "fs.read": async p => {
       const v = p as Scope & { uri: string };
@@ -140,7 +160,7 @@ export function serve(): void {
     if (Date.now() - lastHeartbeat > LIMITS.leaseMs) shutdown(1);
   }, LIMITS.heartbeatMs);
   function shutdown(code: number): void {
-    clearInterval(timer); server.close(); for (const s of searches.values()) s.abort(); files?.close(); tools?.close(); closing = true;
+    clearInterval(timer); server.close(); for (const s of searches.values()) s.abort(); files?.close(); tools?.close(); void agent?.close(); closing = true;
     process.stdin.destroy(); process.stdout.end(() => process.exit(code));
   }
   process.stdin.on("data", (chunk: Buffer) => {

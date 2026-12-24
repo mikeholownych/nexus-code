@@ -5,6 +5,7 @@ import { Editor, DiffEditor, restoreNewlines } from "./editor.js";
 import { GitPanel } from "./git-panel.js";
 import { TerminalPane } from "./terminal.js";
 import { LanguagePanel } from "./language-panel.js";
+import { AgentPanel } from "./agent-panel.js";
 
 type Doc = Output<"fs.document"> & { value: string; conflict?: Output<"fs.document">; model: number };
 type Layout = { left: number; right: number; drawer: number; explorer: boolean; agent: boolean; bottom: boolean };
@@ -296,7 +297,7 @@ export function Workbench({ connected, root, workspaceKey, hosts, policy, report
             }} report={report} />}
         </div>}
       </section>
-      {layout.agent && <aside className="inspector" aria-label="Execution inspector">{policy}
+      {layout.agent && <aside className="inspector" aria-label="Execution inspector">{policy}{<AgentPanel connected={connected} root={workspaceKey} host={display} documents={docs} report={report} />}
         <Resize label="Inspector width" value={layout.right} min={240} max={600} change={v => resize("right", v)} />
       </aside>}
     </div>
