@@ -49,3 +49,12 @@ test("ordinary batch files cannot silently discard approved-plan checks", () => 
     verificationChecks: [{ id: "check", purpose: "Verify", command: "npm test", requirement: "required" }],
   }), /typed verification checks require an accepted plan/);
 });
+
+test("batch ids validate their normalized suffix at the shared validation boundary", () => {
+  const base = { objective: "Work", units: [{ id: "one", prompt: "Do work" }] };
+  assert.throws(() => validateBatchSpec({ ...base, id: "batch-" }), /maximum 154 characters/);
+  assert.throws(() => validateBatchSpec({ ...base, id: "x".repeat(155) }), /maximum 154 characters/);
+  assert.equal(validateBatchSpec({ ...base, id: "x".repeat(154) }).id?.length, 154);
+  assert.equal(validateBatchSpec({ ...base, id: `batch-${"x".repeat(154)}` }).id?.length, 160);
+  assert.equal(validateBatchSpec(base).objective, "Work");
+});

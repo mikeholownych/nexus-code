@@ -43,21 +43,33 @@ class WorkerFailure extends Error {
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** One JSON line per event, secrets redacted, bounded. Appending never throws into the run. */
-function eventLog(paths: RunnerPaths, id: string): (event: Record<string, unknown>) => void {
+export function createJobEventLog(paths: RunnerPaths, id: string): (event: Record<string, unknown>) => void {
   const file = paths.events(id);
   let size = 0;
   try { size = fs.statSync(file).size; } catch { /* not written yet */ }
+  const reserve = 4096;
   let full = size >= EVENT_LOG_LIMIT;
+  if (!full && size > 0) {
+    try {
+      const fd = fs.openSync(file, "r");
+      try {
+        const tail = Buffer.alloc(Math.min(size, reserve));
+        fs.readSync(fd, tail, 0, tail.length, size - tail.length);
+        full = tail.toString("utf8").includes('"type":"LOG_TRUNCATED"');
+      } finally { fs.closeSync(fd); }
+    } catch { /* append may still succeed */ }
+  }
   return (event) => {
     if (full) return;
     try {
       let line = `${redactSecrets(JSON.stringify({ at: new Date().toISOString(), ...event }))}\n`;
-      if (size + line.length > EVENT_LOG_LIMIT) {
+      if (size + Buffer.byteLength(line) > EVENT_LOG_LIMIT - reserve) {
         full = true;
         line = `${JSON.stringify({ at: new Date().toISOString(), type: "LOG_TRUNCATED" })}\n`;
+        if (size + Buffer.byteLength(line) > EVENT_LOG_LIMIT) return;
       }
       appendPrivateFile(file, line);
-      size += line.length;
+      size += Buffer.byteLength(line);
     } catch {
       // The log is for the operator; the operation record is the truth.
     }
@@ -79,6 +91,7 @@ async function ownAttempt(paths: RunnerPaths, id: string): Promise<{ job: JobRec
 function createOperation(job: JobRecord, spec: OperationSpec, config: HarnessConfig, remainingMs: number): DurableOperationState {
   const policy = mergeOperationPolicy(config.operationPolicy, spec.policy) as Partial<OperationPolicy> | undefined;
   const state = newOperation(job.operationId, spec.objective, spec.units, normalizeResources(spec, config, createOperationAccountIdentity(credentialStorageHome())), Date.now(), policy);
+  state.discoverCatalog = spec.discoverCatalog ?? false;
   // An in-process wait must not outlive the job.
   if (Number.isFinite(remainingMs)) state.policy.maxWaitMs = Math.max(1, Math.min(state.policy.maxWaitMs ?? Infinity, remainingMs));
   if (spec.boundaries) state.boundaries = parseBoundaryRules(spec.boundaries);
@@ -146,7 +159,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
     // acknowledge the stale-driver pause without allowing the automatic crash-recovery path to clear it.
     const operatorResumingBlockedJob = attempt.n > 1 && job.attempts[attempt.n - 2]?.end?.reason === "exited";
 
-    const log = eventLog(paths, id);
+    const log = createJobEventLog(paths, id);
     log({ type: "WORKER_STARTED", attempt: attempt.n, resumed: existing });
     const controller = new AbortController();
     const cancel = () => controller.abort();
@@ -180,6 +193,7 @@ export async function runJobWorker(id: string, options: JobWorkerOptions = {}): 
         workspace: config.workspace,
         executor: new AgentWorkUnitExecutor({
           baseConfig: config,
+          discoverCatalog: spec.discoverCatalog === true,
           createAgent: (agentConfig, depth, agentOptions) => {
             const agent = new AutonomousAgent(agentConfig, depth, undefined, { durable: true, role: agentOptions?.role, unitId: agentOptions?.unitId });
             agent.setApprovalPolicy(new UnattendedApprovalPolicy(job.policy));

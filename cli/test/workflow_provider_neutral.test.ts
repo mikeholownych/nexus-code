@@ -85,6 +85,7 @@ function setup(label: string) {
     shell: "bash",
     approvalMode: "auto",
     fullAccess: true,
+    sandbox: "auto",
     trustedDeliverableFiles: ["src/provider-proof.js"],
     // This command performs a real workspace assertion and emits a recognized test count for Nexus' verifier parser.
     authoritativeVerifierCommand: "npm test",

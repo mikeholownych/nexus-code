@@ -33,6 +33,12 @@ export function escapedJson(value: unknown): string {
   return JSON.stringify(value).replace(/[^\x20-\x7e]/g, (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`).replace(/=/g, "\\u003d");
 }
 
+/** Canonical path payload shared by previews and delivered file-change events. */
+export function changedPathPayload(paths: readonly string[], morePaths = 0): { paths: string[]; morePaths: number } {
+  const sorted = [...new Set(paths)].sort();
+  return { paths: sorted.slice(0, EVENT_MAX_PATHS), morePaths: morePaths + Math.max(0, sorted.length - EVENT_MAX_PATHS) };
+}
+
 /** The data block for an event: one escaped JSON line between two marker lines, at most `EVENT_BLOCK_MAX` characters. */
 export function eventDataBlock(spec: Pick<TriggerSpec, "id">, event: TriggerEvent): string {
   const head = `=== UNTRUSTED EVENT DATA BEGIN (trigger ${spec.id}, ${event.kind} event ${event.id}) ===`;
@@ -40,8 +46,9 @@ export function eventDataBlock(spec: Pick<TriggerSpec, "id">, event: TriggerEven
   const tail = "=== UNTRUSTED EVENT DATA END ===";
   const frame = (payload: string) => [head, note, payload, tail].join("\n");
   if (event.kind === "file-change") {
-    const paths = (event.paths ?? []).slice(0, EVENT_MAX_PATHS).map((p) => (p.length > EVENT_MAX_PATH_CHARS ? `${p.slice(0, EVENT_MAX_PATH_CHARS)}...` : p));
-    let more = (event.morePaths ?? 0) + Math.max(0, (event.paths ?? []).length - paths.length);
+    const payload = changedPathPayload(event.paths ?? [], event.morePaths);
+    const paths = payload.paths.map((p) => (p.length > EVENT_MAX_PATH_CHARS ? `${p.slice(0, EVENT_MAX_PATH_CHARS)}...` : p));
+    let more = payload.morePaths;
     for (;;) {
       const text = frame(escapedJson({ changedPaths: paths, morePaths: more }));
       if (text.length <= EVENT_BLOCK_MAX || paths.length === 0) return text;

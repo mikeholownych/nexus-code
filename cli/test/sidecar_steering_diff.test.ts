@@ -465,3 +465,20 @@ test("a cancelled steering echo stays bounded even when the client retains more 
     assert.equal(wire.text, length <= 64_000 ? text : text.slice(0, 64_000) + `…[truncated ${length - 64_000} chars]`);
   }
 });
+
+test("shutdown returns every deferred message once and never starts it", async () => {
+  await withSidecar(() => ({ kind: "text", content: "unused" }), async ({ server, events, send, app }) => {
+    let release!: () => void;
+    const gate = new Promise<void>(r => { release = r; });
+    (server as any).runJob("held", undefined, async () => gate);
+    app.getAgent().queueSteering = () => ({ status: "no_active_turn" });
+    await send({ type: "steer", id: "one", text: "first" });
+    await send({ type: "steer", id: "two", text: "second" });
+    const closing = send({ type: "shutdown" });
+    const cancelling = send({ type: "cancel" });
+    release();
+    await Promise.all([closing, cancelling, send({ type: "shutdown" })]);
+    assert.deepEqual(events.filter(e => e.type === "steer.ack" && e.status === "cancelled").map(e => [e.id, e.text]), [["one", "first"], ["two", "second"]]);
+    assert.equal(events.some(e => e.type === "turn.result"), false);
+  });
+});

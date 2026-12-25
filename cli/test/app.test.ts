@@ -151,6 +151,10 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
       receipt,
     });
     app.checkpointState();
+    // A durable receipt alone is historical evidence, not the agent's active selection.
+    assert.equal(app.getActiveValidationReceipt(), null);
+    // Supply the selected receipt to exercise the dashboard projection independently of verification.
+    (app.getAgent() as unknown as { activeValidationReceipt: typeof receipt }).activeValidationReceipt = receipt;
 
     // Render snapshot directly from ApplicationCore
     const dashboard = new TerminalDashboard(app);

@@ -96,3 +96,14 @@ test("the trigger state directory and limiter snapshot are protected paths: the 
     assert.equal(sm.isPathProtected("src/triggers.ts").protected, false);
   } finally { fs.rmSync(ws, { recursive: true, force: true }); }
 });
+
+
+test("question marks consume one Unicode code point and recursive stars include newlines", async () => {
+  const { globToRegExp } = await import("../src/core/trigger_paths.js");
+  assert.equal(globToRegExp("src/?.ts").test("src/😀.ts"), true);
+  assert.equal(globToRegExp("src/??.ts").test("src/😀.ts"), false);
+  assert.equal(globToRegExp("src/**/*.ts").test("src/a\nb/x.ts"), true);
+  assert.equal(globToRegExp("src/**/*.ts").test("src/x.ts"), true);
+  assert.equal(globToRegExp("src/*.ts").test("src/a/x.ts"), false);
+  assert.equal(globToRegExp("src/x.ts").test("src/xXts"), false);
+});
