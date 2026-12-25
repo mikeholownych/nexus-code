@@ -3994,14 +3994,21 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             success: true,
             text,
             diff: true,
+            truncated,
         } => {
-            if let Some(lines) = diff_view::workspace_lines(
+            if let Some(mut lines) = diff_view::workspace_lines(
                 text,
                 ctx.pal,
                 width,
                 ctx.selected.then_some(highlight),
                 ctx.review_hint,
             ) {
+                if *truncated {
+                    lines.push(Line::from(Span::styled(
+                        "  Output limit reached; inspect the workspace for the rest.",
+                        Style::default().fg(theme::MUTED),
+                    )));
+                }
                 return lines;
             }
             lines.extend(text.split('\n').map(|row| {
@@ -4376,6 +4383,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             success,
             text,
             diff,
+            truncated,
         } => {
             let base = if *success {
                 white
@@ -4390,6 +4398,12 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 };
                 Line::from(Span::styled(format!("  {}", expand_tabs(row)), style))
             }));
+            if *truncated {
+                lines.push(Line::from(Span::styled(
+                    "  Output limit reached; inspect the workspace for the rest.",
+                    Style::default().fg(theme::MUTED),
+                )));
+            }
         }
         Entry::Info(text) | Entry::Status { text, .. } => lines.push(Line::from(Span::styled(
             format!("  · {}", one_line(text)),
@@ -6958,11 +6972,13 @@ mod tests {
                 success: true,
                 text: "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new".into(),
                 diff: true,
+                truncated: false,
             },
             Entry::Output {
                 success: false,
                 text: "Commit failed: nothing staged".into(),
                 diff: false,
+                truncated: false,
             },
             Entry::Info("Resumed session a.".into()),
         ];
@@ -8829,6 +8845,7 @@ mod diff_tests {
             success: true,
             text: long.clone(),
             diff: true,
+            truncated: false,
         });
         let rows = screen(&draw(&mut state, 60, 16));
         let added = rows
@@ -9960,6 +9977,7 @@ mod surface_tests {
             success: true,
             text: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b".into(),
             diff: true,
+            truncated: false,
         });
         state.last_reviewable = Some(state.transcript.len() - 1);
         assert_eq!(

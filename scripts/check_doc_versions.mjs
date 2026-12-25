@@ -68,11 +68,11 @@ for (const rel of pinFiles) {
 }
 
 const changelog = read("CHANGELOG.md");
-const published = [...changelog.matchAll(/^## \[(v\d+\.\d+\.\d+)\]\s*-\s*(.*)$/gm)].filter(m => m[1] === latest);
+const published = [...changelog.matchAll(/^## \[(v\d+\.\d+\.\d+)\][ \t]*-[ \t]*(.*)$/gm)].filter(m => m[1] === latest);
 if (published.length !== 1 || !/^\d{4}-\d{2}-\d{2}\s*$/.test(published[0]?.[2] ?? "")) {
   problems.push(`CHANGELOG.md must contain exactly one dated heading for ${latest}`);
 }
-for (const m of changelog.matchAll(/^## \[(v\d+\.\d+\.\d+)\]\s*-\s*Unreleased/gm)) {
+for (const m of changelog.matchAll(/^## \[(v\d+\.\d+\.\d+)\][ \t]*-[ \t]*Unreleased/gm)) {
   if (cmp(m[1], latest) <= 0) problems.push(`CHANGELOG.md heading [${m[1]}] says Unreleased but ${latest} is released`);
 }
 

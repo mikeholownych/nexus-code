@@ -5924,4 +5924,26 @@ mod timestamp_tests {
         );
         assert!(format_utc_timestamp(i64::MAX).is_none());
     }
+
+    #[test]
+    fn public_file_info_reports_known_utc_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!("nexus-file-time-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create(dir.join("sample.txt")).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+        )
+        .unwrap();
+        let result = super::file_info(
+            super::FileInfoArgs {
+                path: "sample.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(result.modified_iso.as_deref(), Some("2000-02-29T00:00:00Z"));
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

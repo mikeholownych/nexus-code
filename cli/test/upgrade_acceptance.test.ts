@@ -576,6 +576,25 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
     assert.equal(approvalPayload.targetVersion, "v1.0.0");
   });
 
+  it("forwards Volta home to an isolated package probe", () => {
+    const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
+    const volta = path.join(tmpPrefix, "volta");
+    const bin = path.join(volta, "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "node"), '#!/bin/sh\n[ "$VOLTA_HOME" = "' + volta + '" ] || exit 1\necho "nexus v1.0.0"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "bin", "nexus"), '#!/bin/sh\nnode --version\n', { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    const oldVolta = process.env.VOLTA_HOME;
+    try {
+      process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+      process.env.VOLTA_HOME = volta;
+      assert.deepEqual(verifyInstalledRuntime(root, "v1.0.0"), { healthy: true });
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+      if (oldVolta === undefined) delete process.env.VOLTA_HOME; else process.env.VOLTA_HOME = oldVolta;
+    }
+  });
+
   it("isolates package probes from caller worker settings", () => {
     const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
     const launcher = path.join(root, "bin", "nexus");

@@ -880,7 +880,7 @@ pub fn card_lines(card: &DiffCard, pal: &Palette, ctx: &CardContext<'_>) -> Vec<
         lines.extend(meta_rows(
             geo,
             pal,
-            "output limit reached — run `git diff` in the workspace for the rest",
+            "output limit reached — inspect the file in the workspace for the rest",
         ));
     }
     let more = card.total_diff_lines().saturating_sub(shown.len());

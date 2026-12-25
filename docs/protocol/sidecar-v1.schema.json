@@ -2652,8 +2652,8 @@
               "type": "string"
             },
             "format": {
-              "description": "\"diff\": colour unified-diff lines.",
-              "const": "diff"
+              "description": "Colour unified-diff lines; diff_truncated indicates the transport limit was reached.",
+              "enum": ["diff", "diff_truncated"]
             },
             "id": {
               "type": "string"

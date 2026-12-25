@@ -1359,7 +1359,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             tool_call_id: item.call.id,
             name: item.toolName,
             content: item.receipt.success ? this.toolResultContent(item.call, displayed, currentStep, maxTotalSteps) : displayed,
-          }, item.receipt.success && displayed === content), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
+          }, displayed === content), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
         }
         this.persistProgress({ messages: true });
         if (reservation.exhausted && !persistenceFailure) stopForToolBudget();
@@ -1465,7 +1465,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           ? receipt.output
           : `Error executing ${toolName}: ${receipt.error || "Unknown error"}`;
 
-        let deliveryComplete = receipt.success;
+        let deliveryComplete = true;
         if (toolName === "run_command" || toolName === "run_tests") {
           const combined = (receipt.output || "") + "\n" + (receipt.error || "");
           const diags = extractCompilerDiagnostics(combined);

@@ -311,7 +311,7 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
                 author: commit.author().name().unwrap_or("Unknown").to_string(),
                 summary: summary_str,
                 time_iso: harness_core::file_ops::format_utc_timestamp(time_secs)
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| "unavailable".to_string()),
             });
         }
     }

@@ -46,7 +46,8 @@ run_installer() {
     sh "$INSTALLER"
 }
 run_installer
-[ "$("$TMP/prefix/bin/nexus" --version | sed -n '1s/[[:space:]].*$//p')" = "${VERSION#v}" ]
+REPORTED_VERSION=$("$TMP/prefix/bin/nexus" --version)
+[ "${REPORTED_VERSION%%[[:space:]]*}" = "${VERSION#v}" ]
 
 # Attestation defaults to auto: verify with a trusted gh when one exists, otherwise install with a
 # visible notice. NEXUS_VERIFY_ATTESTATION=1 requires provenance; a PATH shim is never trusted.
@@ -454,7 +455,8 @@ if ! HOME="$BINHOME" NEXUS_PREFIX="$TMP/bin-prefix" \
    sh "$INSTALLER" --binary "$TMP/release/download/$VERSION/$NAME" > "$TMP/bin1.out" 2>&1; then
   echo "--binary archive install failed" >&2; cat "$TMP/bin1.out" >&2; exit 1
 fi
-[ "$("$TMP/bin-prefix/bin/nexus" --version | sed -n '1s/[[:space:]].*$//p')" = "${VERSION#v}" ] || { echo "--binary version mismatch" >&2; exit 1; }
+REPORTED_VERSION=$("$TMP/bin-prefix/bin/nexus" --version)
+[ "${REPORTED_VERSION%%[[:space:]]*}" = "${VERSION#v}" ] || { echo "--binary version mismatch" >&2; exit 1; }
 # Resolve a relative flag against the installer cwd exactly once. Reinstall,
 # then use a different cwd for launch and compare persisted absolute paths.
 (
@@ -464,7 +466,8 @@ fi
       --binary "$TMP/release/download/$VERSION/$NAME" > "$TMP/relative-$attempt.out" 2>&1
   done
   cd "$BINHOME"
-  [ "$("$TMP/relative prefix/bin/nexus" --version | sed -n '1s/[[:space:]].*$//p')" = "${VERSION#v}" ]
+  REPORTED_VERSION=$("$TMP/relative prefix/bin/nexus" --version)
+[ "${REPORTED_VERSION%%[[:space:]]*}" = "${VERSION#v}" ]
   node - "$TMP/relative prefix" "$VERSION" <<'NODE'
 const fs = require("node:fs");
 const assert = require("node:assert/strict");
@@ -489,7 +492,8 @@ printf '#!/bin/sh\necho 9.9.9 single\n' > "$TMP/single"; chmod +x "$TMP/single"
 HOME="$BINHOME" NEXUS_PREFIX="$TMP/single-prefix" \
   sh "$INSTALLER" --binary "$TMP/single" > "$TMP/single.out" 2>&1
 grep -q 'single binary; provenance not verified' "$TMP/single.out" || { echo "single-binary warning missing" >&2; exit 1; }
-[ "$("$TMP/single-prefix/bin/nexus" --version | sed -n '1s/[[:space:]].*$//p')" = "9.9.9" ] || { echo "single-binary install failed" >&2; exit 1; }
+REPORTED_VERSION=$("$TMP/single-prefix/bin/nexus" --version)
+[ "${REPORTED_VERSION%%[[:space:]]*}" = "9.9.9" ] || { echo "single-binary install failed" >&2; exit 1; }
 
 # ---------------------------------------------------------------------------
 # INS-6: source-checkout warning and package-manager protection

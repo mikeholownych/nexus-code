@@ -100,6 +100,11 @@ describe("process bounds, read caps, and background services", { skip: resolveCo
     try {
       const result = await bridge.executeTool("run_command", { command: "echo 'bounded'", timeout_secs: 5000 });
       assert.equal(result.success, true);
+      const parsed = JSON.parse(result.output);
+      assert.equal(parsed.exit_code, 0);
+      assert.equal(parsed.timed_out, false);
+      assert.match(parsed.timeout_notice, /timeout_secs clamped/);
+      assert.equal(JSON.stringify(parsed).split("Notice: timeout_secs clamped").length - 1, 1);
       assert.ok(
         result.output.includes("[Notice: timeout_secs clamped from 5000 to 1800 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"),
         `Expected clamp notice in output, got: ${result.output}`

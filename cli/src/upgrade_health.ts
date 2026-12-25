@@ -65,6 +65,8 @@ export function verifyInstalledRuntime(root: string, expectedVersion: string, ti
       // Package probes must not inherit the caller's worker, credentials, or runtime overrides.
       const env: NodeJS.ProcessEnv = {
         PATH: process.env.PATH,
+        ...(process.env.VOLTA_HOME ? { VOLTA_HOME: process.env.VOLTA_HOME }
+          : fs.existsSync(path.join(os.homedir(), ".volta")) ? { VOLTA_HOME: path.join(os.homedir(), ".volta") } : {}),
         ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
         HOME: home,
         XDG_CONFIG_HOME: path.join(home, ".config"),
