@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import type { Readable, Writable } from "node:stream";
 import { BoundedLineReader } from "./acp/jsonrpc.js";
 import { ACP_MAX_CHILD_LINE_BYTES } from "./acp/types.js";
+import type { EngineeringOutcome, ExecutionState } from "./core/turn.js";
 import type { ErrorCode, SidecarCommand, SidecarEvent } from "./protocol.js";
 
 /** The sidecar protocol version this client writes; equal to `PROTOCOL_VERSION` in protocol.ts (a test compares them). */
@@ -46,6 +47,28 @@ function isApprovalReview(value: unknown): boolean {
     default:
       return false;
   }
+}
+
+const EXECUTIONS: ReadonlySet<unknown> = new Set<ExecutionState>(["COMPLETED", "INTERRUPTED", "FAILED", "BLOCKED", "LIMIT_REACHED"]);
+const OUTCOMES: ReadonlySet<unknown> = new Set<EngineeringOutcome>(["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_ESTABLISHED", "NOT_REQUIRED"]);
+
+const isRecord = (value: unknown): value is Record<string, unknown> => typeof value === "object" && value !== null && !Array.isArray(value);
+const isOptionalNumber = (value: unknown): boolean => value === undefined || (typeof value === "number" && Number.isFinite(value));
+
+/**
+ * The envelope a `turn.result` must have (protocol.ts): its id, heading and line, `saved`, a null or well-formed
+ * `model_summary`, a supported execution and outcome, and well-typed optional receipt, usage and drop-count fields.
+ * Additive fields are accepted.
+ */
+function isTurnResult(value: Record<string, unknown>): boolean {
+  const { turn, model_summary: summary, usage } = value;
+  return typeof value.turn_id === "string" && value.turn_id.length > 0 &&
+    typeof value.heading === "string" && typeof value.line === "string" && typeof value.saved === "boolean" &&
+    (summary === null || (isRecord(summary) && typeof summary.summary === "string" && (summary.notes === undefined || typeof summary.notes === "string"))) &&
+    isRecord(turn) && EXECUTIONS.has(turn.execution) && OUTCOMES.has(turn.outcome) &&
+    (value.receipt_id === undefined || typeof value.receipt_id === "string") &&
+    (usage === undefined || (isRecord(usage) && isOptionalNumber(usage.inputTokens) && isOptionalNumber(usage.outputTokens) && isOptionalNumber(usage.costUsd))) &&
+    isOptionalNumber(value.integrator_events_dropped);
 }
 
 function isApprovalRequest(value: Record<string, unknown>): value is Record<string, unknown> & ApprovalRequest {
@@ -181,7 +204,15 @@ export class SidecarClient {
     choiceCancelled?: boolean;
     approvalTail: Promise<void>;
     turnEnd: AbortController;
+    /** The first cancel has been written: later calls, and approvals still arriving for the turn, are refused. */
+    cancelled?: boolean;
+    /** The turn's own result or error has been taken: it can no longer fail. */
+    terminal?: boolean;
+    /** Rejects the caller of `prompt` at once, while the turn keeps the slot until the sidecar settles it. */
+    fail(error: SidecarClientError): void;
   };
+  /** A line was discarded since this client was made (read by `NexusClient.connect`, which refuses such a sidecar). */
+  private discarded = false;
   private helloEvent?: EventOf<"hello">;
   private exited?: SidecarExit;
   private inputFailure?: SidecarClientError;
@@ -196,7 +227,7 @@ export class SidecarClient {
     const reader = new BoundedLineReader(ACP_MAX_CHILD_LINE_BYTES);
     const take = (events: ReturnType<BoundedLineReader["push"]>): void => {
       for (const event of events) {
-        if (event.kind === "oversized") this.emitter.emit("protocol-error", `a line longer than ${ACP_MAX_CHILD_LINE_BYTES} bytes was discarded`);
+        if (event.kind === "oversized") this.discard(`a line longer than ${ACP_MAX_CHILD_LINE_BYTES} bytes was discarded`);
         else this.takeLine(event.text);
       }
     };
@@ -278,35 +309,32 @@ export class SidecarClient {
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
     if (options.signal?.aborted) throw new SidecarClientError("ABORTED", "the prompt was aborted before it was sent");
     const id = this.nextId();
+    let failEarly!: (error: SidecarClientError) => void;
+    const early = new Promise<never>((_resolve, reject) => { failEarly = reject; });
     const active: NonNullable<SidecarClient["activePrompt"]> = {
       id,
       onApproval: options.onApproval,
       signal: options.signal,
       approvalTail: Promise.resolve(),
       turnEnd: new AbortController(),
+      fail: failEarly,
     };
     this.activePrompt = active;
     onTurnId?.(id);
-    const onAbort = (): void => {
-      if (this.activePrompt !== active) return;
-      if (active.pendingApproval && !active.pendingApproval.settled) {
-        active.pendingApproval.settled = true;
-        this.write({ type: "deny", id: active.pendingApproval.id });
-      }
-      this.cancel();
-    };
+    const onAbort = (): void => { if (this.activePrompt === active) this.cancel(); };
     active.signal?.addEventListener("abort", onAbort, { once: true });
-    try {
-      return await this.request({ type: "prompt.submit", id, text }, id, "turn.result");
-    } finally {
+    const finish = (): void => {
       active.signal?.removeEventListener("abort", onAbort);
       active.turnEnd.abort();
       if (active.pendingApproval && !active.pendingApproval.settled) {
         active.pendingApproval.settled = true;
         if (!this.exited && !this.shutdownPromise) this.write({ type: "deny", id: active.pendingApproval.id });
       }
-      this.activePrompt = undefined;
-    }
+      if (this.activePrompt === active) this.activePrompt = undefined;
+    };
+    const settled = this.request({ type: "prompt.submit", id, text }, id, "turn.result");
+    settled.then(finish, finish);
+    return Promise.race([settled, early]);
   }
 
   /** The evidence receipt of the last turn. */
@@ -347,6 +375,17 @@ export class SidecarClient {
 
   /** Cancels the running turn, if any; its `prompt` promise then resolves with the interrupted result. */
   cancel(): void {
+    const prompt = this.activePrompt;
+    if (prompt) {
+      if (prompt.cancelled) return;
+      prompt.cancelled = true;
+      // A cancelled turn may not be approved any more: refuse what is open, and anything it still asks.
+      if (prompt.pendingApproval && !prompt.pendingApproval.settled) {
+        prompt.pendingApproval.settled = true;
+        this.write({ type: "deny", id: prompt.pendingApproval.id });
+      }
+      prompt.turnEnd.abort();
+    }
     this.write({ type: "cancel" });
   }
 
@@ -428,20 +467,66 @@ export class SidecarClient {
     return this.outputFailure;
   }
 
+  /**
+   * A line was dropped and cannot be attributed to a request: it may have been the reply some request is waiting for,
+   * so every open request fails now (and leaves the table), and a running turn is failed and cancelled. The turn keeps
+   * the prompt slot until the sidecar settles it, unless it has already ended with its own result or error.
+   */
+  private discard(message: string): void {
+    this.discarded = true;
+    this.emitter.emit("protocol-error", message);
+    const error = new SidecarClientError("PROTOCOL_ERROR", `the sidecar sent output the client could not use: ${message}`);
+    const prompt = this.activePrompt;
+    for (const [id, waiting] of [...this.pending]) {
+      if (prompt && id === prompt.id) continue;
+      this.pending.delete(id);
+      waiting.reject(error);
+    }
+    if (prompt && !prompt.terminal) {
+      prompt.fail(error);
+      this.cancel();
+    }
+  }
+
+  /** A `turn.result` that is not usable: only the operation it names is failed; an unreadable id ends the connection. */
+  private dropMalformedResult(id: unknown): void {
+    const prompt = this.activePrompt;
+    if (typeof id === "string" && id.length > 0) {
+      this.discarded = true;
+      this.emitter.emit("protocol-error", "a malformed turn.result event was dropped");
+      const waiting = this.pending.get(id);
+      if (!waiting) return; // another turn's result, or one already settled: nothing of this client's is affected
+      if (prompt?.id === id) prompt.terminal = true;
+      this.pending.delete(id);
+      waiting.reject(new SidecarClientError("PROTOCOL_ERROR", "the sidecar sent a malformed turn.result"));
+      return;
+    }
+    // No id: whose turn ended cannot be told. A running turn would keep the slot for ever, so stop the sidecar.
+    this.discard("a turn.result event without a readable turn id was dropped");
+    if (prompt) {
+      prompt.turnEnd.abort();
+      this.activePrompt = undefined;
+      const waiting = this.pending.get(prompt.id);
+      this.pending.delete(prompt.id);
+      waiting?.reject(new SidecarClientError("PROTOCOL_ERROR", "the sidecar sent a turn.result without a turn id"));
+      void this.shutdown().catch(() => { /* shutdown failure is reported by the exit path */ });
+    }
+  }
+
   private takeLine(line: string): void {
     let raw: unknown;
     try {
       raw = JSON.parse(line);
     } catch {
-      this.emitter.emit("protocol-error", "a line was not valid JSON");
+      this.discard("a line was not valid JSON");
       return;
     }
     if (!raw || typeof raw !== "object" || Array.isArray(raw) || typeof (raw as { type?: unknown }).type !== "string") {
-      this.emitter.emit("protocol-error", "a line was not a protocol event");
+      this.discard("a line was not a protocol event");
       return;
     }
     if ((raw as { v?: unknown }).v !== CLIENT_PROTOCOL_VERSION) {
-      this.emitter.emit("protocol-error", `an event of protocol version ${String((raw as { v?: unknown }).v)} was dropped`);
+      this.discard(`an event of protocol version ${String((raw as { v?: unknown }).v)} was dropped`);
       return;
     }
     if ((raw as { type?: unknown }).type === "approval.request" && !isApprovalRequest(raw as Record<string, unknown>)) {
@@ -449,6 +534,10 @@ export class SidecarClient {
       this.emitter.emit("protocol-error", "a malformed approval.request event was dropped");
       if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
       else if (this.activePrompt) this.cancel();
+      return;
+    }
+    if ((raw as { type?: unknown }).type === "turn.result" && !isTurnResult(raw as Record<string, unknown>)) {
+      this.dropMalformedResult((raw as { turn_id?: unknown }).turn_id);
       return;
     }
     const event = raw as SidecarEvent;
@@ -480,6 +569,7 @@ export class SidecarClient {
     const id = event.type === "turn.result" ? event.turn_id : "id" in event ? event.id : undefined;
     const waiting = typeof id === "string" ? this.pending.get(id) : undefined;
     if (!waiting || typeof id !== "string") return;
+    if (this.activePrompt?.id === id && (event.type === "error" || event.type === waiting.answer)) this.activePrompt.terminal = true;
     if (event.type === "error") {
       this.pending.delete(id);
       waiting.reject(new SidecarClientError(event.code, String(event.message)));
@@ -571,6 +661,11 @@ export function activeTurnIdOf(client: SidecarClient): string | undefined {
   return client["activePrompt"]?.id;
 }
 
+/** True when this client has dropped a line (not valid JSON, oversized, another version, or a malformed result). */
+export function hasDiscardedLine(client: SidecarClient): boolean {
+  return client["discarded"];
+}
+
 /** Package-internal `prompt` that reports the turn's id before the command is written. */
 export function promptWithTurnId(client: SidecarClient, text: string, options: PromptOptions, onTurnId: (id: string) => void): Promise<EventOf<"turn.result">> {
   return client["runPrompt"](text, options, onTurnId);
@@ -618,7 +713,7 @@ export async function spawnSidecar(options: SpawnSidecarOptions): Promise<Sideca
       settled = true;
       stopWaitingTimers();
       signal?.removeEventListener("abort", onAbortDuringStart);
-      client.off("event", onEvent).off("exit", onExit);
+      client.off("event", onEvent).off("exit", onExit).off("protocol-error", onDiscard);
       if (error) reject(Object.assign(error, { stderrTail: client.stderrTail }));
       else resolve(client);
     };
@@ -642,6 +737,14 @@ export async function spawnSidecar(options: SpawnSidecarOptions): Promise<Sideca
           ),
       );
     };
+    // A line dropped before the greeting, or beside it, is not a sidecar this client can trust: stop it.
+    const onDiscard = (message: string): void => {
+      if (failure || settled) return;
+      clearTimeout(readyTimer);
+      failure = new SidecarClientError("PROTOCOL_ERROR", `the sidecar sent output the client could not use before it said hello: ${message}`);
+      child.kill("SIGTERM");
+      killTimer = setTimeout(() => child.kill("SIGKILL"), KILL_AFTER_TERM_MS);
+    };
     const onAbortDuringStart = (): void => {
       if (failure || settled) return;
       clearTimeout(readyTimer);
@@ -655,6 +758,6 @@ export async function spawnSidecar(options: SpawnSidecarOptions): Promise<Sideca
       child.kill("SIGKILL");
     }, options.readyTimeoutMs ?? 30_000);
     signal?.addEventListener("abort", onAbortDuringStart, { once: true });
-    client.on("event", onEvent).on("exit", onExit);
+    client.on("event", onEvent).on("exit", onExit).on("protocol-error", onDiscard);
   });
 }
