@@ -1092,10 +1092,10 @@ export function hasExecutedTests(rawOutput: string): boolean {
     const pass = [...rawOutput.matchAll(/ℹ\s+pass\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const fail = [...rawOutput.matchAll(/ℹ\s+fail\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const hasPassOrFail = /ℹ\s+(?:pass|fail)\s+\d+/.test(rawOutput);
-    if (hasPassOrFail) return pass + fail > nodeFileWrappers(rawOutput).length;
+    if (hasPassOrFail && pass + fail > nodeFileWrappers(rawOutput).length) return true;
     const skipped = [...rawOutput.matchAll(/ℹ\s+skipped\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const todo = [...rawOutput.matchAll(/ℹ\s+todo\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-    return totalTests - skipped - todo > 0;
+    if (!hasPassOrFail && totalTests - skipped - todo > 0) return true;
   }
 
   // Node 20's default node:test reporter uses TAP summary lines; Node 22+ may emit the spec summary above.
@@ -1108,18 +1108,17 @@ export function hasExecutedTests(rawOutput: string): boolean {
     if (Number(summary[2]) + Number(summary[3]) > nodeFileWrappers(report).length) return true;
     start = summary.index + summary[0].length;
   }
-  if (start > 0) return false;
 
   // 2. Cargo (Rust)
   const cargo = [...rawOutput.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed/g)];
-  if (cargo.length) return cargo.some((m) => Number(m[1]) + Number(m[2]) > 0);
+  if (cargo.some((m) => Number(m[1]) + Number(m[2]) > 0)) return true;
 
   // 3. Jest
   const jest = rawOutput.match(/Tests:\s+(?:(\d+)\s+failed,?\s*)?(?:(\d+)\s+passed,?\s*)?(?:(\d+)\s+skipped,?\s*)?(\d+)\s+total/);
   if (jest) {
     const failed = Number(jest[1] || 0);
     const passed = Number(jest[2] || 0);
-    return passed + failed > 0;
+    if (passed + failed > 0) return true;
   }
 
   // 4. Vitest
@@ -1128,10 +1127,7 @@ export function hasExecutedTests(rawOutput: string): boolean {
   if (vitestPassed || vitestFailed) {
     const passed = Number(vitestPassed ? vitestPassed[1] : 0);
     const failed = Number(vitestFailed ? vitestFailed[1] : 0);
-    return passed + failed > 0;
-  }
-  if (/\bTests\s+\d+\s+skipped\b/.test(rawOutput) && !/\bTests\s+\d+\s+passed\b/.test(rawOutput)) {
-    return false;
+    if (passed + failed > 0) return true;
   }
 
   // 5. Pytest. Quiet and decorated reporters share the same counts and

@@ -123,3 +123,51 @@ test("batch review records findings against the displayed digest without approvi
   assert.match(shown.output, new RegExp(draft.digest));
   assert.match((await executeBatchCommand("list", config)).output, /No batches/);
 });
+
+test("long plan inspection is paged with stable digests and every review finding is retrievable", async (t) => {
+  const workspace = mkdtempSync(join(tmpdir(), "nexus-batch-plan-pages-"));
+  t.after(() => rmSync(workspace, { recursive: true, force: true }));
+  const config: HarnessConfig = {
+    workspace, endpoint: "http://127.0.0.1:1", model: "test-planner",
+    shell: "bash", maxSteps: 1, temperature: 0,
+  };
+  const base = {
+    version: 1, objective: "Inspect long plan", acceptanceCriteria: ["Return all inspection details"],
+    checks: [{ id: "final", command: "git status --short", cwd: ".", expectation: "exit 0", timeoutSeconds: 10, required: true }],
+    risks: [], assumptions: [], blockers: [],
+    units: Array.from({ length: 28 }, (_, index) => ({
+      id: `inspect-${index}`, title: `Inspection ${index}`, objective: `Read and report ${"context ".repeat(40)}${index}`,
+      role: "researcher", mode: "read", required: true, dependsOn: [], scope: ["."],
+      acceptanceCriteria: [`Capture complete result ${index} ${"detail ".repeat(35)}`], checks: [], outputs: [`Output ${index}`], handoffs: [],
+    })),
+  };
+  const saved = await executeBatchCommand("plan Inspect long plan", config, undefined, undefined, {
+    async propose() { return { plan: base, provenance: { resourceId: "primary", model: "test-planner", disclosure: "local" } }; },
+  });
+  assert.equal(saved.success, true, saved.output);
+  const draftId = saved.output.match(/draft (plan-[A-Za-z0-9-]+) \(([a-f0-9]{64})\)/)?.[1];
+  const draftDigest = saved.output.match(/draft plan-[A-Za-z0-9-]+ \(([a-f0-9]{64})\)/)?.[1];
+  assert.ok(draftId && draftDigest);
+  assert.ok(saved.output.length < 7_000, "proposal output stays below the sidecar message bound");
+  const reviewed = await executeBatchCommand(`plan review ${draftId}`, config, undefined, undefined, {
+    async review() {
+      return {
+        review: { findings: Array.from({ length: 16 }, (_, index) => ({ category: "scope", summary: `Review finding ${index} ${"evidence ".repeat(30)}`, blocking: false })), uncertainty: [] },
+        provenance: { resourceId: "reviewer", model: "test-reviewer", disclosure: "local" },
+      };
+    },
+  });
+  assert.equal(reviewed.success, true, reviewed.output);
+  const pages = [reviewed.output];
+  const pageCount = Number(reviewed.output.match(/Plan page 1 of (\d+)/)?.[1] ?? 1);
+  for (let page = 1; page < pageCount; page++) {
+    const result = await executeBatchCommand(`plan show ${draftId} ${page}`, config);
+    assert.equal(result.success, true, result.output);
+    assert.ok(result.output.length < 7_000);
+    pages.push(result.output);
+  }
+  const all = pages.join("\n");
+  assert.match(all, new RegExp(draftDigest!));
+  for (let index = 0; index < 16; index++) assert.match(all, new RegExp(`Review finding ${index}`));
+  assert.match(all, /inspect-27/);
+});

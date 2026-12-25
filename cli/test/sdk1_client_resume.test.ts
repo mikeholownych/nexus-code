@@ -240,3 +240,24 @@ test("verifyReceiptChain fails closed without experimental negotiation and rejec
   await running;
   await busy.client.close();
 });
+
+test("resume requires the exact identity and blocks turns until a successful retry", async () => {
+  for (const session of [undefined, "other", "wanted-extra"]) {
+    const f = fixture({ experimental: true });
+    await f.client.connect();
+    const pending = f.client.resumeSession("wanted");
+    const rejected = assert.rejects(pending, (e: unknown) => e instanceof NexusClientError && e.code === "PROTOCOL_ERROR");
+    await tick();
+    const request = f.sent.find(c => c.type === "session.resume")!;
+    await f.say({ type: "session.resumed", id: request.id, session });
+    await rejected;
+    await assert.rejects(f.client.runTask("unsafe"), (e: unknown) => e instanceof NexusClientError && e.code === "PROTOCOL_ERROR");
+    assert.equal(f.sent.some(c => c.type === "prompt.submit"), false);
+    const retry = f.client.resumeSession("wanted");
+    await tick();
+    const last = f.sent.filter(c => c.type === "session.resume").at(-1)!;
+    await f.say({ type: "session.resumed", id: last.id, session: "wanted" });
+    await retry;
+    await f.client.close();
+  }
+});

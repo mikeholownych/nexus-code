@@ -351,3 +351,33 @@ test("turn.result omits costUsd when a provider receipt has unknown cost", async
     result.cleanup();
   }
 });
+
+test("turn usage follows async ownership through overlapping work and receipt opt out", async () => {
+  const ledger = new UsageLedger();
+  const old = process.env.NEXUS_RECEIPTS;
+  process.env.NEXUS_RECEIPTS = "0";
+  try {
+    for (const reverse of [false, true]) {
+      let release!: () => void;
+      const gate = new Promise<void>(r => { release = r; });
+      const first = ledger.withTurnUsage(async () => {
+        if (reverse) await gate;
+        ledger.record(providerReceipt("first", { inputTokens: 10, outputTokens: 1, costUsd: 0 }));
+        if (!reverse) await gate;
+        ledger.record(providerReceipt("delegate", { inputTokens: 2, outputTokens: 1, costUsd: 0 }));
+      });
+      const second = ledger.withTurnUsage(async () => {
+        ledger.record(providerReceipt("second", { inputTokens: 50, outputTokens: 1, costUsd: 0 }));
+      });
+      ledger.record(providerReceipt("unrelated"));
+      release();
+      const [a, b] = await Promise.all([first, second]);
+      assert.deepEqual(a.receipts.map(r => r.usage?.inputTokens), [10, 2]);
+      assert.deepEqual(b.receipts.map(r => r.usage?.inputTokens), [50]);
+      assert.ok([...a.receipts, ...b.receipts].every(r => !("requestId" in r)));
+    }
+    assert.equal(ledger.all().length, 0);
+  } finally {
+    if (old === undefined) delete process.env.NEXUS_RECEIPTS; else process.env.NEXUS_RECEIPTS = old;
+  }
+});

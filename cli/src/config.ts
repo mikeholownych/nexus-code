@@ -1,3 +1,4 @@
+import { firstChatModel } from "./model_catalog.js";
 import { parse as parseToml } from "smol-toml";
 import { createHash } from "node:crypto";
 import fs from "node:fs";
@@ -31,6 +32,12 @@ const MAX_PROJECT_ENV_BYTES = 256 * 1024;
 
 const installEnv = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.env");
 const DEFAULT_ENDPOINT = "http://localhost:1234/v1";
+type TargetProvenance = { value: string | undefined; source: string };
+const targetProvenance = new WeakMap<HarnessConfig, Record<string, TargetProvenance>>();
+export function configTargetSource(config: HarnessConfig, field: "provider" | "model" | "endpoint"): string | undefined {
+  const entry = targetProvenance.get(config)?.[field];
+  return entry ? (entry.value === config[field] ? entry.source : "session selection") : undefined;
+}
 let credentialAuthorityRecorded = false;
 let shellEnvironment: Record<string, string | undefined> = {};
 let userConfigFile: Record<string, string> = {};
@@ -58,10 +65,15 @@ export function readBoundedOperatorConfig(fd: number): string {
   }
   return buffer.subarray(0, bytesRead).toString("utf8");
 }
-let applianceEndpointOverride: { endpoint: string; model?: string; apiKey?: string; persistModelOnSelection: boolean } | undefined;
+type ApplianceOverride = { endpoint: string; model?: string; apiKey?: string; persistModelOnSelection: boolean };
+let applianceEndpointOverride: ApplianceOverride | undefined;
+let committedApplianceOverride: ApplianceOverride | undefined;
 
 /** Session-scoped endpoint override established by the explicit local connect flow. */
 export function activateApplianceEndpoint(endpoint: string, model?: string, persistModelOnSelection = false, apiKey?: string): void {
+  if (persistModelOnSelection) {
+    if (!applianceEndpointOverride?.persistModelOnSelection) committedApplianceOverride = applianceEndpointOverride;
+  } else committedApplianceOverride = undefined;
   applianceEndpointOverride = { endpoint, ...(model ? { model } : {}), ...(apiKey ? { apiKey } : {}), persistModelOnSelection };
 }
 
@@ -80,9 +92,16 @@ export function pendingApplianceEndpointKey(endpoint: string): string | undefine
   return originOf(applianceEndpointOverride.endpoint) === originOf(endpoint) ? applianceEndpointOverride.apiKey : undefined;
 }
 
-/** Test isolation for session-scoped endpoint changes. */
+/** Restore the committed endpoint after abandoning a provisional setup. */
+export function cancelApplianceEndpointOverride(): void {
+  if (applianceEndpointOverride?.persistModelOnSelection) applianceEndpointOverride = committedApplianceOverride;
+  committedApplianceOverride = undefined;
+}
+
+/** Clear all session-scoped endpoint changes. */
 export function resetApplianceEndpointOverride(): void {
   applianceEndpointOverride = undefined;
+  committedApplianceOverride = undefined;
 }
 
 /** Loads env files in precedence order; CLI flags are applied afterwards by buildConfig. */
@@ -224,6 +243,14 @@ export function effectiveSetting(key: string): string | undefined {
   const configVal = userConfigFile[key]?.trim();
   if (configVal) return configVal;
   return (process.env[key]?.trim() || undefined);
+}
+
+export function settingSource(key: string, operatorOnly = false): string {
+  if (shellEnvironment[key]?.trim()) return "shell environment";
+  if (!operatorOnly && isProjectEnvKey(key) && projectEnvSettings[key] !== undefined) return "working-directory .env";
+  if (userConfigFile[key]?.trim()) return "~/.config/nexus/config.env";
+  if (process.env[key]?.trim()) return "installation cli/.env";
+  return "default";
 }
 
 export function projectSetting(key: string): string | undefined {
@@ -656,7 +683,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   }
   const taskClass = effectiveSetting("NEXUS_TASK_CLASS") || effectiveSetting("LOCAL_LLM_TASK_CLASS") || undefined;
   const plannerTaskClass = effectiveSetting("PLANNER_TASK_CLASS") || undefined;
-  return {
+  const config: HarnessConfig = {
     ...(Object.keys(roleRoutes).length ? { roleRoutes } : {}),
     taskClass,
     plannerTaskClass,
@@ -708,6 +735,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     ...(retainDeniedDiffs !== undefined ? { approval: { retainDeniedDiffs } } : {}),
     ...(options.step ? { step: true } : {}),
   };
+  targetProvenance.set(config, {
+    provider: { value: provider, source: options.provider ? "command-line flag" : provider ? settingSource("NEXUS_PROVIDER", true) : "default" },
+    model: { value: model, source: options.model ? "command-line flag" : provider ? settingSource("NEXUS_MODEL", true) : options.appliance && applianceEndpointOverride?.model ? "session selection" : settingSource("LOCAL_LLM_MODEL") },
+    endpoint: { value: endpoint, source: provider ? options.baseUrl ? "command-line flag" : operatorSetting(baseUrlSetting(provider)) ? settingSource(baseUrlSetting(provider), true) : "provider definition" : options.endpoint ? "command-line flag" : options.appliance && applianceEndpointOverride ? "session selection" : settingSource("LOCAL_LLM_ENDPOINT") },
+  });
+  return config;
 }
 
 /** Reload operator/project `[rules]` configuration after a workspace switch, preserving explicit operator flags. */
@@ -1161,7 +1194,8 @@ export async function autoDetectModel(config: HarnessConfig, options: { resuming
   if (options.resuming) return config;
   try {
     const models = await new LocalLlmClient(config).listModels();
-    if (models.length > 0) return { ...config, model: models[0] };
+    const model = firstChatModel(models);
+    if (model) return { ...config, model };
   } catch {
     // Keep the placeholder; the first inference request will surface the connection problem.
   }
