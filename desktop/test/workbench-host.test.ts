@@ -57,6 +57,23 @@ test("search reports inaccessible binary files as partial", async () => {
     assert.equal(result.hits[1].line, 1);
   } finally { await f.close(); }
 });
+test("Git inspection supports an unborn repository and tracks its first staged file", async () => {
+  const f = await fixture();
+  const git = (...args: string[]) => exec("git", args, { cwd: f.dir });
+  try {
+    await git("init"); await git("config", "user.name", "Fixture"); await git("config", "user.email", "fixture@example.invalid");
+    const service = new Git(f.workspace), before = await service.inspect();
+    assert.match(before.head, /^unborn:[a-f0-9]{56}$/); assert.deepEqual(before.history, []);
+    await fs.writeFile(path.join(f.dir, "first.txt"), "first\n");
+    const doc = await f.files.document(f.uri("first.txt"));
+    await service.stageFile(f.files, doc.uri, doc.revision, before.head, before.index);
+    const after = await service.inspect();
+    assert.notEqual(after.index, before.index);
+    await service.commit("first commit", after.head, after.index);
+    assert.match((await service.inspect()).head, /^[a-f0-9]{40}$/);
+  } finally { await f.close(); }
+});
+
 test("Git refuses stale index and preserves unrelated staged changes", async () => {
   const f = await fixture();
   const git = (...args: string[]) => exec("git", args, { cwd: f.dir });
@@ -66,11 +83,16 @@ test("Git refuses stale index and preserves unrelated staged changes", async () 
     await git("add", "."); await git("commit", "-m", "initial");
     await fs.writeFile(path.join(f.dir, "b"), "staged\n"); await git("add", "b");
     await fs.writeFile(path.join(f.dir, "a"), "new\n");
+    await git("config", "color.ui", "always"); await git("config", "diff.context", "0"); await git("config", "diff.noprefix", "true");
     const service = new Git(f.workspace), diff = await service.patch("a", false);
     await service.stage(diff.patch, diff.head, diff.index, false);
     assert.equal((await git("show", ":b")).stdout, "staged\n");
     await assert.rejects(service.stage(diff.patch, diff.head, diff.index, false));
     assert.equal((await git("show", ":a")).stdout, "new\n");
+    await fs.writeFile(path.join(f.dir, "a"), "reviewed\n");
+    const reviewed = await service.patch("a", false);
+    await fs.writeFile(path.join(f.dir, "a"), "unreviewed\n");
+    await assert.rejects(service.selection("a", 0, [1], reviewed.head, reviewed.index, reviewed.patchDigest, false));
   } finally { await f.close(); }
 });
 test("exclusive file operations preserve existing files and reject stale revisions", async () => {

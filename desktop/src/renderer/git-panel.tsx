@@ -86,7 +86,7 @@ export function GitPanel({ report, open, switchWorktree, root }: { report(s: str
             ...s, [n]: e.target.checked ? [...(s[n] ?? []), i] : (s[n] ?? []).filter(x => x !== i)
           }))} />}<code>{line}</code></label>)}
         <button disabled={patch.partial || !(selection[n]?.length)} onClick={() => void run(async () => {
-          await feature("git.stage", { path: name, hunk: n, lines: selection[n], head: patch.head, index: patch.index, reverse: staged });
+          await feature("git.stage", { path: name, hunk: n, lines: selection[n], head: patch.head, index: patch.index, patchDigest: patch.patchDigest, reverse: staged });
           await refresh(); report(staged ? "Selection unstaged" : "Selection staged");
         })}>{staged ? "Unstage selection" : "Stage selection"}</button>
       </fieldset>)}

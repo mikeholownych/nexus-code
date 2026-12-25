@@ -257,7 +257,7 @@ export function AgentPanel({ connected, root, host, documents, report }: {
     report("Waiver " + result.decision + " · Receipt " + result.receiptId);
   }
   const children = events.filter(e => e.type === "tool.start" && e.tool === "spawn_subagent");
-  const review = approval?.review as { kind?: string; before?: string | null; after?: string | null; patch?: string | null; command?: string | null; text?: string | null; truncated?: boolean } | undefined;
+  const review = approval?.review as { kind?: string; before?: string | null; after?: string | null; patch?: string | null; command?: string | null; text?: string | null; script?: string | null; detail?: string | null; truncated?: boolean } | undefined;
   const usage = [...events].reverse().find(e => e.type === "result")?.usage as Record<string, unknown> | undefined;
   return <div className="agentPanel">
     <h2>Agent</h2><small>Host: {host}</small>
@@ -318,6 +318,8 @@ export function AgentPanel({ connected, root, host, documents, report }: {
       {review?.kind === "change" && review.after !== null ? <div className="changeCompare">
         <DiffEditor before={review.before ?? ""} after={review.after ?? ""} inline={false} /></div> :
         <pre>{review?.patch ?? review?.command ?? review?.text ?? show(approval.preview)}</pre>}
+      {review?.script && <details><summary>Verifier script</summary><pre>{review.script}</pre></details>}
+      {review?.detail && <p>{review.detail}</p>}
       {review?.truncated && <p>Preview truncated</p>}
       <button onClick={() => void run(() => answer("approve"))}>Approve once</button>
       <button onClick={() => void run(() => answer("deny"))}>Deny</button>

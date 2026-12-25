@@ -145,7 +145,7 @@ export function serve(): void {
     },
     "git.inspect": p => { requireScope(p as Scope); return git.inspect(); },
     "git.patch": p => { const v = p as Scope & { path: string; staged: boolean }; requireScope(v); return git.patch(v.path, v.staged); },
-    "git.stage": p => { const v = p as Scope & { path: string; hunk: number; lines: number[]; head: string; index: string; reverse: boolean }; requireScope(v); return git.selection(v.path, v.hunk, v.lines, v.head, v.index, v.reverse); },
+    "git.stage": p => { const v = p as Scope & { path: string; hunk: number; lines: number[]; head: string; index: string; patchDigest: string; reverse: boolean }; requireScope(v); return git.selection(v.path, v.hunk, v.lines, v.head, v.index, v.patchDigest, v.reverse); },
     "git.stageFile": p => { const v = p as Scope & { uri: string; revision: string; head: string; index: string }; requireScope(v); return git.stageFile(files, v.uri, v.revision, v.head, v.index); },
     "git.commit": p => { const v = p as Scope & { message: string; head: string; index: string }; requireScope(v); return git.commit(v.message, v.head, v.index); },
     "git.resolve": async p => {

@@ -43,6 +43,22 @@ type RecordView = { scope: { workspaceId: string; generation: string }; head: st
   gateDigest: string | null; gateValid: boolean | null; turnId: string; receiptId: string | null; execution: string; outcome: string; verifier: string | null; timestamp: string | null; chain: string; sections: { title: string; rows: [string, string][] }[] };
 type Turn = { id: string; abort: AbortController; pending?: Pending; sdkId?: string; context: Attachment[]; fingerprint: string };
 const eventSchema = z.object({ type: z.string() }).passthrough();
+function fitApprovalEvent<T extends { preview: string; review: Record<string, unknown> | null }>(event: T): boolean {
+  const fields = ["before", "after", "patch", "command", "text", "script", "detail"];
+  for (;;) {
+    if (Buffer.byteLength(JSON.stringify(event)) <= 28000) return true;
+    const candidates = [{ owner: event as Record<string, unknown>, key: "preview" },
+      ...fields.map(key => ({ owner: event.review as Record<string, unknown> | null, key }))]
+      .filter((item): item is { owner: Record<string, unknown>; key: string } => item.owner !== null && typeof item.owner[item.key] === "string")
+      .sort((a, b) => Buffer.byteLength(String(b.owner[b.key])) - Buffer.byteLength(String(a.owner[a.key])));
+    const largest = candidates[0];
+    if (!largest) return false;
+    const points = Array.from(String(largest.owner[largest.key]));
+    if (points.length < 2) return false;
+    largest.owner[largest.key] = points.slice(0, Math.floor(points.length / 2)).join("") + "…";
+    if (event.review) event.review.truncated = true;
+  }
+}
 
 /** Host-owned SDK connection. No credentials or native paths are sent to the renderer. */
 export class Agent {
@@ -399,10 +415,11 @@ export class Agent {
     if (intent === "execute" && !this.executableAllowed) throw new DesktopError("denied", "Execution sandbox unavailable");
     if (this.current || this.controlling || this.operations.has(operationId)) throw new DesktopError("conflict", "Turn already submitted");
     if (this.operations.size >= 1000) this.operations.delete(this.operations.values().next().value!);
-    this.operations.add(operationId);
     const turn: Turn = { id: randomUUID(), abort: new AbortController(), context: files, fingerprint: "" };
-    this.current = turn;
     const stream = this.streams.open(this.workspace.scope);
+    if (this.operations.size >= 1000) this.operations.delete(this.operations.values().next().value!);
+    this.operations.add(operationId);
+    this.current = turn;
     const queue: Buffer[] = [];
     let pipeline = Promise.resolve();
     let queuedEvents = 0;
@@ -514,10 +531,13 @@ export class Agent {
               const display = review.success ? { kind: safe(review.data.kind, 50), before: review.data.before == null ? null : safe(review.data.before, 6000),
                 after: review.data.after === undefined ? null : safe(review.data.after, 6000), patch: review.data.patch === undefined ? null : safe(review.data.patch, 12000),
                 command: review.data.command === undefined ? null : safe(review.data.command, 4000), text: review.data.text === undefined ? null : safe(review.data.text, 4000),
+                script: review.data.script === undefined ? null : safe(review.data.script, 8000), detail: review.data.detail === undefined ? null : safe(review.data.detail, 4000),
                 truncated: review.data.truncated === true || (review.data.before?.length ?? 0) > 6000 || (review.data.after?.length ?? 0) > 6000 ||
-                  (review.data.patch?.length ?? 0) > 12000 } : null;
-              emit({ type: "approval", ...scope, review: display, tool: safe(a.tool, 100), target: safe(a.subject, 1000),
-                preview: safe(a.preview, 12000), policy: "Host review required", waiverAvailable: !!waiver, expires: turn.pending.expires });
+                  (review.data.patch?.length ?? 0) > 12000 || (review.data.script?.length ?? 0) > 8000 || (review.data.detail?.length ?? 0) > 4000 } : null;
+              const approvalEvent = { type: "approval", ...scope, review: display, tool: safe(a.tool, 100), target: safe(a.subject, 1000),
+                preview: safe(a.preview, 12000), policy: "Host review required", waiverAvailable: !!waiver, expires: turn.pending.expires };
+              if (!fitApprovalEvent(approvalEvent)) { failed = true; turn.abort.abort(); stream.end("failed"); return; }
+              emit(approvalEvent);
             });
           } });
         await pipeline;
