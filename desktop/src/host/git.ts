@@ -2,6 +2,7 @@ import { spawn } from "node:child_process";
 import { constants } from "node:fs";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import { randomUUID } from "node:crypto";
 import { DesktopError } from "../contracts/protocol.js";
 import { digest, type Files } from "./files.js";
 import { hunks, selectedPatch } from "../contracts/patch.js";
@@ -10,11 +11,11 @@ import type { Workspace } from "./workspace.js";
 export class Git {
   private busy = false;
   constructor(private readonly workspace: Workspace) {}
-  private run(args: string[], input?: string | Buffer): Promise<string> {
+  private run(args: string[], input?: string | Buffer, extraEnv: Record<string, string> = {}): Promise<string> {
     return new Promise((resolve, reject) => {
       const child = spawn("git", ["--literal-pathspecs", "-c", "core.quotepath=false", ...args], {
         cwd: this.workspace.displayPath, stdio: ["pipe", "pipe", "pipe"], shell: false, detached: process.platform !== "win32",
-        env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+        env: { ...process.env, ...extraEnv, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
       });
       const chunks: Buffer[] = []; let size = 0, overflow = false, settled = false;
       const timer = setTimeout(() => {
@@ -137,8 +138,22 @@ export class Git {
   }
   async commit(message: string, head: string, index: string) {
     return this.mutate(head, index, async () => {
-      await this.run(["commit", "-m", message]);
-      return { head: (await this.identity()).head };
+      const indexPath = path.resolve(this.workspace.displayPath, (await this.run(["rev-parse", "--git-path", "index"])).trim());
+      const snapshotPath = indexPath + ".nexus-commit-" + randomUUID();
+      try {
+        try { await fs.copyFile(indexPath, snapshotPath, constants.COPYFILE_EXCL); }
+        catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+          await fs.writeFile(snapshotPath, Buffer.alloc(0), { flag: "wx", mode: 0o600 });
+        }
+        const snapshot = await fs.readFile(snapshotPath);
+        if (digest(snapshot) !== index) throw new DesktopError("conflict", "Repository changed; refresh review");
+        await this.run(["commit", "-m", message], undefined, { GIT_INDEX_FILE: snapshotPath });
+        return { head: (await this.identity()).head };
+      } finally {
+        await fs.rm(snapshotPath, { force: true });
+        await fs.rm(snapshotPath + ".lock", { force: true });
+      }
     });
   }
 }
