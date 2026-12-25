@@ -1448,7 +1448,7 @@
       ]
     },
     "AcpVerification": {
-      "description": "What Nexus can demonstrate about a turn. `end_turn` says nothing about verification; this object does.\n`receipt_id`: the validation receipt id when one is active, else `turn:<sessionId>:<turnId>`. `turn_id` is null only\nfor the last outcome of a loaded session, whose turn id the session record does not carry.",
+      "description": "What Nexus can demonstrate about a turn. `end_turn` says nothing about verification; this object does.\n`receipt_id`: the validation receipt id when one is active, else `turn:<sessionId>:<turnId>`. A validation receipt can\ncover several turns, so `_nexus/receipt/get` also accepts the turn's own key `turn:<sessionId>:<turn_id>` (always\nunique); the validation id then names the latest turn it covered. `turn_id` is null only\nfor the last outcome of a loaded session, whose turn id the session record does not carry.",
       "type": "object",
       "properties": {
         "execution": {
