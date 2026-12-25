@@ -1,4 +1,6 @@
+import { firstChatModel } from "./model_catalog.js";
 import { parse as parseToml } from "smol-toml";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -23,13 +25,19 @@ import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { loadRulesConfig, parseRulesFlags, RulesConfigError } from "./rules/config.js";
-import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode } from "./types.js";
+import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode, ModelRoute, ModelRoutingRole } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
 const MAX_PROJECT_ENV_BYTES = 256 * 1024;
 
 const installEnv = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../.env");
 const DEFAULT_ENDPOINT = "http://localhost:1234/v1";
+type TargetProvenance = { value: string | undefined; source: string };
+const targetProvenance = new WeakMap<HarnessConfig, Record<string, TargetProvenance>>();
+export function configTargetSource(config: HarnessConfig, field: "provider" | "model" | "endpoint"): string | undefined {
+  const entry = targetProvenance.get(config)?.[field];
+  return entry ? (entry.value === config[field] ? entry.source : "session selection") : undefined;
+}
 let credentialAuthorityRecorded = false;
 let shellEnvironment: Record<string, string | undefined> = {};
 let userConfigFile: Record<string, string> = {};
@@ -57,10 +65,15 @@ export function readBoundedOperatorConfig(fd: number): string {
   }
   return buffer.subarray(0, bytesRead).toString("utf8");
 }
-let applianceEndpointOverride: { endpoint: string; model?: string; apiKey?: string; persistModelOnSelection: boolean } | undefined;
+type ApplianceOverride = { endpoint: string; model?: string; apiKey?: string; persistModelOnSelection: boolean };
+let applianceEndpointOverride: ApplianceOverride | undefined;
+let committedApplianceOverride: ApplianceOverride | undefined;
 
 /** Session-scoped endpoint override established by the explicit local connect flow. */
 export function activateApplianceEndpoint(endpoint: string, model?: string, persistModelOnSelection = false, apiKey?: string): void {
+  if (persistModelOnSelection) {
+    if (!applianceEndpointOverride?.persistModelOnSelection) committedApplianceOverride = applianceEndpointOverride;
+  } else committedApplianceOverride = undefined;
   applianceEndpointOverride = { endpoint, ...(model ? { model } : {}), ...(apiKey ? { apiKey } : {}), persistModelOnSelection };
 }
 
@@ -79,9 +92,16 @@ export function pendingApplianceEndpointKey(endpoint: string): string | undefine
   return originOf(applianceEndpointOverride.endpoint) === originOf(endpoint) ? applianceEndpointOverride.apiKey : undefined;
 }
 
-/** Test isolation for session-scoped endpoint changes. */
+/** Restore the committed endpoint after abandoning a provisional setup. */
+export function cancelApplianceEndpointOverride(): void {
+  if (applianceEndpointOverride?.persistModelOnSelection) applianceEndpointOverride = committedApplianceOverride;
+  committedApplianceOverride = undefined;
+}
+
+/** Clear all session-scoped endpoint changes. */
 export function resetApplianceEndpointOverride(): void {
   applianceEndpointOverride = undefined;
+  committedApplianceOverride = undefined;
 }
 
 /** Loads env files in precedence order; CLI flags are applied afterwards by buildConfig. */
@@ -223,6 +243,14 @@ export function effectiveSetting(key: string): string | undefined {
   const configVal = userConfigFile[key]?.trim();
   if (configVal) return configVal;
   return (process.env[key]?.trim() || undefined);
+}
+
+export function settingSource(key: string, operatorOnly = false): string {
+  if (shellEnvironment[key]?.trim()) return "shell environment";
+  if (!operatorOnly && isProjectEnvKey(key) && projectEnvSettings[key] !== undefined) return "working-directory .env";
+  if (userConfigFile[key]?.trim()) return "~/.config/nexus/config.env";
+  if (process.env[key]?.trim()) return "installation cli/.env";
+  return "default";
 }
 
 export function projectSetting(key: string): string | undefined {
@@ -594,6 +622,18 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   if (coderProvider && !coderModel) throw new Error(`Coder provider '${coderProvider}' needs an explicit model: pass --coder-model or set CODER_LLM_MODEL.`);
   const plannerApiKey = plannerProvider ? providerKey(plannerProvider) : undefined;
   const coderApiKey = coderProvider ? providerKey(coderProvider) : undefined;
+  const roleRoutes = operatorRoleRoutes();
+  // Explicit legacy per-role flags/environment retain precedence over the operator role table.
+  if (plannerModel || plannerEndpoint || plannerProvider) {
+    roleRoutes.planning = { provider: plannerProvider ?? provider, endpoint: plannerEndpoint || endpoint, model: plannerModel || model,
+      revision: createHash("sha256").update(`${plannerProvider ?? provider ?? "legacy"}\0${plannerEndpoint || endpoint}\0${plannerModel || model}\0${JSON.stringify(providerDefinition(plannerProvider ?? provider))}`).digest("hex").slice(0, 16),
+      ...((plannerApiKey || apiKey) ? { apiKey: plannerApiKey || apiKey, credentialOrigin: credentialOriginOf(plannerEndpoint || endpoint) } : {}) };
+  }
+  if (coderModel || coderEndpoint || coderProvider) {
+    roleRoutes.coding = { provider: coderProvider ?? provider, endpoint: coderEndpoint || endpoint, model: coderModel || model,
+      revision: createHash("sha256").update(`${coderProvider ?? provider ?? "legacy"}\0${coderEndpoint || endpoint}\0${coderModel || model}\0${JSON.stringify(providerDefinition(coderProvider ?? provider))}`).digest("hex").slice(0, 16),
+      ...((coderApiKey || apiKey) ? { apiKey: coderApiKey || apiKey, credentialOrigin: credentialOriginOf(coderEndpoint || endpoint) } : {}) };
+  }
   const operationPolicy = { ...configuredOperationPolicy() };
   // configuredOperationPolicy returns only what the operator set, never a default, so each value here is an opt-in.
   // A turn limit can tighten a configured active-time cap but never loosen it.
@@ -614,6 +654,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   if (provider || options.endpoint || operatorChose("LOCAL_LLM_ENDPOINT")) authorize(endpoint);
   if (plannerProvider || options.plannerEndpoint || operatorChose("PLANNER_LLM_ENDPOINT")) authorize(plannerEndpoint);
   if (coderProvider || options.coderEndpoint || operatorChose("CODER_LLM_ENDPOINT")) authorize(coderEndpoint);
+  for (const route of Object.values(roleRoutes)) authorize(route?.endpoint);
   const cloudRoutedOrigins = parseOriginList(operatorSetting("NEXUS_CLOUD_ROUTED_ORIGINS"));
   const reasoningEffort = effectiveSetting("NEXUS_REASONING_EFFORT")?.trim() || undefined;
   const thinkingRaw = Number(process.env.NEXUS_ANTHROPIC_THINKING_BUDGET);
@@ -642,7 +683,8 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   }
   const taskClass = effectiveSetting("NEXUS_TASK_CLASS") || effectiveSetting("LOCAL_LLM_TASK_CLASS") || undefined;
   const plannerTaskClass = effectiveSetting("PLANNER_TASK_CLASS") || undefined;
-  return {
+  const config: HarnessConfig = {
+    ...(Object.keys(roleRoutes).length ? { roleRoutes } : {}),
     taskClass,
     plannerTaskClass,
     endpoint,
@@ -693,6 +735,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     ...(retainDeniedDiffs !== undefined ? { approval: { retainDeniedDiffs } } : {}),
     ...(options.step ? { step: true } : {}),
   };
+  targetProvenance.set(config, {
+    provider: { value: provider, source: options.provider ? "command-line flag" : provider ? settingSource("NEXUS_PROVIDER", true) : "default" },
+    model: { value: model, source: options.model ? "command-line flag" : provider ? settingSource("NEXUS_MODEL", true) : options.appliance && applianceEndpointOverride?.model ? "session selection" : settingSource("LOCAL_LLM_MODEL") },
+    endpoint: { value: endpoint, source: provider ? options.baseUrl ? "command-line flag" : operatorSetting(baseUrlSetting(provider)) ? settingSource(baseUrlSetting(provider), true) : "provider definition" : options.endpoint ? "command-line flag" : options.appliance && applianceEndpointOverride ? "session selection" : settingSource("LOCAL_LLM_ENDPOINT") },
+  });
+  return config;
 }
 
 /** Reload operator/project `[rules]` configuration after a workspace switch, preserving explicit operator flags. */
@@ -982,6 +1030,48 @@ function executionSettings(): Record<string, number> {
   return result;
 }
 
+const MODEL_ROUTING_ROLES: readonly ModelRoutingRole[] = ["planning", "coding", "search", "memory", "shell_summary", "goal_review"];
+
+/** Reads provider/model routes only from the operator-owned nexus.toml file. */
+function operatorRoleRoutes(): Partial<Record<ModelRoutingRole, ModelRoute>> {
+  const file = path.join(operatorConfigHome(), ".config", "nexus", "nexus.toml");
+  let root: Record<string, unknown>;
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile() || stat.size > 256 * 1024) throw new Error("not a bounded regular file");
+    root = parseToml(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw new Error(`Cannot read role routes from operator nexus.toml: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const routing = root.routing;
+  if (routing === undefined) return {};
+  if (!routing || typeof routing !== "object" || Array.isArray(routing) || Object.keys(routing).some((key) => key !== "roles")) {
+    throw new Error("Invalid [routing] table in operator nexus.toml");
+  }
+  const roles = (routing as Record<string, unknown>).roles;
+  if (roles === undefined) return {};
+  if (!roles || typeof roles !== "object" || Array.isArray(roles)) throw new Error("Invalid [routing.roles] table in operator nexus.toml");
+  const result: Partial<Record<ModelRoutingRole, ModelRoute>> = {};
+  for (const [name, raw] of Object.entries(roles)) {
+    if (!MODEL_ROUTING_ROLES.includes(name as ModelRoutingRole)) throw new Error(`Unknown model routing role '${name}'`);
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new Error(`Invalid route for role '${name}'`);
+    const value = raw as Record<string, unknown>;
+    if (Object.keys(value).some((key) => key !== "provider" && key !== "model") || typeof value.provider !== "string" || typeof value.model !== "string") {
+      throw new Error(`Role '${name}' requires only provider and model strings`);
+    }
+    const provider = value.provider.trim();
+    const model = value.model.trim();
+    if (!providerDefinition(provider)) throw new Error(`Unknown provider '${provider}' for role '${name}'`);
+    if (!model || model.length > 256 || /[\x00-\x1f\x7f]/.test(model)) throw new Error(`Invalid model for role '${name}'`);
+    const endpoint = providerBaseUrl(provider);
+    const apiKey = providerKey(provider);
+    const revision = createHash("sha256").update(`${provider}\0${endpoint}\0${model}\0${JSON.stringify(providerDefinition(provider))}`).digest("hex").slice(0, 16);
+    result[name as ModelRoutingRole] = { provider, endpoint, model, revision, ...(apiKey ? { apiKey, credentialOrigin: credentialOriginOf(endpoint) } : {}) };
+  }
+  return result;
+}
+
 function approvalSettingsFromToml(): { retain_denied_diffs?: boolean } {
   const file = path.join(operatorConfigHome(), ".config", "nexus", "nexus.toml");
   let link: fs.Stats;
@@ -1104,7 +1194,8 @@ export async function autoDetectModel(config: HarnessConfig, options: { resuming
   if (options.resuming) return config;
   try {
     const models = await new LocalLlmClient(config).listModels();
-    if (models.length > 0) return { ...config, model: models[0] };
+    const model = firstChatModel(models);
+    if (model) return { ...config, model };
   } catch {
     // Keep the placeholder; the first inference request will surface the connection problem.
   }

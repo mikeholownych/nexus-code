@@ -99,3 +99,10 @@ test("Azure OpenAI against a mock: deployment path, api-version query, api-key h
     await new Promise<void>((r) => server.close(() => r()));
   }
 });
+
+test("operator provider IDs cannot shadow picker actions", () => {
+  const def = parseProvidersDocument({ providers: { sample: { label: "Sample", baseUrl: "https://example.org/v1", auth: "none" } } })[0];
+  for (const id of ["session", "appliance"]) assert.throws(() => setOperatorProviders([{ ...def, id }]), /reserved/);
+  setOperatorProviders([def]);
+  assert.equal(providerDefinition("sample")?.id, "sample");
+});

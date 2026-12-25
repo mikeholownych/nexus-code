@@ -46,3 +46,15 @@ test("config.providers_file: skip with none, warn without a credential, pass wit
   assert.equal(ok.status, "pass");
   assert.doesNotMatch(JSON.stringify(ok), /k-doctor-0001/, "the key never appears in the finding");
 });
+
+test("unsupported credential envelopes and config directories are reported without repairs", async () => {
+  const dir = path.join(home, ".config/nexus");
+  fs.mkdirSync(path.join(dir, "config.env"), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(path.join(dir, "credentials.json"), JSON.stringify({ version: 99, providers: [] }), { mode: 0o600 });
+  const report = await runDoctor({ home });
+  for (const id of ["config.env", "credentials.store"]) {
+    const finding = report.findings.find(f => f.id === id)!;
+    assert.equal(finding.status, "fail");
+    assert.equal(finding.repairAvailable, false);
+  }
+});

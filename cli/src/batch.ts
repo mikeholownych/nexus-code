@@ -160,12 +160,26 @@ export function renderBatchResult(result: BatchResult): string {
     for (const check of checks) {
       const outcome = binding?.typedChecks?.find((item) => item.id === check.id);
       const scope = check.unitId ? `unit ${check.unitId}` : "integration";
-      lines.push(`  ${check.purpose} (${scope}, ${check.requirement}): ${outcome?.status ?? "PENDING"}`);
-      if (outcome?.detail) lines.push(`    ${outcome.detail}`);
+      const candidateRun = [...result.operation.qualityChanges].reverse().flatMap((change) => [...change.checkRuns].reverse())
+        .find((run) => run.checkId === check.id);
+      const status = outcome?.status ?? candidateRun?.outcome ?? "PENDING";
+      lines.push(`  ${check.purpose} (${scope}, ${check.requirement}): ${status}`);
+      const detail = outcome?.detail ?? candidateRun?.failureReason;
+      if (detail) lines.push(`    ${detail}`);
     }
   }
   if (result.operation.wait) lines.push("", `Waiting until ${result.operation.wait.wakeAt}: ${result.operation.wait.reason}`);
-  if (result.status !== "COMPLETE" && result.status !== "CANCELLED") lines.push("", `Resume with: /batch resume ${result.id}`);
+  const decisions = [
+    ...(result.operation.blocked?.decisions ?? []),
+    ...result.operation.units.flatMap((unit) => unit.blocked ? [unit.blocked.decision] : []),
+  ];
+  if (decisions.length) {
+    lines.push("", "Resolve the outstanding decision before resuming:");
+    for (const decision of decisions) lines.push(`  ${decision.id}: ${decision.question}`);
+    lines.push(`  Inspect again with: /batch results ${result.id}`);
+  } else if (result.status !== "COMPLETE" && result.status !== "CANCELLED") {
+    lines.push("", `Resume with: /batch resume ${result.id}`);
+  }
   return lines.join("\n");
 }
 
@@ -215,6 +229,7 @@ export class BatchOrchestrator {
       maxConcurrentUnits: spec.policy?.maxConcurrentUnits ?? 1,
     };
     const operation = newOperation(id, spec.objective, spec.units, resources, createdAt, policy);
+    operation.discoverCatalog = spec.discoverCatalog ?? false;
     if (spec.boundaries) operation.boundaries = parseBoundaryRules(spec.boundaries);
     let gitPlan: ReturnType<typeof planOperationGit> | undefined;
     if (spec.git?.isolate) {
@@ -224,9 +239,10 @@ export class BatchOrchestrator {
       git.verificationChecks = verifierChecks;
       operation.git = git;
     }
+    const executor = this.executorFor(operation.discoverCatalog);
     const result = await driveOperation(operation, {
       store: this.store,
-      executor: this.executor,
+      executor,
       workspace: this.config.workspace,
       signal: this.options.signal,
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
@@ -266,6 +282,9 @@ export class BatchOrchestrator {
       return existing;
     };
     if (prior && this.store.has(prior.operationId)) return existingResult(plans.accept(draftId, digest, reviewDigest));
+    if (prior && plans.hasAdmission(prior)) {
+      throw new Error("The approved plan was already admitted, but its durable operation is missing. Restore the operation record before retrying.");
+    }
     const resources = this.options.resources ?? normalizeResources(
       { objective: draft.plan.objective, units: mapped.units },
       this.config,
@@ -321,7 +340,7 @@ export class BatchOrchestrator {
     const selected = this.resolveTarget(id);
     const result = await driveOperation(selected, {
       store: this.store,
-      executor: this.executor,
+      executor: this.executorFor(selected.discoverCatalog),
       workspace: this.config.workspace,
       signal: this.options.signal,
       ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
@@ -337,6 +356,10 @@ export class BatchOrchestrator {
       },
     });
     return { id: result.id, status: batchStatus(result), operation: result };
+  }
+
+  private executorFor(discoverCatalog?: boolean): WorkUnitExecutor {
+    return this.options.executor ?? new AgentWorkUnitExecutor({ baseConfig: this.config, discoverCatalog: discoverCatalog === true });
   }
 
   async cancel(id?: string): Promise<BatchResult> {
@@ -357,7 +380,7 @@ export class BatchOrchestrator {
           persist: (state) => this.store.save(state),
           ...(this.options.onEvent ? { onEvent: this.options.onEvent } : {}),
         });
-        result = await runner.run(AbortSignal.abort());
+        result = runner.cancelAtSafeBoundary();
       }
     } finally {
       release();

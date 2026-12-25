@@ -27,6 +27,82 @@ function runOperatorConfig(home: string, workspace: string, extraEnv: Record<str
 }
 
 describe("config", () => {
+  test("loads six operator-owned model routes with isolated origins and credential bindings", () => {
+    const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-role-routes-"));
+    const roles = ["planning", "coding", "search", "memory", "shell_summary", "goal_review"] as const;
+    try {
+      fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
+      const providers: Record<string, unknown> = {};
+      const routeTables: string[] = [];
+      const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") };
+      for (const [i, role] of roles.entries()) {
+        const id = `role-${role.replaceAll("_", "-")}`;
+        const host = `${role.replaceAll("_", "-")}.example.test`;
+        const key = `ROLE_${role.toUpperCase()}_KEY`;
+        providers[id] = { label: role, protocol: "openai-chat", baseUrl: `https://${host}/v1`, auth: "bearer", credentialEnv: key };
+        env[key] = `synthetic-${i}`;
+        routeTables.push(`${role} = { provider = "${id}", model = "model-${i}" }`);
+      }
+      fs.writeFileSync(path.join(home, ".config", "nexus", "providers.json"), JSON.stringify({ providers }));
+      fs.writeFileSync(path.join(home, ".config", "nexus", "nexus.toml"), `[routing.roles]\n${routeTables.join("\n")}\n`);
+      const script = `const { loadEnvironment, buildConfig } = await import("./src/config.ts"); loadEnvironment(); const clean=(c)=>Object.fromEntries(Object.entries(c.roleRoutes).map(([k,v])=>[k,{provider:v.provider,endpoint:v.endpoint,model:v.model,credentialOrigin:v.credentialOrigin,hasKey:Boolean(v.apiKey)}])); const c=buildConfig({endpoint:"http://127.0.0.1:1/v1",model:"base"}); const override=buildConfig({endpoint:"http://127.0.0.1:1/v1",model:"base",plannerModel:"explicit-planner"}); process.stdout.write(JSON.stringify({routes:clean(c),override:clean(override)}));`;
+      const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: cliDir, env, encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
+      const output = JSON.parse(run.stdout);
+      const got = output.routes;
+      assert.deepEqual(Object.keys(got).sort(), [...roles].sort());
+      for (const [i, role] of roles.entries()) {
+        const id = `role-${role.replaceAll("_", "-")}`;
+        const origin = `https://${role.replaceAll("_", "-")}.example.test`;
+        assert.deepEqual(got[role], { provider: id, endpoint: `${origin}/v1`, model: `model-${i}`, credentialOrigin: origin, hasKey: true });
+      }
+      assert.equal(run.stdout.includes("synthetic-"), false, "credential values must not appear in serialized config output");
+      assert.equal(output.override.planning.model, "explicit-planner", "an explicit role override outranks the role table");
+      assert.equal(output.override.coding.model, "model-1", "an override for planning must not change coding");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("rejects unknown role and unknown provider in operator role routes", () => {
+    const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-role-routes-invalid-"));
+    try {
+      fs.mkdirSync(path.join(home, ".config", "nexus"), { recursive: true });
+      const runConfig = (toml: string) => {
+        fs.writeFileSync(path.join(home, ".config", "nexus", "nexus.toml"), toml);
+        const script = `const { loadEnvironment, buildConfig } = await import("./src/config.ts"); loadEnvironment(); try { buildConfig({endpoint:"http://127.0.0.1:1/v1",model:"base"}); process.exitCode=2; } catch(e) { process.stdout.write(String(e.message)); }`;
+        return spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: cliDir, env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") }, encoding: "utf8" });
+      };
+      const role = runConfig('[routing.roles]\nunknown = { provider = "openai", model = "m" }\n');
+      assert.equal(role.status, 0, role.stderr);
+      assert.match(role.stdout, /Unknown model routing role 'unknown'/);
+      const provider = runConfig('[routing.roles]\nplanning = { provider = "missing", model = "m" }\n');
+      assert.equal(provider.status, 0, provider.stderr);
+      assert.match(provider.stdout, /Unknown provider 'missing'/);
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+    }
+  });
+
+  test("project nexus.toml cannot select an operator model route", () => {
+    const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-role-project-home-"));
+    const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-role-project-ws-"));
+    try {
+      fs.mkdirSync(path.join(workspace, ".config", "nexus"), { recursive: true });
+      fs.writeFileSync(path.join(workspace, ".config", "nexus", "nexus.toml"), '[routing.roles]\nplanning = { provider = "openai", model = "project-selected" }\n');
+      const script = `const { loadEnvironment, buildConfig } = await import("./src/config.ts"); process.chdir(${JSON.stringify(workspace)}); loadEnvironment(); const config=buildConfig({endpoint:"http://127.0.0.1:1/v1",model:"base"}); process.stdout.write(JSON.stringify(config.roleRoutes ?? null));`;
+      const run = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], { cwd: cliDir, env: { PATH: process.env.PATH, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") }, encoding: "utf8" });
+      assert.equal(run.status, 0, run.stderr);
+      assert.equal(run.stdout, "null");
+    } finally {
+      fs.rmSync(home, { recursive: true, force: true });
+      fs.rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
   test("binds a shell API key to the shell endpoint when config.env selects another endpoint", () => {
     const cliDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-shell-credential-origin-"));

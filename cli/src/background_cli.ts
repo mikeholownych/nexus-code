@@ -8,6 +8,7 @@
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import * as path from "node:path";
 import type { Command } from "commander";
 import pc from "picocolors";
@@ -134,6 +135,7 @@ const EXIT_OF: Record<string, number> = { COMPLETE: 0, CANCELLED: 130 };
 async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
   let offset = 0;
   let pending = "";
+  const decoder = new StringDecoder("utf8");
   const drain = () => {
     let fd: number;
     try {
@@ -149,7 +151,7 @@ async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
       const end = Math.min(stat.size, EVENT_LOG_LIMIT + 4096);
       for (let count = offset < end ? fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset) : 0; count > 0; count = offset < end ? fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset) : 0) {
         offset += count;
-        pending += buffer.subarray(0, count).toString("utf8");
+        pending += decoder.write(buffer.subarray(0, count));
       }
     } finally {
       fs.closeSync(fd);
@@ -169,7 +171,16 @@ async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
     const job = readJob(paths, id);
     drain();
     if (!job) throw new Error(`Job ${id} disappeared.`);
-    if (isTerminal(job.state)) return job;
+    if (isTerminal(job.state)) {
+      pending += decoder.end();
+      if (pending) {
+        try {
+          const event = JSON.parse(pending);
+          console.log(pc.dim(`${safeTerminal(String(event.type ?? "?"))}${event.message ? ` ${safeTerminal(String(event.message))}` : ""}`));
+        } catch { /* incomplete final line */ }
+      }
+      return job;
+    }
     await sleep(250);
   }
 }

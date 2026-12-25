@@ -126,6 +126,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
   if (name === "rules") return true;
+  if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
 }
@@ -141,6 +142,7 @@ export class InteractiveRepl {
   private history: string[] = [];
   private sessionManager: SessionManager;
   private currentSessionId: string;
+  private resumeSessionId?: string;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
   /** Cancels a running durable /team, /batch, or /goal operation (Ctrl-C). */
@@ -176,33 +178,30 @@ export class InteractiveRepl {
     this.historyFile = path.join(os.homedir(), ".nexus_history");
     this.loadHistory();
 
-    if (resumeSessionId) {
-      try {
-        const sess = resumeSessionId === "latest"
-          ? this.sessionManager.getLatestSession()
-          : this.sessionManager.loadSession(resumeSessionId);
-        if (sess) {
-          this.currentSessionId = sess.id;
-          if (sess.workspace && fs.existsSync(sess.workspace)) {
-            this.config.workspace = sess.workspace;
-            this.agent.setWorkspace(sess.workspace);
-          }
-          const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-          if (archiveNotice) console.log(pc.yellow(archiveNotice));
-          console.log(pc.green(`✔ Restored previous session ${pc.bold(sess.id)} (${sess.messages.length} messages)`));
-        } else {
-          console.log(pc.red(`Session not found: ${resumeSessionId}\n`));
-          this.currentSessionId = this.sessionManager.generateSessionId();
-          void this.agent.detectPlaceholderModel();
-        }
-      } catch (err: any) {
-        console.log(pc.red(`Failed to restore session ${resumeSessionId}: ${formatDiagnosticForOutput(err)}\n`));
-        this.currentSessionId = this.sessionManager.generateSessionId();
-        void this.agent.detectPlaceholderModel();
-      }
-    } else {
-      this.currentSessionId = this.sessionManager.generateSessionId();
+    this.resumeSessionId = resumeSessionId;
+    this.currentSessionId = this.sessionManager.generateSessionId();
+  }
+
+  private restoreSavedSession(session: SessionData): void {
+    const recovery = this.sessionManager.recoverLoadedSession(session, {
+      expectedWorkspace: this.config.workspace,
+      workspacePaths: [this.agent.getWorkspacePathIdentity()],
+      candidateTracker: this.agent.getCandidateTracker(),
+      worktreeManager: this.agent.getWorktreeManager(),
+      authorityEngine: this.agent.getAuthorityEngine(),
+      currentConfig: { readOnly: this.config.readOnly, fullAccess: this.config.fullAccess },
+    });
+    if (recovery.state.worktreeBinding) this.agent.restoreSessionWorktree(recovery);
+    else {
+      if (!session.workspace || !fs.existsSync(session.workspace)) throw new Error(`Session workspace is unavailable: ${session.workspace || "unknown"}`);
+      this.config.workspace = session.workspace;
+      this.agent.setWorkspace(session.workspace);
     }
+    this.currentSessionId = session.id;
+    this.agent.bindSessionDiff(session.id, this.sessionManager.getSessionsDir());
+    const archiveNotice = this.agent.restoreConversation(session, (committed) => this.sessionManager.readArchivedHistory(session.id, committed));
+    if (Array.isArray(session.activePlan)) this.agent.setActivePlan(session.activePlan);
+    if (archiveNotice) console.log(pc.yellow(archiveNotice));
   }
 
   public getApp(): ApplicationCore {
@@ -453,6 +452,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/worktree [status|discard|list|path|switch|remove|copy-ignored|prune|merge [<target>]]"))} Manage isolated ephemeral and named git worktrees (a bare merge is the speculative one)`);
     console.log(`  ${pc.bold(pc.yellow("/tdd <issue>"))}         [experimental] Execute strict RED-GREEN-REFACTOR TDD cycle`);
     console.log(`  ${pc.bold(pc.yellow("/knowledge [set|delete|suggest|suggestions]"))} Manage persistent project knowledge graph`);
+    console.log(`  ${pc.bold(pc.yellow("/memory [list|show|add|pin|unpin|delete|prune]"))} Inspect and control bounded durable memory`);
     console.log(`  ${pc.bold(pc.yellow("/browse <url>"))}        Verify URL in headless browser driver`);
     console.log(`  ${pc.bold(pc.yellow("/git"))}                Show current git status and modified files`);
     console.log(`  ${pc.bold(pc.yellow("/sessions"))}           List past saved sessions`);
@@ -724,6 +724,19 @@ export class InteractiveRepl {
 
   async start(): Promise<void> {
     const exitRequested = new Promise<void>((resolve) => { this.exitResolve = resolve; });
+    if (this.resumeSessionId) {
+      try {
+        const session = this.resumeSessionId === "latest" ? this.sessionManager.getLatestSession() : this.sessionManager.loadSession(this.resumeSessionId);
+        if (!session) throw new Error(`Session not found: ${this.resumeSessionId}`);
+        this.restoreSavedSession(session);
+        console.log(pc.green(`✔ Restored previous session ${pc.bold(session.id)} (${session.messages.length} messages)`));
+      } catch (err: unknown) {
+        console.error(pc.red(`Failed to restore session ${this.resumeSessionId}: ${formatDiagnosticForOutput(err)}`));
+        process.exitCode = 1;
+        return;
+      }
+      this.resumeSessionId = undefined;
+    }
     this.printWelcome();
     const startupWarning = await this.agent.probeStartupEndpoint();
     if (startupWarning) {
@@ -989,8 +1002,8 @@ export class InteractiveRepl {
               console.error(pc.red(formatReplStepError(err)));
             }
             continue;
-          } else if (cmd === "context" || cmd === "review" || cmd === "rules") {
-            const host = { app: this.app, sessionId: () => this.currentSessionId } as unknown as SlashHost;
+          } else if (cmd === "context" || cmd === "review" || cmd === "rules" || cmd === "memory") {
+            const host = { app: this.app, sessionId: () => this.currentSessionId, mode: () => this.agent.getApprovalMode() } as unknown as SlashHost;
             const outcome = await routeSlash(host, cmd, arg, new AbortController().signal);
             if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);
             continue;
@@ -1390,13 +1403,7 @@ export class InteractiveRepl {
               if (!sess) {
                 console.log(pc.red(`Session not found: ${arg || "latest"}\n`));
               } else {
-                this.currentSessionId = sess.id;
-                if (sess.workspace && fs.existsSync(sess.workspace)) {
-                  this.config.workspace = sess.workspace;
-                  this.agent.setWorkspace(sess.workspace);
-                }
-                const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-                if (archiveNotice) console.log(pc.yellow(archiveNotice));
+                this.restoreSavedSession(sess);
                 console.log(pc.green(`✔ Resumed session ${pc.bold(sess.id)} (${sess.messages.length} messages loaded).\n`));
               }
             } catch (err: any) {
@@ -1414,9 +1421,7 @@ export class InteractiveRepl {
                 this.saveCurrentSession("Snapshot");
                 const forked = this.sessionManager.forkSession(source, arg ? { atMessage: Number(arg) } : {});
                 const sess = this.sessionManager.loadSession(forked.id)!;
-                this.currentSessionId = sess.id;
-                const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-                if (archiveNotice) console.log(pc.yellow(archiveNotice));
+                this.restoreSavedSession(sess);
                 console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.${forkCutNote(forked)}\n`));
               }
             } catch (err: any) {
