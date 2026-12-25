@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { maybeRunDailyGc } from "../src/core/retention.js";
-import { runStartupGc, startupSessionToProtect } from "../src/core/startup_gc.js";
+import { runStartupGc, startupSessionToProtect, startupBudgetMs, STARTUP_BUDGET_ENV } from "../src/core/startup_gc.js";
 import { SessionManager } from "../src/session.js";
 
 const cliRoot = path.resolve(path.dirname(new URL(import.meta.url).pathname), "..");
@@ -49,13 +49,18 @@ function fixture(): Fixture {
   };
 }
 
+const UNSET = "\u0000unset";
+
 function cli(fx: Fixture, args: string[], extraEnv: Record<string, string> = {}, input = ""): { status: number | null; out: string } {
   const env: NodeJS.ProcessEnv = {
     ...process.env, HOME: fx.home, XDG_CONFIG_HOME: path.join(fx.home, ".config"), NODE_ENV: "test",
-    NEXUS_TUI_BIN: fx.bin, NEXUS_SIDECAR: fx.sidecar, ...extraEnv,
+    NEXUS_TUI_BIN: fx.bin, NEXUS_SIDECAR: fx.sidecar,
+    // A starved runner must not turn the bounded pass into a false failure (issue 1580); tests of the bound pass their own value.
+    ...(STARTUP_BUDGET_ENV in extraEnv ? {} : { [STARTUP_BUDGET_ENV]: "60000" }), ...extraEnv,
   };
   delete env.NEXUS_STATE_DIR;
   if (!("NEXUS_GC" in extraEnv)) delete env.NEXUS_GC;
+  if (env.NODE_ENV === UNSET) delete env.NODE_ENV;
   const r = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", ...args], { cwd: cliRoot, encoding: "utf8", timeout: 120_000, input, env });
   return { status: r.status, out: `${r.stdout}${r.stderr}` };
 }
@@ -221,6 +226,63 @@ describe("DR106 review: the unacknowledged estimate is shown at most once a day"
       assert.match(third.notice ?? "", /reclaimable/, "shown again after a day");
       assert.equal(gcState(fx), undefined, "the acknowledgement state file is untouched");
       assert.ok(fs.existsSync(fx.envelope("old-resumed")), "nothing is deleted");
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+});
+
+describe("issue 1580: the start-up pass budget is deterministic for tests and bounded for operators", () => {
+  test("startupBudgetMs honours only whole milliseconds from 2000 to 120000 and ignores everything else", () => {
+    assert.equal(STARTUP_BUDGET_ENV, "NEXUS_GC_STARTUP_BUDGET_MS");
+    for (const ok of ["2000", "30000", "120000"]) assert.equal(startupBudgetMs({ NODE_ENV: "test", [STARTUP_BUDGET_ENV]: ok }), Number(ok), ok);
+    for (const env of [undefined, "production", "development", "", "Test", "testing"]) {
+      assert.equal(startupBudgetMs({ ...(env === undefined ? {} : { NODE_ENV: env }), [STARTUP_BUDGET_ENV]: "60000" }), undefined, `NODE_ENV=${env}`);
+    }
+    for (const bad of [undefined, "", "abc", "1999", "0", "-5000", "120001", "99999999999", "1e4", "2000.5", " 5000", "5000 ", "0x7d0", "5000ms"]) {
+      assert.equal(startupBudgetMs({ NODE_ENV: "test", ...(bad === undefined ? {} : { [STARTUP_BUDGET_ENV]: bad }) }), undefined, String(bad));
+    }
+  });
+
+  const stalled = (fx: Fixture, extra: Record<string, string>) =>
+    cli(fx, ["--live"], { NEXUS_GC: "auto", NODE_OPTIONS: `--import ${path.join(cliRoot, "test", "helpers", "stall_sessions_readdir.mjs")}`, NEXUS_TEST_STALL_MS: "2500", ...extra });
+
+  test("control: a pass stalled past the default 2 s budget stays bounded: exit 0, nothing collected", { timeout: 180_000 }, () => {
+    const fx = fixture();
+    try {
+      const r = stalled(fx, { [STARTUP_BUDGET_ENV]: "" });
+      assert.equal(r.status, 0, r.out);
+      assert.ok(fs.existsSync(fx.envelope("old-unrelated")), "the budget ran out before anything was removed");
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  test("the same stall with the test budget widened collects the expired sessions", { timeout: 180_000 }, () => {
+    const fx = fixture();
+    try {
+      const r = stalled(fx, { [STARTUP_BUDGET_ENV]: "30000" });
+      assert.equal(r.status, 0, r.out);
+      assert.equal(fs.existsSync(fx.envelope("old-unrelated")), false);
+      assert.equal(fs.existsSync(fx.envelope("old-resumed")), false);
+      assert.ok(gcState(fx)?.lastRunAt);
+    } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+  });
+
+  for (const [label, nodeEnv] of [["NODE_ENV=production", "production"], ["NODE_ENV unset", UNSET]] as const) {
+    test(`production control: a valid inherited override is ignored with ${label}; the default 2 s budget still bounds the pass`, { timeout: 180_000 }, () => {
+      const fx = fixture();
+      try {
+        const r = stalled(fx, { [STARTUP_BUDGET_ENV]: "60000", NODE_ENV: nodeEnv });
+        assert.equal(r.status, 0, r.out);
+        assert.ok(fs.existsSync(fx.envelope("old-unrelated")), "nothing collected: the override did not widen the budget");
+        assert.ok(fs.existsSync(fx.envelope("old-resumed")));
+      } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
+    });
+  }
+
+  test("an out-of-range value is ignored: the default budget still applies under the same stall", { timeout: 180_000 }, () => {
+    const fx = fixture();
+    try {
+      const r = stalled(fx, { [STARTUP_BUDGET_ENV]: "9999999" });
+      assert.equal(r.status, 0, r.out);
+      assert.ok(fs.existsSync(fx.envelope("old-unrelated")));
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }
   });
 });

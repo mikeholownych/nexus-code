@@ -30,7 +30,7 @@ interface SavedOperation {
   materialByReceipt?: WeakMap<IntegrationReceipt, boolean>;
 }
 
-function readOperation(workspace: string, id: string): SavedOperation | undefined {
+function readOperation(workspace: string, id: string, allowActive = false): SavedOperation | undefined {
   if (!RECORD_ID.test(id) || id.endsWith(".json")) return undefined;
   const dir = defaultTaskStateDir();
   if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return undefined;
@@ -48,7 +48,7 @@ function readOperation(workspace: string, id: string): SavedOperation | undefine
     typeof raw.workspace !== "string" || raw.workspace !== raw.workspacePath ||
     !Number.isSafeInteger(raw.schemaVersion) || raw.schemaVersion! > CURRENT_STATE_SCHEMA_VERSION ||
     fs.realpathSync(raw.workspace) !== fs.realpathSync(workspace) ||
-    (raw.operation.status !== "COMPLETE" && raw.operation.status !== "CANCELLED")) return undefined;
+    (!allowActive && raw.operation.status !== "COMPLETE" && raw.operation.status !== "CANCELLED")) return undefined;
   return { workspace: raw.workspace, op: migrateOperationState(raw.operation) };
 }
 
@@ -209,4 +209,15 @@ export function readKnowledgeOperationSource(workspace: string, ref: string): Kn
 
 export function resolveKnowledgeOperationEvidence(workspace: string, ref: string): KnowledgeEvidence | undefined {
   return readKnowledgeOperationSource(workspace, ref)?.evidence;
+}
+
+/** Resolve only a completed unit of a parent-selected operation, including an active operation. */
+export function resolveChildUnitEvidence(workspace: string, ref: string): KnowledgeEvidence | undefined {
+  const match = /^operation\/([A-Za-z0-9_-]+)\/unit\/(\d{1,6})$/.exec(ref);
+  if (!match) return undefined;
+  try {
+    const record = readOperation(workspace, match[1], true);
+    return record && (record.op.status === "RUNNING" || record.op.status === "COMPLETE")
+      ? unitExcerpt(record, Number(match[2]))?.evidence : undefined;
+  } catch { return undefined; }
 }
