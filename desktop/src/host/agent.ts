@@ -41,7 +41,7 @@ type Sdk = {
 type Pending = { waiver?: WaiverScope; reviewId?: string; scope: DecisionScope; fingerprint: string; review: unknown; resolve: (v: "approve" | "deny") => void; expires: number };
 type RecordView = { scope: { workspaceId: string; generation: string }; head: string | null; tree: string | null;
   gateDigest: string | null; gateValid: boolean | null; turnId: string; receiptId: string | null; execution: string; outcome: string; verifier: string | null; timestamp: string | null; chain: string; sections: { title: string; rows: [string, string][] }[] };
-type Turn = { id: string; abort: AbortController; pending?: Pending; sdkId?: string; context: Attachment[]; fingerprint: string };
+type Turn = { id: string; abort: AbortController; pending?: Pending; sdkId?: string; context: Attachment[]; fingerprint: string; disconnectTimer?: NodeJS.Timeout };
 const eventSchema = z.object({ type: z.string() }).passthrough();
 function fitApprovalEvent<T extends { preview: string; review: Record<string, unknown> | null }>(event: T): boolean {
   const fields = ["before", "after", "patch", "command", "text", "script", "detail"];
@@ -128,12 +128,12 @@ export class Agent {
       };
       client.on("event", event as (...args: never[]) => void);
       client.on("protocol-error", (() => {
-        this.current?.abort.abort(); this.settlePending();
+        if (this.current) this.cancelTurn(this.current);
         for (const watch of [...this.watches]) watch.close();
       }) as (...args: never[]) => void);
       client.on("exit", (() => {
         if (this.child !== child) return;
-        this.current?.abort.abort(); this.settlePending();
+        if (this.current) this.cancelTurn(this.current);
         for (const watch of [...this.watches]) watch.close();
         this.client = undefined; this.child = undefined; this.mode = undefined;
         for (const r of this.requests.values()) { clearTimeout(r.timer); r.reject(new Error("Disconnected")); }
@@ -411,6 +411,14 @@ export class Agent {
     if (decision === "approve" && !allowed) throw new DesktopError("conflict", "Workspace changed");
     return { accepted: true };
   }
+  private cancelTurn(turn: Turn) {
+    turn.abort.abort(); this.settlePending();
+    if (turn.disconnectTimer) return;
+    turn.disconnectTimer = setTimeout(() => {
+      if (this.current === turn) void this.disconnect();
+    }, 5000);
+    turn.disconnectTimer.unref();
+  }
   async submit(intent: "plan" | "execute" | "verify", prompt: string, files: Attachment[], operationId: string) {
     if (intent === "execute" && !this.executableAllowed) throw new DesktopError("denied", "Execution sandbox unavailable");
     if (this.current || this.controlling || this.operations.has(operationId)) throw new DesktopError("conflict", "Turn already submitted");
@@ -488,8 +496,8 @@ export class Agent {
         emit({ type, turnId: turn.id, ...fields });
       }).catch(() => { failed = true; turn.abort.abort(); stream.end("failed"); }).finally(() => { queuedEvents--; });
     };
-    stream.whenEnded(() => { if (!finished) { turn.abort.abort(); this.settlePending(); } });
-    const deadline = setTimeout(() => { turn.abort.abort(); this.settlePending(); }, this.minutes * 60000);
+    stream.whenEnded(() => { if (!finished) this.cancelTurn(turn); });
+    const deadline = setTimeout(() => this.cancelTurn(turn), this.minutes * 60000);
     void (async () => {
       try {
         await this.connect(intent === "execute" ? "review" : "read-only");
@@ -582,7 +590,7 @@ export class Agent {
           this.retiredTurns.add(turn.sdkId);
           if (this.retiredTurns.size > 200) this.retiredTurns.delete(this.retiredTurns.values().next().value!);
         }
-        clearTimeout(deadline); this.settlePending(); this.publish = undefined; this.current = undefined;
+        clearTimeout(deadline); if (turn.disconnectTimer) clearTimeout(turn.disconnectTimer); this.settlePending(); this.publish = undefined; this.current = undefined;
         finished = true; if (!writing) stream.end(failed ? "failed" : "complete");
       }
     })();
@@ -592,9 +600,7 @@ export class Agent {
   stop(id: string) {
     if (this.current?.id !== id) throw new DesktopError("conflict", "Unknown turn");
     const turn = this.current;
-    turn.abort.abort(); this.settlePending();
-    const timer = setTimeout(() => { if (this.current === turn) void this.disconnect(); }, 5000);
-    timer.unref();
+    this.cancelTurn(turn);
     return { stopped: true };
   }
   childOpen(turnId: string, callId: string) {

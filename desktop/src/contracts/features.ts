@@ -5,7 +5,9 @@ const id = z.string().regex(/^[a-zA-Z0-9_-]{1,96}$/);
 const scope = { workspaceId: id, generation: id };
 const uri = z.string().max(8192).startsWith("nexus-fs://");
 const revision = z.string().regex(/^[a-f0-9]{64}$/);
+export const DOCUMENT_TEXT_LIMIT = 128 * 1024;
 const text = z.string().max(512 * 1024);
+const documentText = z.string().max(DOCUMENT_TEXT_LIMIT);
 const obj = <T extends z.ZodRawShape>(shape: T) => z.object(shape).strict();
 const input = <T extends z.ZodRawShape>(shape: T) => obj({ ...scope, ...shape });
 const file = obj({ uri, revision });
@@ -14,7 +16,7 @@ const entry = obj({ uri, name: z.string().max(255), directory: z.boolean() });
 const hit = obj({ uri, revision, line: z.number().int().nonnegative(), column: z.number().int().nonnegative(), preview: z.string().max(500) });
 export const featureOperations = {
   ...agentOperations,
-  "fs.document": { input: input({ uri }), output: obj({ uri, revision, text, encoding: z.enum(["utf8", "utf16le", "utf16be", "latin1"]), bom: z.boolean() }) },
+  "fs.document": { input: input({ uri }), output: obj({ uri, revision, text: documentText, encoding: z.enum(["utf8", "utf16le", "utf16be", "latin1"]), bom: z.boolean() }) },
   "fs.write": { input: input({ uri, revision, text, operationId: id }), output: file },
   "fs.list": { input: input({ uri }), output: obj({ entries: z.array(entry).max(2000), partial: z.boolean() }) },
   "fs.create": { input: input({ uri, directory: z.boolean(), operationId: id }), output: obj({ uri }) },

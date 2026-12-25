@@ -17,6 +17,7 @@ export class Session {
   private opening = false;
   private connecting = false;
   private cancellation?: AbortController;
+  private remoteOperation?: Promise<void>;
   private epoch = 0;
   private closePromise?: Promise<void>;
   private remoteState?: { profile: Profile; jump?: Profile; ssh: string; tempRoot: string; generation: string; publicKey: string };
@@ -37,32 +38,43 @@ export class Session {
     const cancellation = new AbortController(); this.cancellation = cancellation;
     const epoch = this.epoch;
     const check = () => { if (epoch !== this.epoch) throw new DesktopError("cancelled", "Connection cancelled"); };
-    try {
-    await fs.mkdir(tempRoot, { recursive: true, mode: 0o700 });
-    const tempStat = await fs.lstat(tempRoot);
-    if (!tempStat.isDirectory() || tempStat.isSymbolicLink() || (process.platform !== "win32" && (tempStat.mode & 0o077) !== 0))
-      throw new DesktopError("denied", "Private SSH configuration directory required");
-    check();
     const make = (command: string) => sshLaunch(ssh, profile, jump, command, tempRoot);
-    const detect = await make(`python3 -c 'import json,platform,sys; print(json.dumps(dict(ok=True,state=sys.platform+"-"+platform.machine())))'`);
-    let target;
-    try { target = await remoteCommand(detect.launch, undefined, cancellation.signal); } finally { await detect.cleanup(); }
-    if (!target.ok || !["linux-x86_64", "linux-aarch64", "linux-arm64"].includes(target.state ?? ""))
-      throw new DesktopError("incompatible", "Unsupported remote platform");
-    check();
-    const runtime = await resolveRemote(target.state === "linux-x86_64" ? "x64" : "arm64");
-    const generation = await provisionRemote(runtime, make, cancellation.signal); check();
-    const connection = await make(remoteHostCommand(generation));
     try {
+      const preparation = (async () => {
+        await fs.mkdir(tempRoot, { recursive: true, mode: 0o700 });
+        const tempStat = await fs.lstat(tempRoot);
+        if (!tempStat.isDirectory() || tempStat.isSymbolicLink() || (process.platform !== "win32" && (tempStat.mode & 0o077) !== 0))
+          throw new DesktopError("denied", "Private SSH configuration directory required");
+        check();
+        const detect = await make(`python3 -c 'import json,platform,sys; print(json.dumps(dict(ok=True,state=sys.platform+"-"+platform.machine())))'`);
+        let target;
+        try { target = await remoteCommand(detect.launch, undefined, cancellation.signal); } finally { await detect.cleanup(); }
+        if (!target.ok || !["linux-x86_64", "linux-aarch64", "linux-arm64"].includes(target.state ?? ""))
+          throw new DesktopError("incompatible", "Unsupported remote platform");
+        check();
+        const runtime = await resolveRemote(target.state === "linux-x86_64" ? "x64" : "arm64");
+        const generation = await provisionRemote(runtime, make, cancellation.signal);
+        check();
+        return { runtime, generation };
+      })();
+      const remoteOperation = preparation.then(() => {}, () => {});
+      this.remoteOperation = remoteOperation;
+      let prepared: Awaited<typeof preparation>;
+      try { prepared = await preparation; }
+      finally { if (this.remoteOperation === remoteOperation) this.remoteOperation = undefined; }
+      const { runtime, generation } = prepared;
       check();
-      const display = await this.open(connection.launch, profile.directory);
-      this.cleanup = connection.cleanup;
-      try { await activateRemote(generation, runtime.publicKey, make, cancellation.signal); }
-      catch (e) { await this.close(); throw e; }
-      check();
-      this.remoteState = { profile, jump, ssh, tempRoot, generation, publicKey: runtime.publicKey };
-      return display;
-    } catch (e) { await connection.cleanup(); throw e; }
+      const connection = await make(remoteHostCommand(generation));
+      try {
+        check();
+        const display = await this.open(connection.launch, profile.directory);
+        this.cleanup = connection.cleanup;
+        try { await activateRemote(generation, runtime.publicKey, make, cancellation.signal); }
+        catch (e) { await this.close(); throw e; }
+        check();
+        this.remoteState = { profile, jump, ssh, tempRoot, generation, publicKey: runtime.publicKey };
+        return display;
+      } catch (e) { await connection.cleanup(); throw e; }
     } finally { this.connecting = false; if (this.cancellation === cancellation) this.cancellation = undefined; }
   }
   private async open(launch: ConstructorParameters<typeof HostSupervisor>[0], root: string): Promise<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }> {
@@ -164,10 +176,10 @@ export class Session {
   private async closeSession(): Promise<void> {
     this.epoch++;
     this.cancellation?.abort();
-    const host = this.host, cleanup = this.cleanup;
+    const host = this.host, cleanup = this.cleanup, remoteOperation = this.remoteOperation;
     this.streams.clear(); this.worktrees.clear();
     this.controller?.close(); this.controller = undefined;
     this.host = undefined; this.scope = undefined; this.cleanup = undefined; this.remoteState = undefined;
-    await host?.stop(); await cleanup?.();
+    await host?.stop(); await cleanup?.(); await remoteOperation;
   }
 }

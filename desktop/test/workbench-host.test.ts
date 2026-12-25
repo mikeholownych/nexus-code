@@ -34,6 +34,14 @@ test("versioned saves preserve BOM, UTF encodings and line endings", async () =>
     }
   } finally { await f.close(); }
 });
+test("documents with control-character expansion stay within the RPC frame", async () => {
+  const f = await fixture();
+  try {
+    const name = "controls.txt";
+    await fs.writeFile(path.join(f.dir, name), "\u0001".repeat(200_000));
+    await assert.rejects(f.files.document(f.uri(name)), /bounded text limit/);
+  } finally { await f.close(); }
+});
 test("stale writes and links cannot overwrite external changes", async () => {
   const f = await fixture();
   try {

@@ -3,6 +3,7 @@ import * as path from "node:path";
 import { constants, watch, type FSWatcher } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
 import { DesktopError, LIMITS } from "../contracts/protocol.js";
+import { DOCUMENT_TEXT_LIMIT } from "../contracts/features.js";
 import { nativeSegments, parseWorkspaceUri, workspaceUri } from "../contracts/uri.js";
 import type { Workspace } from "./workspace.js";
 
@@ -66,7 +67,9 @@ export class Files {
       const bytes = Buffer.concat(chunks, size);
       const after = await handle.stat();
       if (bytes.length !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new DesktopError("conflict", "File changed");
-      return { uri, revision: digest(bytes), ...decode(bytes) };
+      const decoded = decode(bytes);
+      if (decoded.text.length > DOCUMENT_TEXT_LIMIT) throw new DesktopError("overflow", "Document exceeds the bounded text limit");
+      return { uri, revision: digest(bytes), ...decoded };
     } finally { await handle.close(); }
   }
   async write(uri: string, revision: string, text: string) {
