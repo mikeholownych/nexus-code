@@ -189,3 +189,26 @@ export function argumentsObject(args: string | undefined): Record<string, unknow
 export function num(v: unknown): number | undefined {
   return typeof v === "number" && Number.isFinite(v) ? v : undefined;
 }
+
+/**
+ * A stream reader for a protocol that can state a refusal before the stream ends. Once `isRefusal` has matched, a
+ * later failure (error frame, dropped connection, timeout, malformed event) ends the stream instead of failing it: the
+ * parser's result is then the refusal, which is not retried. An operator abort stays an abort. Only an explicit refusal
+ * latches, so a server that omits the field is unaffected.
+ */
+export function refusalTerminalStream(isRefusal: (name: string | undefined, data: any) => boolean, read: typeof readSse = readSse): typeof readSse {
+  return async (body, onEvent, onChunk, signal) => {
+    let refused = false;
+    try {
+      await read(body, (name, raw) => {
+        try {
+          refused ||= isRefusal(name, JSON.parse(raw));
+        } catch {} // `onEvent` reports a malformed event
+        onEvent(name, raw);
+      }, onChunk, signal);
+    } catch (err) {
+      const operatorAbort = signal?.aborted && signal.reason?.name !== "TimeoutError";
+      if (!refused || operatorAbort) throw err;
+    }
+  };
+}
