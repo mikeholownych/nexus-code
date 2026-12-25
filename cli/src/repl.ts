@@ -183,8 +183,7 @@ export class InteractiveRepl {
   }
 
   private restoreSavedSession(session: SessionData): void {
-    if (!Array.isArray(session.messages)) throw new Error(`Session ${session.id} is unreadable: it has no message list.`);
-    const recovery = this.sessionManager.recoverSession(session.id, {
+    const recovery = this.sessionManager.recoverLoadedSession(session, {
       expectedWorkspace: this.config.workspace,
       workspacePaths: [this.agent.getWorkspacePathIdentity()],
       candidateTracker: this.agent.getCandidateTracker(),
@@ -192,10 +191,6 @@ export class InteractiveRepl {
       authorityEngine: this.agent.getAuthorityEngine(),
       currentConfig: { readOnly: this.config.readOnly, fullAccess: this.config.fullAccess },
     });
-    if (!recovery) throw new Error(`Session ${session.id} could not be recovered from its durable state.`);
-    if (session.worktreeBinding && !recovery.state.worktreeBinding) {
-      throw new Error(`Session ${session.id} records a worktree binding that its durable state does not contain.`);
-    }
     if (recovery.state.worktreeBinding) this.agent.restoreSessionWorktree(recovery);
     else {
       if (!session.workspace || !fs.existsSync(session.workspace)) throw new Error(`Session workspace is unavailable: ${session.workspace || "unknown"}`);
@@ -735,7 +730,7 @@ export class InteractiveRepl {
         if (!session) throw new Error(`Session not found: ${this.resumeSessionId}`);
         this.restoreSavedSession(session);
         console.log(pc.green(`✔ Restored previous session ${pc.bold(session.id)} (${session.messages.length} messages)`));
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.error(pc.red(`Failed to restore session ${this.resumeSessionId}: ${formatDiagnosticForOutput(err)}`));
         process.exitCode = 1;
         return;

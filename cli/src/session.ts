@@ -342,9 +342,11 @@ export class SessionManager {
     for (const file of fs.readdirSync(this.sessionsDir)) {
       if (!SessionManager.isSessionRecordFile(file)) continue;
       const physicalId = file.slice(0, -".json".length);
-      let raw: any;
+      let raw: Record<string, unknown>;
       try {
-        raw = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, file), "utf8"));
+        const parsed: unknown = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, file), "utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        raw = parsed as Record<string, unknown>;
       } catch {
         if (physicalId === cleanId || physicalId.startsWith(cleanId)) matches.set(physicalId, physicalId === cleanId);
         continue;
@@ -418,6 +420,20 @@ export class SessionManager {
   /**
    * Recovers a session, validating candidate state on disk and detecting interrupted operations.
    */
+  /** Recover the same identity that was loaded before any surface changes its active session. */
+  public recoverLoadedSession(session: SessionData, options: TaskRecoveryOptions): TaskRecoveryResult {
+    if (!Array.isArray(session.messages)) throw new Error(`Session ${session.id} is unreadable: it has no message list.`);
+    const recovery = this.recoverSession(session.id, options);
+    if (!recovery) throw new Error(`Session ${session.id} could not be recovered from its durable state.`);
+    if (recovery.state.sessionId !== session.id || recovery.state.taskId !== session.taskId) {
+      throw new SessionIdentityMismatchError("The recovered session identity differs from the loaded record.");
+    }
+    if (session.worktreeBinding && !recovery.state.worktreeBinding) {
+      throw new Error(`Session ${session.id} records a worktree binding that its durable state does not contain.`);
+    }
+    return recovery;
+  }
+
   public recoverSession(
     sessionId: string,
     options?: TaskRecoveryOptions
@@ -439,7 +455,7 @@ export class SessionManager {
       const workspacePath = this.workspacePathFromSessionFile(targetId);
       return this.stateManager.recoverTaskState(targetId, {
         ...options,
-        workspacePaths: workspacePath ? [workspacePath] : undefined,
+        workspacePaths: options?.workspacePaths ?? (workspacePath ? [workspacePath] : undefined),
       });
     } catch (err: any) {
       if (
@@ -819,8 +835,8 @@ export class SessionManager {
       try {
         const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
         if (raw && raw.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions) &&
-            Object.values(raw.sessions).every((entry: any) => entry && typeof entry === "object" &&
-              typeof entry.id === "string" && typeof entry.cleanId === "string" && Number.isFinite(entry.mtime))) {
+            Object.values(raw.sessions as Record<string, unknown>).every((entry: unknown) => entry !== null && typeof entry === "object" &&
+              "id" in entry && typeof entry.id === "string" && "cleanId" in entry && typeof entry.cleanId === "string" && "mtime" in entry && Number.isFinite(entry.mtime))) {
           index = raw as SessionIndexData;
         }
       } catch {
