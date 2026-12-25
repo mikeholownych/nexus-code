@@ -137,10 +137,22 @@ export function parseResponsesResponse(data: any, owner: string, keepReasoning: 
   return assemble(data.output, data.status, data.incomplete_details?.reason, owner, keepReasoning, usageOf(data.usage), data.id, data.model);
 }
 
+interface RefusalPart { type?: string; refusal?: unknown }
+
+/** The fields of a Responses stream event that can state a refusal. */
+interface RefusalEvent {
+  type?: string;
+  delta?: unknown;
+  refusal?: unknown;
+  part?: RefusalPart;
+  item?: { type?: string; content?: RefusalPart[] };
+  response?: { incomplete_details?: { reason?: string }; output?: Array<RefusalEvent["item"]> };
+}
+
 /** The text of the refusal a stream event carries ("" when it names none), or undefined when it carries no refusal. */
-function refusalOf(ev: any): string | undefined {
-  const inParts = (parts: any): string | undefined => {
-    const part = Array.isArray(parts) ? parts.find((p) => p?.type === "refusal") : undefined;
+function refusalOf(ev: RefusalEvent | null | undefined): string | undefined {
+  const inParts = (parts: unknown): string | undefined => {
+    const part = Array.isArray(parts) ? (parts as Array<RefusalPart | null>).find((p) => p?.type === "refusal") : undefined;
     return part ? String(part.refusal ?? "") : undefined;
   };
   switch (ev?.type) {
@@ -153,11 +165,12 @@ function refusalOf(ev: any): string | undefined {
 }
 
 /** A refusal said by any event of a stream, including a terminal payload that states one. */
-export function responsesRefusal(_name: string | undefined, ev: any): boolean {
+export function responsesRefusal(_name: string | undefined, data: unknown): boolean {
+  const ev = data as RefusalEvent | null;
   if (refusalOf(ev) !== undefined) return true;
   if (ev?.type !== "response.completed" && ev?.type !== "response.incomplete") return false;
   if (ev.response?.incomplete_details?.reason === "content_filter") return true;
-  return Array.isArray(ev.response?.output) && ev.response.output.some((item: any) => refusalOf({ type: "response.output_item.done", item }) !== undefined);
+  return Array.isArray(ev.response?.output) && ev.response.output.some((item) => refusalOf({ type: "response.output_item.done", item }) !== undefined);
 }
 
 export function responsesStreamParser(owner: string, keepReasoning: boolean, onToken?: (t: string) => void): StreamParser {
