@@ -123,7 +123,8 @@ function finishOf(stop: string | undefined, hasTools: boolean): NativeFinish {
   return "stop";
 }
 
-export function bedrockRefusal(name: string | undefined, ev: any): boolean {
+export function bedrockRefusal(name: string | undefined, data: unknown): boolean {
+  const ev = data as { stopReason?: string } | null;
   return name === "messageStop" && finishOf(ev?.stopReason, false) === "refusal";
 }
 

@@ -203,7 +203,7 @@ export function num(v: unknown): number | undefined {
  * parser's result is then the refusal, which is not retried. An operator abort stays an abort. Only an explicit refusal
  * latches, so a server that omits the field is unaffected.
  */
-export function refusalTerminalStream(isRefusal: (name: string | undefined, data: any) => boolean, read: typeof readSse = readSse): typeof readSse {
+export function refusalTerminalStream(isRefusal: (name: string | undefined, data: unknown) => boolean, read: typeof readSse = readSse): typeof readSse {
   return async (body, onEvent, onChunk, signal) => {
     let refused = false;
     try {

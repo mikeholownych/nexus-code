@@ -167,7 +167,8 @@ export function parseAnthropicResponse(data: any, owner: string): NativeResult {
   return assemble(data.content, data.stop_reason, owner, usageOf(data.usage), data.id, data.model);
 }
 
-export function anthropicRefusal(_name: string | undefined, ev: any): boolean {
+export function anthropicRefusal(_name: string | undefined, data: unknown): boolean {
+  const ev = data as { type?: string; delta?: { stop_reason?: string } } | null;
   return ev?.type === "message_delta" && ev.delta?.stop_reason === "refusal";
 }
 
