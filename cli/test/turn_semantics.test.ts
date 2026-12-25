@@ -555,6 +555,18 @@ describe("A-2 cancellation", () => {
     });
   });
 
+  test("an old external signal cannot cancel the next turn", async () => {
+    await withTurn((n) => ({ kind: "text", content: "done", delayMs: n === 1 ? 0 : 300 }), {}, async (_gw, _repo, agent) => {
+      const old = new AbortController();
+      const first = await agent.runTurn("first", undefined, { signal: old.signal });
+      assert.equal(first.execution, "COMPLETED");
+      const second = agent.runTurn("second");
+      await waitFor(() => agent.getTurnLifecycle()?.phase === "inference");
+      old.abort();
+      assert.equal((await second).execution, "COMPLETED");
+    });
+  });
+
   test("an external AbortSignal is honoured as the cancellation authority", async () => {
     await withTurn(() => ({ kind: "text", content: "slow answer", delayMs: 3000 }), {}, async (_gw, _repo, agent) => {
       const ac = new AbortController();
