@@ -3988,7 +3988,25 @@ mod tests {
 
         // Junction creation does not require the file symlink privilege.
         let junction = workspace.join("junction");
-        let result = std::process::Command::new("powershell.exe")
+        use std::os::windows::ffi::OsStringExt;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetSystemDirectoryW(buffer: *mut u16, size: u32) -> u32;
+        }
+        let mut system_dir = vec![0u16; 32_768];
+        let system_dir_len =
+            unsafe { GetSystemDirectoryW(system_dir.as_mut_ptr(), system_dir.len() as u32) }
+                as usize;
+        assert!(
+            system_dir_len > 0 && system_dir_len < system_dir.len(),
+            "GetSystemDirectoryW returned an invalid system directory length"
+        );
+        let powershell =
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&system_dir[..system_dir_len]))
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe");
+        let result = std::process::Command::new(powershell)
             .args([
                 "-NoProfile",
                 "-NonInteractive",
