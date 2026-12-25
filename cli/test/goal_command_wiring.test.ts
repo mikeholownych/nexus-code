@@ -5,6 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { defaultSessionsDir } from "../src/session.js";
 import { executeGoalCommand, type GoalCommandDeps } from "../src/goal_command.js";
 import { GOAL_USAGE, type GoalStartOptions } from "../src/goal_options.js";
 import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
@@ -17,7 +18,7 @@ import { staleDriver } from "../src/core/driver_identity.js";
 import { verificationMaterialDigest } from "../src/core/operation_verification_material.js";
 import { TeamOrchestrator } from "../src/team.js";
 import { createLedger } from "../src/core/objective.js";
-import { admitVerifiedGoal, captureGoalSnapshot } from "../src/goal_runtime.js";
+import { admitVerifiedGoal, captureGoalSnapshot, currentGoalReceipt } from "../src/goal_runtime.js";
 import {
   normalizeGoalDiagnosticText,
   buildGoalFailureSignature,
@@ -272,7 +273,9 @@ function makeGoalRepo(parent: string = os.tmpdir()): string {
   execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: repo });
   execFileSync("git", ["add", "."], { cwd: repo });
   execFileSync("git", ["commit", "-qm", "base"], { cwd: repo });
-  return repo;
+  const linked = repo + "-linked";
+  execFileSync("git", ["worktree", "add", "-q", "-b", "fixture-goal", linked], { cwd: repo });
+  return linked;
 }
 
 function capture(text: string) {
@@ -333,6 +336,7 @@ function wiringFixture(options: { highEntropyParent?: boolean } = {}) {
     cleanup: () => {
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(workspace, { recursive: true, force: true });
+      fs.rmSync(workspace.slice(0, -"-linked".length), { recursive: true, force: true });
     },
   };
 }
@@ -373,6 +377,10 @@ function orchestratorOptions(f: ReturnType<typeof wiringFixture>, executor: Work
 
 test("GOAL1 live wiring: --verify runs the deterministic plan, journals before dispatch, gates independent review and seals COMPLETE", async () => {
   const f = wiringFixture();
+  const journalDir = path.join(defaultSessionsDir(), "hunk-feedback");
+  fs.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+  const journalPath = path.join(journalDir, createHash("sha256").update(fs.realpathSync(f.workspace)).digest("hex") + ".json");
+  fs.writeFileSync(journalPath, JSON.stringify({ version: 1, workspace: fs.realpathSync(f.workspace), feedback: [], edits: [], epoch: "fixture-epoch" }), { mode: 0o600 });
   const requests: GoalRunCommandRequest[] = [];
   const runCommand = async (request: GoalRunCommandRequest) => {
     requests.push(request);
@@ -411,7 +419,28 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     assert.equal(persisted.lastCheck?.outcome, "PASSED");
     assert.equal(persisted.review.state, "PASSED");
     assert.equal(persisted.seal?.receiptDigest?.length, 64);
+    assert.ok(result.ledger);
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), true);
+    const changedLedger = structuredClone(result.ledger);
+    changedLedger.requirements[0]!.text += " changed";
+    assert.equal(currentGoalReceipt(f.workspace, persisted, changedLedger), false, "changed scope cannot reuse the signed receipt");
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { qualifiedEpoch?: string };
+    assert.equal(journal.qualifiedEpoch, "fixture-epoch");
+    delete journal.qualifiedEpoch; // Simulate a crash after the seal was persisted.
+    fs.writeFileSync(journalPath, JSON.stringify(journal));
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), false);
+    const file = path.join(f.workspace, "base.txt");
+    const exact = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, "changed after seal\n");
+    await orchestrator.resume(result.id);
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, "utf8")).qualifiedEpoch, undefined, "drift cannot qualify");
+    fs.writeFileSync(file, exact);
+    const callCount = calls.length;
+    await orchestrator.resume(result.id);
+    assert.equal(calls.length, callCount, "recovery must not redispatch");
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), true);
   } finally {
+    fs.rmSync(journalPath, { force: true });
     f.cleanup();
   }
 });
@@ -669,7 +698,7 @@ test("GOAL1 live wiring: empty implementer model identity fails closed as non-in
 
 test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromoted and the journal unsealed", async () => {
   const f = wiringFixture();
-  const { executor } = wiringExecutor(f.workspace);
+  const { executor, calls } = wiringExecutor(f.workspace);
   const original = f.store.saveGoalSeal.bind(f.store);
   let attempted = false;
   try {
@@ -683,14 +712,21 @@ test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromot
     });
     assert.equal(attempted, true);
     assert.equal(result.status, "BLOCKED");
-    assert.equal(result.journal?.phase, "EVALUATE");
+    assert.equal(result.journal?.phase, "SEAL");
     assert.equal(result.journal?.status, "ACTIVE");
-    assert.equal(result.journal?.seal, null);
+    assert.ok(result.journal?.seal?.intentId);
+    assert.equal(result.journal?.seal?.receiptDigest, null, "the durable intent has no committed receipt");
     const persisted = f.store.manager.loadTaskState(result.id, f.workspace);
     assert.equal(persisted.objective?.requirements.every((requirement) => requirement.status === "open"), true, "no requirement is promoted without a committed seal");
     const persistedJournal = f.store.loadGoalJournal(result.id);
-    assert.equal(persistedJournal?.phase, "EVALUATE");
-    assert.equal(persistedJournal?.seal, null);
+    assert.equal(persistedJournal?.phase, "SEAL");
+    assert.equal(persistedJournal?.seal?.receiptDigest, null);
+    const priorCalls = [...calls];
+    f.store.saveGoalSeal = original;
+    const recovered = await orchestrator.resume(result.id);
+    assert.equal(recovered.status, "COMPLETE", recovered.reason);
+    assert.equal(recovered.journal?.seal?.intentId, persistedJournal?.seal?.intentId);
+    assert.deepEqual(calls, priorCalls, "recovery authenticates the existing receipt without redispatch");
   } finally {
     f.store.saveGoalSeal = original;
     f.cleanup();
@@ -828,8 +864,7 @@ test("GOAL2 fingerprints: a hidden modification makes the candidate uncertifiabl
     const contract = progressContract(f.workspace);
     execFileSync("git", ["update-index", "--assume-unchanged", "base.txt"], { cwd: f.workspace });
     fs.writeFileSync(path.join(f.workspace, "base.txt"), "hidden change\n");
-    const snapshot = captureGoalSnapshot(f.workspace, contract);
-    assert.throws(() => captureGoalProgressBaseline(f.workspace, contract, snapshot, 0), /cannot be certified|hidden/i);
+    assert.throws(() => captureGoalSnapshot(f.workspace, contract), /not a certifiable linked checkout/);
   } finally {
     f.cleanup();
   }

@@ -660,6 +660,8 @@ fn render_live_inner(
             .collect();
         let posture = format_posture_summary(state);
         let data = InspectorData {
+            goal: state.goal.as_ref(),
+            goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
             plan: &plan,
             files: &files,
             gate: &state.gate,

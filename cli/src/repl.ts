@@ -45,6 +45,7 @@ import { SensitivePersistenceError } from "./core/persistence_protection.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { executeBatchCommand } from "./batch_command.js";
 import { executeGoalCommand } from "./goal_command.js";
+import { sessionGoalAttachment } from "./goal.js";
 import { isKnowledgeSuggestionCommand } from "./knowledge_command.js";
 import { executeLoopCommand } from "./loop_command.js";
 import { routeSlash } from "./slash/router.js";
@@ -143,6 +144,7 @@ export class InteractiveRepl {
   private sessionManager: SessionManager;
   private currentSessionId: string;
   private resumeSessionId?: string;
+  private restoredGoalSession?: SessionData;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
   /** Cancels a running durable /team, /batch, or /goal operation (Ctrl-C). */
@@ -198,6 +200,7 @@ export class InteractiveRepl {
       this.agent.setWorkspace(session.workspace);
     }
     this.currentSessionId = session.id;
+    this.restoredGoalSession = session;
     this.agent.bindSessionDiff(session.id, this.sessionManager.getSessionsDir());
     const archiveNotice = this.agent.restoreConversation(session, (committed) => this.sessionManager.readArchivedHistory(session.id, committed));
     if (Array.isArray(session.activePlan)) this.agent.setActivePlan(session.activePlan);
@@ -738,6 +741,22 @@ export class InteractiveRepl {
       this.resumeSessionId = undefined;
     }
     this.printWelcome();
+    if (this.restoredGoalSession) {
+      try {
+        const attachment = sessionGoalAttachment(this.config, this.restoredGoalSession);
+        if (attachment.message) console.log(pc.yellow(formatDiagnosticForOutput(attachment.message)));
+        if (attachment.continueId && !this.config.readOnly && this.agent.getApprovalMode() !== "read-only") {
+          this.operationAbort = new AbortController();
+          const onSignal = () => this.operationAbort?.abort();
+          process.on("SIGINT", onSignal);
+          try {
+            const result = await executeGoalCommand(`resume ${attachment.continueId}`, this.config, this.operationAbort.signal, undefined, { sessionId: this.currentSessionId });
+            console.log(formatDiagnosticForOutput(result.output));
+          } finally { process.off("SIGINT", onSignal); this.operationAbort = undefined; }
+        }
+      } catch (error) { console.log(pc.yellow(formatDiagnosticForOutput(error))); }
+      this.restoredGoalSession = undefined;
+    }
     const startupWarning = await this.agent.probeStartupEndpoint();
     if (startupWarning) {
       console.log(pc.yellow(`⚠️  ${startupWarning}\n`));
@@ -1911,7 +1930,7 @@ export class InteractiveRepl {
               const events: Array<{ type: string; message: string }> = [];
               const result = await executeGoalCommand(arg, this.config, this.operationAbort.signal, (event) => {
                 if (events.length < 200) events.push(event);
-              });
+              }, { sessionId: this.currentSessionId });
               for (const event of events) {
                 const color = event.type.startsWith("RESOURCE_") ? pc.dim : pc.cyan;
                 console.log(color(`◆ ${formatDiagnosticForOutput(event.message)}`));
@@ -2183,8 +2202,13 @@ export class InteractiveRepl {
           } else if (cmd === "cd") {
             if (arg) {
               const newPath = path.resolve(this.config.workspace, arg);
-              this.config.workspace = newPath;
-              this.agent.setWorkspace(newPath);
+              if (path.resolve(newPath) !== path.resolve(this.config.workspace)) {
+                this.saveCurrentSession("Snapshot");
+                this.agent.setWorkspace(newPath);
+                this.currentSessionId = this.sessionManager.generateSessionId();
+                this.config.workspace = newPath;
+                this.saveCurrentSession("Workspace changed");
+              }
               console.log(pc.green(`✔ Workspace changed to ${newPath}\n`));
             } else {
               console.log(`Current workspace: ${pc.cyan(this.config.workspace)}\n`);

@@ -304,6 +304,7 @@ test("V132-01: SIGKILL during pause/cancel persistence on goal, batch, and detac
       store,
       entry: "existing",
       workspace,
+      goalDriver: true,
       executor: {
         run: async () => {
           executorCalls++;

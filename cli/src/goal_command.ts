@@ -10,7 +10,7 @@ export interface GoalCommandResult {
   output: string;
 }
 
-function renderGoal(result: GoalResult, detailed = false): string {
+export function renderGoal(result: GoalResult, detailed = false): string {
   const operation = result.operation;
   const rows = [`Goal ${result.id}: ${result.status}`, `Objective: ${operation.objective}`];
   if (result.reason) rows.push(`Outstanding: ${result.reason}`);
@@ -43,6 +43,8 @@ function listGoals(orchestrator: GoalOrchestrator): GoalCommandResult {
 
 /** Test seam: how the command obtains its orchestrator. Production uses the real GoalOrchestrator. */
 export interface GoalCommandDeps {
+  sessionId?: string;
+  onProgress?: (record: import("./goal_reducer.js").GoalRecord) => void;
   createOrchestrator?: (config: HarnessConfig, options: ConstructorParameters<typeof GoalOrchestrator>[1]) => GoalOrchestrator;
 }
 
@@ -102,7 +104,7 @@ export async function executeGoalCommand(
 ): Promise<GoalCommandResult> {
   const parsed = parseGoalCommandLine(args, { maxTotalTokens: MAX_TOTAL_TOKENS });
   if (parsed.kind === "error") return { success: false, output: parsed.message };
-  const runnerOptions = { signal, onEvent, maxInProcessWaitMs: 60_000 };
+  const runnerOptions = { signal, onEvent, sessionId: deps.sessionId, onProgress: deps.onProgress, maxInProcessWaitMs: 60_000 };
   const make = (cfg: HarnessConfig): GoalOrchestrator => deps.createOrchestrator?.(cfg, runnerOptions) ?? new GoalOrchestrator(cfg, runnerOptions);
   if (parsed.kind === "start") return startGoal(parsed.objective, parsed.options, config, make);
   return runSubcommand(parsed.name, parsed.operands, make(config));

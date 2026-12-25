@@ -59,6 +59,7 @@ export class SessionIdentityMismatchError extends Error {
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
  */
 export interface SessionData extends DurableTaskState {
+  activeGoal?: { version: 1; id: string };
   id: string;
   workspace: string;
   model: string;
@@ -232,6 +233,27 @@ export class SessionManager {
     return withStateStoreGuard(this.sessionsDir, () => this.saveSessionLocked(session, workspacePath));
   }
 
+  /** Check ownership before admitting a goal, so a mismatch cannot leave an orphan operation. */
+  public assertGoalWorkspace(id: string, workspace: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+    });
+  }
+
+  /** Link an operation to its owning conversation. Forks deliberately omit this reference. */
+  public linkGoal(id: string, workspace: string, goalId: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+      this.saveSessionLocked(
+        { ...(existing ?? {}), id, workspace, activeGoal: { version: 1, id: goalId } },
+        undefined,
+        WorkspacePath.fromSelectedWorkspace(workspace),
+      );
+    });
+  }
+
   private saveSessionLocked(
     session: Partial<SessionData> & { id: string },
     workspacePath?: WorkspacePath,
@@ -254,9 +276,11 @@ export class SessionManager {
     }
     const now = new Date().toISOString();
 
+    const activeGoal = session.activeGoal ?? (previous as SessionData | undefined)?.activeGoal;
     const fullState: SessionData = {
       ...(previous ?? {} as DurableTaskState),
       ...session,
+      activeGoal: activeGoal?.version === 1 && /^goal-[a-f0-9-]+$/.test(activeGoal.id) ? activeGoal : undefined,
       schemaVersion: session.schemaVersion || previous?.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
       taskId,
       sessionId,
@@ -948,4 +972,9 @@ export class SessionManager {
   private currentSelectedWorkspace(): WorkspacePath | undefined {
     return this.selectedWorkspace?.();
   }
+}
+
+/** Select the newest conversation belonging to the selected workspace. */
+export function latestWorkspaceSessionId(sessions: Pick<SessionManager, "listSessions">, workspace: string): string | undefined {
+  return sessions.listSessions().find(session => path.resolve(session.workspace) === path.resolve(workspace))?.id;
 }

@@ -790,6 +790,9 @@ impl Gate {
 }
 
 pub struct LiveState {
+    pub goal: Option<crate::protocol::GoalProgress>,
+    goal_supported: bool,
+    goal_negotiating: bool,
     pub child_detail: Option<ChildDetail>,
     child_stream_supported: bool,
     pub plan: Vec<crate::protocol::PlanPhase>,
@@ -885,6 +888,9 @@ pub struct LiveState {
 impl LiveState {
     pub fn new() -> Self {
         LiveState {
+            goal: None,
+            goal_supported: false,
+            goal_negotiating: false,
             child_detail: None,
             child_stream_supported: false,
             plan: Vec::new(),
@@ -1337,7 +1343,7 @@ impl LiveState {
         }
         match event {
             // Compatible by range overlap when the sidecar announces a range, by exact version when it is older.
-            // This view does not send `initialize`: a sidecar that leaves it out keeps protocol 1 as first published.
+            // Negotiate goal progress only with peers that advertise it.
             Event::Hello {
                 protocol,
                 commands,
@@ -1347,6 +1353,20 @@ impl LiveState {
                 ..
             } => match hello_mismatch(protocol, protocol_min, protocol_max) {
                 None => {
+                    self.goal_supported = false;
+                    self.goal_negotiating = capabilities.iter().any(|c| c == "goal.progress");
+                    if self.goal_negotiating {
+                        self.outbox.push(Action::Send(Command::Initialize {
+                            id: "tui-goal-initialize".into(),
+                            client: crate::protocol::ClientInfo {
+                                name: "nexus-tui".into(),
+                                version: env!("CARGO_PKG_VERSION").into(),
+                            },
+                            protocol_min: crate::protocol::PROTOCOL_MIN,
+                            protocol_max: crate::protocol::PROTOCOL_MAX,
+                            experimental: false,
+                        }));
+                    }
                     self.child_stream_supported =
                         capabilities.iter().any(|c| c == "child.subscribe");
                     self.commands = commands;
@@ -1354,8 +1374,13 @@ impl LiveState {
                 }
                 Some(reason) => self.fail(reason, None, Vec::new()),
             },
-            // Never requested (see above); a stray one changes nothing.
-            Event::Initialized { .. } => {}
+            Event::Initialized { id, protocol, capabilities, .. } => {
+                if self.goal_negotiating && id == "tui-goal-initialize" {
+                    self.goal_negotiating = false;
+                    self.goal_supported = protocol == crate::protocol::PROTOCOL_VERSION
+                        && capabilities.iter().any(|c| c == "goal.progress");
+                }
+            }
             Event::ChildDetail { event } => {
                 if let Some(detail) = &mut self.child_detail
                     && detail.event(event)
@@ -1412,6 +1437,7 @@ impl LiveState {
             Event::SessionState {
                 workspace,
                 gate_status,
+                goal,
                 session_files,
                 plan,
                 workspace_name,
@@ -1427,6 +1453,31 @@ impl LiveState {
                 endpoint_kind,
                 role_routes,
             } => {
+                if self.session.session_id != session {
+                    self.goal = None;
+                }
+                if self.goal_supported {
+                    match goal {
+                        Some(next) if next.valid_for(session.as_deref()) => {
+                            let newer = self.goal.as_ref().is_none_or(|old| {
+                                next.generation > old.generation
+                                    || (next.generation == old.generation
+                                        && next.sequence > old.sequence)
+                            });
+                            if newer {
+                                if self.goal.as_ref().is_none_or(|old| old.goal != next.goal) {
+                                    self.transcript.push(Entry::Info(format!(
+                                        "Goal {} · Ctrl+B opens progress in the inspector.",
+                                        next.status
+                                    )));
+                                }
+                                self.goal = Some(*next);
+                            }
+                        }
+                        None => self.goal = None,
+                        _ => {}
+                    }
+                }
                 if self.session.session_id != session
                     && let Some(child) = self.child_detail.take()
                 {
@@ -5053,6 +5104,28 @@ mod tests {
 
     use crate::protocol::parse_event;
     use crate::review::{LineKind, review_lines};
+
+    #[test]
+    fn goal_progress_rejects_stale_and_foreign_snapshots() {
+        let mut state = LiveState::new();
+        state.goal_supported = true;
+        let event = |session: &str, generation: u64, sequence: u64| {
+            ev(&serde_json::json!({
+                "v":1, "type":"session.state", "workspace":"/w", "workspace_name":"w",
+                "model":"m", "mode":"auto", "git":null, "busy":false, "session":"session-fixture",
+                "goal":{"session":session,"goal":"goal-fixture","generation":generation,"sequence":sequence,
+                    "phase":"CHECK","status":"ACTIVE","stop":null,"turns":2,"turn_limit":5,
+                    "checks_passed":1,"checks_total":2,"checks":"PENDING","review":"NOT_STARTED",
+                    "tokens_used":1200,"tokens_reserved":0,"token_limit":5000,"deadline_ms":null,"gate":"pending"}
+            }).to_string())
+        };
+        state.apply(event("session-fixture", 2, 10));
+        state.apply(event("session-fixture", 2, 9));
+        state.apply(event("other-session", 3, 11));
+        assert_eq!(state.goal.as_ref().unwrap().sequence, 10);
+        state.apply(event("session-fixture", 3, 1));
+        assert_eq!(state.goal.as_ref().unwrap().generation, 3);
+    }
 
     fn ev(json: &str) -> Event {
         parse_event(json).unwrap()
