@@ -7,7 +7,7 @@ import { generateKeyPairSync, sign } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { sha256, signedManifest } from "../src/host/runtime.js";
-import { activateRemote, provisionRemote, remoteHostCommand, previousRemote } from "../src/ssh/provision.js";
+import { activateRemote, provisionRemote, remoteCommand, remoteHostCommand, previousRemote } from "../src/ssh/provision.js";
 
 const exec = promisify(execFile);
 test("offline bootstrap verifies, serializes, repairs and retains prior generations", { skip: process.platform !== "linux" }, async () => {
@@ -54,5 +54,14 @@ test("offline bootstrap verifies, serializes, repairs and retains prior generati
     assert.equal(await fs.readlink(path.join(base, "active")), modeRepaired);
     await fs.writeFile(sp, Buffer.alloc(64));
     await assert.rejects(provisionRemote(runtime, launch), /signature/);
+  } finally { await fs.rm(tmp, { recursive: true, force: true }); }
+});
+
+test("remote provisioning keeps a valid reply when the receiver closes the archive pipe early", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-provision-pipe-"));
+  const archive = path.join(tmp, "archive"); await fs.writeFile(archive, Buffer.alloc(1024 * 1024));
+  try {
+    const reply = await remoteCommand({ executable: "/bin/sh", args: ["-c", "printf '{\"ok\":true,\"state\":\"match\"}'"] }, archive);
+    assert.deepEqual(reply, { ok: true, state: "match" });
   } finally { await fs.rm(tmp, { recursive: true, force: true }); }
 });

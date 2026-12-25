@@ -20,8 +20,12 @@ export async function remoteCommand(launch: Launch, archive?: string, signal?: A
   const timer = setTimeout(() => child.kill(), 120000);
   const exited = new Promise<number>((resolve, reject) => { child.once("error", reject); child.once("close", code => resolve(code ?? 1)); });
   try {
-    const input = archive ? pipeline(createReadStream(archive), child.stdin) : new Promise<void>((resolve, reject) => { child.stdin.once("error", reject); child.stdin.end(resolve); });
+    let inputError: unknown;
+    const input = (archive ? pipeline(createReadStream(archive), child.stdin) : new Promise<void>((resolve, reject) => {
+      child.stdin.once("error", reject); child.stdin.end(resolve);
+    })).catch(error => { inputError = error; });
     const [code] = await Promise.all([exited, input]);
+    if (inputError && code !== 0) throw inputError;
     if (overflow) throw new Error("Output limit");
     const value = JSON.parse(stdout) as { ok: boolean; state?: string; reason?: string; generation?: string };
     if (code !== 0 && value.ok) throw new Error("Invalid status");
