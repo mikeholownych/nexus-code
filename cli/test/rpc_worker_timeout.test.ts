@@ -40,6 +40,63 @@ process.on("SIGTERM", () => setTimeout(() => process.exit(0), 1000));
 
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
+test("oversized UTF-8 requests are refused before reaching the worker", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const worker = path.join(root, "size-worker");
+  const received = path.join(root, "size-received");
+  fs.writeFileSync(worker, `#!/usr/bin/env node
+const fs = require("node:fs");
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const request = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(received)}, request.method + "\\n");
+  const result = request.method === "hello"
+    ? { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false }
+    : "ok";
+  process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
+});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", worker, false, false, false);
+  try {
+    await bridge.ensureHandshake((bridge as any).channels.primary);
+    const processBefore = (bridge as any).channels.primary.process;
+    const rejected = await (bridge as any).executeViaRpc("write_file", { path: "large.txt", content: "é".repeat(8 * 1024 * 1024) });
+    assert.equal(rejected.success, false);
+    assert.match(rejected.error, /not started.*byte limit/);
+    assert.notEqual(rejected.outcomeUnknown, true);
+    assert.equal((bridge as any).channels.primary.process, processBefore);
+    const next = await (bridge as any).executeViaRpc("read_file", { path: "small.txt" });
+    assert.equal(next.success, true);
+    assert.deepEqual(fs.readFileSync(received, "utf8").trim().split("\n"), ["hello", "read_file"]);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("overlapping background cleanup requests run a subsequent sweep", async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  Object.defineProperty(bridge, "rpcProcess", { get: () => ({}) });
+  const completions: Array<(value: unknown) => void> = [];
+  Object.defineProperty(bridge, "executeViaRpc", {
+    value: (method: string) => {
+      assert.equal(method, "end_background");
+      return new Promise((resolve) => completions.push(resolve));
+    },
+  });
+  const first = bridge.endBackground();
+  const second = bridge.endBackground();
+  const third = bridge.endBackground();
+  try {
+    assert.equal(completions.length, 1);
+    completions[0]({ success: true, output: '{"ended":1}' });
+    await Promise.resolve();
+    assert.equal(completions.length, 2);
+    completions[1]({ success: true, output: '{"ended":2}' });
+    assert.deepEqual(await Promise.all([first, second, third]), [3, 3, 3]);
+  } finally {
+    Reflect.deleteProperty(bridge, "rpcProcess");
+    await bridge.shutdown();
+  }
+});
+
 test("repeated stderr bursts cannot stall worker replies", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
   const noisy = path.join(root, "noisy-worker");
   fs.writeFileSync(noisy, `#!/usr/bin/env node
