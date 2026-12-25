@@ -47,6 +47,23 @@ function withDirectoryMutationEvents(directory: string, run: (events: string[]) 
   }
 }
 
+test("malformed expired envelope protection metadata fails closed through preview and execution", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-retention-unknown-pin-"));
+  const directory = path.join(home, ".nexus", "tasks"); fs.mkdirSync(directory, { recursive: true });
+  const record = path.join(directory, "uncertain.json");
+  fs.writeFileSync(record, '{"schemaVersion":2,"taskId":"uncertain","pinned":');
+  const old = new Date("2020-01-01"); fs.utimesSync(record, old, old);
+  try {
+    const plan = planRetention({ home, maxAgeDays: 1 });
+    assert.equal(plan.reclaimableCount, 0);
+    assert.ok(plan.protectionUnknownItems?.some(item => item.id === "uncertain"));
+    const result = executeRetention(plan);
+    assert.equal(result.deletedCount, 0);
+    assert.equal(fs.existsSync(record), true);
+    assert.ok(result.errors.some(entry => /protection metadata/i.test(entry.error)));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
 test("GC accounts for and removes message journals, history logs, and exact migration backups", () => fixture((home, primary, log, history) => {
   const plan = planRetention({ home });
   assert.equal(plan.reclaimableCount, 1);
