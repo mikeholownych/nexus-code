@@ -213,7 +213,7 @@ Provider failures are typed: `AUTH_FAILURE` (401/403), `QUOTA_EXHAUSTED` (402, `
 existing bounded recovery loop for the same target; auth, quota and request errors stop the turn. A response is used
 only when the provider's terminal event arrives: an incomplete stream, `max_tokens` truncation or an error frame
 discards the partial output and no tool call from it runs. A refusal or provider filter also fails the request (its text is shown with the
-error); once a stream has stated a refusal, a later error frame or dropped connection does not turn it into a retry. Gemini text that arrives together with its refusal is not streamed (text already streamed before a refusal stays on screen). A Gemini reply with no finish reason counts as incomplete, streamed or not (Anthropic and Bedrock replies without a stop reason are tracked in #1571). Explicit selections are strict — there is no automatic
+error); once a stream has stated a refusal, a later error frame or dropped connection does not turn it into a retry. Gemini text that arrives together with its refusal is not streamed (text already streamed before a refusal stays on screen). A Gemini reply with no finish reason counts as incomplete, streamed or not (only an affirmative completion reason completes a reply: a non-streamed Anthropic or Bedrock reply without a stop reason, or a stop reason Nexus does not know, is incomplete too). Explicit selections are strict — there is no automatic
 switch to another provider or model, including after a refusal.
 
 ## Usage, cost and limits
