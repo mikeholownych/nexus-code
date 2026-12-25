@@ -2106,11 +2106,11 @@ export class OperationRunner {
         cause: "MERGE_CONFLICT",
         reason,
         question:
-          `${unit.title} completed, but its branch conflicts with the integrated work${files}${units}. Revise the unit ` +
-          `(a note is required) so it builds on the integrated work, or stop the operation and rerun the unit from the current ` +
-          `integration tip. Do not merge ${this.state.git?.integrationBranch} into the unit's branch: a merge commit cannot be reviewed.`,
+          `${unit.title} completed, but its branch conflicts with the integrated work${files}${units}. Merge ` +
+          `${this.state.git?.integrationBranch} into the unit's branch (${this.git!.unitState(unit.id)?.worktree}), ` +
+          `resolve and commit it there, then retry; or revise the unit, or stop?`,
         options: [
-          { label: "retry the unit", action: { kind: "retry" } },
+          { label: "retry after resolving the conflict", action: { kind: "retry" } },
           { label: "revise the unit (note required)", action: { kind: "revise" } },
         ],
       };
