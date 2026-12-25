@@ -5907,6 +5907,7 @@ pub fn format_utc_timestamp(seconds: i64) -> Option<String> {
 
 #[cfg(test)]
 mod timestamp_tests {
+    include!("../tests/support/utc.rs");
     use super::format_utc_timestamp;
     #[test]
     fn utc_timestamp_handles_epoch_leap_and_negative_seconds() {
@@ -5922,6 +5923,11 @@ mod timestamp_tests {
             format_utc_timestamp(951_782_400).as_deref(),
             Some("2000-02-29T00:00:00Z")
         );
+        assert_eq!(
+            format_utc_timestamp(253_402_300_799).as_deref(),
+            Some("9999-12-31T23:59:59Z")
+        );
+        assert!(format_utc_timestamp(253_402_300_800).is_none());
         assert!(format_utc_timestamp(i64::MAX).is_none());
     }
 
@@ -5942,7 +5948,10 @@ mod timestamp_tests {
             &dir,
         )
         .unwrap();
-        assert_eq!(result.modified_iso.as_deref(), Some("2000-02-29T00:00:00Z"));
+        assert_eq!(
+            result.modified_iso.as_deref().and_then(parse_utc_seconds),
+            Some(951_782_400)
+        );
         drop(file);
         std::fs::remove_dir_all(dir).unwrap();
     }

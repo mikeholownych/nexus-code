@@ -324,6 +324,7 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
 
 #[cfg(test)]
 mod tests {
+    include!("../tests/support/utc.rs");
     #[test]
     fn git_log_formats_commit_time_as_utc_with_offset() {
         let dir = std::env::temp_dir().join(format!("nexus-git-time-{}", std::process::id()));
@@ -336,7 +337,7 @@ mod tests {
         repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
             .unwrap();
         let result = super::git_log(super::GitLogArgs { max_commits: 1 }, &dir).unwrap();
-        assert_eq!(result.commits[0].time_iso, "1970-01-01T00:00:00Z");
+        assert_eq!(parse_utc_seconds(&result.commits[0].time_iso), Some(0));
         drop(tree);
         drop(repo);
         std::fs::remove_dir_all(dir).unwrap();

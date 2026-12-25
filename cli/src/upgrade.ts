@@ -754,6 +754,12 @@ export function formatDownloadProgressDetail(bytes: number, total?: number): str
   return `Downloaded ${formatProgressBytes(safeBytes)} of ${formatProgressBytes(safeTotal)} (${percent}%).`;
 }
 
+class DownloadHttpError extends Error {
+  constructor(readonly status: number, origin: string) {
+    super(`HTTP ${status} downloading from ${origin}`);
+  }
+}
+
 export async function downloadFile(
   url: string,
   destPath: string,
@@ -812,7 +818,7 @@ export async function downloadFile(
       }
 
       if (!res.ok) {
-        throw new Error(`HTTP ${res.status} downloading from ${safeDownloadOrigin(currentUrl)}`);
+        throw new DownloadHttpError(res.status, safeDownloadOrigin(currentUrl));
       }
 
       const declaredTotal = parseDownloadLength(res.headers.get("content-length"));
@@ -1187,7 +1193,7 @@ export async function performUpgrade(
       }
     } catch (err: unknown) {
       // Release may omit standalone compatibility asset
-      if (!String(err instanceof Error ? err.message : err).includes("HTTP 404")) throw err;
+      if (!(err instanceof DownloadHttpError && err.status === 404)) throw err;
     }
 
     // Optional attestation check via a trusted gh if present. Do not resolve it from PATH: a shim that exits 0

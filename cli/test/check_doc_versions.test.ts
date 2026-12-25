@@ -107,3 +107,9 @@ test("whole status labels, quoted pins, action entry points and published headin
     { changelog: "## [v1.1.4] - " },
   ]) assert.equal(run(tree(over)).status, 1, JSON.stringify(over));
 });
+
+
+test("published heading dates cannot appear on the next line", () => {
+  assert.equal(run(tree({ changelog: "## [v1.1.4] - 2026-11-14\n" })).status, 0);
+  assert.equal(run(tree({ changelog: "## [v1.1.4] -\n2026-11-14\n" })).status, 1);
+});

@@ -543,6 +543,16 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
     assert.equal(fs.realpathSync(activeLink), fs.realpathSync(oldBin));
   });
 
+  it("rejects malformed detached metadata even when its error mentions HTTP 404", async () => {
+    const archiveDigest = crypto.createHash("sha256").update(createPackageArchive("v1.0.0", 1, CURRENT_STATE_SCHEMA_VERSION)).digest("hex");
+    compatibilityV1 = Buffer.from("HTTP 404");
+    sumsV1 = `${archiveDigest}  nexus-linux-x86_64-v1.0.0.tar.gz\n${crypto.createHash("sha256").update(compatibilityV1).digest("hex")}  compatibility.json\n`;
+    const oldDir = setupInstalledVersion(tmpPrefix, "v0.9.0");
+    const installed = detectInstallation({ nexusHome: oldDir, envPrefix: tmpPrefix });
+    const target = await resolveTargetRelease(undefined, { timeoutMs: 5000 });
+    await assert.rejects(performUpgrade(compareInstallationWithRelease(installed, target), { prefix: tmpPrefix, timeoutMs: 5000 }), /JSON|Unexpected token/);
+  });
+
   it("handles TUI deliberate approval flow for upgrades", async () => {
     const vOldDir = setupInstalledVersion(tmpPrefix, "v0.1.0");
     const binDir = path.join(tmpPrefix, "bin");
