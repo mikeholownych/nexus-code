@@ -5,10 +5,14 @@ export type MemoryKind = keyof typeof limits;
 function check(condition: unknown): asserts condition {
   if (!condition) throw new Error("invalid memory record");
 }
+/** Format/bidi controls and Unicode tag characters are never legitimate memory text; ZWJ/ZWNJ are allowed joiners. */
+export function containsHiddenFormat(value: string): boolean {
+  return /[\p{Cf}\u{E0000}-\u{E007F}]/u.test(value.replace(/[\u200C\u200D]/gu, ""));
+}
 function text(value: unknown): string {
-  // Match Rust str::trim and char::is_control, including C1. Reject lone UTF-16 surrogates.
+  // Match Rust str::trim and char::is_control, including C1. Reject lone UTF-16 surrogates and hidden formatting.
   check(typeof value === "string" && value.length <= limits.project &&
-    /\P{White_Space}/u.test(value) && !/[\p{Cc}\p{Cs}]/u.test(value));
+    /\P{White_Space}/u.test(value) && !/[\p{Cc}\p{Cs}]/u.test(value) && !containsHiddenFormat(value));
   return value;
 }
 function statement(value: unknown): string {
