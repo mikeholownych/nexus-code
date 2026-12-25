@@ -386,8 +386,8 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
   if (resourceProblem) throw new OperationSpecError(resourceProblem);
   try {
     newOperation(s.id ?? "operation-validation", s.objective, s.units as WorkUnitSpec[], [], 0, s.policy ?? {});
-  } catch (error: any) {
-    throw new OperationSpecError(String(error?.message ?? error).replace(/^operation \(new\): /, ""));
+  } catch (error: unknown) {
+    throw new OperationSpecError(String(error instanceof Error ? error.message : error).replace(/^operation \(new\): /, ""));
   }
 }
 
@@ -581,8 +581,8 @@ export function registerOperationCommands(program: Command): void {
       const config = buildConfig(options);
       try {
         mergeOperationPolicy(config.operationPolicy, spec.policy);
-      } catch (error: any) {
-        throw new OperationSpecError(String(error?.message ?? error));
+      } catch (error: unknown) {
+        throw new OperationSpecError(String(error instanceof Error ? error.message : error));
       }
       if (options.json) console.log(JSON.stringify({ valid: true, objective: spec.objective, units: spec.units.map((u) => ({ id: u.id, dependsOn: u.dependsOn ?? [] })) }, null, 2));
       else {
