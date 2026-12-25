@@ -1191,15 +1191,15 @@ export class AutonomousAgent {
     this.approvedVerifiers.clear();
   }
 
-  public setApprovalMode(mode: ApprovalMode): void {
+  public setApprovalMode(mode: ApprovalMode): boolean {
     if (this.config.dangerouslyBypassApprovalsAndSandbox && mode === "review") {
       const notice = "Review mode requires restarting without dangerous bypass.";
       if (this.observer?.onNotice) this.observer.onNotice(`[nexus] ${notice}`);
       else console.warn(`[nexus] ${notice}`);
-      return;
+      return false;
     }
     if (this.isolatedReviewer && mode !== "read-only") {
-      return;
+      return false;
     }
     const previousReadOnly = this.isReadOnly();
     // GV-1: a mode that managed policy disables is not entered at runtime (`/mode auto`, an "always" answer). The mode
@@ -1208,7 +1208,7 @@ export class AutonomousAgent {
     if (clamp.notice) {
       if (this.observer?.onNotice) this.observer.onNotice(`[nexus] ${clamp.notice}`);
       else console.warn(`[nexus] ${clamp.notice}`);
-      return;
+      return false;
     }
     // Read-only selected at runtime is a mode choice, not an explicit launch invariant: record that so a later
     // /mode auto or /mode review can deliberately leave it, exactly like --mode read-only.
@@ -1225,6 +1225,7 @@ export class AutonomousAgent {
     this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     this.clearApprovedEgressOrigins();
     this.clearApprovedVerifiers();
+    return true;
   }
 
   /** Read-only configured by an explicit launch or by a deliberate mode choice (not the transient fallback). */

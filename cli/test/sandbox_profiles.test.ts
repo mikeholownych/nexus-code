@@ -18,7 +18,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
+import { linkedWorktreeMetadata, hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
 import { once } from "node:events";
 import { WorktreeManager } from "../src/worktree.js";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
@@ -1544,4 +1544,64 @@ test("Bubblewrap releases the seccomp fd without deleting the network proxy dire
     wrapped.cleanup!();
     assert.equal(fs.existsSync(wrapped.networkProxyDirectory!), false);
   } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+});
+
+test("linked metadata refuses symlinks and special files without blocking", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-linked-metadata-"));
+  try {
+    const root = path.join(dir, "checkout");
+    const common = path.join(dir, "repo", ".git");
+    const gitDir = path.join(common, "worktrees", "checkout");
+    fs.mkdirSync(root, { recursive: true });
+    fs.mkdirSync(gitDir, { recursive: true });
+    fs.mkdirSync(path.join(common, "objects"));
+    fs.writeFileSync(path.join(root, ".git"), `gitdir: ${gitDir}\n`);
+    fs.writeFileSync(path.join(gitDir, "commondir"), "../..\n");
+    fs.writeFileSync(path.join(gitDir, "gitdir"), path.join(root, ".git") + "\n");
+    assert.ok(linkedWorktreeMetadata(root));
+    fs.renameSync(path.join(gitDir, "commondir"), path.join(dir, "saved"));
+    fs.symlinkSync(path.join(dir, "saved"), path.join(gitDir, "commondir"));
+    assert.equal(linkedWorktreeMetadata(root), undefined);
+    fs.unlinkSync(path.join(gitDir, "commondir"));
+    if (process.platform !== "win32") {
+      execFileSync("mkfifo", [path.join(gitDir, "commondir")]);
+      assert.equal(linkedWorktreeMetadata(root), undefined);
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("rejected bypass configuration clears prior network permission", () => {
+  try {
+    buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: ":network" }, mergePolicies());
+    assert.equal(sandboxNetworkEnabled(), true);
+    assert.throws(() => buildConfigWithPolicy({ readOnly: true }, mergePolicies(), { dangerousBypass: true }));
+    assert.equal(sandboxNetworkEnabled(), false);
+  } finally { setSandboxNetworkProfile(undefined); setSandboxNetworkFlag(false); }
+});
+
+
+test("Seatbelt projects linked Git metadata without exposing local configuration", () => {
+  const repo = makeRepo();
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-linked-"));
+  const checkout = path.join(root, "checkout");
+  const git = (args: string[], cwd = repo, env = process.env) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    git(["config", "test.private", "fixture-private-value"]);
+    git(["worktree", "add", "-q", "-b", "fixture-linked", checkout]);
+    const wrapped = wrapSandboxedCommand("git status --short", checkout, { mode: "seatbelt" }, {
+      seatbeltAvailable: () => true,
+      createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(root, "policy-")),
+    });
+    try {
+      assert.ok(wrapped.cleanupPath && wrapped.argv, wrapped.warning);
+      const common = path.join(wrapped.cleanupPath, "git-common");
+      assert.doesNotMatch(fs.readFileSync(path.join(common, "config"), "utf8"), /fixture-private-value/);
+      assert.match(wrapped.argv.join(" "), /GIT_COMMON_DIR/);
+      const env = { ...process.env, GIT_COMMON_DIR: common };
+      fs.writeFileSync(path.join(checkout, "new.txt"), "new\n");
+      assert.match(git(["status", "--short"], checkout, env), /new\.txt/);
+      git(["add", "new.txt"], checkout, env);
+      assert.match(git(["status", "--short"], checkout, env), /A  new\.txt/);
+    } finally { wrapped.cleanup?.(); }
+  } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(repo, { recursive: true, force: true }); }
 });

@@ -1,3 +1,4 @@
+import { readSmallFile, MAX_POINTER_BYTES } from "./core/checkout_trust.js";
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -427,20 +428,58 @@ export function linkedWorktreeMetadata(workspace: string): { common: string; git
   try {
     const root = fs.realpathSync(workspace);
     const marker = path.join(root, ".git");
-    const stat = fs.lstatSync(marker);
-    if (!stat.isFile() || stat.size > 4096) return undefined;
-    const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(fs.readFileSync(marker, "utf8"));
+    const contents = readSmallFile(marker, MAX_POINTER_BYTES);
+    if (contents === undefined) return undefined;
+    const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(contents);
     if (!match) return undefined;
     const gitDir = fs.realpathSync(path.resolve(root, match[1]));
     const common = fs.realpathSync(path.resolve(gitDir, "../.."));
     if (path.basename(common) !== ".git" || path.dirname(gitDir) !== path.join(common, "worktrees")) return undefined;
-    if (fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim() !== "../..") return undefined;
-    const backlink = fs.readFileSync(path.join(gitDir, "gitdir"), "utf8").trim();
+    if ((readSmallFile(path.join(gitDir, "commondir"), MAX_POINTER_BYTES) ?? "").trim() !== "../..") return undefined;
+    const backlink = readSmallFile(path.join(gitDir, "gitdir"), MAX_POINTER_BYTES)?.trim();
+    if (!backlink) return undefined;
     if (fs.realpathSync(path.resolve(gitDir, backlink)) !== marker) return undefined;
     const objects = path.join(common, "objects");
     if (fs.realpathSync(objects) !== objects || !fs.statSync(objects).isDirectory()) return undefined;
     return { common, gitDir, objects };
   } catch { return undefined; }
+}
+
+/** Hide repository-local configuration while allowing Git to read an empty config. */
+function maskLinkedConfig(args: string[], linked: { common: string; gitDir: string }): void {
+  for (const config of [path.join(linked.common, "config"), path.join(linked.gitDir, "config.worktree")]) {
+    try {
+      const stat = fs.lstatSync(config);
+      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsafe linked Git configuration.");
+      // A regular bind is mounted nodev; Git must be able to open the null device.
+      args.push("--dev-bind", "/dev/null", config);
+    } catch (error: any) {
+      if (error?.code !== "ENOENT") throw error;
+    }
+  }
+}
+
+/** Build a minimal common directory without exposing repository configuration to Seatbelt. */
+function seatbeltGitCommonDirectory(temp: string, linked: { common: string; objects: string }): string {
+  const config = readSmallFile(path.join(linked.common, "config"), 64 * 1024);
+  // Extensions and includes can change the repository format. Refuse them rather
+  // than silently interpreting an unfamiliar repository with the wrong format.
+  if (config === undefined || /^[ \t]*\[[ \t]*(?:extensions|include(?:if)?)(?:[ .\]\t]|$)/im.test(config) ||
+      /^[ \t]*repositoryformatversion[ \t]*=[ \t]*[1-9]/im.test(config)) {
+    throw new Error("Seatbelt cannot safely project this linked Git configuration.");
+  }
+  const common = path.join(temp, "git-common");
+  fs.mkdirSync(common, { mode: 0o700 });
+  fs.writeFileSync(path.join(common, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n", { mode: 0o600, flag: "wx" });
+  for (const name of ["objects", "refs", "packed-refs", "logs", "info", "shallow", "reftable", "description"]) {
+    const source = path.join(linked.common, name);
+    try {
+      const stat = fs.lstatSync(source);
+      if (stat.isSymbolicLink()) throw new Error("Unsafe linked Git metadata.");
+      fs.symlinkSync(source, path.join(common, name));
+    } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
+  }
+  return common;
 }
 
 function resolveSeatbeltWorkspace(workspace: string): string {
@@ -512,6 +551,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   const linked = linkedWorktreeMetadata(absWorkspace);
   if (linked) {
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(linked.common)}))`);
+    if (tempDirectory && options.readOnlyHost) allow.push(`(allow file-read* (subpath ${quoteProfilePath(tempDirectory)}))`);
     if (!options.readOnlyHost) {
       for (const dir of [linked.gitDir, linked.objects]) {
         allow.push(`(allow file-write* (subpath ${quoteProfilePath(dir)}))`);
@@ -617,10 +657,15 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
   }
+  if (linked) for (const config of [path.join(linked.common, "config"), path.join(linked.gitDir, "config.worktree")]) {
+    allow.push(`(deny file-read* (literal ${quoteProfilePath(config)}))`);
+  }
+  const gitCommon = linked && tempDirectory ? seatbeltGitCommonDirectory(tempDirectory, linked) : undefined;
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
+  const scopedCommand = gitCommon ? `GIT_COMMON_DIR=${quoteForShell(gitCommon)}; export GIT_COMMON_DIR; ${command}` : command;
   const script = tempDirectory && !options.readOnlyHost
-    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
-    : command;
+    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(scopedCommand)}`
+    : scopedCommand;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), shell, "-c", script];
 }
 
@@ -1334,7 +1379,8 @@ export function wrapSandboxedCommand(
     }
     let tempDirectory: string | undefined;
     try {
-      tempDirectory = options.readOnlyHost ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
+      tempDirectory = options.readOnlyHost && !linkedWorktreeMetadata(absWorkspace)
+        ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const reason = `macOS Seatbelt could not allocate its temporary policy directory: ${detail}; no command was run.`;
@@ -1458,6 +1504,7 @@ export function wrapSandboxedCommand(
       // Bind through inherited fd 3 so a rename or replacement of the source
       // pathname cannot redirect Bubblewrap to a different directory.
       bwrapArgs.push("--ro-bind", "/proc/self/fd/3", absWorkspace);
+      if (linked) maskLinkedConfig(bwrapArgs, linked);
       const workspaceOverlays = sandboxWorkspaceOverlays(absWorkspace);
       // A read-only workspace cannot plant missing credentials. Overlay only existing
       // mount points, since bwrap cannot create a target inside the read-only bind.
@@ -1512,6 +1559,7 @@ export function wrapSandboxedCommand(
           "--bind", linked.gitDir, linked.gitDir, "--bind", linked.objects, linked.objects);
       }
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
+      if (linked) maskLinkedConfig(bwrapArgs, linked);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
       // The workspace bind above would re-expose credential paths when the workspace is, or contains, $HOME.
@@ -1527,8 +1575,8 @@ export function wrapSandboxedCommand(
       const commandEnv = buildCommandEnvironment();
       // Resolve a workspace-local Cargo target through existing symlinks before passing it to the shell.
       const target = commandEnv.CARGO_TARGET_DIR;
-      if (target) {
-        const absolute = path.resolve(absWorkspace, target);
+      if (target && path.isAbsolute(target)) {
+        const absolute = path.resolve(target);
         let parent = absolute;
         const suffix: string[] = [];
         while (!fs.existsSync(parent) && parent !== path.dirname(parent)) {

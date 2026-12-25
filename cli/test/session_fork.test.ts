@@ -426,3 +426,14 @@ describe("/fork", () => {
     assert.doesNotMatch(whole.output, /moved back/);
   });
 });
+
+test("fork retains source bypass provenance without enabling bypass", () => {
+  const sessions = mk("bypass-provenance");
+  const id = sessions.generateSessionId();
+  seed(sessions, id);
+  const source = sessions.loadSession(id)!;
+  sessions.saveSession({ ...source, sandbox_mode: "dangerously_bypassed" });
+  const fork = sessions.loadSession(sessions.forkSession(id).id)!;
+  assert.equal(fork.forkedFrom?.sourceBypass, true);
+  assert.equal(fork.sandbox_mode, undefined);
+});

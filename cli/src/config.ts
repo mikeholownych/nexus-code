@@ -476,6 +476,9 @@ export function buildConfig(options: any, operatorCli: { dangerousBypass?: boole
  * policy disables is refused when it was asked for explicitly, and what it requires is switched on.
  */
 export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, operatorCli: { dangerousBypass?: boolean } = {}): HarnessConfig {
+  // A build that is refused part-way must not leave the network choice of an earlier build in force.
+  setSandboxNetworkFlag(false);
+  setSandboxNetworkProfile(undefined);
   const dangerousBypass = operatorCli.dangerousBypass === true;
   if (!dangerousBypass && (options.dangerouslyBypassApprovalsAndSandbox || options.dangerouslySkipPermissions)) {
     throw new Error("Dangerous bypass requires an explicit CLI flag.");
@@ -484,9 +487,6 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
       options.worktree || options.worktreeBranch !== undefined || options.sandbox !== undefined || options.sandboxNetwork)) {
     throw new Error("Dangerous bypass cannot be combined with read-only, approval, sandbox, or worktree options.");
   }
-  // A build that is refused part-way must not leave the network choice of an earlier build in force.
-  setSandboxNetworkFlag(false);
-  setSandboxNetworkProfile(undefined);
   if (operatorJsonOperationPolicyError) throw operatorJsonOperationPolicyError;
   // `appliance: true` resolves the appliance connection regardless of any provider selection (the model picker's
   // appliance entry).

@@ -719,6 +719,8 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
   };
   if (session.sandbox_mode === "dangerously_bypassed" || raw.sandbox_mode === "dangerously_bypassed") {
     generated("receipts/execution-posture.json", "evidence_provenance", { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true }, v => JSON.stringify(v, null, 2));
+  } else if (session.forkedFrom?.sourceBypass) {
+    generated("receipts/execution-posture.json", "evidence_provenance", { source_sandbox_mode: "dangerously_bypassed" }, v => JSON.stringify(v, null, 2));
   }
   const asJson = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
   const exportJson = loaded.exportJson;

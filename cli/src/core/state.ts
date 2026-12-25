@@ -310,7 +310,7 @@ export interface DurableTaskState {
   };
 
   /** RD-6: set on a session made by forking another: where it came from. Informational; nothing resumes from it. */
-  forkedFrom?: { sessionId: string; atMessage: number; at: string };
+  forkedFrom?: { sessionId: string; atMessage: number; at: string; sourceBypass?: true };
 
   // Pre-change test baseline for independent verifier judgements (REQ-AGT-103)
   changeBaseline?: {

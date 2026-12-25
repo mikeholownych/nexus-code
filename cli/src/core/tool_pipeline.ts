@@ -633,11 +633,10 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   const ruleAsks = ruleVerdict?.decision === "prompt" && !policyContext.fullAccess;
   if (ruleVerdict && ruleSkipsPrompt && policyAsk) recordRule(ruleVerdict, "allowed without prompt");
   else if (ruleVerdict && ruleAsks && !policyAsk) recordRule(ruleVerdict, "prompted");
-  const askOperator = this.config.dangerouslyBypassApprovalsAndSandbox && !human && !reissuesInterrupted ? false : (policyAsk && !ruleSkipsPrompt)
-    || ruleAsks
-    || verificationEdit?.action === "ask"
-    || injectionAsk
-    || reissuesInterrupted;
+  const askOperator = verificationEdit?.action === "ask" ||
+    (this.config.dangerouslyBypassApprovalsAndSandbox && !human && !reissuesInterrupted
+      ? false
+      : (policyAsk && !ruleSkipsPrompt) || ruleAsks || injectionAsk || reissuesInterrupted);
 
   if (toolName === "activate_skill") {
     const skillName = args?.name;

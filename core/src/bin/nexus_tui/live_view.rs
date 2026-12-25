@@ -3381,6 +3381,18 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                 } else {
                     "untrusted"
                 };
+                if posture.approvals_bypassed
+                    || posture.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+                {
+                    segments.push((
+                        0,
+                        vec![Span::styled(
+                            " · DANGEROUS BYPASS",
+                            Style::default().fg(theme::WARNING),
+                        )],
+                        None,
+                    ));
+                }
                 segments.push((
                     5,
                     vec![
@@ -3388,7 +3400,7 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                             if posture.approvals_bypassed
                                 || posture.sandbox_mode.as_deref() == Some("dangerously_bypassed")
                             {
-                                " · DANGEROUS BYPASS".to_string()
+                                String::new()
                             } else {
                                 format!(" · sandbox: {}", posture.sandbox)
                             },

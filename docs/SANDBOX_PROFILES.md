@@ -108,8 +108,10 @@ bypassed sessions, and worktree verification receipts authenticate the bypass
 fields with their HMAC. Resuming a session without the flag does not enable
 bypass and retains its recorded history.
 
-Linked checkouts expose the shared Git directory read-only. Their own Git
-metadata and the shared object store are writable for staging. Shared refs,
-configuration and hooks remain read-only. The shared object store can be
-modified by commands in this profile, so use separate clones when isolation
-from other checkouts is required.
+In writable Bubblewrap and Seatbelt confinement, linked checkouts expose the
+shared Git directory read-only. Their own Git metadata and the shared object
+store are writable for staging. Shared refs, configuration and hooks remain
+read-only. Read-only confinement does not grant object-store writes. Dangerous
+bypass has no sandbox restrictions; commands run with the operator's host
+permissions. The shared object store can be modified in the writable profile,
+so use separate clones when isolation from other checkouts is required.

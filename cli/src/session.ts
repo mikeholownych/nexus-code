@@ -551,7 +551,8 @@ export class SessionManager {
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
           ...(whole && source.objective !== undefined ? { objective: source.objective } : {}),
-          forkedFrom: { sessionId: source.id, atMessage, at },
+          forkedFrom: { sessionId: source.id, atMessage, at,
+            ...(source.sandbox_mode === "dangerously_bypassed" || source.forkedFrom?.sourceBypass ? { sourceBypass: true as const } : {}) },
         }, undefined, forkWorktree ? WorkspacePath.fromSelectedWorkspace(forkWorktree.manager.getGitRoot()) : undefined);
       } catch (err) {
         if (this.stateManager.hasTaskState(id)) {
