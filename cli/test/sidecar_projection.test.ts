@@ -214,6 +214,8 @@ const FREE_TEXT: Record<string, readonly string[] | string> = {
   "child.detail": "structured: child event text is UTF-8 bounded by ChildDetailStream",
   "child.snapshot": "structured: snapshot events reuse bounded ChildDetailStream records",
   "turn.result": ["heading", "line"],
+  "waiver.disposition": "structured: identifiers and a grant-or-deny decision",
+  "waiver.result": "structured: identifiers and an expiry timestamp",
   "slash.result": ["output", "prompt", "composer", "clipboard"],
   notice: ["text", "detail"],
   history: "entries cut by HISTORY_LIMITS",
