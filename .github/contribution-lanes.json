@@ -121,7 +121,14 @@
         "cli/src/protocol.ts",
         "cli/src/acp/**",
         "cli/src/session_socket.ts",
-        "core/src/file_ops.rs"
+        "core/src/file_ops.rs",
+        "desktop/src/host/**",
+        "desktop/src/main/**",
+        "desktop/src/preload/**",
+        "desktop/src/sandbox/**",
+        "desktop/src/ssh/**",
+        "desktop/packaging/**",
+        "desktop/scripts/**"
       ]
     },
     {
@@ -138,7 +145,8 @@
       "needsProposal": false,
       "paths": [
         "cli/test/**",
-        "core/tests/**"
+        "core/tests/**",
+        "desktop/test/**"
       ]
     },
     {
@@ -151,7 +159,8 @@
         "README.md",
         "README.*.md",
         "quickstart.md",
-        "cli/README.md"
+        "cli/README.md",
+        "desktop/README.md"
       ]
     },
     {
@@ -162,7 +171,8 @@
         "cli/src/**",
         "core/fuzz/**",
         "core/src/**",
-        "action/**"
+        "action/**",
+        "desktop/**"
       ]
     }
   ]
