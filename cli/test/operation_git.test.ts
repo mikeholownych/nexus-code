@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   OperationGit,
@@ -1826,9 +1826,9 @@ test("DR223 D446: a fast-forward refused because the tip moved is not reported a
   internals.inIntegration = (args) => {
     if (args.includes("--ff-only") && !(internals as { moved?: boolean }).moved) {
       (internals as { moved?: boolean }).moved = true;
-      fs.writeFileSync(path.join(p.integrationWorktree, "other.txt"), "other\n");
-      git(p.integrationWorktree, ["add", "other.txt"]);
-      git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "moved tip"]);
+      const ref = `refs/heads/${p.integrationBranch}`;
+      const moved = git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit-tree", `${ref}^{tree}`, "-p", ref, "-m", "moved tip"]);
+      git(p.repoRoot, ["update-ref", ref, moved]); // from another checkout: this one is locked
     }
     return run(args);
   };
@@ -1838,6 +1838,8 @@ test("DR223 D446: a fast-forward refused because the tip moved is not reported a
     assert.match(result.reason, /integration branch moved/);
     assert.doesNotMatch(result.reason, /local files/);
   }
+  assert.equal(git(p.repoRoot, ["log", "-1", "--format=%s", p.integrationBranch]), "moved tip", "the other writer's tip is kept");
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false, "the unpublished files are taken back");
 });
 test("DR221 D443: a checkout switched to another branch while integration is under way moves neither branch and returns no receipt", async () => {
   const { root, p, ops } = freshOps("dr221-late-switch");
@@ -1888,13 +1890,110 @@ test("DR221 D443: a merge that lands on another branch than the integration bran
   const run = internals.inIntegration.bind(ops);
   internals.inIntegration = (args) => {
     // After every earlier check, at the instant of the write, the checkout is on the sibling.
-    if (args.includes("merge") && !args.includes("--abort")) git(p.integrationWorktree, ["checkout", "-q", "sibling"]);
+    // Git itself refuses to switch now (next test), so this writes HEAD the way a lock-ignoring tool would.
+    if (args.includes("--ff-only")) fs.writeFileSync(head, "ref: refs/heads/sibling\n");
     return run(args);
   };
+  const head = path.join(git(p.integrationWorktree, ["rev-parse", "--absolute-git-dir"]), "HEAD");
   const before = git(root, ["rev-parse", p.integrationBranch]);
   const result = await ops.integrate(unit("u1"), completed());
   assert.equal(result.kind, "failed");
-  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+  if (result.kind === "failed") assert.match(result.reason, /not on the integration branch|did not advance/);
+  assert.equal(git(root, ["rev-parse", "sibling"]), before, "the sibling did not move");
+});
+
+for (const verified of [false, true]) {
+  test(`DR221 D442: a switch just before the write is refused, so only the integration branch moves (${verified ? "with" : "without"} verifiers)`, async () => {
+    const { root, p, state, ops } = freshOps(`dr221-write-switch-${verified}`);
+    if (verified) state.integrationVerifiers = ["true"];
+    const prep = ops.prepareUnit(unit("u1"));
+    fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+    git(root, ["branch", "sibling", p.integrationBranch]);
+    const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+    const run = internals.inIntegration.bind(ops);
+    const refusals: string[] = [];
+    internals.inIntegration = (args) => {
+      if (args.includes("--ff-only")) {
+        for (const command of [["checkout", "-q", "sibling"], ["symbolic-ref", "HEAD", "refs/heads/sibling"]]) {
+          try { git(p.integrationWorktree, command); } catch (error) { refusals.push(String(error)); }
+        }
+      }
+      return run(args);
+    };
+    const before = git(root, ["rev-parse", p.integrationBranch]);
+    const result = await ops.integrate(unit("u1"), completed());
+    assert.equal(refusals.length, 2, "Git refused both ways of switching");
+    assert.equal(result.kind, "integrated");
+    assert.equal(git(root, ["rev-parse", "sibling"]), before, "the sibling did not move");
+    assert.notEqual(git(root, ["rev-parse", p.integrationBranch]), before);
+    assert.equal(git(p.integrationWorktree, ["symbolic-ref", "HEAD"]), `refs/heads/${p.integrationBranch}`);
+    assert.equal(git(p.integrationWorktree, ["status", "--porcelain"]), "");
+  });
+}
+
+test("DR221 D442: a lock left by a dead Nexus process is taken over; anyone else's stops the merge and is named", async () => {
+  const { p, ops } = freshOps("dr221-locks");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  const lock = path.join(git(p.integrationWorktree, ["rev-parse", "--absolute-git-dir"]), "HEAD.lock");
+  fs.writeFileSync(lock, "");
+  const tip = ops.currentTip();
+  const refused = await ops.integrate(unit("u1"), completed());
+  assert.equal(refused.kind, "failed");
+  if (refused.kind === "failed") assert.ok(refused.reason.includes(lock) && /Retry/.test(refused.reason), refused.reason);
+  assert.equal(ops.currentTip(), tip);
+  assert.equal(fs.existsSync(lock), true, "a lock Nexus did not write is left alone");
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  fs.writeFileSync(lock, `nexus publish pid ${gone}\n`);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "integrated");
+  assert.equal(fs.existsSync(lock), false);
+});
+
+test("DR223: a merge Git refuses without any conflicted path reports the cause, not a conflict", async () => {
+  const { root, ops } = freshOps("dr223-unsigned");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  git(root, ["config", "merge.verifySignatures", "true"]);
+  const tip = ops.currentTip();
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  if (result.kind === "failed") assert.match(result.reason, /without unmerged index entries.*signature/is);
+  assert.equal(ops.currentTip(), tip);
+});
+
+test("DR222 D443: restarting a unit whose checkout was switched keeps that checkout's files and says what to do", () => {
+  const { root, ops } = freshOps("dr222-restart-switched");
+  const prep = ops.prepareUnit(unit("u1"));
+  git(prep.workspace, ["checkout", "-q", "-b", "someone-else"]);
+  const note = path.join(prep.workspace, "note.txt");
+  fs.writeFileSync(note, "keep me\n");
+  assert.throws(() => ops.prepareUnit(unit("u1"), { restart: true }), /not on its recorded branch.*check that branch out there again/);
+  assert.equal(fs.readFileSync(note, "utf8"), "keep me\n");
+  assert.ok(git(root, ["rev-parse", "--verify", `refs/heads/${prep.branch}`]), "the recorded branch is kept too");
+});
+
+test("DR223: an edit that only a clean filter reveals keeps the worktree, and the reason says so", () => {
+  const { root, ops } = freshOps("dr223-filter");
+  const rot13 = "tr a-zA-Z n-za-mN-ZA-M";
+  git(root, ["config", "filter.fixture.clean", rot13]);
+  git(root, ["config", "filter.fixture.smudge", rot13]);
+  for (const dispose of ["disposeUnit", "disposeAllUnits"] as const) {
+    const id = dispose.toLowerCase();
+    const prep = ops.prepareUnit(unit(id));
+    fs.writeFileSync(path.join(prep.workspace, ".gitattributes"), "*.txt filter=fixture\n");
+    fs.writeFileSync(path.join(prep.workspace, "file.txt"), "hello\n");
+    git(prep.workspace, ["add", "."]);
+    git(prep.workspace, ["commit", "-qm", "filtered"]);
+    // The stored blob is the encoded text: an edit to exactly those bytes looks unchanged when no filter runs.
+    fs.writeFileSync(path.join(prep.workspace, "file.txt"), "uryyb\n");
+    assert.match(git(prep.workspace, ["status", "--porcelain"]), /file\.txt/);
+    const [kept] = ops.preservedWorktrees([id]);
+    assert.match(kept?.detail ?? "", /'fixture' filter applies to file\.txt.*git worktree remove/);
+    if (dispose === "disposeUnit") ops.disposeUnit(id);
+    else ops.disposeAllUnits();
+    assert.equal(fs.readFileSync(path.join(prep.workspace, "file.txt"), "utf8"), "uryyb\n");
+  }
 });
 
 test("DR222 D443: a recorded unit path that now holds another repository's checkout of the same branch is not reused", () => {

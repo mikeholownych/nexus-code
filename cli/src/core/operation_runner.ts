@@ -1,3 +1,4 @@
+import { flushChildFindings } from "./child_memory.js";
 import { debuggerInputs } from "./specialist_inputs.js";
 import type { DelegateResult } from "./delegation_preflight.js";
 import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
@@ -55,11 +56,16 @@ export type { AgentExecutorOptions } from "./operation_runner_execution.js";
 
 
 export interface UnitRunContext {
+  /** Process local display events for this unit. */
+  onDelegateDetail?(kind: import("../protocol.js").ChildKind, text: string): void;
   preparedInputs?: Record<string,string>;
   signal?: AbortSignal;
   objective: string;
   /** The durable operation this unit belongs to. */
   operationId?: string;
+  memoryBatch?: object;
+  memoryWorkspace?: string;
+  memoryEvidenceRefs?: readonly string[];
   /** Persisted operator cap; applies to this unit before any inference or tool dispatch. */
   maxToolInvocations?: number;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
@@ -126,7 +132,7 @@ export interface WorkUnitExecutor {
 
 export interface OperationRunnerOptions {
   /** A process-local presentation observer. No raw inputs or inferred permission crosses this boundary. */
-  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string}): void;
+  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string; detail?: {kind: import("../protocol.js").ChildKind; text: string}}): void;
   executor: WorkUnitExecutor;
   clock?: RecoveryClock;
   persist(state: DurableOperationState): void;
@@ -223,8 +229,7 @@ const QUALITY_REVIEWER_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "secu
 const QUALITY_REVIEW_ADMISSION_PAUSE_PREFIX = "Paused before dispatch by operation inference admission: ";
 
 function latestQualityReview(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun | undefined {
-  return record.reviewRuns.filter((run) => run.role === role)
-    .reduce<QualityReviewRun | undefined>((latest, run) => !latest || Date.parse(run.startedAt) >= Date.parse(latest.startedAt) ? run : latest, undefined);
+  return record.reviewRuns.filter((run) => run.role === role).at(-1);
 }
 
 export class OperationRunner {
@@ -307,6 +312,15 @@ export class OperationRunner {
       }
       this.activeBudgetController = undefined;
     }
+  }
+
+  /** Cancels an operation that is already at a durable safe boundary, without starting its scheduler. */
+  cancelAtSafeBoundary(): DurableOperationState {
+    if (this.state.status === "COMPLETE" || this.state.status === "CANCELLED") return this.state;
+    if (this.state.units.some((unit) => unit.status === "RUNNING")) {
+      throw new Error(`operation ${this.state.id} has an unsettled work unit; reconcile it before cancellation`);
+    }
+    return this.cancelled();
   }
 
   /** Starts or conservatively recovers the operation's active wall-time interval. */
@@ -800,6 +814,8 @@ export class OperationRunner {
     providerLeases: Map<string, ResourceSlotLease>,
     signal?: AbortSignal,
   ): Promise<void> {
+    const memoryBatch = {};
+    const completedMemoryUnits = new Set<string>();
     await Promise.all(assignments.map(async (assignment) => {
       if (signal?.aborted) {
         // Aborted after this unit was started but before its executor ran. A budget expiry is a durable pause, so the
@@ -823,6 +839,7 @@ export class OperationRunner {
           owed.get(assignment.unit.id),
           signal,
           () => providerLeases.get(assignment.unit.id)?.release(),
+          memoryBatch,
         );
       } catch (error: any) {
         const reason = error?.message ?? String(error);
@@ -852,9 +869,13 @@ export class OperationRunner {
       if (this.preservePendingProviderRequestOnPause) return;
       if (this.operationBudgetAdmissionPaused && this.state.git?.units[assignment.unit.id]?.pendingIntegration) return;
       this.scheduler.apply(assignment.unit.id, result);
-      if (result.kind === "completed") this.publishCompletion(assignment.unit);
+      if (result.kind === "completed") {
+        completedMemoryUnits.add(assignment.unit.id);
+        this.publishCompletion(assignment.unit);
+      }
       this.save();
     }));
+    if (!signal?.aborted && this.state.status !== "CANCELLED") flushChildFindings(memoryBatch, completedMemoryUnits);
   }
 
   private async execute(
@@ -862,6 +883,7 @@ export class OperationRunner {
     messages?: OperationMessage[],
     signal?: AbortSignal,
     releaseProviderLease?: () => void,
+    memoryBatch?: object,
   ): Promise<UnitRunResult> {
     const { unit, resource } = d;
     let workspace: string | undefined;
@@ -911,7 +933,18 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
+      onDelegateDetail: (kind, text) => {
+        if (!unit.role) return;
+        try { this.opts.onDelegate?.({ unitId: unit.id, profile: unit.role, detail: { kind, text } }); }
+        catch { reportOperationDiagnostic(this.opts.onDiagnostic, "scheduler", "event_callback_failed"); }
+      },
       operationId: this.state.id,
+      memoryBatch,
+      memoryWorkspace: this.opts.workspace ?? this.state.git?.repoRoot,
+      memoryEvidenceRefs: unit.dependsOn.flatMap(id => {
+        const index = this.state.units.findIndex(u => u.id === id && u.status === "COMPLETE");
+        return index < 0 ? [] : [`operation/${this.state.id}/unit/${index}`];
+      }),
       ...(this.state.policy.maxToolInvocationsPerUnit !== undefined
         ? { maxToolInvocations: this.state.policy.maxToolInvocationsPerUnit }
         : {}),
@@ -1569,8 +1602,7 @@ export class OperationRunner {
     for (const required of checks) {
       const definition = definitions.find((candidate) => candidate.id === required.checkId);
       if (!definition) return this.qualityReviewFailure(unit, `trusted verification definition '${required.checkId}' is missing`);
-      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId)
-        .reduce<QualityCheckRun | undefined>((current, run) => !current || Date.parse(run.startedAt) >= Date.parse(current.startedAt) ? run : current, undefined);
+      const latest = record.checkRuns.filter((run) => run.checkId === required.checkId).at(-1);
       if (latest) {
         if (latest.outcome === "PENDING") {
           try {
@@ -2197,7 +2229,17 @@ export class OperationRunner {
     const receipts = this.state.integrations ?? [];
     for (const receipt of receipts) {
       const unit = this.state.units.find((candidate) => candidate.id === receipt.unitId);
-      if (!unit || unit.status !== "RUNNING") continue;
+      if (!unit || (unit.status !== "RUNNING" && unit.status !== "RUNNABLE")) continue;
+      const frozen = this.state.git?.units[unit.id]?.frozenCandidate;
+      if (frozen && frozen.candidateRevision !== receipt.commit) {
+        this.scheduler.block(unit, {
+          cause: "INTEGRATION_FAILED",
+          reason: "a durable integration receipt does not match this unit's frozen candidate",
+          question: `${unit.title} has a receipt for a different candidate. Inspect the operation history before retrying or stopping.`,
+          options: [{ label: "stop the operation", action: { kind: "cancel_operation" } }],
+        });
+        continue;
+      }
       unit.status = "COMPLETE";
       if (this.git?.unitState(unit.id)) delete this.git.unitState(unit.id)!.pendingIntegration;
       unit.result = {
@@ -2221,7 +2263,7 @@ export class OperationRunner {
     for (const unit of this.state.units) {
       const gitUnit = this.state.git.units[unit.id];
       const pending = gitUnit?.pendingIntegration;
-      if (!pending || !gitUnit.frozenCandidate || unit.status !== "RUNNING" || unit.pendingDecision || unit.dropped) continue;
+      if (!pending || !gitUnit.frozenCandidate || (unit.status !== "RUNNING" && unit.status !== "RUNNABLE") || unit.pendingDecision || unit.dropped) continue;
       const result: Extract<UnitRunResult, { kind: "completed" }> = {
         kind: "completed",
         summary: pending.summary,
@@ -2245,7 +2287,7 @@ export class OperationRunner {
     for (const entry of this.git?.preservedWorktrees(unitIds) ?? []) {
       this.scheduler.emit(
         "WORKTREE_RETAINED",
-        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.reason === "dirty" ? "uncommitted changes" : "ignored files only"}).`,
+        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.detail ?? (entry.reason === "dirty" ? "uncommitted changes" : "ignored files only")}).`,
         { unitId: entry.unitId, detail: { worktree: entry.worktree, reason: entry.reason } },
       );
     }
@@ -2268,7 +2310,10 @@ export class OperationRunner {
   private cancelled(): DurableOperationState {
     this.scheduler.cancel();
     this.reportPreservedWorktrees();
-    this.git?.disposeAllUnits();
+    const pending = Object.entries(this.state.git?.units ?? {})
+      .filter(([, unit]) => Boolean(unit.pendingIntegration && unit.frozenCandidate))
+      .map(([unitId]) => unitId);
+    this.git?.disposeAllUnits(pending);
     this.save();
     return this.state;
   }
@@ -2448,8 +2493,9 @@ function reconcileExistingDriver(
   resumeAfterDecision: boolean | undefined,
   runnerOpts: Omit<DriveOptions, "store" | "signal" | "entry" | "prepare" | "resumeAfterDecision">,
 ): DurableOperationState | undefined {
-  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   refuseLiveForeignDriver(state);
+  if (state.blocked?.decisions?.some((decision) => decision.unitId === "*") && resumeAfterDecision !== true) return state;
+  if (resumeAfterDecision && state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
   pauseForStaleDriver(state);
   if (hasStaleDriverPause(state)) {
     const reviewFailure = settleStaleQualityReviews(state, store);
@@ -2526,7 +2572,7 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
     if (state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
     else clearDriver(state);
     const result = await new OperationRunner(state, { ...runnerOpts, store, persist: (s) => store.save(s) }).run(signal);
-    if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED") {
+    if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED" || result.status === "WAITING") {
       clearDriver(result);
       store.save(result);
     }

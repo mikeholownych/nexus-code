@@ -120,8 +120,8 @@ test("request bodies: key order and tool_choice for streamed and non-streamed re
   async (client, _b, raw) => {
     await client.chatCompletionStream(user, [tool("alpha")]);
     await client.chatCompletion(user, [tool("alpha")]);
-    assert.deepEqual(Object.keys(JSON.parse(raw[0])), ["model", "messages", "temperature", "stream", "tools", "tool_choice", "max_tokens", "stream_options"]);
-    assert.deepEqual(Object.keys(JSON.parse(raw[1])), ["model", "messages", "temperature", "max_tokens", "tools", "tool_choice"]);
+    assert.deepEqual(Object.keys(JSON.parse(raw[0])), ["model", "tools", "max_tokens", "stream", "stream_options", "temperature", "tool_choice", "messages"]);
+    assert.deepEqual(Object.keys(JSON.parse(raw[1])), ["model", "tools", "max_tokens", "temperature", "tool_choice", "messages"]);
   });
 });
 
@@ -178,4 +178,16 @@ test("non-streamed: an empty choices array is a protocol_error and object argume
     const m = await client.chatCompletion(user, [tool("alpha")]);
     assert.equal(m.tool_calls?.[0]?.function.arguments, '{"q":1}');
   });
+});
+
+test("partial cumulative usage survives a terminal error and explicit zero", async () => {
+  const { chatStreamParser, chatUsage } = await import("../src/protocols/openai_chat.js");
+  assert.deepEqual(chatUsage({ prompt_tokens: -1, completion_tokens: 1.5, cost: -1 }), {});
+  const parser = chatStreamParser();
+  parser.event(undefined, { usage: { prompt_tokens: 10, completion_tokens: 1, cost: 0.1 } });
+  parser.event(undefined, { usage: { completion_tokens: 2 } });
+  assert.throws(() => parser.event(undefined, { error: { message: "failed" } }));
+  assert.deepEqual(parser.reported().usage, { inputTokens: 10, outputTokens: 2, costUsd: 0.1 });
+  parser.event(undefined, { usage: { completion_tokens: 0 } });
+  assert.equal(parser.reported().usage?.outputTokens, 0);
 });

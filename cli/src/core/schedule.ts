@@ -235,11 +235,29 @@ export interface SlotScan {
   count: number;
   first: number | undefined;
   last: number | undefined;
-  /** The scan stopped at its limit: `count` is a lower bound and `last` the last slot counted. */
+  /** The count is a lower bound when the reporting limit was reached. */
   truncated: boolean;
 }
 
-/** The slots in `(afterMs, uptoMs]`: how many, the first and the last. Bounded by `limit` (`MAX_SLOT_SCAN`). */
+/** Find the most recent cron slot without enumerating the entire gap. */
+function cronLastAt(spec: CronSpec, afterMs: number, uptoMs: number): number | undefined {
+  const date = new Date(Math.floor(uptoMs / MINUTE) * MINUTE);
+  while (date.getTime() > afterMs) {
+    if (!spec.month.allowed.has(date.getUTCMonth() + 1)) {
+      date.setUTCDate(0);
+      date.setUTCHours(23, 59, 0, 0);
+    } else if (!dayMatches(spec, date)) {
+      date.setUTCHours(-1, 59, 0, 0);
+    } else if (!spec.hour.allowed.has(date.getUTCHours())) {
+      date.setUTCHours(date.getUTCHours() - 1, 59, 0, 0);
+    } else if (!spec.minute.allowed.has(date.getUTCMinutes())) {
+      date.setUTCMinutes(date.getUTCMinutes() - 1);
+    } else return date.getTime();
+  }
+  return undefined;
+}
+
+/** Count up to the reporting limit while retaining the latest eligible slot. */
 export function scanSlots(trigger: ScheduleTrigger, anchorMs: number, afterMs: number, uptoMs: number, limit = MAX_SLOT_SCAN): SlotScan {
   const scan: SlotScan = { count: 0, first: undefined, last: undefined, truncated: false };
   if (trigger.kind === "every") {
@@ -251,7 +269,7 @@ export function scanSlots(trigger: ScheduleTrigger, anchorMs: number, afterMs: n
     const total = k1 - k0 + 1;
     scan.count = Math.min(total, limit);
     scan.first = anchorMs + k0 * step;
-    scan.last = anchorMs + (k0 + scan.count - 1) * step;
+    scan.last = anchorMs + k1 * step;
     scan.truncated = total > limit;
     return scan;
   }
@@ -262,6 +280,7 @@ export function scanSlots(trigger: ScheduleTrigger, anchorMs: number, afterMs: n
     if (slot === undefined || slot > uptoMs) return scan;
     if (scan.count >= limit) {
       scan.truncated = true;
+      scan.last = spec ? cronLastAt(spec, afterMs, uptoMs) : slot;
       return scan;
     }
     scan.count++;

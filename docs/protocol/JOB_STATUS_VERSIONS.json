@@ -23,5 +23,10 @@
     "schema_version": 2,
     "schemaSha256": "38223dcdae06d80fc884bff0300f1cd87c73068bec3e8b14df7bae1d8098a17b",
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "a6c7d9a69c15abe54048723b61bb62f89a447eb004182efbc69d8bfe71c8821f",
+    "note": "v3 embeds the v3 job record with the durable stop decision. Earlier stored records are normalized by the reader."
   }
 ]

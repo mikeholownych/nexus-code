@@ -76,6 +76,17 @@ describe("write-mode --sandbox confines the host (hardening S2)", { skip: SKIP }
     assert.ok(!effective.mounts.some((m) => m.path.includes(".ssh")), "a credential directory on PATH is never bound");
   });
 
+  test("a child memory mask hides the workspace knowledge store from shell commands", () => {
+    const { workspace } = throwawayHome();
+    fs.mkdirSync(path.join(workspace, ".nexus"), { recursive: true });
+    fs.writeFileSync(path.join(workspace, ".nexus", "knowledge.json"), "CHILD-MEMORY-SENTINEL");
+    const result = sandboxRun("cat .nexus/knowledge.json 2>&1; find .nexus -type f -print 2>&1", workspace, {
+      hideDirectories: [path.join(workspace, ".nexus")],
+    });
+    assert.doesNotMatch(result.stdout, /CHILD-MEMORY-SENTINEL/);
+    assert.match(result.stdout, /No such file or directory/);
+  });
+
   test("the operator can extend the allowlist, but never into a credential directory", () => {
     const { home } = throwawayHome();
     fs.mkdirSync(path.join(home, "sdk"));

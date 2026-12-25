@@ -186,10 +186,10 @@ pub fn search_code(args: SearchCodeArgs, base_dir: &Path) -> Result<SearchCodeRe
                 .to_string_lossy()
                 .replace('\\', "/");
 
-            if let Some(ref filter) = file_filter {
-                if !filter.is_match(&rel_path) {
-                    continue;
-                }
+            if let Some(ref filter) = file_filter
+                && !filter.is_match(&rel_path)
+            {
+                continue;
             }
 
             // Read lines if text file
