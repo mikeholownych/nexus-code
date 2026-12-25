@@ -9530,6 +9530,14 @@ mod surface_tests {
     }
 
     #[test]
+    fn help_modal_header_is_visible_at_narrow_width() {
+        let mut state = state(false);
+        state.overlay = Some(crate::live_state::Overlay::Help { scroll: 0 });
+        let (rows, _) = screen(&mut state, 40, 14);
+        assert!(rows.iter().any(|row| row.contains(" Help ")), "{rows:#?}");
+    }
+
+    #[test]
     fn narrow_composer_hints_are_complete_at_forty_columns() {
         let mut idle = state(false);
         let (rows, _) = screen(&mut idle, 40, 14);

@@ -888,7 +888,7 @@ export async function confirmToolCall(
     if (human) console.log(`⚠️ ${human.message}`);
     // Where managed policy requires a human or disables automatic approval, a front end's own "approve everything"
     // state must not answer: the operator decides this call.
-    const operatorMustDecide = reissuesInterrupted || Boolean(human) || managed.approval.disable_auto.value;
+    const operatorMustDecide = reissuesInterrupted || Boolean(human) || verificationEdit?.action === "ask" || managed.approval.disable_auto.value;
     let approvalCtx: ApprovalDecisionContext | undefined;
     const approved = await onConfirm(toolName, args, undefined, {
       ...(operatorMustDecide ? { requireOperatorDecision: true } : {}),

@@ -22,7 +22,7 @@ export interface SlashHost {
   onDelegate?: import("../core/operation_runner.js").OperationRunnerOptions["onDelegate"];
   readonly app: ApplicationCore;
   mode(): ApprovalMode;
-  setMode(mode: ApprovalMode): void;
+  setMode(mode: ApprovalMode): boolean | void;
   sessionId(): string;
   setSessionId(id: string): void;
   checkpoints(): CheckpointManager;

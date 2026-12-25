@@ -492,24 +492,10 @@ test("trusted inspection reports the active managed worktree HEAD without reveal
     assert.equal(active.branch, managed.branch);
     assert.equal(active.head, expected);
     assert.doesNotMatch(listed.output, /config-sentinel/);
-    const profile = seatbeltCommand("true", managed.worktreePath)[2];
-    assert.ok(profile.includes(`(deny file-read* (literal "${path.join(repo, ".git", "config")}"))`));
-    if (process.platform === "darwin") {
-      const config = path.join(repo, ".git", "config");
-      const launch = wrapSandboxedCommand(`cat task.txt && cat ${quoteForShell(config)}`, managed.worktreePath, { mode: "seatbelt" });
-      try {
-        assert.equal(launch.sandboxed, true, launch.warning);
-        assert.ok(launch.argv);
-        const attempt = spawnSync(launch.argv[0], launch.argv.slice(1), {
-          cwd: managed.worktreePath, encoding: "utf8", timeout: 5000,
-        });
-        assert.ifError(attempt.error);
-        assert.equal(attempt.stdout, "linked change");
-        assert.notEqual(attempt.status, 0);
-        assert.match(attempt.stderr, /not permitted|permission denied/i);
-        assert.doesNotMatch(attempt.stdout, /config-sentinel/);
-      } finally { launch.cleanup?.(); }
-    }
+    assert.throws(() => seatbeltCommand("true", managed.worktreePath), /cannot safely isolate linked Git configuration/);
+    const launch = wrapSandboxedCommand("cat task.txt", managed.worktreePath, { mode: "seatbelt" }, { seatbeltAvailable: () => true });
+    assert.equal(launch.sandboxed, false);
+    assert.match(launch.warning ?? "", /cannot safely isolate linked Git configuration/);
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -1580,28 +1566,15 @@ test("rejected bypass configuration clears prior network permission", () => {
 });
 
 
-test("Seatbelt projects linked Git metadata without exposing local configuration", () => {
+test("Seatbelt refuses linked Git worktrees when configuration cannot be isolated", () => {
   const repo = makeRepo();
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-linked-"));
   const checkout = path.join(root, "checkout");
-  const git = (args: string[], cwd = repo, env = process.env) => execFileSync("git", args, { cwd, env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   try {
-    git(["config", "test.private", "fixture-private-value"]);
-    git(["worktree", "add", "-q", "-b", "fixture-linked", checkout]);
-    const wrapped = wrapSandboxedCommand("git status --short", checkout, { mode: "seatbelt" }, {
-      seatbeltAvailable: () => true,
-      createSeatbeltTempDirectory: () => fs.mkdtempSync(path.join(root, "policy-")),
-    });
-    try {
-      assert.ok(wrapped.cleanupPath && wrapped.argv, wrapped.warning);
-      const common = path.join(wrapped.cleanupPath, "git-common");
-      assert.doesNotMatch(fs.readFileSync(path.join(common, "config"), "utf8"), /fixture-private-value/);
-      assert.match(wrapped.argv.join(" "), /GIT_COMMON_DIR/);
-      const env = { ...process.env, GIT_COMMON_DIR: common };
-      fs.writeFileSync(path.join(checkout, "new.txt"), "new\n");
-      assert.match(git(["status", "--short"], checkout, env), /new\.txt/);
-      git(["add", "new.txt"], checkout, env);
-      assert.match(git(["status", "--short"], checkout, env), /A  new\.txt/);
-    } finally { wrapped.cleanup?.(); }
+    execFileSync("git", ["worktree", "add", "-q", "-b", "fixture-linked", checkout], { cwd: repo });
+    const wrapped = wrapSandboxedCommand("git status --short", checkout, { mode: "seatbelt" }, { seatbeltAvailable: () => true });
+    assert.equal(wrapped.sandboxed, false);
+    assert.match(wrapped.warning ?? "", /cannot safely isolate linked Git configuration/);
+    assert.equal(wrapped.argv, undefined);
   } finally { fs.rmSync(root, { recursive: true, force: true }); fs.rmSync(repo, { recursive: true, force: true }); }
 });

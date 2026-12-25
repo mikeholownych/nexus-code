@@ -445,41 +445,51 @@ export function linkedWorktreeMetadata(workspace: string): { common: string; git
   } catch { return undefined; }
 }
 
-/** Hide repository-local configuration while allowing Git to read an empty config. */
-function maskLinkedConfig(args: string[], linked: { common: string; gitDir: string }): void {
-  for (const config of [path.join(linked.common, "config"), path.join(linked.gitDir, "config.worktree")]) {
-    try {
-      const stat = fs.lstatSync(config);
-      if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsafe linked Git configuration.");
-      // A regular bind is mounted nodev; Git must be able to open the null device.
-      args.push("--dev-bind", "/dev/null", config);
-    } catch (error: any) {
-      if (error?.code !== "ENOENT") throw error;
+/** Expose only Git's repository format settings, never the host configuration. */
+function maskLinkedConfig(args: string[], linked: { common: string; gitDir: string }): string {
+  const config = path.join(linked.common, "config");
+  const stat = fs.lstatSync(config);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) throw new Error("Unsafe linked Git configuration.");
+  const git = trustedSystemTool("git");
+  if (!git) throw new Error("A trusted Git is required to project linked Git configuration.");
+  const entries = execFileSync(git, ["config", "--no-includes", "--file", config, "--null", "--list"], {
+    env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent" }, timeout: 2000, maxBuffer: 64 * 1024, encoding: "utf8",
+  }).split("\0").filter(Boolean).map(entry => {
+    const split = entry.indexOf("\n");
+    return split < 0 ? [entry.toLowerCase(), "true"] as const
+      : [entry.slice(0, split).toLowerCase(), entry.slice(split + 1)] as const;
+  });
+  const value = (key: string) => entries.filter(([name]) => name === key).at(-1)?.[1];
+  if (entries.some(([key]) => /^(?:include|includeif)\./.test(key) ||
+      (key.startsWith("extensions.") && !["extensions.objectformat", "extensions.worktreeconfig"].includes(key)))) {
+    throw new Error("Unsupported linked Git repository configuration.");
+  }
+  const version = value("core.repositoryformatversion") ?? "0";
+  const format = value("extensions.objectformat");
+  const worktreeConfig = value("extensions.worktreeconfig");
+  if (!["0", "1"].includes(version) || (format !== undefined && !["sha1", "sha256"].includes(format)) ||
+      (worktreeConfig !== undefined && !["true", "false", "yes", "no", "on", "off", "1", "0"].includes(worktreeConfig.toLowerCase()))) {
+    throw new Error("Unsupported linked Git repository format.");
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-git-config-"));
+  try {
+    const projected = path.join(dir, "config");
+    let contents = `[core]\n\trepositoryformatversion = ${version}\n\tbare = false\n`;
+    if (format || worktreeConfig) {
+      contents += "[extensions]\n";
+      if (format) contents += `\tobjectformat = ${format}\n`;
+      if (worktreeConfig) contents += `\tworktreeconfig = ${worktreeConfig}\n`;
     }
-  }
-}
-
-/** Build a minimal common directory without exposing repository configuration to Seatbelt. */
-function seatbeltGitCommonDirectory(temp: string, linked: { common: string; objects: string }): string {
-  const config = readSmallFile(path.join(linked.common, "config"), 64 * 1024);
-  // Extensions and includes can change the repository format. Refuse them rather
-  // than silently interpreting an unfamiliar repository with the wrong format.
-  if (config === undefined || /^[ \t]*\[[ \t]*(?:extensions|include(?:if)?)(?:[ .\]\t]|$)/im.test(config) ||
-      /^[ \t]*repositoryformatversion[ \t]*=[ \t]*[1-9]/im.test(config)) {
-    throw new Error("Seatbelt cannot safely project this linked Git configuration.");
-  }
-  const common = path.join(temp, "git-common");
-  fs.mkdirSync(common, { mode: 0o700 });
-  fs.writeFileSync(path.join(common, "config"), "[core]\n\trepositoryformatversion = 0\n\tbare = false\n", { mode: 0o600, flag: "wx" });
-  for (const name of ["objects", "refs", "packed-refs", "logs", "info", "shallow", "reftable", "description"]) {
-    const source = path.join(linked.common, name);
+    fs.writeFileSync(projected, contents, { mode: 0o600, flag: "wx" });
+    args.push("--ro-bind", projected, config);
+    const worktree = path.join(linked.gitDir, "config.worktree");
     try {
-      const stat = fs.lstatSync(source);
-      if (stat.isSymbolicLink()) throw new Error("Unsafe linked Git metadata.");
-      fs.symlinkSync(source, path.join(common, name));
+      const entry = fs.lstatSync(worktree);
+      if (!entry.isFile() || entry.isSymbolicLink()) throw new Error("Unsafe linked Git worktree configuration.");
+      args.push("--dev-bind", "/dev/null", worktree);
     } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
-  }
-  return common;
+    return dir;
+  } catch (error) { fs.rmSync(dir, { recursive: true, force: true }); throw error; }
 }
 
 function resolveSeatbeltWorkspace(workspace: string): string {
@@ -507,6 +517,7 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
 }
 
 function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
+  if (linkedWorktreeMetadata(absWorkspace)) throw new Error("Seatbelt cannot safely isolate linked Git configuration; use Bubblewrap on Linux or a standalone checkout.");
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
@@ -660,9 +671,8 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   if (linked) for (const config of [path.join(linked.common, "config"), path.join(linked.gitDir, "config.worktree")]) {
     allow.push(`(deny file-read* (literal ${quoteProfilePath(config)}))`);
   }
-  const gitCommon = linked && tempDirectory ? seatbeltGitCommonDirectory(tempDirectory, linked) : undefined;
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
-  const scopedCommand = gitCommon ? `GIT_COMMON_DIR=${quoteForShell(gitCommon)}; export GIT_COMMON_DIR; ${command}` : command;
+  const scopedCommand = command;
   const script = tempDirectory && !options.readOnlyHost
     ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(scopedCommand)}`
     : scopedCommand;
@@ -1369,6 +1379,10 @@ export function wrapSandboxedCommand(
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
+    if (linkedWorktreeMetadata(absWorkspace)) {
+      const reason = "Seatbelt cannot safely isolate linked Git configuration; use a standalone checkout.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "policy", reason } };
+    }
     if (networkRequested) {
       const reason = "Proxy-only network access is currently available only with Bubblewrap; Seatbelt network opt-in is refused.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "network", reason } };
@@ -1410,6 +1424,7 @@ export function wrapSandboxedCommand(
       };
     }
 
+    let linkedConfigDir: string | undefined;
     const userHome = path.resolve(process.env.HOME || os.homedir());
     const architecture: SeccompArchitecture | undefined = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "aarch64" : undefined;
     if (!architecture) {
@@ -1504,7 +1519,7 @@ export function wrapSandboxedCommand(
       // Bind through inherited fd 3 so a rename or replacement of the source
       // pathname cannot redirect Bubblewrap to a different directory.
       bwrapArgs.push("--ro-bind", "/proc/self/fd/3", absWorkspace);
-      if (linked) maskLinkedConfig(bwrapArgs, linked);
+      if (linked) linkedConfigDir = maskLinkedConfig(bwrapArgs, linked);
       const workspaceOverlays = sandboxWorkspaceOverlays(absWorkspace);
       // A read-only workspace cannot plant missing credentials. Overlay only existing
       // mount points, since bwrap cannot create a target inside the read-only bind.
@@ -1559,7 +1574,7 @@ export function wrapSandboxedCommand(
           "--bind", linked.gitDir, linked.gitDir, "--bind", linked.objects, linked.objects);
       }
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
-      if (linked) maskLinkedConfig(bwrapArgs, linked);
+      if (linked) linkedConfigDir = maskLinkedConfig(bwrapArgs, linked);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
       // The workspace bind above would re-expose credential paths when the workspace is, or contains, $HOME.
@@ -1624,6 +1639,7 @@ export function wrapSandboxedCommand(
       const detail = String(error instanceof Error ? error.message : error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 240);
       const reason = `Bubblewrap seccomp filter setup failed; no command was run: ${detail}`;
       if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+      if (linkedConfigDir) fs.rmSync(linkedConfigDir, { recursive: true, force: true });
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
     bwrapArgs.push("--seccomp", String(seccompFd));
@@ -1650,6 +1666,7 @@ export function wrapSandboxedCommand(
     const cleanup = () => {
       try { seccomp.close(); } finally {
         if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+        if (linkedConfigDir) fs.rmSync(linkedConfigDir, { recursive: true, force: true });
       }
     };
     const hostProxyEnvironment: Record<string, string> = {};

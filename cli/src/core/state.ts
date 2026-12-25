@@ -421,6 +421,8 @@ export interface TaskRecoveryResult {
   worktreeStatus: "consistent" | "missing" | "detached" | "none";
   candidateStatus: "consistent" | "mutated_offline" | "missing_workspace" | "no_candidate";
   invalidatedReceiptCount: number;
+  /** A receipt that still applies to the candidate found on disk after reconciliation. */
+  activeValidationReceipt?: ValidationReceipt;
   reconstructedStateSummary: {
     milestonesRecovered: number;
     planPhasesRecovered: number;
@@ -429,6 +431,12 @@ export interface TaskRecoveryResult {
     authorityResurrected: false;
   };
   diagnostics: string[];
+}
+
+/** True only for durable task/session envelope files, excluding indexes and companion review metadata. */
+export function isTaskStateRecordFile(file: string): boolean {
+  return file.endsWith(".json") && file !== "index.json" && !file.startsWith(".corrupt-") &&
+    !file.endsWith(".diff-ledger.json") && !file.endsWith(".review-snapshot.json") && !file.endsWith(".review-ledger.json");
 }
 
 // -------------------------------------------------------------
@@ -1331,6 +1339,12 @@ export class DurableStateManager {
     // reconciled state must not require that worktree to still be registered.
     this.saveTaskState(state, recoveryWorkspacePaths, { historical: true });
 
+    // Keep historical receipts in the envelope, but expose only a passing receipt
+    // that names the candidate successfully reconciled against the effective workspace.
+    const activeValidationReceipt = candidateStatus === "consistent"
+      ? [...state.validationReceipts].reverse().find(receipt => receipt.status === "PASSED" && receipt.candidateId === state.candidateId)
+      : undefined;
+
     return {
       success: true,
       state,
@@ -1340,6 +1354,7 @@ export class DurableStateManager {
       worktreeStatus,
       candidateStatus,
       invalidatedReceiptCount,
+      ...(activeValidationReceipt ? { activeValidationReceipt } : {}),
       reconstructedStateSummary: {
         milestonesRecovered: (state.milestones || []).length,
         planPhasesRecovered: (state.activePlan || []).length,
@@ -1378,7 +1393,7 @@ export class DurableStateManager {
     milestoneCount: number;
     mtime: number;
   }> {
-    const files = fs.readdirSync(this.baseDir).filter((f) => f.endsWith(".json"));
+    const files = fs.readdirSync(this.baseDir).filter(isTaskStateRecordFile);
     const results: Array<{
       taskId: string;
       sessionId: string;

@@ -203,6 +203,29 @@ test("DR26 keeps a tracked file/symlink type change as one review entry", { skip
 });
 
 describe("V132-11: Session-Aware Diff Provenance & Review Model", () => {
+  test("the same session id in another workspace cannot load or revert the first workspace baseline", () => {
+    const first = makeTempDir("nexus-diff-owner-a-");
+    const second = makeTempDir("nexus-diff-owner-b-");
+    const sessionsDir = makeTempDir("nexus-diff-owner-ledgers-");
+    try {
+      for (const workspace of [first, second]) {
+        initGitRepo(workspace);
+        fs.writeFileSync(path.join(workspace, "app.ts"), "export const value = 'base';\n");
+        commitAll(workspace, "initial");
+      }
+      const owner = new SessionDiffTracker(first, "shared-session-id", sessionsDir);
+      applyEdit(owner, first, "app.ts", "export const value = 'first-workspace-edit';\n", "turn-1", "call-1");
+      const other = new SessionDiffTracker(second, "shared-session-id", sessionsDir);
+      const snapshotInOtherWorkspace = other.buildReviewSnapshot("session");
+      assert.equal(snapshotInOtherWorkspace.summary.fileCount, 0);
+      assert.equal(fs.readFileSync(path.join(second, "app.ts"), "utf8"), "export const value = 'base';\n");
+    } finally {
+      fs.rmSync(first, { recursive: true, force: true });
+      fs.rmSync(second, { recursive: true, force: true });
+      fs.rmSync(sessionsDir, { recursive: true, force: true });
+    }
+  });
+
   test("isolates Nexus session edits from pre-existing user changes and annotates external work in working/base scopes", () => {
     const repo = makeTempDir("nexus-diff-iso-");
     const sessionsDir = makeTempDir("nexus-diff-sessions-");

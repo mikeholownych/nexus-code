@@ -303,7 +303,7 @@ export type NexusClientErrorCode =
 | `CLOSED` | after `close()`, or sidecar input closed | no |
 | `BUSY` | a turn or command is already running | yes |
 | `ABORTED` | `signal` already aborted before send | yes |
-| `PROTOCOL_ERROR` | malformed line, unknown version, or version outside the SDK's supported range | no (fail closed) |
+| `PROTOCOL_ERROR` | malformed or oversized line, unknown version, version outside the SDK's supported range, or a `turn.result` without a supported `execution` and `outcome`; the affected `connect()`, turn or request rejects at once and the discarded line is not delivered | no (fail closed) |
 | `NOT_FOUND`, `BAD_REQUEST` | passed through from the sidecar | yes |
 > [DEC] Q3 (2026-12-09): v1.4.0 accepts string prompts only. `outputSchema`, `local_image`, and `TextBlock[]` are deferred to SDK-1a in v1.4.x.
 

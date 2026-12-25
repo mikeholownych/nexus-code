@@ -33,6 +33,7 @@ function adapter(options: { readOnly?: boolean; run?: VerifyRunner; loadFails?: 
   const commands: Array<{ session: string; type: string }> = [];
   const jobs: VerifyWorkerJob[] = [];
   const writers = new Map<string, (line: string) => void>();
+  const promptIds = new Map<string, string>();
   let created = 0;
   let nextId = 100;
   const server = new AcpStdioServer({
@@ -51,6 +52,7 @@ function adapter(options: { readOnly?: boolean; run?: VerifyRunner; loadFails?: 
         async handleLine(line) {
           const command = JSON.parse(line);
           commands.push({ session, type: command.type });
+          if (command.type === "prompt.submit") promptIds.set(session, command.id);
           if (command.type === "receipt") write(encodeEvent({ type: "receipt", id: command.id, sections: [] } as any));
         },
       };
@@ -71,7 +73,11 @@ function adapter(options: { readOnly?: boolean; run?: VerifyRunner; loadFails?: 
   const call = (method: string, params: object) => { const id = nextId++; send({ jsonrpc: "2.0", id, method, params }); return answer(id); };
   const open = async (cwd: string): Promise<string> => (await call("session/new", { cwd, mcpServers: [] })).result.sessionId;
   const initialize = () => call("initialize", { protocolVersion: 1, clientInfo: { name: "fixture", version: "1" }, clientCapabilities: {} });
-  const sidecarEvent = (session: string, event: object) => writers.get(session)!(encodeEvent(event as any));
+  const sidecarEvent = (session: string, event: object) => {
+    const correlated = (event as { type?: string }).type === "turn.result"
+      ? { ...event, turn_id: promptIds.get(session) } : event;
+    writers.get(session)!(encodeEvent(correlated as any));
+  };
   /** A prompt that has reached its sidecar and is still running. Returns its request id. */
   const startPrompt = async (sessionId: string): Promise<number> => {
     const id = nextId++;
@@ -80,7 +86,7 @@ function adapter(options: { readOnly?: boolean; run?: VerifyRunner; loadFails?: 
     await until(() => commands.filter((command) => command.type === "prompt.submit").length > before, "the prompt reaching the sidecar");
     return id;
   };
-  return { server, commands, jobs, send, until, answer, call, open, initialize, sidecarEvent, startPrompt, messages };
+  return { server, commands, jobs, send, until, answer, call, open, initialize, sidecarEvent, startPrompt, messages, promptId: (session: string) => promptIds.get(session) };
 }
 
 test("a workspace's base is pinned once per process: a later session on that directory, new or loaded, keeps the first pin", async () => {
@@ -178,7 +184,7 @@ test("_nexus/receipt/get without an id returns the last turn receipt after a ver
 
     const latest = (await a.call("_nexus/receipt/get", { sessionId })).result;
     assert.equal(latest.receipt_id, turnReceiptId, "an existing client still gets the turn receipt");
-    assert.equal(latest.turn_id, "turn-1");
+    assert.equal(latest.turn_id, a.promptId(sessionId));
     assert.equal("receipt_sha256" in latest, false);
 
     const verification = (await a.call("_nexus/receipt/get", { sessionId, receiptId: summary.receipt_id })).result;

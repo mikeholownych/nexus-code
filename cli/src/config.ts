@@ -480,10 +480,11 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
   setSandboxNetworkFlag(false);
   setSandboxNetworkProfile(undefined);
   const dangerousBypass = operatorCli.dangerousBypass === true;
+  const modeOption = options.mode ? String(options.mode).trim().toLowerCase() : undefined;
   if (!dangerousBypass && (options.dangerouslyBypassApprovalsAndSandbox || options.dangerouslySkipPermissions)) {
     throw new Error("Dangerous bypass requires an explicit CLI flag.");
   }
-  if (dangerousBypass && (options.readOnly || options.approve || (options.mode === "read-only" || options.mode === "review") ||
+  if (dangerousBypass && (options.readOnly || options.approve || (modeOption === "read-only" || modeOption === "review") ||
       options.worktree || options.worktreeBranch !== undefined || options.sandbox !== undefined || options.sandboxNetwork)) {
     throw new Error("Dangerous bypass cannot be combined with read-only, approval, sandbox, or worktree options.");
   }
@@ -525,7 +526,6 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
   let readOnly = Boolean(options.readOnly);
   const yes = Boolean(options.yes);
   const approve = Boolean(options.approve);
-  const modeOption = options.mode ? String(options.mode).trim().toLowerCase() : undefined;
   const envMode = (operatorSetting("NEXUS_APPROVAL_MODE") || process.env.NEXUS_APPROVAL_MODE)?.trim().toLowerCase();
 
   let approvalMode: ApprovalMode;
