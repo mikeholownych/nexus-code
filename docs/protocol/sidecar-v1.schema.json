@@ -1675,6 +1675,69 @@
             "type",
             "v"
           ]
+        },
+        {
+          "title": "waiver.decide",
+          "type": "object",
+          "properties": {
+            "decision": {
+              "enum": [
+                "deny",
+                "grant"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "reviewId": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/WaiverScope"
+            },
+            "type": {
+              "const": "waiver.decide"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "decision",
+            "id",
+            "reviewId",
+            "scope",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "waiver.request",
+          "type": "object",
+          "properties": {
+            "id": {
+              "type": "string"
+            },
+            "reason": {
+              "type": "string"
+            },
+            "scope": {
+              "$ref": "#/$defs/WaiverScope"
+            },
+            "type": {
+              "const": "waiver.request"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "id",
+            "reason",
+            "scope",
+            "type",
+            "v"
+          ]
         }
       ]
     },
@@ -1741,6 +1804,21 @@
             },
             "review": {
               "$ref": "#/$defs/ApprovalReview"
+            },
+            "scoped_waiver": {
+              "type": "object",
+              "properties": {
+                "expiresAt": {
+                  "type": "number"
+                },
+                "scope": {
+                  "$ref": "#/$defs/WaiverScope"
+                }
+              },
+              "required": [
+                "expiresAt",
+                "scope"
+              ]
             },
             "subject": {
               "type": "string"
@@ -2995,6 +3073,65 @@
             "type",
             "v"
           ]
+        },
+        {
+          "title": "waiver.disposition",
+          "type": "object",
+          "properties": {
+            "decision": {
+              "enum": [
+                "deny",
+                "grant"
+              ]
+            },
+            "id": {
+              "type": "string"
+            },
+            "receiptId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "waiver.disposition"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "decision",
+            "id",
+            "receiptId",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "waiver.result",
+          "type": "object",
+          "properties": {
+            "expiresAt": {
+              "type": "number"
+            },
+            "id": {
+              "type": "string"
+            },
+            "reviewId": {
+              "type": "string"
+            },
+            "type": {
+              "const": "waiver.result"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "expiresAt",
+            "id",
+            "reviewId",
+            "type",
+            "v"
+          ]
         }
       ]
     },
@@ -3844,6 +3981,37 @@
         "NO_APPLICABLE_VERIFIER",
         "PASSED",
         "TIMED_OUT"
+      ]
+    },
+    "WaiverScope": {
+      "type": "object",
+      "properties": {
+        "actionDigest": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "string"
+        },
+        "hostId": {
+          "type": "string"
+        },
+        "requestId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        },
+        "workspaceId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "actionDigest",
+        "generation",
+        "hostId",
+        "requestId",
+        "turnId",
+        "workspaceId"
       ]
     }
   }

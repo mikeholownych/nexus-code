@@ -1,3 +1,5 @@
+import { createHash, randomUUID } from "node:crypto";
+import { ScopedWaivers, waiverDigest, type WaiverScope } from "./core/scoped_waiver.js";
 import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
@@ -182,6 +184,7 @@ export class SidecarServer {
     markOperatorDeclined: () => void;
     settle: (approved: boolean) => void;
     event: SidecarEvent;
+    waiver?: { scope: WaiverScope; expiresAt: number; binding: string };
   };
   /** Approvals are asked one at a time: a second request waits for the open one instead of replacing it. */
   private approvalTail: Promise<unknown> = Promise.resolve();
@@ -189,6 +192,21 @@ export class SidecarServer {
   private operatorDeclined = false;
   private pendingCheckpointChoice?: { id: string; choices: readonly CheckpointChoice[]; settle: (choice: CheckpointChoice) => void };
   private approvalSeq = 0;
+  private readonly waiverHost = randomUUID();
+  private waiverWorkspace = randomUUID();
+  private waiverGeneration = randomUUID();
+  private lastWaiverTurnId?: string;
+  private waiverReceipts: Array<{ turnId: string; receiptId: string; actionDigest: string; decision: string }> = [];
+  private waiverPolicy() {
+    try {
+      const policy = this.app.getAgent().getBridge().getSecurityManager().getEffectivePolicy();
+      const sandbox = this.app.getConfig().sandbox;
+      if (!policy.approval.scoped_waivers.value || this.mode !== "review" ||
+        !(sandbox === true || typeof sandbox === "string" && ["auto", "bwrap", "seatbelt", "docker"].includes(sandbox.toLowerCase()))) return undefined;
+      return createHash("sha256").update(JSON.stringify([this.app.getConfig().workspace, policy])).digest("hex");
+    } catch { return undefined; }
+  }
+  private readonly waivers = new ScopedWaivers(() => this.waiverPolicy() !== undefined);
   private shutdownPromise?: Promise<void>;
   private readonly resume?: string;
   private readonly fullHistoryReplay: boolean;
@@ -375,6 +393,28 @@ export class SidecarServer {
       case "cancel":
         this.cancel();
         return;
+      case "waiver.request":
+      case "waiver.decide": {
+        if (!this.requireExperimental("waiver.scoped", command.id)) return;
+        const pending = this.pendingApproval;
+        try {
+          if (!pending?.waiver || pending.waiver.binding !== this.waiverPolicy()) throw new Error("No current scoped action");
+          const { scope, expiresAt } = pending.waiver;
+          if (command.type === "waiver.request") {
+            const review = this.waivers.request(command.scope, scope, command.reason, expiresAt);
+            this.emit({ type: "waiver.result", id: command.id, ...review });
+          } else {
+            const receipt = this.waivers.decide(command.reviewId, command.scope, scope, command.decision);
+            this.waiverReceipts.push({ turnId: scope.turnId, actionDigest: scope.actionDigest, ...receipt });
+            if (this.waiverReceipts.length > 100) this.waiverReceipts.shift();
+            this.emit({ type: "waiver.disposition", id: command.id, ...receipt });
+            this.resolveApproval(pending.id, command.decision === "grant", false);
+          }
+        } catch {
+          this.emit({ type: "error", id: command.id, code: "NOT_PERMITTED", message: "Scoped waiver unavailable, stale or not recorded." });
+        }
+        return;
+      }
       case "approve":
         this.resolveApproval(command.id, true, command.always);
         return;
@@ -1066,6 +1106,7 @@ export class SidecarServer {
     const { heading, line } = summarizeTurn(turn);
     const projected = projectTurn(turn);
     this.lastTurn = { heading, turn: projected };
+    this.lastWaiverTurnId = turnId;
     const summary = turn.execution === "COMPLETED" ? agent.getCompletionSummary() : undefined;
     let receiptId: string | undefined;
     try {
@@ -1128,10 +1169,16 @@ export class SidecarServer {
       const onAbort = () => settle(false);
       const settle = (approved: boolean) => {
         signal.removeEventListener("abort", onAbort);
+        this.waivers.clear();
         this.pendingApproval = undefined;
         resolve(approved);
       };
       signal.addEventListener("abort", onAbort, { once: true });
+      const base = { hostId: this.waiverHost, workspaceId: this.waiverWorkspace,
+        generation: this.waiverGeneration, turnId, requestId: id };
+      const binding = this.negotiated?.experimental.includes("waiver.scoped") && !requireOperatorDecision ? this.waiverPolicy() : undefined;
+      const waiver = binding ? { scope: { ...base, actionDigest: waiverDigest(base, tool, [args, binding]) },
+        expiresAt: Date.now() + 120000, binding } : undefined;
       const request: SidecarEvent = {
         type: "approval.request",
         id,
@@ -1140,6 +1187,7 @@ export class SidecarServer {
         subject: toolSubject(args, tool),
         preview: redactedJson(args),
         review: approvalReview(tool, args, this.app.getConfig().workspace),
+        ...(waiver ? { scoped_waiver: { scope: waiver.scope, expiresAt: waiver.expiresAt } } : {}),
       };
       this.pendingApproval = {
         requireOperatorDecision,
@@ -1148,6 +1196,7 @@ export class SidecarServer {
         markOperatorDeclined: () => { declinedByOperator = true; },
         settle,
         event: request,
+        ...(waiver ? { waiver } : {}),
       };
       this.emit(request);
     });
@@ -1172,6 +1221,7 @@ export class SidecarServer {
       this.operatorDeclined = !approved;
       if (!approved) pending.markOperatorDeclined();
     }
+    this.waivers.clear();
     pending.settle(approved);
   }
 
@@ -1473,10 +1523,14 @@ export class SidecarServer {
   }
 
   private receipt(): ReceiptSection[] {
-    return receiptSections(this.lastTurn, this.app.getActiveValidationReceipt() ?? null, this.app.getAgent().getObjective(), this.app.getAgent().getSandboxDenialEvents());
+    const sections = receiptSections(this.lastTurn, this.app.getActiveValidationReceipt() ?? null, this.app.getAgent().getObjective(), this.app.getAgent().getSandboxDenialEvents());
+    const receipts = this.waiverReceipts.filter(r => r.turnId === this.lastWaiverTurnId);
+    if (receipts.length) sections.push({ title: "Scoped waiver receipts", rows: receipts.map(r => [r.receiptId, r.decision + " · " + r.actionDigest]) });
+    return sections;
   }
 
   private setWorkspace(dir: string): void {
+    this.waivers.clear(); this.waiverWorkspace = randomUUID(); this.waiverGeneration = randomUUID();
     this.app.getAgent().setWorkspace(dir);
     this.app.getConfig().workspace = dir; // the app's checkpoint manager follows the workspace
   }

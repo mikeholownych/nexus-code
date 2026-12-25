@@ -36,7 +36,7 @@ test("the newest policy ledger entry records the current schema and schema_versi
   assert.match(policyLedgerProblem(SCHEMA_TEXT, ledger, POLICY_SCHEMA_VERSION + 1) ?? "", /POLICY_SCHEMA_VERSION is/);
   assert.match(policyLedgerProblem(SCHEMA_TEXT, [], POLICY_SCHEMA_VERSION) ?? "", /no entries/);
   assert.equal(ledger[ledger.length - 1].schemaSha256, sha256(SCHEMA_TEXT));
-  assert.deepEqual(SUPPORTED_POLICY_SCHEMA_VERSIONS, [1, POLICY_SCHEMA_VERSION]);
+  assert.deepEqual(SUPPORTED_POLICY_SCHEMA_VERSIONS, [1, 2, POLICY_SCHEMA_VERSION]);
 });
 
 test("the schema and the validator name the same tables and keys, with matching types", () => {
@@ -71,9 +71,9 @@ test(`${GENERATED} generated policy files: the validator returns the document, a
   const random = seeded(0x5c4e);
   for (let i = 0; i < GENERATED; i++) {
     const document = randomDocument(random);
-    const text = renderPolicyToml(document, { random, version: 2 });
+    const text = renderPolicyToml(document, { random, version: POLICY_SCHEMA_VERSION });
     const validated = check(text);
-    assert.equal(validated.schemaVersion, 2);
+    assert.equal(validated.schemaVersion, POLICY_SCHEMA_VERSION);
     assert.deepEqual(validated.document, document, text);
     assert.deepEqual(validate({ schema_version: validated.schemaVersion, ...validated.document }, schema, schema), [], text);
     // Every key that is set has a line, and only those.
@@ -85,14 +85,14 @@ test(`${GENERATED} generated policy files: the validator returns the document, a
 
 test("the schema rejects what it can express: a missing or wrong schema_version, a wrong type, a value outside an enumeration", () => {
   assert.ok(validate({}, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 3 }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 2, approval: { strict: "yes" } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 2, verification: { mode: "off" } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 2, egress: { inspector: "off" } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 2, approval: { require_human: ["read"] } }, schema, schema).length > 0);
-  assert.ok(validate({ schema_version: 2, mcp: { allow: "github" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: 4 }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: POLICY_SCHEMA_VERSION, approval: { strict: "yes" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: POLICY_SCHEMA_VERSION, verification: { mode: "off" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: POLICY_SCHEMA_VERSION, egress: { inspector: "off" } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: POLICY_SCHEMA_VERSION, approval: { require_human: ["read"] } }, schema, schema).length > 0);
+  assert.ok(validate({ schema_version: POLICY_SCHEMA_VERSION, mcp: { allow: "github" } }, schema, schema).length > 0);
   // Known gap, stated in docs/protocol/README.md: the schema is open, the validator is not.
-  assert.deepEqual(validate({ schema_version: 2, approval: { unknown_key: true }, unknown_table: {} }, schema, schema), []);
+  assert.deepEqual(validate({ schema_version: POLICY_SCHEMA_VERSION, approval: { unknown_key: true }, unknown_table: {} }, schema, schema), []);
   assert.throws(() => check("schema_version = 1\n[unknown_table]\n"), /unknown table/);
 });
 
@@ -103,8 +103,8 @@ const INVALID: { name: string; text: string; code: PolicyValidationCode; line?: 
   { name: "an empty table and no schema_version", text: "[approval]", code: "schema_version_missing", message: "schema_version is missing; add `schema_version = 1` as the first line" },
   { name: "schema_version as a string", text: 'schema_version = "1"', code: "wrong_type", line: 1, message: "line 1: key 'schema_version' must be a whole number" },
   { name: "schema_version as a boolean", text: "schema_version = true", code: "wrong_type", line: 1, message: "line 1: key 'schema_version' must be a whole number" },
-  { name: "a newer schema_version", text: "\nschema_version = 3", code: "schema_version_unsupported", line: 2, message: "line 2: schema_version 3 is not supported by this Nexus (supported: 1, 2); upgrade Nexus before rolling out this policy" },
-  { name: "a newer schema_version with keys this build does not know", text: "schema_version = 4\n[future]\nkey = 1", code: "schema_version_unsupported", line: 1, message: "line 1: schema_version 4 is not supported by this Nexus (supported: 1, 2); upgrade Nexus before rolling out this policy" },
+  { name: "a newer schema_version", text: "\nschema_version = 4", code: "schema_version_unsupported", line: 2, message: "line 2: schema_version 4 is not supported by this Nexus (supported: 1, 2, 3); upgrade Nexus before rolling out this policy" },
+  { name: "a newer schema_version with keys this build does not know", text: "schema_version = 5\n[future]\nkey = 1", code: "schema_version_unsupported", line: 1, message: "line 1: schema_version 5 is not supported by this Nexus (supported: 1, 2, 3); upgrade Nexus before rolling out this policy" },
   { name: "schema_version inside a table", text: "[approval]\nschema_version = 1", code: "schema_version_missing", message: "schema_version is missing; add `schema_version = 1` as the first line" },
   { name: "an unknown root key", text: "schema_version = 1\nstrict = true", code: "unknown_key", line: 2, message: "line 2: unknown key 'strict'" },
   { name: "a table name used as a root key", text: "schema_version = 1\napproval = true", code: "unknown_key", line: 2, message: "line 2: unknown key 'approval' ('approval' is a table: write [approval])" },
@@ -166,11 +166,11 @@ test("the validator accepts the smallest file, every key at once, and folds dupl
   assert.deepEqual(check("schema_version = 1\n[approval]\n[mcp]").document, { approval: {}, mcp: {} });
   assert.deepEqual(check('schema_version = 1\n[commands]\nforbid = ["git push", "rm -rf", "git push"]\n[mcp]\nallow = []').document, { commands: { forbid: ["git push", "rm -rf"] }, mcp: { allow: [] } });
   const everything: Loose = {};
-  for (const row of PLAN_KEYS) (everything[row.table] ??= {})[row.key] = row.rule === "or" ? true : row.rule === "max" ? row.values[1] : [...row.values];
-  const validated = check(renderPolicyToml(everything, { version: 2 }));
+  for (const row of PLAN_KEYS) (everything[row.table] ??= {})[row.key] = row.rule === "or" || row.rule === "operator" ? true : row.rule === "max" ? row.values[1] : [...row.values];
+  const validated = check(renderPolicyToml(everything, { version: POLICY_SCHEMA_VERSION }));
   assert.deepEqual(validated.document, everything);
   assert.equal(validated.lines.size, PLAN_KEYS.length);
-  assert.deepEqual(validate({ schema_version: 2, ...validated.document }, schema, schema), []);
+  assert.deepEqual(validate({ schema_version: POLICY_SCHEMA_VERSION, ...validated.document }, schema, schema), []);
 });
 
 test("plugin permission kinds require managed policy schema version 2", () => {

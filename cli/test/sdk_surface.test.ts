@@ -12,6 +12,7 @@ import type { Schema } from "./helpers/json_schema.js";
 // observed by SidecarClient, or listed as not exposed with a reason. The table is checked against the schema and
 // against the commands that file actually writes.
 const doc = fs.readFileSync(fileURLToPath(new URL("../../docs/v1.4.0/SDK.md", import.meta.url)), "utf8");
+const desktopSurface = fs.readFileSync(fileURLToPath(new URL("../../docs/v1.4.2/DESKTOP_SDK_SURFACE.md", import.meta.url)), "utf8");
 const source = fs.readFileSync(fileURLToPath(new URL("../src/sidecar_client.ts", import.meta.url)), "utf8");
 const schema: Schema = JSON.parse(fs.readFileSync(schemaFile(PROTOCOL_VERSION), "utf8"));
 
@@ -30,7 +31,7 @@ function surfaceRows(): SurfaceRow[] {
   const section = doc.slice(sectionStart, sectionEnd);
   const heading = section.indexOf("\n#### SidecarClient surface\n");
   assert.ok(heading >= 0, "§15.3 has a SidecarClient surface table");
-  const rows = section.slice(heading).split("\n").filter((line) => line.startsWith("| `"));
+  const rows = (section.slice(heading) + "\n" + desktopSurface).split("\n").filter((line) => line.startsWith("| `"));
   return rows.map((row) => {
     const cells = row.slice(1, -1).split(" | ").map((cell) => cell.trim());
     assert.equal(cells.length, 4, `a surface row has four cells: ${row}`);

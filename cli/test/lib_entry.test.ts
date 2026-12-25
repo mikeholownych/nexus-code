@@ -112,7 +112,7 @@ export async function resolve(specifier, context, next) {
     const urls = [...new Set(fs.readFileSync(log, "utf8").split("\n").filter(Boolean))];
     const src = pathToFileURL(path.join(CLI_DIR, "src")).href + "/";
     const sources = urls.filter((url) => url.startsWith(src)).map((url) => url.slice(src.length)).sort();
-    assert.deepEqual(sources, ["acp/jsonrpc.ts", "acp/types.ts", "lib.ts", "nexus_client.ts", "sidecar_client.ts"]);
+    assert.deepEqual(sources, ["acp/jsonrpc.ts", "acp/types.ts", "core/durable_file.ts", "core/scoped_waiver.ts", "lib.ts", "nexus_client.ts", "sidecar_client.ts"]);
     const others = urls.filter((url) => !url.startsWith(src) && !url.startsWith("node:"));
     assert.deepEqual(others, [], "nothing from node_modules (no commander, dotenv or ora) and nothing outside src");
   } finally {

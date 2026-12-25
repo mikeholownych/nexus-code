@@ -133,5 +133,10 @@
     "protocol": 1,
     "schemaSha256": "b0d72a1cd05552ed9e2afc435594595fa31fae048910cabcd9b21afd3c79d82f",
     "note": "Add optional keyed child detail subscriptions and bounded snapshots for DX3; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "a94a62a4ab60edef44a0a700b55078f21f9266694f772f2c515436f46d6ee692",
+    "note": "Add negotiated experimental scoped waiver requests, dispositions and optional approval scope to the current release protocol. Older clients retain ordinary approvals."
   }
 ]

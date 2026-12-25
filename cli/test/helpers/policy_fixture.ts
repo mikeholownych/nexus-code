@@ -16,7 +16,7 @@ export function seeded(seed: number): () => number {
   };
 }
 
-export type KeyRule = "or" | "union" | "intersection" | "max";
+export type KeyRule = "operator" | "or" | "union" | "intersection" | "max";
 export interface KeyRow {
   table: string;
   key: string;
@@ -30,6 +30,7 @@ export interface KeyRow {
  * tests' oracles use this list, never `POLICY_KEYS`; one test checks the two name the same keys.
  */
 export const PLAN_KEYS: readonly KeyRow[] = [
+  { table: "approval", key: "scoped_waivers", rule: "operator", values: [] },
   { table: "approval", key: "strict", rule: "or", values: [] },
   { table: "approval", key: "disable_auto", rule: "or", values: [] },
   { table: "approval", key: "disable_yes", rule: "or", values: [] },
@@ -58,7 +59,7 @@ export type Loose = Record<string, Record<string, unknown> | undefined>;
 
 /** The small domain of one key's value in one tier; `undefined` is "the tier does not set the key". */
 export function domainOf(row: KeyRow): unknown[] {
-  if (row.rule === "or") return [undefined, false, true];
+  if (row.rule === "or" || row.rule === "operator") return [undefined, false, true];
   if (row.rule === "max") return [undefined, ...row.values];
   const [a, b] = row.values;
   return [undefined, [], [a], [b], [a, b]];
@@ -72,7 +73,8 @@ export function documentWith(row: KeyRow, value: unknown): PolicyDocument {
 export function randomDocument(random: () => number): PolicyDocument {
   const out: Loose = {};
   for (const row of PLAN_KEYS) {
-    if (random() < 0.5) continue;
+    // Operator-only authorization has separate tier and veto tests.
+    if (row.rule === "operator" || random() < 0.5) continue;
     const domain = domainOf(row).slice(1);
     (out[row.table] ??= {})[row.key] = domain[Math.floor(random() * domain.length)];
   }

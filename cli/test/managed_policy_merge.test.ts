@@ -35,6 +35,7 @@ import {
 import { splitSubcommands } from "../src/security.js";
 import { documentWith, domainOf, PLAN_KEYS, randomDocument, seeded, type KeyRow, type Loose } from "./helpers/policy_fixture.js";
 
+const GENERAL_KEYS = PLAN_KEYS.filter(row => row.rule !== "operator");
 const TIER_NAMES = ["system", "user", "project"] as const;
 type Tier = (typeof TIER_NAMES)[number] | "default";
 const FILES = { system: "/fake/etc/nexus/policy.toml", user: "/fake/home/.config/nexus/policy.toml", project: "/fake/ws/.nexus-security.json" };
@@ -82,12 +83,12 @@ function oracleIntersection(values: unknown[], universe: readonly string[]): { r
 
 test("the oracle's key list names exactly the keys of the implementation, with the same merge rule", () => {
   const implemented = Object.entries(POLICY_KEYS).flatMap(([table, keys]) => Object.entries(keys).map(([key, spec]) => `${table}.${key}:${spec.merge}`));
-  assert.deepEqual(sorted(implemented), sorted(PLAN_KEYS.map((row) => `${row.table}.${row.key}:${row.rule}`)));
+  assert.deepEqual(sorted(implemented), sorted(PLAN_KEYS.map((row) => `${row.table}.${row.key}:${row.rule === "operator" ? "or" : row.rule}`)));
   for (const row of PLAN_KEYS.filter((r) => r.rule === "max")) assert.deepEqual((POLICY_KEYS as any)[row.table][row.key].values, row.values, "the order of restriction");
 });
 
 let tableRows = 0;
-for (const row of PLAN_KEYS) {
+for (const row of GENERAL_KEYS) {
   const domain = domainOf(row);
   test(`precedence table: ${row.table}.${row.key} (${row.rule}), ${domain.length ** 3} combinations`, () => {
     for (const s of domain) {
@@ -168,7 +169,7 @@ const VERIFICATION_ORDER = ["off", "record", "approve", "block"];
 /** Every way `policy` is less restrictive than `floor`. Empty when it is at least as restrictive on every key. */
 function looserThan(policy: EffectivePolicy, floor: EffectivePolicy): string[] {
   const problems: string[] = [];
-  for (const row of PLAN_KEYS) {
+  for (const row of GENERAL_KEYS) {
     const got = at(policy, row);
     const base = at(floor, row);
     const name = `${row.table}.${row.key}`;
@@ -194,7 +195,7 @@ function looserThan(policy: EffectivePolicy, floor: EffectivePolicy): string[] {
 /** A document's values in a canonical form (lists as sorted sets), to compare documents as values. */
 function canonical(document: PolicyDocument): Loose {
   const out: Loose = {};
-  for (const row of PLAN_KEYS) {
+  for (const row of GENERAL_KEYS) {
     const value = (document as Loose)[row.table]?.[row.key];
     if (value === undefined) continue;
     (out[row.table] ??= {})[row.key] = Array.isArray(value) ? [...new Set(value as string[])].sort() : value;
@@ -205,7 +206,7 @@ function canonical(document: PolicyDocument): Loose {
 /** The values of an effective policy, attribution dropped. */
 function valuesOf(policy: EffectivePolicy): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const row of PLAN_KEYS) {
+  for (const row of GENERAL_KEYS) {
     const got = at(policy, row);
     out[`${row.table}.${row.key}`] = row.rule === "or" || row.rule === "max" ? got.value : row.rule === "union" ? sorted(got.values) : got.restricted ? sorted(got.values) : "unrestricted";
   }
@@ -246,7 +247,7 @@ test(`mergePolicies: the same values in every tier order, equal to the meet of t
 });
 
 test("the comparison used by the properties does notice a looser policy", () => {
-  for (const row of PLAN_KEYS) {
+  for (const row of GENERAL_KEYS) {
     const strict = row.rule === "or" ? true : row.rule === "max" ? row.values[1] : row.rule === "union" ? [...row.values] : [row.values[0]];
     const loose = row.rule === "or" ? false : row.rule === "max" ? row.values[0] : row.rule === "union" ? [row.values[0]] : [...row.values];
     assert.equal(looserThan(merge3(documentWith(row, loose)), merge3(documentWith(row, strict))).length > 0, true, `${row.table}.${row.key}`);
@@ -321,7 +322,7 @@ test("a project policy cannot loosen a system policy: every key, every system va
     { name: "untrusted", apply: false },
   ];
   let cases = 0;
-  for (const row of PLAN_KEYS) {
+  for (const row of GENERAL_KEYS) {
     for (const systemValue of domainOf(row).slice(1)) {
       const system = tier("system", documentWith(row, systemValue))!;
       const alone = mergePolicies(system);
@@ -705,7 +706,7 @@ test("no helper turns an absent policy into a restriction, and none has an outco
   // With no tier, every answer is "as asked", attributed to the default.
   assert.equal(effectiveVerificationMode(NONE).value, "approve");
   assert.equal(describeSource(effectiveVerificationMode(NONE).source), "[policy: default]");
-  for (const row of PLAN_KEYS) {
+  for (const row of GENERAL_KEYS) {
     const got = at(NONE, row);
     assert.equal((got.source ?? { tier: "default" }).tier, "default", `${row.table}.${row.key}`);
   }

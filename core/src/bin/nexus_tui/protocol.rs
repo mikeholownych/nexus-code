@@ -310,6 +310,20 @@ pub enum Event {
         id: String,
         status: serde_json::Value,
     },
+    #[allow(non_snake_case)]
+    #[serde(rename = "waiver.result")]
+    WaiverResult {
+        id: String,
+        reviewId: String,
+        expiresAt: u64,
+    },
+    #[allow(non_snake_case)]
+    #[serde(rename = "waiver.disposition")]
+    WaiverDisposition {
+        id: String,
+        receiptId: String,
+        decision: String,
+    },
     #[serde(rename = "receipt.verify.result")]
     ReceiptVerifyResult { id: String, verdict: ChainVerdict },
     #[serde(rename = "session.state")]
@@ -1655,7 +1669,7 @@ mod tests {
         // The live view shows one turn at a time and matches tool events by `call_id`, so it never reads `turn_id`.
         ("activity", &["turn_id"]),
         // `preview` is the older, plain-text form of `review`.
-        ("approval.request", &["preview", "turn_id"]),
+        ("approval.request", &["preview", "scoped_waiver", "turn_id"]),
         ("checkpoint.choice.request", &["turn_id"]),
         ("file.diff", &["turn_id"]),
         // The pid of the sidecar is the child this client spawned.
@@ -1681,6 +1695,8 @@ mod tests {
         "receipt.verify",
         // Experimental resume is exposed to protocol clients, but the TUI does not send it.
         "session.resume",
+        "waiver.decide",
+        "waiver.request",
     ];
 
     /// One of every `Command` variant, with each optional field both absent and present.

@@ -1,0 +1,181 @@
+name: Desktop build
+on:
+  pull_request:
+    paths:
+      - 'desktop/**'
+      - 'cli/src/**'
+      - 'cli/test/scoped_waiver.test.ts'
+      - 'scripts/**'
+      - '.github/workflows/desktop-build.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux-runtime:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            arch: x64
+          - runner: ubuntu-24.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.11.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - run: node desktop/scripts/ci-environment.mjs
+      - run: |
+          npm ci --prefix cli
+          npm --prefix cli run build
+          cargo build --release --locked --manifest-path core/Cargo.toml
+          npm ci --prefix desktop
+          npm --prefix desktop run build
+          mkdir -p "$RUNNER_TEMP/desktop-test-signing"
+          cc -O2 -Wall -Wextra -Werror desktop/packaging/linux-helper/landlock.c -o "$RUNNER_TEMP/desktop-test-signing/landlock-helper"
+          node desktop/scripts/ci-stage.mjs --export-linux
+        shell: bash
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-linux-${{ matrix.arch }}
+          path: |
+            desktop/packaging/staged/remote/linux-*
+            desktop/packaging/staged/remote/trust-*
+          retention-days: 1
+  native:
+    needs: linux-runtime
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15, macos-15-intel, windows-2025, windows-11-arm]
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24.11.1
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - run: node desktop/scripts/ci-environment.mjs
+      - name: Linux test prerequisites
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
+          bash scripts/ensure-ci-bubblewrap.sh
+          bash desktop/scripts/ci-bubblewrap.sh
+      - name: Configure Linux sandbox
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get install -y build-essential meson ninja-build pkg-config libcap-dev
+          bash scripts/ensure-ci-bubblewrap.sh
+          bash desktop/scripts/ci-bubblewrap.sh
+      - name: Windows containment helper
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          arch=$(node -p 'process.arch')
+          dotnet publish desktop/packaging/windows-helper -c Release -r "win-$arch" -o "$RUNNER_TEMP/desktop-test-signing"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          pattern: desktop-linux-*
+          path: desktop/packaging/ci-remote
+          merge-multiple: true
+      - name: Build and test
+        shell: bash
+        run: |
+          npm ci --prefix cli
+          npm --prefix cli run build
+          cargo build --release --locked --manifest-path core/Cargo.toml
+          npm ci --prefix desktop
+          npm --prefix desktop run electron:install
+          npm --prefix desktop run lint
+          npm --prefix desktop run typecheck
+          NEXUS_DESKTOP_LARGE_FIXTURE=1 npm --prefix desktop test
+      - name: Linux containment helper
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/desktop-test-signing"
+          cc -O2 -Wall -Wextra -Werror desktop/packaging/linux-helper/landlock.c -o "$RUNNER_TEMP/desktop-test-signing/landlock-helper"
+      - name: Stage unsigned test inputs
+        shell: bash
+        run: node desktop/scripts/ci-stage.mjs
+      - name: Package native application
+        shell: bash
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: 'false'
+          NEXUS_DESKTOP_TEST_PACKAGE: '1'
+          NEXUS_INSTALLER_SIGNING_KEY: ${{ runner.temp }}/desktop-test-signing/key.pem
+        run: npm --prefix desktop run package
+      - name: Linux packaged launch
+        if: runner.os == 'Linux'
+        run: xvfb-run -a node desktop/scripts/ci-smoke.mjs
+      - name: Native packaged launch
+        if: runner.os != 'Linux'
+        run: node desktop/scripts/ci-smoke.mjs
+      - name: Verify installed candidate
+        shell: bash
+        env:
+          NEXUS_DESKTOP_TEST_PACKAGE: '1'
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            xvfb-run -a node scripts/verify-installed.mjs
+          else
+            node scripts/verify-installed.mjs
+          fi
+        working-directory: desktop
+      - name: Upload candidate and signed evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: desktop-installer-${{ matrix.runner }}
+          path: |
+            desktop/out/*.AppImage
+            desktop/out/*.dmg
+            desktop/out/*.exe
+            desktop/out/*.json
+            desktop/out/*.sig
+          if-no-files-found: error
+          retention-days: 7
+      - name: Remove ephemeral signing material
+        if: always()
+        shell: bash
+        run: rm -rf "$RUNNER_TEMP/desktop-test-signing"
+  compatibility:
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22.22.2, 24.11.1]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: ${{ matrix.node }}
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap openssh-server xvfb build-essential meson ninja-build pkg-config libcap-dev
+          bash scripts/ensure-ci-bubblewrap.sh
+          bash desktop/scripts/ci-bubblewrap.sh
+      - run: node desktop/scripts/ci-environment.mjs
+      - name: Build and verify SDK and Desktop
+        shell: bash
+        run: |
+          npm ci --prefix cli
+          npm --prefix cli run build
+          cargo build --release --locked --manifest-path core/Cargo.toml
+          export NEXUS_CORE_BIN="$PWD/core/target/release/harness-core"
+          (cd cli && node --import tsx --test test/scoped_waiver.test.ts test/protocol_parity.test.ts test/sidecar_client.test.ts test/nexus_client_turns.test.ts test/nexus_client_lifecycle.test.ts)
+          npm ci --prefix desktop
+          npm --prefix desktop run build
+          npm --prefix desktop run lint
+          npm --prefix desktop run typecheck
+          NEXUS_DESKTOP_LARGE_FIXTURE=1 npm --prefix desktop test
+          npm --prefix desktop run electron:install
+          bash desktop/scripts/ci-chrome-sandbox.sh desktop/node_modules/electron/dist/chrome-sandbox
+          xvfb-run -a npm --prefix desktop run test:accessibility
