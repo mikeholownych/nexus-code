@@ -182,9 +182,10 @@ export function parseGeminiResponse(data: any, owner: string): NativeResult {
   return blocked(data) ? { ...result, finish: "refusal" } : result;
 }
 
-export function geminiRefusal(_name: string | undefined, ev: any): boolean {
+export function geminiRefusal(_name: string | undefined, data: unknown): boolean {
+  const ev = data as { candidates?: Array<{ finishReason?: string }> } | null;
   const cand = Array.isArray(ev?.candidates) ? ev.candidates[0] : undefined;
-  return blocked(ev) !== undefined || REFUSALS.has(cand?.finishReason);
+  return blocked(ev) !== undefined || REFUSALS.has(cand?.finishReason ?? "");
 }
 
 export function geminiStreamParser(owner: string, onToken?: (t: string) => void): StreamParser {
