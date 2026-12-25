@@ -34,7 +34,7 @@ async function setup() {
     const p = (message as { params?: { data?: string; terminal?: string } }).params;
     if (p?.data) events.push(JSON.parse(Buffer.from(p.data, "base64").toString()) as Record<string, unknown>);
   });
-  const agent = new Agent(workspace, files, streams, { state: "sandboxed", engine: "bubblewrap", policyDigest: "a".repeat(64) }, runtime);
+  const agent = new Agent(workspace, files, streams, { state: "sandboxed", engine: "bubblewrap", policyDigest: "a".repeat(64) }, runtime, true);
   const wait = async (type: string) => {
     const end = Date.now() + 10000;
     while (Date.now() < end) {
@@ -112,10 +112,18 @@ test("model selection requires a catalog and preserves explicit route boundaries
   } finally { await f.cleanup(); }
 });
 
+test("Windows execution refusal remains enforced", async () => {
+  const f = await setup();
+  const files = new Files(f.workspace), streams = new StreamRegistry(() => {});
+  const agent = new Agent(f.workspace, files, streams, { state: "sandboxed", engine: "bubblewrap", policyDigest: "a".repeat(64) }, f.root, false);
+  try { await assert.rejects(agent.submit("execute", "write", [], "windows-refused"), /sandbox unavailable/); }
+  finally { await agent.close(); streams.close(); files.close(); await f.cleanup(); }
+});
+
 test("execution is blocked without qualified host posture", async () => {
   const f = await setup();
   const files = new Files(f.workspace), streams = new StreamRegistry(() => {});
-  const agent = new Agent(f.workspace, files, streams, { state: "blocked", reason: "unavailable" }, "");
+  const agent = new Agent(f.workspace, files, streams, { state: "blocked", reason: "unavailable" }, "", true);
   try { await assert.rejects(agent.submit("execute", "write", [], "blocked-one"), /sandbox unavailable/); }
   finally { await agent.close(); streams.close(); files.close(); await f.cleanup(); }
 });

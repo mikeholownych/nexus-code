@@ -31,7 +31,7 @@ test("one persistent SSH transport multiplexes scoped requests", { skip: process
     await fs.writeFile(cfg, [
       `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey "${hostKey}"`,
       `AuthorizedKeysFile "${path.join(dir, "authorized_keys")}"`, "PasswordAuthentication no",
-      "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", "LogLevel VERBOSE",
+      "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", "PermitUserRC no", "LogLevel VERBOSE",
       `PidFile "${path.join(dir, "pid")}"`, "AllowTcpForwarding no", "PermitTTY no",
     ].join("\n") + "\n");
     daemon = spawn("/usr/sbin/sshd", ["-D", "-e", "-f", cfg], { stdio: ["ignore", "ignore", "pipe"] });
@@ -50,7 +50,7 @@ test("one persistent SSH transport multiplexes scoped requests", { skip: process
     const profile = { id: "00000000-0000-4000-8000-000000000001", name: "Fixture", host: "127.0.0.1",
       user: os.userInfo().username, port, identity: clientKey, directory: dir, key };
     assert.ok((await scanHostKey(profile, "/usr/bin/ssh-keyscan")).some(k => k.key === key));
-    const cmd = ["exec", shellQuote(process.execPath), shellQuote(path.resolve("dist/host.cjs"))].join(" ");
+    const cmd = ["HOME=" + shellQuote(dir), "exec", shellQuote(process.execPath), shellQuote(path.resolve("dist/host.cjs"))].join(" ");
     const connection = await sshLaunch("/usr/bin/ssh", profile, undefined, cmd, dir);
     cleanup = connection.cleanup;
     host = new HostSupervisor(connection.launch);

@@ -92,11 +92,11 @@ export class Agent {
   private readonly minutes = 15;
   constructor(private readonly workspace: Workspace, private readonly files: Files,
     private readonly streams: StreamRegistry, private readonly posture: Posture,
-    private readonly runtime: string) {}
+    private readonly runtime: string, private readonly executionSupported = process.platform !== "win32") {}
 
   private get executable() { return path.join(this.runtime, process.platform === "win32" ? "node.exe" : "node"); }
   private get script() { return path.join(this.runtime, "cli", "dist", "sidecar.js"); }
-  private get executableAllowed() { return this.posture.state === "sandboxed" && process.platform !== "win32"; }
+  private get executableAllowed() { return this.posture.state === "sandboxed" && this.executionSupported; }
   private async connect(mode: "review" | "read-only"): Promise<void> {
     if (this.closed) throw new DesktopError("disconnected", "Agent closed");
     if (this.startup) { await this.startup; if (this.mode !== mode) return this.connect(mode); return; }
