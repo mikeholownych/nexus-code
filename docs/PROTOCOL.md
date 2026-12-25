@@ -100,7 +100,7 @@ Experimental, and off by default. `sidecar.js --listen` binds a unix domain sock
 - `protocol`: the default version.
 - `protocol_min`, `protocol_max`: the range. A sidecar older than negotiation sends neither; it speaks exactly `protocol`.
 - `capabilities`: the stable features this sidecar supports (see Capabilities). Absent from an older sidecar.
-- `experimental`: experimental features this sidecar offers. Each is off until the client asks. The current experimental methods are `session.resume` and `receipt.verify`.
+- `experimental`: experimental features this sidecar offers. Each is off until the client asks. The current experimental features are `session.resume`, `receipt.verify` and `waiver.scoped`.
 
 A client that can work with the announced range may simply start sending commands. `initialize` is optional: a client that never sends it gets protocol 1 as first published.
 
@@ -125,6 +125,8 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | `session.resume` | `id`, `session` | Experimental. Requires `initialize` with `experimental: true`; `id` and `session` are at most 160 characters. Resume this exact saved session id; unknown ids return `NOT_FOUND`, and the operation never starts a fresh session. A different-workspace record is refused with `NOT_PERMITTED`. On success, `session.resumed` is followed by `history` and current `session.state`. |
 | `gate.status` | `cwd`, `id` | Inspect the active workspace receipt gate. A different workspace returns `NOT_PERMITTED`. Optional: `branch`. |
 | `receipt.verify` | `id` | Experimental. Requires `initialize` with `experimental: true`; while a turn is active returns `BUSY`. Verifies only the flight-recorder log owned by this sidecar session and returns `receipt.verify.result` with its `ChainVerdict`. Missing or unreadable logs return `INTERNAL`; the server never searches for another log. `intact` means only that the links currently present are internally consistent. It is not a signature and cannot detect whole-file rewriting or truncation of the tail without a trusted external head anchor. |
+| `waiver.request` | `id`, `reason`, `scope` | Experimental `waiver.scoped`. Request review of one pending action under the current host, workspace, generation and turn. Policy must independently authorize a waiver. Answered with `waiver.result` or an error. |
+| `waiver.decide` | `decision`, `id`, `reviewId`, `scope` | Experimental `waiver.scoped`. Grant or deny the matching unexpired review once. Changed, stale or cross-workspace scopes are refused. The decision is durably recorded before the action can proceed. Answered with `waiver.disposition` or an error. |
 | `prompt.submit` | `id`, `text` | Start a turn with `text`. `id` becomes the `turn_id` of every event of that turn. Refused with `BUSY` while a turn or command runs, and with `NO_PROVIDER` when no model is reachable. |
 | `steer` | `id`, `text` | Guidance for the work in progress. Answered with `steer.ack`; when nothing is running it starts a turn. |
 | `cancel` | none | Interrupt the running turn or command. No answer of its own: the turn ends with its `turn.result`. With nothing running it does nothing. |
@@ -166,7 +168,9 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `steer.ack` | `id`, `message`, `status` | What became of a `steer`: `status` is one of `held`, `queued`, `applied`, `deferred`, `cancelled`, `rejected`, `duplicate`. `text` returns the message when it was not applied. |
 | `tool.start` | `call_id`, `evidence`, `subject`, `tool`, `turn_id` | A tool call began. Delegation carries optional `profile` here and on activity, end and detail. End and detail can carry `outcome` and `effects_unknown`. An invalid or not_started delegate can end without starting and has no duration. A cancelled delegate keeps elapsed milliseconds and any unknown effects. Optional `display_title` is a display-only classification, also available on tool history entries. `evidence` is the handle for `tool.detail`. |
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `detail_capped`, `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
-| `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
+| `waiver.result` | `expiresAt`, `id`, `reviewId` | A scoped waiver review was created for the pending action. Use the review identifier and the original scope for the decision. |
+| `waiver.disposition` | `decision`, `id`, `receiptId` | The recorded grant or denial of a scoped waiver review. The receipt identifies the durable audit evidence. |
+| `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. Optional: `scoped_waiver` supplies the scope and expiry when policy permits review. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
 | `child.detail` | `event` | One bounded event from a subscribed child, with its key, sequence, kind and text. |
 | `child.snapshot` | `snapshot` | Current bounded child history and decisions for a subscribed key. |
@@ -239,7 +243,7 @@ A real session, replayed by the test suite from `cli/test/fixtures/wire/turn.jso
 
 <!-- example: turn -->
 ```text
-S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","child.subscribe","child.unsubscribe","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
+S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","child.subscribe","child.unsubscribe","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume","waiver.scoped"]}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 C: {"v":1,"type":"prompt.submit","id":"t1","text":"what is here?"}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
