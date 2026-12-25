@@ -1,4 +1,5 @@
 import { delegateProfile } from "./specialist_profiles.js";
+import { activeDelegate } from "./delegation_preflight.js";
 import { ToolCall } from "../types.js";
 import { type ExecutionReceipt } from "./spine.js";
 import { admitToolCall, afterToolCall, confirmToolCall, decideToolCall, executeToolCall, parseToolArguments } from "./tool_pipeline.js";
@@ -74,6 +75,8 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
 
   this.ui.printToolCall(toolName, args);
   const dispatch = ++this.toolDispatchSeq;
+  const delegate = activeDelegate.get(this);
+  if (toolName === "spawn_subagent" && delegate) delegate.dispatch = dispatch;
   const { subject, ...metadata } = toolPresentation(toolName, args);
   this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata });
   this.activity("tool", { tool: toolName, ...(subject ? { subject } : {}) });

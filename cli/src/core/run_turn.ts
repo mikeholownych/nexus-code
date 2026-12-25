@@ -188,6 +188,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     tddRed: options?.tddRed === true,
   };
   this.activeTurn = turn;
+  this.memoryBranchCache = undefined;
+  this.memoryTurnBoundaries = new WeakMap();
+  this.memoryTurnStartMarker = undefined;
+  this.memoryTurnStartIndex = undefined;
   const signal = turn.controller.signal;
   this.bridge.setTurnSignal(signal);
   if (options?.signal) {
@@ -347,21 +351,58 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
 
     const historyBeforeSubmission = this.messages.length;
     if (!skipPromptSubmission) {
-      this.messages.push({
+      this.memoryTurnStartIndex = historyBeforeSubmission;
+      const operatorMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
-        ...{ nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" } },
-      });
+        nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" },
+      };
+      this.messages.push(operatorMessage);
+      this.memoryTurnStartMarker = operatorMessage;
       // Skills whose descriptions fit this message, written once right after it and never moved: every later
       // request extends the earlier ones, so the provider's prefix cache survives each new prompt.
       const skillNote = this.skillNoteFor(taskPrompt);
       if (skillNote) this.messages.push({ role: "user", content: skillNote, harness: "skill-note" });
       // The objective is durable before anything acts on it.
       this.persistProgress({ messages: true });
+    } else {
+      // Promptless step/resume: the autonomous boundary is after the prior conversation; keep it explicit so
+      // request shaping neither reuses historical targets nor anchors Working before the old submission.
+      this.memoryTurnStartIndex = historyBeforeSubmission;
+      this.memoryTurnStartMarker = undefined;
     }
     const pendingMessageChars = typeof effectiveUserContent === "string" ? effectiveUserContent.length : JSON.stringify(effectiveUserContent).length;
 
     let capacityBlock: CapacityRecord | null = null;
+    let stepRequestDispatched = false;
+    const recordCapacityRefusal = (err: ContextBudgetError): void => {
+      // Fail-closed admission refused the request before any inference call. A refusal is a bounded
+      // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
+      // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
+      // the conversation and tool evidence are kept untouched.
+      const modelCalled = stepsUsed > 0 || stepRequestDispatched;
+      let retained = true;
+      if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
+        this.messages.length = historyBeforeSubmission;
+        retained = false;
+        // The withdrawn submission is not the objective either.
+        this.objective = priorLedger;
+        this.persistProgress({ messages: true });
+      }
+      capacityBlock = {
+        promptCountSource: err.count.source,
+        ...(err.count.unmeasured ? { unmeasured: err.count.unmeasured } : {}),
+        ...(err instanceof LedgerNotRetainedError ? { missingRequirements: err.missingRequirements } : {}),
+        estimatedPromptTokens: err.estimatedTokens,
+        completionReserveTokens: err.completionReserveTokens,
+        toolResponseReserveTokens: err.toolResponseReserveTokens,
+        contextLimit: err.contextLimit,
+        step: currentStep,
+        modelCalled,
+        pendingMessageRetained: retained,
+        pendingMessageChars,
+      };
+    };
     let modelStop: ModelStop = "NONE";
     let finalOutputComplete = false;
     let previousReplyEmpty = false;
@@ -500,6 +541,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     let loopedCall: { name: string; count: number; arguments: string; history: NonNullable<TurnResult["repeatedCall"]>["history"] } | undefined;
 
     while (modelStop === "NONE" && !interruption && !inferenceFailure && !persistenceFailure) {
+      stepRequestDispatched = false;
       const convergence = this.turnConvergence as TurnResult["convergence"];
       if (convergence && !stopReason) {
         stopReason = "VERIFIER_NOT_CONVERGING";
@@ -834,32 +876,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           break;
         }
         if (!(err instanceof ContextBudgetError)) throw err;
-        // Fail-closed admission refused the request before any inference call. A refusal is a bounded
-        // condition, not a crash. If no model call has happened in this turn the submission is withdrawn
-        // from history so that retrying cannot stack duplicate user messages; if earlier steps already ran,
-        // the conversation and tool evidence are kept untouched.
-        const modelCalled = stepsUsed > 0;
-        let retained = true;
-        if (!modelCalled && this.isSubmissionTail(historyBeforeSubmission)) {
-          this.messages.length = historyBeforeSubmission;
-          retained = false;
-          // The withdrawn submission is not the objective either.
-          this.objective = priorLedger;
-          this.persistProgress({ messages: true });
-        }
-        capacityBlock = {
-          promptCountSource: err.count.source,
-          ...(err.count.unmeasured ? { unmeasured: err.count.unmeasured } : {}),
-          ...(err instanceof LedgerNotRetainedError ? { missingRequirements: err.missingRequirements } : {}),
-          estimatedPromptTokens: err.estimatedTokens,
-          completionReserveTokens: err.completionReserveTokens,
-          toolResponseReserveTokens: err.toolResponseReserveTokens,
-          contextLimit: err.contextLimit,
-          step: currentStep,
-          modelCalled,
-          pendingMessageRetained: retained,
-          pendingMessageChars,
-        };
+        recordCapacityRefusal(err);
         break;
       }
       if (persistenceFailure) break;
@@ -886,13 +903,29 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.observer?.onStreamStall?.(event);
         } catch {}
       };
+      let admittedMessages = this.admittedSubmissionMessages();
+      let admittedTools = this.admittedSubmissionTools();
+      let dispatchedMessages = admittedMessages;
+      let dispatchedTools = admittedTools;
       try {
         assistantMessage = await recovery.run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-              this.submitGuardingLength(lengthGuard, this.requestMessages(this.messages), (request: any) =>
-                activeClient.chatCompletionStream(
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
+            const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            admittedMessages = refreshed.messages;
+            admittedTools = refreshed.tools;
+            dispatchedMessages = admittedMessages;
+            dispatchedTools = admittedTools;
+            return this.submitGuardingLength(
+              lengthGuard,
+              admittedMessages,
+              (request: ChatMessage[]) => {
+                // A dispatch attempt in this step counts once the send starts, even if it later fails or retries.
+                stepRequestDispatched = true;
+                dispatchedMessages = request;
+                dispatchedTools = admittedTools;
+                return activeClient.chatCompletionStream(
                   request,
-                  this.getEffectiveTools(),
+                  admittedTools,
                   (token: string) => {
                     if (!streamedTokens) {
                       this.ui.stopSpinner(true);
@@ -905,8 +938,16 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
                   },
                   s.requestId,
                   signal,
-                )),
-            ),
+                );
+              },
+              async (amended: ChatMessage[]) => {
+                const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                admittedMessages = this.admittedSubmissionMessages();
+                admittedTools = this.admittedSubmissionTools();
+                return rechecked;
+              },
+            );
+          }),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })
@@ -970,9 +1011,20 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           break;
         }
+        if (err instanceof CompactionCommitError) {
+          // A compaction that fails during recovery admission (for example the archive sink threw while refreshing
+          // the admitted request) must stop the turn with PERSISTENCE_FAILED, not be reported as a provider inference
+          // failure. No provider request is dispatched.
+          this.ui.stopSpinner(false, `Compaction could not be committed during recovery admission; no provider request was sent`);
+          persistenceFailure = err.outcome.message;
+          stepsUsed = currentStep;
+          endStep();
+          break;
+        }
         if (err instanceof ContextBudgetError) {
           this.ui.stopSpinner(false, `Inference error: ${err.message}`);
-          throw err;
+          recordCapacityRefusal(err);
+          break;
         }
         if (streamedTokens) process.stdout.write("\n");
         if (err instanceof RecoveryCancelled) {
@@ -1141,10 +1193,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       const parsed = this.parseNormalizedResponse(assistantMessage, nativeTools);
       this.addToolCallSyntax(parsed.toolCallSyntax);
 
-      // Update cumulative token usage
+      // Update cumulative token usage from the exact request arrays passed to the successful dispatch.
       const promptEst = calculateContextBudget(
-        this.requestMessages(this.messages),
-        this.getEffectiveTools(),
+        dispatchedMessages,
+        dispatchedTools,
         this.contextLimit()
       ).totalActiveTokens;
       const compContent = typeof assistantMessage.content === "string"
@@ -1639,6 +1691,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     return result;
   } finally {
     this.activeTurn = undefined;
+    this.memoryTurnStartMarker = undefined;
+    this.memoryTurnStartIndex = undefined;
+    this.memoryBranchCache = undefined;
     this.bridge.setTurnSignal(undefined);
   }
 }

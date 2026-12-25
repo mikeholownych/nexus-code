@@ -268,6 +268,11 @@ export class SidecarClient {
    * or exits first.
    */
   async prompt(text: string, options: PromptOptions = {}): Promise<EventOf<"turn.result">> {
+    return this.runPrompt(text, options);
+  }
+
+  /** `prompt`, which also tells `onTurnId` the turn's id before the command is written, so a caller can subscribe to its events first. */
+  private async runPrompt(text: string, options: PromptOptions, onTurnId?: (id: string) => void): Promise<EventOf<"turn.result">> {
     if (this.resuming) throw new SidecarClientError("BUSY", "session resume is in progress");
     if (this.resumeUnconfirmed) throw new SidecarClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (this.activePrompt) throw new SidecarClientError("BUSY", "a prompt is already running on this client");
@@ -281,6 +286,7 @@ export class SidecarClient {
       turnEnd: new AbortController(),
     };
     this.activePrompt = active;
+    onTurnId?.(id);
     const onAbort = (): void => {
       if (this.activePrompt !== active) return;
       if (active.pendingApproval && !active.pendingApproval.settled) {
@@ -550,6 +556,19 @@ export class SidecarClient {
     if (!this.outputFailure && this.pending.size) this.drainTimer = setTimeout(() => this.failOutput(), 1000);
     this.emitter.emit("exit", exit);
   }
+}
+
+/**
+ * The id of the prompt `client` is running, which is also the `turn_id` of every event of that turn. Package-internal
+ * (lib.ts does not export it): the SDK client binds a stream to it without widening SidecarClient's public surface.
+ */
+export function activeTurnIdOf(client: SidecarClient): string | undefined {
+  return client["activePrompt"]?.id;
+}
+
+/** Package-internal `prompt` that reports the turn's id before the command is written. */
+export function promptWithTurnId(client: SidecarClient, text: string, options: PromptOptions, onTurnId: (id: string) => void): Promise<EventOf<"turn.result">> {
+  return client["runPrompt"](text, options, onTurnId);
 }
 
 function sidecarCommand(options: SpawnSidecarOptions): { node: string; args: string[] } {

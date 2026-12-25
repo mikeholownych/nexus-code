@@ -118,26 +118,57 @@ function unitReason(unit: WorkUnit): string | null {
   return /^[A-Z_]+\/[A-Z_]+ \(([A-Z_]+)\)/.exec(unit.blocked.reason)?.[1] ?? unit.blocked.decision.cause;
 }
 
-/** The operator verifier's recorded run, newest unit last; NOT_RUN when no unit recorded one (never started: a read-only run, or one that ended first). */
+const UNORDERED = { status: "UNKNOWN", detail: "the verifier evidence cannot be put in order; Nexus will not pick one result over another" };
+
+/**
+ * The newest recorded run of this job's verifier command for each unit's current frozen candidate: unit receipts
+ * (stamped by when the unit finished or failed) and the operator-verifier runs of the quality record for that unit and
+ * revision, as `runQualityChecks` selects them. Evidence for another command, another unit or revision, or bound to
+ * another candidate does not apply. Evidence that cannot be ordered, or that disagrees at the same instant, is UNKNOWN.
+ * `excluded` says that evidence existed but none applied, so no fallback may speak for it.
+ */
+function recordedVerifierRun(operation: DurableOperationState | undefined, command: string | undefined): { run?: { status: string; detail?: string }; excluded: boolean } {
+  if (command === undefined) return { excluded: false };
+  const evidence: Array<{ at: number; status: string; detail?: string }> = [];
+  let excluded = false;
+  const units = operation?.units ?? [];
+  for (const unit of units) {
+    for (const [at, run] of [[unit.failedRun?.at, unit.failedRun?.verification], [unit.result?.completedAt, unit.result?.verification]] as const) {
+      if (!run) continue;
+      // A receipt proves the current candidate only when the runner bound it to the frozen one: not stale, not
+      // unestablished, not filtered, its definition bound. A unit with no frozen candidate (no isolation) has nothing to bind to.
+      const frozen = operation?.git?.units[unit.id]?.frozenCandidate !== undefined;
+      const bound = run.frozenCandidateRelationship === "bound" || (run.frozenCandidateRelationship === undefined && !frozen);
+      if (run.command !== command || !bound || run.filtered === true || run.definitionBound === false) { excluded = true; continue; }
+      evidence.push({ at: at === undefined ? NaN : Date.parse(at), status: run.status });
+    }
+  }
+  for (const change of operation?.qualityChanges ?? []) {
+    const unit = units.find((candidate) => candidate.id === change.binding.sourceUnitId);
+    const frozen = unit ? operation?.git?.units[unit.id]?.frozenCandidate : undefined;
+    const current = frozen !== undefined && change.binding.candidateRevision === frozen.candidateRevision;
+    for (const run of change.checkRuns) {
+      if (run.checkId !== "nexus-operator-verifier") continue;
+      if (!current || run.command !== command) { excluded = true; continue; }
+      const at = Date.parse(run.completedAt ?? run.startedAt);
+      if (run.outcome === "PENDING" || run.outcome === "UNKNOWN") evidence.push({ at, status: "UNKNOWN", detail: "the candidate-bound verifier result is unknown; Nexus will not replay that check" });
+      else if (run.outcome === "PASSED" || run.outcome === "FAILED" || run.outcome === "TIMED_OUT") evidence.push({ at, status: run.outcome });
+      else evidence.push({ at, status: run.outcome, detail: run.failureReason });
+    }
+  }
+  if (evidence.length === 0) return { excluded };
+  if (evidence.some((entry) => Number.isNaN(entry.at))) return { run: UNORDERED, excluded };
+  const newest = Math.max(...evidence.map((entry) => entry.at));
+  const latest = evidence.filter((entry) => entry.at === newest);
+  if (latest.some((entry) => entry.status !== latest[0].status)) return { run: UNORDERED, excluded };
+  return { run: { status: latest[0].status, ...(latest[0].detail === undefined ? {} : { detail: latest[0].detail }) }, excluded };
+}
+
+/** The operator verifier's newest applicable run; NOT_RUN when no unit recorded one (never started: a read-only run, or one that ended first). */
 function verifierState(operation: DurableOperationState | undefined, command?: string): { status: string; detail?: string } {
-  const recorded = (operation?.units ?? []).flatMap((unit) => [unit.failedRun?.verification, unit.result?.verification]).filter((v) => v !== undefined);
-  const last = recorded[recorded.length - 1];
-  if (last) return { status: last.status };
-  const candidateRuns = operation?.qualityChanges.flatMap((change) => change.checkRuns)
-    .filter((run) => run.checkId === "nexus-operator-verifier" && run.command === command);
-  let candidateRun: QualityCheckRun | undefined;
-  for (const run of candidateRuns ?? []) {
-    if (!candidateRun || Date.parse(run.startedAt) >= Date.parse(candidateRun.startedAt)) candidateRun = run;
-  }
-  if (candidateRun) {
-    if (candidateRun.outcome === "PENDING" || candidateRun.outcome === "UNKNOWN") {
-      return { status: "UNKNOWN", detail: "the candidate-bound verifier result is unknown; Nexus will not replay that check" };
-    }
-    if (candidateRun.outcome === "PASSED" || candidateRun.outcome === "FAILED" || candidateRun.outcome === "TIMED_OUT") {
-      return { status: candidateRun.outcome };
-    }
-    return { status: candidateRun.outcome, detail: candidateRun.failureReason };
-  }
+  const { run, excluded } = recordedVerifierRun(operation, command);
+  if (run) return run;
+  if (excluded) return { status: "NOT_RUN", detail: "the recorded verifier evidence belongs to another command or candidate; none applies to the current frozen candidate" };
   // A blocked unit whose turn ended after the verifier ran says how (the run is recorded only when it established a result).
   for (const unit of operation?.units ?? []) {
     const code = unitReason(unit);
@@ -150,10 +181,18 @@ function verifierState(operation: DurableOperationState | undefined, command?: s
   return { status: "NOT_RUN", detail: "no unit recorded a verifier run: the verifier was not run (a read-only run does not run it, or the job ended before completion was attempted)" };
 }
 
+/** Required work first: a decision on it outranks one on advisory work. */
+const byRelevance = (units: readonly WorkUnit[]): WorkUnit[] => [...units.filter((unit) => unit.required !== false), ...units.filter((unit) => unit.required === false)];
+
 function summarize(job: JobRecord, operation: DurableOperationState | undefined, end: JobEnd, reason: string | null): string {
   const branch = operation?.git?.integrationBranch;
-  if (end.outcome === "COMPLETE") return `COMPLETE: ${operation?.units.length ?? 0} unit(s) finished${branch ? `; results are on ${branch}` : ""}; nothing was merged into your branch.`;
-  const blocked = operation?.units.find((unit) => unit.status === "BLOCKED" && unit.blocked);
+  if (end.outcome === "COMPLETE") {
+    const units = operation?.units ?? [];
+    const open = units.filter((unit) => unit.status !== "COMPLETE");
+    const shown = open.slice(0, 5).map((unit) => `${unit.id} (${unit.dropped ? "DROPPED" : unit.status})`).join(", ") + (open.length > 5 ? `, and ${open.length - 5} more` : "");
+    return `COMPLETE: ${units.length - open.length} unit(s) finished${open.length ? `; ${open.length} advisory unit(s) not finished: ${shown}` : ""}${branch ? `; results are on ${branch}` : ""}; nothing was merged into your branch.`;
+  }
+  const blocked = byRelevance(operation?.units ?? []).find((unit) => unit.status === "BLOCKED" && unit.blocked);
   if (end.outcome === "BLOCKED" && blocked && reason === "VERIFIER_FAILED" && job.verifier) {
     return `BLOCKED: unit '${blocked.id}' VERIFIER_FAILED: operator verifier '${job.verifier.slice(0, 80)}' failed on the frozen candidate; nothing was merged.`.slice(0, 600);
   }
@@ -174,9 +213,15 @@ function withVerifierNote(summary: string, job: JobRecord, operation: DurableOpe
 export function buildJobReceipt(job: JobRecord, operation: DurableOperationState | undefined, end: JobEnd): JobReceipt {
   const units = operation?.units ?? [];
   const verifier = job.verifier === null ? undefined : verifierState(operation, job.verifier);
-  const reason = end.reason ?? (verifier?.status === "FAILED" ? "VERIFIER_FAILED" : undefined) ?? units.map(unitReason).find((r) => r !== null) ?? null;
+  // A complete job has met its objective: unfinished advisory work is listed in its units, not reported as a failure or a request.
+  const complete = end.outcome === "COMPLETE";
+  const reason = complete ? end.reason ?? null : end.reason ?? (verifier?.status === "FAILED" ? "VERIFIER_FAILED" : undefined) ?? byRelevance(units).map(unitReason).find((r) => r !== null) ?? null;
   const decisions = new Map<string, EscalationDecision>();
-  for (const decision of [...(operation?.blocked?.decisions ?? []), ...units.flatMap((unit) => (unit.status === "BLOCKED" && unit.blocked ? [unit.blocked.decision] : []))]) {
+  const rank = (decision: EscalationDecision) => (units.find((unit) => unit.id === decision.unitId)?.required === false ? 1 : 0);
+  // The operation lists its decisions in unit order: required work leads across the combined list, before duplicates drop.
+  const combined = [...(operation?.blocked?.decisions ?? []), ...units.flatMap((unit) => (unit.status === "BLOCKED" && unit.blocked ? [unit.blocked.decision] : []))]
+    .map((decision, index) => ({ decision, index })).sort((x, y) => rank(x.decision) - rank(y.decision) || x.index - y.index).map((entry) => entry.decision);
+  for (const decision of complete ? [] : combined) {
     if (!decisions.has(decision.id)) decisions.set(decision.id, decision);
   }
   return {
