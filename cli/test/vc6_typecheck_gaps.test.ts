@@ -434,7 +434,9 @@ describe("DR72 (D142): a mandatory type-check failure is not reusable passing ev
       assert.equal(turn.verification?.typecheck?.status, "FAILED");
       assert.notEqual(turn.outcome, "VERIFIED");
       assert.notEqual(r1(agent)?.status, "verified");
-      assert.equal(general(agent).at(-1)?.status, "PASSED", "the runtime result stays visible on its own attempt");
+      const combined = general(agent).at(-1);
+      assert.equal(combined?.status, "FAILED", "the combined attempt includes the compiler failure");
+      assert.equal(combined?.failedCheck, undefined, "the runtime command itself did not fail");
       assert.ok(inner(agent).objective.validationChecks?.some((c) => c.outcome === "failed"), "validation records the failure");
     });
   });
