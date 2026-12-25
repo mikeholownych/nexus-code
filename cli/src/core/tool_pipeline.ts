@@ -1340,7 +1340,20 @@ function recordPostEditDiffAndInvalidation(
   } catch {}
 }
 
-function enforceCompletionObligations(agent: any, toolName: string, receipt: ExecutionReceipt): ExecutionReceipt {
+type CompletionObligationInput = Parameters<typeof completionObligationBlockers>[0];
+interface CompletionObligationAgent {
+  objective?: CompletionObligationInput["ledger"];
+  depth: number;
+  role: string;
+  config: { workspace: string };
+  candidateTracker: CompletionObligationInput["tracker"];
+  completionSummary?: unknown;
+  activeTurn?: { tddRed?: boolean };
+}
+
+function enforceCompletionObligations(agent: CompletionObligationAgent, toolName: string, receipt: ExecutionReceipt): ExecutionReceipt {
+  // RED records a failing verifier as its phase result before implementation.
+  if (agent.activeTurn?.tddRed) return receipt;
   if (toolName !== "task_completed" || !receipt.success || !agent.objective ||
       !(agent.depth === 0 || agent.role === "implementer" || agent.role === "tester")) return receipt;
   const blockers = completionObligationBlockers({ ledger: agent.objective, workspace: agent.config.workspace, tracker: agent.candidateTracker });

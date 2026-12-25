@@ -67,9 +67,20 @@ describe("tool routing and dispatch decisions (MT-2 characterization)", () => {
     const a = agent as any;
     a.enabledToolGroups = new Set(ALL_GROUPS);
     const ledger = createLedger("characterize dispatch", "2026-01-01T00:00:00.000Z");
-    ledger.requirements = [{ id: "R1", text: "a requirement", status: "open" } as any];
+    ledger.requirements = createLedger("1. a requirement", "2026-01-01T00:00:00.000Z").requirements;
     a.objective = ledger;
     return agent;
+  }
+  // The routing sweep tests tool dispatch with no outstanding completion
+  // obligation. The completion gate has separate task-contract and TDD tests.
+  async function dispatchForRouting(...args: Parameters<typeof dispatch>): ReturnType<typeof dispatch> {
+    const [agent, , , name] = args;
+    if (name !== "task_completed") return dispatch(...args);
+    const state = agent as unknown as { objective: unknown };
+    const objective = state.objective;
+    state.objective = undefined;
+    try { return await dispatch(...args); }
+    finally { state.objective = objective; }
   }
   const registeredNames = (agent: AutonomousAgent): string[] => agent.getCapabilityRegistry().listCapabilities().map((c) => c.modelToolName);
 
@@ -152,7 +163,7 @@ describe("tool routing and dispatch decisions (MT-2 characterization)", () => {
       // row is that tool's own first call (approval_policy.test.ts covers "egress asks once per origin").
       agent.clearApprovedEgressOrigins();
       agent.clearApprovedVerifiers();
-      const outcome = await dispatch(agent, world, probe, capability.modelToolName, sampleArgs(capability.toolDefinition), operator);
+      const outcome = await dispatchForRouting(agent, world, probe, capability.modelToolName, sampleArgs(capability.toolDefinition), operator);
       // A receipt for a registered tool always names that tool's capability.
       assert.equal(outcome.capabilityId, capability.id, `${posture} ${capability.modelToolName}`);
       outcomes.set(capability.modelToolName, outcome);
@@ -341,7 +352,7 @@ describe("tool routing and dispatch decisions (MT-2 characterization)", () => {
       const agent = await fullAgent(c.spec);
       c.prepare?.(agent);
       const probe = instrument(agent, world);
-      const outcome = await dispatch(agent, world, probe, c.tool, c.args, c.operator ?? "none", c.actor ?? "agent");
+      const outcome = await dispatchForRouting(agent, world, probe, c.tool, c.args, c.operator ?? "none", c.actor ?? "agent");
       agent.shutdown();
       for (const file of Object.keys(c.files ?? {})) fs.rmSync(path.join(world.repo, file), { force: true });
       caseOutcomes.set(name, outcome);
