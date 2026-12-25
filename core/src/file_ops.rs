@@ -452,6 +452,49 @@ fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool
     Ok(identity_matches)
 }
 
+/// Open without truncation and verify the same inode before modifying shared links.
+#[cfg(unix)]
+fn write_linked_file(
+    target: &Path,
+    base_canon: &Path,
+    expected: &fs::Metadata,
+    expected_sha256: Option<&str>,
+    content: &[u8],
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = fs::OpenOptions::new()
+        .read(expected_sha256.is_some())
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(target)
+        .map_err(|e| format!("Failed to open file: {e}"))?;
+    verify_descriptor_confinement(&file, base_canon)?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat file: {e}"))?;
+    if !opened.is_file() || opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        return Err("CONFLICT_TOCTOU: linked file identity changed before write".into());
+    }
+    if let Some(expected_hash) = expected_sha256 {
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take((MAX_READ_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to read file for precondition check: {e}"))?;
+        if bytes.len() > MAX_READ_BYTES || sha256_hex(&bytes) != expected_hash {
+            return Err("CONFLICT_TOCTOU: linked file content changed before write".into());
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Failed to seek file: {e}"))?;
+    }
+    file.set_len(0)
+        .map_err(|e| format!("Failed to truncate file: {e}"))?;
+    file.write_all(content)
+        .map_err(|e| format!("Failed to write file: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync file: {e}"))
+}
+
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Atomically writes content to target file via a temporary file in the same directory, syncing data to disk and
@@ -553,35 +596,13 @@ pub fn write_file_atomically_checked(
                     expected_absent,
                     &label,
                 )?;
-                let mut options = std::fs::OpenOptions::new();
-                options.write(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::OpenOptionsExt;
-                    // A hard-linked FIFO must not suspend the worker while waiting for a reader. The opened
-                    // descriptor is checked below before any truncation or write.
-                    options.custom_flags(libc::O_NONBLOCK);
-                }
-                let mut file = options
-                    .open(&effective_target)
-                    .map_err(|e| format!("Failed to open file: {e}"))?;
-                verify_descriptor_confinement(&file, base_canon)?;
-                if !file
-                    .metadata()
-                    .map_err(|e| format!("Failed to inspect opened file: {e}"))?
-                    .is_file()
-                {
-                    return Err(format!(
-                        "Refusing to write non-regular file: {}",
-                        effective_target.display()
-                    ));
-                }
-                file.set_len(0)
-                    .map_err(|e| format!("Failed to truncate file: {e}"))?;
-                file.write_all(content)
-                    .map_err(|e| format!("Failed to write file: {e}"))?;
-                file.sync_all()
-                    .map_err(|e| format!("Failed to sync file: {e}"))?;
+                write_linked_file(
+                    &effective_target,
+                    base_canon,
+                    meta,
+                    expected_sha256,
+                    content,
+                )?;
                 return Ok(());
             }
         }
@@ -637,10 +658,10 @@ pub fn write_file_atomically_checked(
         fs::rename(&temp_path, &effective_target)
             .map_err(|e| format!("Security Violation: Failed to commit write: {e}"))?;
         // Fsync parent directory after rename (REQ-PER-107, Task 10)
-        if let Some(parent) = effective_target.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+        if let Some(parent) = effective_target.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
         // Post-write content verification (detects torn/partial writes or unexpected immediate divergence)
         if content.len() <= MAX_READ_BYTES {
@@ -941,13 +962,13 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
                 args.path
             ));
         }
-    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp") {
-        if let Err(msg) = validate_syntax_delimiters(&args.content, ext) {
-            return Err(format!(
-                "Pre-flight syntax validation rejected write to {}: {msg}. The file was not modified.",
-                args.path
-            ));
-        }
+    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp")
+        && let Err(msg) = validate_syntax_delimiters(&args.content, ext)
+    {
+        return Err(format!(
+            "Pre-flight syntax validation rejected write to {}: {msg}. The file was not modified.",
+            args.path
+        ));
     }
 
     let content_sha256 = sha256_hex(args.content.as_bytes());
@@ -1367,10 +1388,10 @@ impl JsTokens {
         }
         if ch == '/' && !self.value {
             let i = input.len() - 1;
-            if let Some(bits) = &self.candidates {
-                if bits[i / 8] & (1 << (i % 8)) == 0 {
-                    return 1;
-                }
+            if let Some(bits) = &self.candidates
+                && bits[i / 8] & (1 << (i % 8)) == 0
+            {
+                return 1;
             }
             if let Some(len) = js_regex_len(input) {
                 self.value = true;
@@ -1687,13 +1708,13 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
     };
 
     let pre_read_hash = sha256_hex(raw_original.as_bytes());
-    if let Some(expected) = args.expected_sha256.as_deref() {
-        if pre_read_hash != expected {
-            return Err(format!(
-                "CONFLICT_TOCTOU: '{}' changed on disk before edit (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
-                args.path, expected, pre_read_hash
-            ));
-        }
+    if let Some(expected) = args.expected_sha256.as_deref()
+        && pre_read_hash != expected
+    {
+        return Err(format!(
+            "CONFLICT_TOCTOU: '{}' changed on disk before edit (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
+            args.path, expected, pre_read_hash
+        ));
     }
 
     let replace_all = args.replace_all.unwrap_or(false);
@@ -1811,13 +1832,13 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
                 args.path
             ));
         }
-    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp") {
-        if let Err(msg) = validate_syntax_delimiters(&new_file_content, ext) {
-            return Err(format!(
-                "Pre-flight syntax validation rejected edit on {}: {msg}. The file was not modified. Please adjust your edit to maintain valid syntax.",
-                args.path
-            ));
-        }
+    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp")
+        && let Err(msg) = validate_syntax_delimiters(&new_file_content, ext)
+    {
+        return Err(format!(
+            "Pre-flight syntax validation rejected edit on {}: {msg}. The file was not modified. Please adjust your edit to maintain valid syntax.",
+            args.path
+        ));
     }
 
     // Generate unified diff
@@ -2082,13 +2103,13 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
         });
     }
 
-    if let Ok(canon) = target.canonicalize() {
-        if !canon.starts_with(&base_canon) {
-            return Err(format!(
-                "Security Violation: Path escapes workspace jail: {}",
-                args.path
-            ));
-        }
+    if let Ok(canon) = target.canonicalize()
+        && !canon.starts_with(&base_canon)
+    {
+        return Err(format!(
+            "Security Violation: Path escapes workspace jail: {}",
+            args.path
+        ));
     }
 
     let sym_meta = fs::symlink_metadata(&target).map_err(|e| format!("Metadata error: {e}"))?;
@@ -2585,15 +2606,15 @@ fn parse_unified_patch(patch: &str, path: &Path) -> Result<Vec<PatchHunk>, Strin
         if line == "GIT binary patch" || line.starts_with("Binary files ") {
             return Err("Unsupported binary patch".into());
         }
-        if line.starts_with("--- ") && lines.peek().is_some_and(|s| s.starts_with("+++ ")) {
-            if let Some(hunk) = &current {
-                // Within a counted body, these can also be real deleted and added text.
-                if hunk.header.is_none_or(|header| {
-                    hunk.old_lines.len() >= header.old_count
-                        || hunk.new_lines.len() >= header.new_count
-                }) {
-                    return Err("Unsupported multi-file patch".into());
-                }
+        if line.starts_with("--- ")
+            && lines.peek().is_some_and(|s| s.starts_with("+++ "))
+            && let Some(hunk) = &current
+        {
+            // Within a counted body, these can also be real deleted and added text.
+            if hunk.header.is_none_or(|header| {
+                hunk.old_lines.len() >= header.old_count || hunk.new_lines.len() >= header.new_count
+            }) {
+                return Err("Unsupported multi-file patch".into());
             }
         }
         if line.starts_with("@@") {
@@ -2922,13 +2943,13 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
     };
 
     let pre_read_hash = sha256_hex(original_content.as_bytes());
-    if let Some(expected) = args.expected_sha256.as_deref() {
-        if pre_read_hash != expected {
-            return Err(format!(
-                "CONFLICT_TOCTOU: '{}' changed on disk before patch (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
-                args.path, expected, pre_read_hash
-            ));
-        }
+    if let Some(expected) = args.expected_sha256.as_deref()
+        && pre_read_hash != expected
+    {
+        return Err(format!(
+            "CONFLICT_TOCTOU: '{}' changed on disk before patch (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
+            args.path, expected, pre_read_hash
+        ));
     }
 
     // `target` keeps the caller's spelling. On macOS that is `/var/...` while
@@ -3138,6 +3159,39 @@ mod tests {
         );
         fs::remove_dir_all(dir).unwrap();
     }
+    #[cfg(unix)]
+    #[test]
+    fn linked_write_refuses_swapped_path_without_changing_either_inode() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "nexus-linked-swap-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("target");
+        let original = workspace.join("original");
+        let outside = root.join("outside");
+        fs::write(&target, b"original bytes").unwrap();
+        fs::hard_link(&target, &original).unwrap();
+        fs::write(&outside, b"outside bytes").unwrap();
+        let expected = fs::metadata(&target).unwrap();
+        fs::remove_file(&target).unwrap();
+        symlink(&outside, &target).unwrap();
+        let result = write_linked_file(
+            &target,
+            &workspace.canonicalize().unwrap(),
+            &expected,
+            None,
+            b"replacement",
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"original bytes");
+        assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     struct FailsAfterFirstRead(bool);
 
     impl Read for FailsAfterFirstRead {
