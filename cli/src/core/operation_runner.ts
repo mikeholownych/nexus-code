@@ -1,3 +1,4 @@
+import { flushChildFindings } from "./child_memory.js";
 import { debuggerInputs } from "./specialist_inputs.js";
 import type { DelegateResult } from "./delegation_preflight.js";
 import { isSpecialistRole, missingSpecialistInputs, specialistInputsProblem } from "./specialist_profiles.js";
@@ -55,11 +56,16 @@ export type { AgentExecutorOptions } from "./operation_runner_execution.js";
 
 
 export interface UnitRunContext {
+  /** Process local display events for this unit. */
+  onDelegateDetail?(kind: import("../protocol.js").ChildKind, text: string): void;
   preparedInputs?: Record<string,string>;
   signal?: AbortSignal;
   objective: string;
   /** The durable operation this unit belongs to. */
   operationId?: string;
+  memoryBatch?: object;
+  memoryWorkspace?: string;
+  memoryEvidenceRefs?: readonly string[];
   /** Persisted operator cap; applies to this unit before any inference or tool dispatch. */
   maxToolInvocations?: number;
   /** Each dependency's result; `failed` marks one that is BLOCKED on a failed verifier run (failure_debugger units of isolated operations only). */
@@ -126,7 +132,7 @@ export interface WorkUnitExecutor {
 
 export interface OperationRunnerOptions {
   /** A process-local presentation observer. No raw inputs or inferred permission crosses this boundary. */
-  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string}): void;
+  onDelegate?(event: {unitId:string; profile:string; result?:DelegateResult; reason?:string; detail?: {kind: import("../protocol.js").ChildKind; text: string}}): void;
   executor: WorkUnitExecutor;
   clock?: RecoveryClock;
   persist(state: DurableOperationState): void;
@@ -800,6 +806,8 @@ export class OperationRunner {
     providerLeases: Map<string, ResourceSlotLease>,
     signal?: AbortSignal,
   ): Promise<void> {
+    const memoryBatch = {};
+    const completedMemoryUnits = new Set<string>();
     await Promise.all(assignments.map(async (assignment) => {
       if (signal?.aborted) {
         // Aborted after this unit was started but before its executor ran. A budget expiry is a durable pause, so the
@@ -823,6 +831,7 @@ export class OperationRunner {
           owed.get(assignment.unit.id),
           signal,
           () => providerLeases.get(assignment.unit.id)?.release(),
+          memoryBatch,
         );
       } catch (error: any) {
         const reason = error?.message ?? String(error);
@@ -852,9 +861,13 @@ export class OperationRunner {
       if (this.preservePendingProviderRequestOnPause) return;
       if (this.operationBudgetAdmissionPaused && this.state.git?.units[assignment.unit.id]?.pendingIntegration) return;
       this.scheduler.apply(assignment.unit.id, result);
-      if (result.kind === "completed") this.publishCompletion(assignment.unit);
+      if (result.kind === "completed") {
+        completedMemoryUnits.add(assignment.unit.id);
+        this.publishCompletion(assignment.unit);
+      }
       this.save();
     }));
+    if (!signal?.aborted && this.state.status !== "CANCELLED") flushChildFindings(memoryBatch, completedMemoryUnits);
   }
 
   private async execute(
@@ -862,6 +875,7 @@ export class OperationRunner {
     messages?: OperationMessage[],
     signal?: AbortSignal,
     releaseProviderLease?: () => void,
+    memoryBatch?: object,
   ): Promise<UnitRunResult> {
     const { unit, resource } = d;
     let workspace: string | undefined;
@@ -911,7 +925,18 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
+      onDelegateDetail: (kind, text) => {
+        if (!unit.role) return;
+        try { this.opts.onDelegate?.({ unitId: unit.id, profile: unit.role, detail: { kind, text } }); }
+        catch { reportOperationDiagnostic(this.opts.onDiagnostic, "scheduler", "event_callback_failed"); }
+      },
       operationId: this.state.id,
+      memoryBatch,
+      memoryWorkspace: this.opts.workspace ?? this.state.git?.repoRoot,
+      memoryEvidenceRefs: unit.dependsOn.flatMap(id => {
+        const index = this.state.units.findIndex(u => u.id === id && u.status === "COMPLETE");
+        return index < 0 ? [] : [`operation/${this.state.id}/unit/${index}`];
+      }),
       ...(this.state.policy.maxToolInvocationsPerUnit !== undefined
         ? { maxToolInvocations: this.state.policy.maxToolInvocationsPerUnit }
         : {}),

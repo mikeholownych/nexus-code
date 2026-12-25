@@ -855,7 +855,7 @@ function failingTestScan(output: string): { names: string[]; total: number } {
 }
 
 /**
- * Structured evidence of a failed verifier run. A timed-out run is never classified. With failing tests named, the
+ * Structured evidence of a failed verifier run. A timed-out or cancelled run is never classified. With failing tests named, the
  * run reached the candidate, so exit 126/127 and environment-shaped text prove nothing. Otherwise ENVIRONMENT needs
  * exit 126/127, an executor failure with no exit code, or environment-shaped output from a run that printed no
  * runner summary.
@@ -863,7 +863,7 @@ function failingTestScan(output: string): { names: string[]; total: number } {
 export function attemptEvidence(
   output: string,
   exitCode?: number | null,
-  opts: { timedOut?: boolean; executorFailed?: boolean } = {},
+  opts: { timedOut?: boolean; executorFailed?: boolean; cancelled?: boolean } = {},
 ): Pick<VerificationAttempt, "classification" | "exitCode" | "failingTests" | "failingTotal" | "failingTruncated" | "excerpt"> {
   const text = stripAnsi(output);
   const { names: failingTests, total } = failingTestScan(text);
@@ -880,7 +880,8 @@ export function attemptEvidence(
     excerpt = Buffer.from(excerpt).subarray(-MAX_ATTEMPT_EXCERPT_BYTES).toString("utf8").replace(/^\uFFFD+/, "");
   }
   return {
-    ...(opts.timedOut ? {} : { classification: environment ? "ENVIRONMENT" : "CANDIDATE_FAILED" }),
+    // A timeout or a cancellation is never classified: its partial output says nothing about the candidate.
+    ...(opts.timedOut || opts.cancelled ? {} : { classification: environment ? "ENVIRONMENT" : "CANDIDATE_FAILED" }),
     ...(typeof exitCode === "number" ? { exitCode } : {}),
     ...(failingTests.length ? { failingTests, failingTotal: total, ...(total > failingTests.length ? { failingTruncated: true } : {}) } : {}),
     ...(excerpt ? { excerpt } : {}),
