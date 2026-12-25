@@ -133,7 +133,7 @@ test("persisted session workspace cannot mint WorkspacePath provenance or expand
     }), "utf8");
     const selectedWorkspace = WorkspacePath.fromSelectedWorkspace(tempDir);
     const manager = new SessionManager(sessionsDir, () => selectedWorkspace);
-    assert.equal(manager.loadSession("forged"), null);
+    assert.throws(() => manager.loadSession("forged"), /Session workspace does not match/);
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
     fs.rmSync(otherWorkspace, { recursive: true, force: true });

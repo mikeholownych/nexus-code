@@ -12,7 +12,7 @@ import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { acquireFileGuard, releaseFileGuard } from "./file_guard.js";
+import { acquireFileGuard, releaseFileGuard, type FileLockProvider } from "./file_guard.js";
 import { ensurePrivateDir } from "./durable_file.js";
 import { trustedGitArgs } from "../git.js";
 import { defaultSessionsDir } from "../session.js";
@@ -127,31 +127,25 @@ export function detectGitStateDrift(
 export function withGitMutationGuard<T>(
   workspace: string,
   fn: () => T,
-  options: { waitMs?: number; locksDir?: string } = {},
+  options: { waitMs?: number; locksDir?: string; lock?: FileLockProvider } = {},
 ): T {
   const locksDir = options.locksDir || path.join(defaultSessionsDir(), "git-locks");
-  let keySource = path.resolve(workspace);
-  try {
-    const common = execFileSync("git", [...trustedGitArgs(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir"], {
-      cwd: workspace,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "pipe"],
-    }).trim();
-    if (common) keySource = fs.realpathSync(common);
-  } catch {}
-
+  const common = execFileSync("git", [...trustedGitArgs(workspace), "rev-parse", "--path-format=absolute", "--git-common-dir"], {
+    cwd: workspace,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+  if (!common) throw new Error("Git common directory could not be resolved");
+  const keySource = fs.realpathSync(common);
   const hash = createHash("sha256").update(keySource).digest("hex").slice(0, 24);
   ensurePrivateDir(locksDir);
   const lockPath = path.join(locksDir, `${hash}.lock`);
-  const waitMs = options.waitMs ?? 3000;
-
-  let guard = null;
-  try {
-    guard = acquireFileGuard(lockPath, { label: "Git mutation guard", waitMs });
-  } catch {
-    // On platforms without flock utility (e.g. non-Linux), fall through cleanly after optimistic checks.
-    return fn();
+  // Synchronous waits block cancellation on the interactive event loop.
+  const waitMs = options.waitMs ?? 0;
+  if (!Number.isSafeInteger(waitMs) || waitMs < 0 || waitMs > 50) {
+    throw new Error("Git mutation guard wait must be between 0 and 50 ms");
   }
+  const guard = acquireFileGuard(lockPath, { label: "Git mutation guard", waitMs, lock: options.lock });
   if (!guard) {
     throw new GitLockContentionError(
       "GIT_LOCK_CONTENTION: Another Nexus Git index/ref mutation is in progress for this repository; retry shortly.",

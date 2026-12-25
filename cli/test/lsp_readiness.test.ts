@@ -618,3 +618,14 @@ test("cancellation: an aborted diagnostics wait ends at once, as unavailable", a
     await s.close();
   }
 });
+
+test("progress tracker overflow stays unready even after tracked tokens end", async () => {
+  const tokens = Array.from({ length: 257 }, (_, i) => "token-" + i);
+  const s = open({ on: {
+    "textDocument/didOpen": [publish([]), ...tokens.map(t => progress("begin", t)), ...tokens.map(t => progress("end", t))],
+  } }, { "a.ts": "x" }, { awaitProgress: true, timings: { ...FAST } });
+  try {
+    assert.equal((await s.mgr.diagnostics("a.ts", 400)).status, "unavailable");
+    assert.equal(s.mgr.serverStatus("a.ts")?.state, "indexing");
+  } finally { await s.close(); }
+});

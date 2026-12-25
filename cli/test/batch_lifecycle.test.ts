@@ -469,6 +469,31 @@ test("pause is durable and resume continues the same batch", async () => {
   }
 });
 
+test("a paused batch cancels under its operation lock without dispatching work", async () => {
+  const fixture = workspaceFixture();
+  let runs = 0;
+  const executor: WorkUnitExecutor = {
+    async run() {
+      runs += 1;
+      return { kind: "completed", summary: "unexpected", outcome: "NOT_REQUIRED" };
+    },
+  };
+  try {
+    const runner = new BatchOrchestrator(fixture.config, { store: fixture.store, executor, resources: [resource] });
+    const operation = newOperation("batch-paused-cancel", "Cancel without dispatch", [{ id: "one", prompt: "work" }], [resource], Date.now());
+    fixture.store.save(operation);
+    await runner.pause(operation.id);
+
+    const cancelled = await runner.cancel(operation.id);
+    assert.equal(cancelled.status, "CANCELLED");
+    assert.equal(fixture.store.load(operation.id).status, "CANCELLED");
+    assert.equal((await runner.cancel(operation.id)).status, "CANCELLED");
+    assert.equal(runs, 0);
+  } finally {
+    fixture.cleanup();
+  }
+});
+
 test("explicit batch resume clears a persisted stale-driver pause before dispatch", async () => {
   const fixture = workspaceFixture();
   let runs = 0;

@@ -15,6 +15,7 @@ import {
   isContextInventorySnapshot,
   inventorySourcesFromMessages,
   markInterruptedInferenceManifestsUnknown,
+  revalidateInferenceContextRoutes,
   markPersistedContextFreshnessUnknown,
   mergeContextInventorySnapshots,
 } from "../src/core/context_inventory.js";
@@ -295,6 +296,25 @@ test("manifest estimates include all request messages even when source reference
   assert.equal(manifest.messages.length, 4096);
   assert.equal(manifest.coverage, "partial");
   assert.equal(manifest.budget.requestEstimateTokens, calculateContextBudget(messages as any, tools as any, 65536).totalActiveTokens);
+});
+
+test("resume marks request evidence partial when a role route changed and keeps matching route evidence", () => {
+  const prior = buildInferenceContextManifest({
+    id: "ctxreq_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", sequence: 1,
+    messages: [{ role: "user", content: "private prompt body" }], tools: [],
+    contextLimit: 4096, contextLimitSource: "operator", outputAllowance: 512,
+    outputAllowanceSource: "operator", toolResponseReserve: 256,
+    roleRoute: { role: "planning", provider: "fixture", model: "plan-v1", revision: "rev-a" },
+  });
+  const match = structuredClone(prior);
+  assert.equal(revalidateInferenceContextRoutes([match], { planning: { provider: "fixture", model: "plan-v1", revision: "rev-a" } }), false);
+  assert.equal(match.coverage, "complete");
+  const changed = structuredClone(prior);
+  assert.equal(revalidateInferenceContextRoutes([changed], { planning: { provider: "fixture", model: "plan-v2", revision: "rev-b" } }), true);
+  assert.equal(changed.coverage, "partial");
+  assert.deepEqual(changed.coverageGaps, ["role route changed on resume"]);
+  assert.equal(isInferenceContextManifest(changed), true);
+  assert.equal(JSON.stringify(changed).includes("private prompt body"), false);
 });
 
 test("active system-prompt inventory slices current bytes and refuses stale offsets", () => {

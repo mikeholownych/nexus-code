@@ -8,6 +8,7 @@
  */
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { StringDecoder } from "node:string_decoder";
 import * as path from "node:path";
 import type { Command } from "commander";
 import pc from "picocolors";
@@ -134,6 +135,7 @@ const EXIT_OF: Record<string, number> = { COMPLETE: 0, CANCELLED: 130 };
 async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
   let offset = 0;
   let pending = "";
+  const decoder = new StringDecoder("utf8");
   const drain = () => {
     let fd: number;
     try {
@@ -149,7 +151,7 @@ async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
       const end = Math.min(stat.size, EVENT_LOG_LIMIT + 4096);
       for (let count = offset < end ? fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset) : 0; count > 0; count = offset < end ? fs.readSync(fd, buffer, 0, Math.min(buffer.length, end - offset), offset) : 0) {
         offset += count;
-        pending += buffer.subarray(0, count).toString("utf8");
+        pending += decoder.write(buffer.subarray(0, count));
       }
     } finally {
       fs.closeSync(fd);
@@ -169,7 +171,16 @@ async function follow(paths: RunnerPaths, id: string): Promise<JobRecord> {
     const job = readJob(paths, id);
     drain();
     if (!job) throw new Error(`Job ${id} disappeared.`);
-    if (isTerminal(job.state)) return job;
+    if (isTerminal(job.state)) {
+      pending += decoder.end();
+      if (pending) {
+        try {
+          const event = JSON.parse(pending);
+          console.log(pc.dim(`${safeTerminal(String(event.type ?? "?"))}${event.message ? ` ${safeTerminal(String(event.message))}` : ""}`));
+        } catch { /* incomplete final line */ }
+      }
+      return job;
+    }
     await sleep(250);
   }
 }
@@ -477,8 +488,8 @@ export function registerBackgroundCommands(program: Command): void {
       requireRunner(paths);
       const requestId = submitRequest(paths, { kind: "resume", jobId: id });
       const outcome = await waitFor(() => resumeOutcome(paths, requestId, id), ACK_WAIT_MS);
-      if (outcome && "refused" in outcome) throw new BackgroundUsageError(`The runner refused the resume: ${outcome.refused}`);
-      if (!outcome) throw new Error(`The runner did not accept the resume within ${ACK_WAIT_MS / 1000} s; request ${requestId} remains available for inspection.`);
+      if (outcome && "refused" in outcome) throw new BackgroundUsageError(`The runner refused the resume: ${outcome.refused}\nJob ${id} is unchanged. Once the cause is fixed, run \`nexus job resume ${id}\` again; \`nexus job status ${id}\` shows the job.`);
+      if (!outcome) throw new Error(`The runner did not accept the resume within ${ACK_WAIT_MS / 1000} s; request ${requestId} is still in the runner inbox. Check that \`nexus runner serve\` is running and look at its log, then \`nexus job status ${id}\` before retrying.`);
       console.log(`Job ${id} queued to resume.`);
     }));
 

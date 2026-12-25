@@ -2,9 +2,10 @@ import { spawn } from "node:child_process";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { acquireFileGuard, releaseFileGuard } from "../src/core/file_guard.js";
+import { acquireFileGuard, releaseFileGuard, releaseFileGuards } from "../src/core/file_guard.js";
 import { withStateStoreGuard, tryStateStoreGuard } from "../src/core/state_store_guard.js";
 
 function fixture(run: (root: string) => void) {
@@ -81,3 +82,26 @@ test("kernel ownership is released when the owning process is killed", async () 
     const guard = acquireFileGuard(file); assert.ok(guard); releaseFileGuard(guard);
   } finally { if (child.exitCode === null && child.signalCode === null) { child.kill("SIGKILL"); await exited; } fs.rmSync(root, { recursive: true, force: true }); }
 });
+
+test("a failed close does not prevent releasing the remaining guards", () => fixture(root => {
+  const first = acquireFileGuard(path.join(root, "first"));
+  const second = acquireFileGuard(path.join(root, "second"));
+  assert.ok(first);
+  assert.ok(second);
+  const close = fs.closeSync;
+  try {
+    fs.closeSync = (fd) => {
+      close(fd);
+      if (fd === first.fd) throw new Error("delayed close");
+    };
+    syncBuiltinESMExports();
+    assert.throws(() => releaseFileGuards([first, second]), /delayed close/);
+    releaseFileGuard(first);
+  } finally {
+    fs.closeSync = close;
+    syncBuiltinESMExports();
+  }
+  const reacquired = acquireFileGuard(path.join(root, "second"));
+  assert.ok(reacquired);
+  releaseFileGuard(reacquired);
+}));

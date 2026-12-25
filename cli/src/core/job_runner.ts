@@ -9,21 +9,21 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { spawn, type ChildProcess } from "node:child_process";
+import { writePrivateFile } from "./durable_file.js";
 import { createHash, randomBytes } from "node:crypto";
 import { OperationSpecError, validateOperationSpec } from "../operation_cli.js";
 import { describeSource } from "./managed_policy.js";
 import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard.js";
 import { canonicalJson } from "./hash_chain.js";
-import { buildJobReceipt, type JobReceipt } from "./job_receipt.js";
+import { buildJobReceipt, validateJobReceipt, type JobReceipt } from "./job_receipt.js";
 import type { DurableOperationState } from "./operation.js";
 import { gitSlug, planOperationGit } from "./operation_git.js";
 import { OperationStore } from "./operation_runner_persistence.js";
 import { redactForPersistence } from "./persistence_protection.js";
 import { humanRequirementForEffect, managedPolicy } from "./policy_runtime.js";
-import { writePrivateFile } from "./durable_file.js";
 import { descendants, identityOf, sameProcess, signalProcess, systemProcessIdentity, type ProcessIdentity, type ProcessIdentityReader } from "./process_identity.js";
 import {
-  ensureRunnerTree, integer, isTerminal, JOB_ID, listJobs, MAX_JOB_ATTEMPTS, MAX_QUEUED_JOBS, newJobIds, newJobRecord, parseJobSpecFile, parseRunnerInfo, parseRunnerRequest, parseWorkerInfo,
+  assertJobRecordCapacity, ensureRunnerTree, integer, isTerminal, JOB_ID, listJobs, MAX_JOB_ATTEMPTS, MAX_QUEUED_JOBS, newJobIds, newJobRecord, parseJobSpecFile, parseRunnerInfo, parseRunnerRequest, parseWorkerInfo,
   parseWorkerResult, readJob, readPrivateJson, RECEIPT_JSON_LIMIT, REQUEST_ID, RUNNER_FILE_VERSION, RunnerStoreError, runnerPaths, strictObject, text, timestamp, oneOf, transition, writeJob, writePrivateJson,
   type JobAttempt, type JobAttemptEndReason, type JobRecord, type JobSubmission, type RunnerInfo, type RunnerPaths, type RunnerRequest, type TerminalJobState,
   type WorkerResult,
@@ -207,8 +207,8 @@ function readResumeAck(paths: RunnerPaths, requestId: string): ResumeAck | undef
   try { return parseResumeAck(requestId, readPrivateJson(path.join(paths.accepted, `${requestId}.json`), { label: "Resume acknowledgement" })); } catch { return undefined; }
 }
 
-/** True while the job is still the BLOCKED one the acknowledgement was written for. */
-const stillBlockedAs = (job: JobRecord, ack: ResumeAck): boolean => job.state === "BLOCKED" && job.attempts.length === ack.attempts;
+/** True while the job is still the BLOCKED one the acknowledgement was written for and its record does not name the request. */
+const awaitsResume = (job: JobRecord, ack: ResumeAck): boolean => job.state === "BLOCKED" && job.attempts.length === ack.attempts && job.lastResumeRequest !== ack.requestId;
 
 /** What a client learns about its resume request: accepted (with the job as it now stands), refused, or not yet answered. */
 export type ResumeOutcome = { accepted: JobRecord } | { refused: string } | undefined;
@@ -258,7 +258,7 @@ function readPrivateRegular(file: string, limit: number): Buffer | undefined {
 function archiveReceipt(receipt: string, archive: string): void {
   const bytes = readPrivateRegular(receipt, RECEIPT_JSON_LIMIT);
   const archived = readPrivateRegular(archive, RECEIPT_JSON_LIMIT);
-  if (bytes === undefined) throw new RunnerStoreError("the BLOCKED job has no receipt to archive");
+  if (bytes === undefined) throw new RunnerStoreError("the BLOCKED job has no receipt to archive, so it cannot be resumed; restore receipt.json in the job directory or start a new one with `nexus job start`");
   if (archived !== undefined) {
     if (!archived.equals(bytes)) throw new RunnerStoreError(`${path.basename(archive)} already holds a different receipt`);
     return;
@@ -268,7 +268,10 @@ function archiveReceipt(receipt: string, archive: string): void {
 }
 
 export function readReceipt(paths: RunnerPaths, id: string): JobReceipt | undefined {
-  return readPrivateJson(paths.receipt(id), { label: "Job receipt", limit: RECEIPT_JSON_LIMIT }) as JobReceipt | undefined;
+  const job = readJob(paths, id);
+  const value = readPrivateJson(paths.receipt(id), { label: "Job receipt", limit: RECEIPT_JSON_LIMIT });
+  if (!job || !isTerminal(job.state)) return undefined;
+  return validateJobReceipt(value, job);
 }
 
 // ---------------------------------------------------------------- the runner
@@ -335,6 +338,8 @@ export class JobRunner {
   private readonly live = new Map<string, LiveWorker>();
   private guard: FileGuard | null = null;
   private stopping = false;
+  private lastPrune: number | undefined;
+  private pruneCursor: string | undefined;
   /** Jobs this runner has seen ended or unreadable. */
   private readonly settled = new Set<string>();
   /** Resumes whose QUEUED record is written but whose acknowledgement is still `prepared`. */
@@ -365,6 +370,7 @@ export class JobRunner {
 
   /** Takes the runner lock, records this runner and settles every job an earlier runner left. Throws `RunnerBusyError`. */
   start(): void {
+    if (this.guard) throw new RunnerBusyError(process.pid);
     ensureRunnerTree(this.paths.root);
     // Clients probe this lock with a shared hold; the short wait rides one out.
     this.guard = acquireFileGuard(this.paths.guard, { label: "Runner guard", waitMs: 2_000 });
@@ -373,18 +379,22 @@ export class JobRunner {
       try { holder = readRunnerInfo(this.paths)?.pid; } catch { /* the lock is the fact; the record is informational */ }
       throw new RunnerBusyError(holder);
     }
-    const self = identityOf(process.pid, this.identity);
-    if (!self) {
+    try {
+      const self = identityOf(process.pid, this.identity);
+      if (!self) throw new Error("The runner needs /proc to identify processes (Linux).");
+      const info: RunnerInfo = { format: "nexus-runner", version: RUNNER_FILE_VERSION, ...self, startedAt: this.now().toISOString(), nexusVersion: this.options.nexusVersion ?? "unknown", maxJobs: this.maxJobs };
+      writePrivateJson(this.paths.runnerJson, info);
+      this.pruneLogs();
+      this.pruneAcknowledgements();
+      this.reconcileResumes();
+      // Apply pending stops before recovery can dispatch any replacement.
+      this.readInbox();
+      for (const job of this.activeJobs()) if (job.state !== "QUEUED") this.recover(job);
+    } catch (error) {
+      this.live.clear();
       this.release();
-      throw new Error("The runner needs /proc to identify processes (Linux).");
+      throw error;
     }
-    const info: RunnerInfo = { format: "nexus-runner", version: RUNNER_FILE_VERSION, ...self, startedAt: this.now().toISOString(), nexusVersion: this.options.nexusVersion ?? "unknown", maxJobs: this.maxJobs };
-    writePrivateJson(this.paths.runnerJson, info);
-    this.pruneLogs();
-    this.pruneAcknowledgements();
-    this.reconcileResumes();
-    // A queued job has no worker to settle; `tick` starts it.
-    for (const job of this.activeJobs()) if (job.state !== "QUEUED") this.recover(job);
   }
 
   /**
@@ -416,7 +426,7 @@ export class JobRunner {
       if (!ack || ack.phase !== "prepared") continue;
       try {
         const job = this.job(ack.jobId);
-        if (job && stillBlockedAs(job, ack)) this.commitResume(job, ack);
+        if (job && awaitsResume(job, ack)) this.commitResume(job, ack);
         else this.markCommitted(ack);
       } catch (error) {
         this.log(`resume ${id}: not finished (${error instanceof Error ? error.message : String(error)})`);
@@ -440,6 +450,7 @@ export class JobRunner {
   tick(): void {
     this.retryAcknowledgements();
     this.readInbox();
+    if (this.pruneCursor !== undefined || this.lastPrune === undefined || this.now().getTime() < this.lastPrune || this.now().getTime() - this.lastPrune >= 60_000) this.pruneLogs();
     if (!this.stopping) this.scheduler?.tick();
     if (!this.stopping) this.firer?.tick();
     let running = 0;
@@ -452,7 +463,7 @@ export class JobRunner {
     }
     for (const job of queued) {
       if (this.stopping || running >= this.maxJobs) break;
-      this.startAttempt(job, false);
+      this.startAttempt(job, job.attempts.at(-1)?.end?.reason === "crashed");
       running++;
     }
   }
@@ -570,8 +581,9 @@ export class JobRunner {
         const request = parseRunnerRequest(value);
         if (`${request.id}.json` !== name) throw new RunnerStoreError("the request id does not match its file name");
         this.accept(request);
-        // The request was carried out; failing to remove it is not a refusal. The acknowledgement answers its replay.
-        try { fs.rmSync(file, { force: true }); } catch (error) { this.log(`request ${name} was carried out but could not be removed: ${error instanceof Error ? error.message : String(error)}`); }
+        // Acceptance is durable. Cleanup failure must never publish a refusal.
+        try { fs.rmSync(file, { force: true }); }
+        catch (error) { this.log(`request ${name}: cleanup will be retried: ${String(error)}`); return; }
       } catch (error) {
         this.reject(name, file, error instanceof Error ? error.message : String(error));
       }
@@ -595,19 +607,24 @@ export class JobRunner {
     if (!job) throw new RunnerStoreError(`there is no job ${request.jobId}`);
     if (request.kind === "stop") {
       if (isTerminal(job.state)) return;
+      if (!this.live.has(job.id) && this.workerLockHeld(job.id)) this.recover(job);
       const live = this.live.get(job.id);
       if (live) this.requestStop(job, live, "stopped");
       else if (job.state === "QUEUED") this.finish(job, "CANCELLED", { reason: "STOPPED", detail: "stopped before it started" });
-      else writeJob(this.paths, transition(job, "STOPPING", this.now()));
+      else if (job.state !== "STOPPING") {
+        const at = this.now();
+        writeJob(this.paths, { ...transition(job, "STOPPING", at), stop: { reason: "stopped", at: at.toISOString() } });
+      }
       return;
     }
     // A request the runner already began or carried out is not a second resume, even if the job has blocked again.
     const prior = readResumeAck(this.paths, request.id);
     if (prior) {
-      if (prior.phase === "prepared" && stillBlockedAs(job, prior)) this.commitResume(job, prior);
+      if (prior.phase === "prepared" && awaitsResume(job, prior)) this.commitResume(job, prior);
       else if (prior.phase === "prepared") this.markCommitted(prior);
       return;
     }
+    if (job.lastResumeRequest === request.id) return;
     if (job.state !== "BLOCKED") throw new RunnerStoreError(`job ${job.id} is ${job.state}; only a BLOCKED job can be resumed`);
     if (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) throw new RunnerStoreError(`job ${job.id} is past its deadline (${job.deadlineAt})`);
     if (this.queuedCount() >= MAX_QUEUED_JOBS) throw new RunnerStoreError(`the queue is full (${MAX_QUEUED_JOBS} jobs)`);
@@ -633,7 +650,7 @@ export class JobRunner {
   /** The step both a fresh resume and a reconciled one end with; each part can be repeated after a crash. */
   private commitResume(job: JobRecord, ack: ResumeAck): void {
     archiveReceipt(this.paths.receipt(job.id), this.receiptArchive(job));
-    writeJob(this.paths, transition(job, "QUEUED", this.now()));
+    writeJob(this.paths, { ...transition(job, "QUEUED", this.now()), lastResumeRequest: ack.requestId });
     this.settled.delete(job.id);
     // QUEUED is durable: from here the resume happened. Finalising its acknowledgement is retried, never refused.
     try { this.markCommitted(ack); } catch (error) {
@@ -663,6 +680,7 @@ export class JobRunner {
     const problem = submissionProblem(submission, spec);
     if (problem) throw new RunnerStoreError(problem);
     const job = newJobRecord(submission, new Date(submittedAt));
+    assertJobRecordCapacity(job);
     if (directoryExists) {
       // A crash during or after the frozen-spec write may leave its atomically-written temporary file.
       const storedSpec = readPrivateJson(this.paths.spec(job.id), { label: "Job spec" });
@@ -777,7 +795,10 @@ export class JobRunner {
       writeJob(this.paths, job);
     }
     // A stop that was requested while no runner held the worker.
-    if (job.state === "STOPPING" && !live.stop) this.requestStop(job, live, job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt) ? "deadline" : "stopped");
+    if (job.state === "STOPPING" && !live.stop) {
+      const stop = job.stop;
+      this.requestStop(job, live, stop?.reason ?? (job.deadlineAt !== undefined && Date.parse(job.updatedAt) >= Date.parse(job.deadlineAt) ? "deadline" : "stopped"));
+    }
     if (!live.stop && job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt)) this.requestStop(job, live, "deadline");
     if (!live.stop && this.stderrSize(job.id) > STDERR_LOG_LIMIT) this.requestStop(job, live, "log_limit");
     if (live.stop && !live.stop.killed && Date.now() - live.stop.at >= this.timings.stopGraceMs) {
@@ -873,8 +894,13 @@ export class JobRunner {
   }
 
   private requestStop(job: JobRecord, live: LiveWorker, reason: StopReason): void {
-    live.stop = { reason, at: Date.now(), killed: false };
-    if (reason !== "runner_stop" && (job.state === "RUNNING" || job.state === "STARTING")) writeJob(this.paths, transition(job, "STOPPING", this.now()));
+    if (live.stop) return;
+    const at = job.stop ? Date.parse(job.stop.at) : this.now().getTime();
+    reason = job.stop?.reason ?? reason;
+    if (job.state === "RUNNING" || job.state === "STARTING") {
+      writeJob(this.paths, { ...transition(job, "STOPPING", this.now()), stop: { reason, at: new Date(at).toISOString() } });
+    }
+    live.stop = { reason, at: Date.now() - Math.max(0, this.now().getTime() - at), killed: false };
     this.log(`job ${job.id}: stopping (${reason})`);
     this.signalTree(live, "SIGTERM");
   }
@@ -902,8 +928,12 @@ export class JobRunner {
     const result = this.readResult(job, last);
     // Anything the worker left running below it is stopped: nothing of a job outlives its worker.
     if (live) this.signalTree(live, "SIGKILL");
-    const stop: StopReason | undefined = live?.stop?.reason ?? (job.state === "STOPPING" ? (job.deadlineAt !== undefined && this.now().getTime() >= Date.parse(job.deadlineAt) ? "deadline" : "stopped") : undefined);
+    const stop: StopReason | undefined = job.stop?.reason ?? live?.stop?.reason ?? (job.state === "STOPPING" ? (job.deadlineAt !== undefined && Date.parse(job.updatedAt) >= Date.parse(job.deadlineAt) ? "deadline" : "stopped") : undefined);
+    const logExceeded = this.stderrSize(job.id) > STDERR_LOG_LIMIT;
 
+    if (stop === "stopped") return this.finish(job, "CANCELLED", { reason: "STOPPED", detail: "stopped by the operator" }, { ...exit, reason: "stopped" });
+    if (stop === "deadline") return this.finish(job, "TIMED_OUT", { reason: "DEADLINE", detail: `the job reached its deadline (${job.deadlineAt})` }, { ...exit, reason: "deadline" });
+    if (stop === "log_limit" || logExceeded) return this.finish(job, "FAILED", { reason: "LOG_LIMIT", detail: "the worker wrote more than 32 MiB to its error log" }, { ...exit, reason: "stopped" });
     if (result?.error) {
       const state: TerminalJobState = result.error.reason === "SANDBOX_UNAVAILABLE" ? "BLOCKED" : "FAILED";
       return this.finish(job, state, { reason: result.error.reason, detail: result.error.message }, { ...exit, reason: "exited" });
@@ -915,18 +945,26 @@ export class JobRunner {
       } catch (error) {
         this.log(`job ${job.id}: completion evidence could not be read: ${error instanceof Error ? error.message : String(error)}`);
       }
-      const requiredUnitsComplete = operation?.units.every((unit) => unit.required === false || unit.status === "COMPLETE") ?? false;
+      let requiredUnitsComplete = false;
+      try {
+        const stored = readPrivateJson(this.paths.spec(job.id), { label: "Job spec" });
+        const frozen = stored === undefined ? undefined : parseJobSpecFile(stored);
+        const expected = (frozen?.spec.units as Array<{ id: string; required?: boolean }> | undefined) ?? [];
+        const actual = operation?.units ?? [];
+        const ids = new Set(actual.map(u => u.id));
+        requiredUnitsComplete = !!frozen && frozen.jobId === job.id && specDigest(frozen.spec) === job.specSha256
+          && operation?.id === job.operationId && ids.size === actual.length && expected.length > 0
+          && expected.every(u => actual.some(v => v.id === u.id && (u.required === false || (v.required !== false && v.status === "COMPLETE"))))
+          && actual.every(u => u.required === false || u.status === "COMPLETE");
+      } catch { /* missing or unreadable frozen work is not completion evidence */ }
       if (result.exit !== 0 || operation?.status !== "COMPLETE" || !requiredUnitsComplete) {
-        return this.finish(job, "FAILED", { reason: "COMPLETION_EVIDENCE_MISSING", detail: "the worker reported completion, but the durable operation record does not show all required units complete" }, { ...exit, reason: "exited" });
+        return this.finish(job, "FAILED", { reason: "COMPLETION_EVIDENCE_MISSING", detail: "the worker reported completion, but the durable operation record does not show all required units complete" }, { ...exit, reason: "exited" }, operation);
       }
-      return this.finish(job, "COMPLETE", {}, { ...exit, reason: "exited" });
+      return this.finish(job, "COMPLETE", {}, { ...exit, reason: "exited" }, operation);
     }
     if (result?.operationStatus === "BLOCKED") {
       return this.finish(job, "BLOCKED", {}, { ...exit, reason: "exited" });
     }
-    if (stop === "stopped") return this.finish(job, "CANCELLED", { reason: "STOPPED", detail: "stopped by the operator" }, { ...exit, reason: "stopped" });
-    if (stop === "deadline") return this.finish(job, "TIMED_OUT", { reason: "DEADLINE", detail: `the job reached its deadline (${job.deadlineAt})` }, { ...exit, reason: "deadline" });
-    if (stop === "log_limit") return this.finish(job, "FAILED", { reason: "LOG_LIMIT", detail: "the worker wrote more than 32 MiB to its error log" }, { ...exit, reason: "stopped" });
     if (result && result.operationStatus !== "CANCELLED") {
       return this.finish(job, "FAILED", { reason: `OPERATION_${result.operationStatus ?? "UNKNOWN"}`, detail: `the operation was left ${result.operationStatus ?? "in an unknown state"}` }, { ...exit, reason: "exited" });
     }
@@ -942,7 +980,7 @@ export class JobRunner {
       return this.finish(closed, "FAILED", { reason: "CRASH_LIMIT", detail: `the worker crashed ${closed.autoResumes + 1} times` });
     }
     this.log(`job ${job.id}: its worker is gone (${reason}); resuming`);
-    return this.startAttempt(closed, reason === "crashed");
+    return writeRecoveredQueue(this.paths, closed, this.now());
   }
 
   private readResult(job: JobRecord, attempt: JobAttempt | undefined): WorkerResult | undefined {
@@ -950,7 +988,11 @@ export class JobRunner {
       const value = readPrivateJson(this.paths.result(job.id), { label: "Worker result" });
       if (value === undefined) return undefined;
       const result = parseWorkerResult(value);
-      return result.jobId === job.id && result.attempt === attempt?.n ? result : undefined;
+      if (result.jobId !== job.id || result.attempt !== attempt?.n || result.operationId !== job.operationId) {
+        this.log(`job ${job.id}: worker result identity does not match the current attempt`);
+        return undefined;
+      }
+      return result;
     } catch (error) {
       this.log(`job ${job.id}: ${error instanceof Error ? error.message : String(error)}`);
       return undefined;
@@ -966,12 +1008,12 @@ export class JobRunner {
   }
 
   /** Ends the job: the receipt first, then the record that points at it, so a terminal record always has its receipt. */
-  private finish(job: JobRecord, state: TerminalJobState, why: { reason?: string; detail?: string }, end?: NonNullable<JobAttempt["end"]>): JobRecord {
+  private finish(job: JobRecord, state: TerminalJobState, why: { reason?: string; detail?: string }, end?: NonNullable<JobAttempt["end"]>, evidence?: DurableOperationState): JobRecord {
     this.live.delete(job.id);
     const closed = end ? this.closeAttempt(job, end) : job;
     let operation: DurableOperationState | undefined;
     try {
-      operation = (this.options.loadOperation ?? loadJobOperation)(closed);
+      operation = evidence ?? (this.options.loadOperation ?? loadJobOperation)(closed);
     } catch (error) {
       this.log(`job ${job.id}: its operation record could not be read for the receipt: ${error instanceof Error ? error.message : String(error)}`);
     }
@@ -984,16 +1026,28 @@ export class JobRunner {
   }
 
   private pruneLogs(): void {
+    this.lastPrune = this.now().getTime();
     const cutoff = this.now().getTime() - LOG_RETENTION_MS;
-    for (const job of listJobs(this.paths).jobs) {
-      if (!isTerminal(job.state) || Date.parse(job.updatedAt) > cutoff) continue;
+    const ids = fs.readdirSync(this.paths.jobs).filter(id => /^job-[0-9a-f]{12}$/.test(id)).sort()
+      .filter(id => this.pruneCursor === undefined || id > this.pruneCursor);
+    const batch = ids.slice(0, 128);
+    this.pruneCursor = ids.length > batch.length ? batch.at(-1) : undefined;
+    for (const id of batch) {
+      const job = this.job(id);
+      if (!job || !isTerminal(job.state) || Date.parse(job.updatedAt) > cutoff) continue;
       for (const file of [this.paths.events(job.id), this.paths.stderr(job.id)]) {
         if (!fs.existsSync(file)) continue;
         fs.rmSync(file, { force: true });
-        this.log(`job ${job.id}: removed ${path.basename(file)} (ended more than 30 days ago)`);
+        this.log(`job ${job.id}: removed ${path.basename(file)} (ended at least 30 days ago)`);
       }
     }
   }
+}
+
+function writeRecoveredQueue(paths: RunnerPaths, job: JobRecord, now: Date): JobRecord {
+  const queued = transition(job, "QUEUED", now);
+  writeJob(paths, queued);
+  return queued;
 }
 
 /** The job's operation as its store holds it, or undefined when it was never created. */

@@ -37,7 +37,7 @@ function roots(): Roots {
 }
 
 function cli(r: Roots, args: string[], extra: Record<string, string> = {}): { status: number | null; stdout: string; out: string } {
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: r.home, XDG_CONFIG_HOME: path.join(r.home, ".config"), NODE_ENV: "test", NEXUS_STATE_DIR: r.state, ...extra };
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: r.home, XDG_CONFIG_HOME: path.join(r.home, ".config"), NODE_ENV: "test", NEXUS_STATE_DIR: r.state, NEXUS_GC_STARTUP_BUDGET_MS: "60000", ...extra };
   if (!("NEXUS_GC" in extra)) delete env.NEXUS_GC;
   const x = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", ...args], { cwd: cliRoot, encoding: "utf8", timeout: 120_000, env, input: "" });
   return { status: x.status, stdout: x.stdout, out: `${x.stdout}${x.stderr}` };
