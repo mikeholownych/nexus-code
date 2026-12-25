@@ -75,6 +75,7 @@ export interface TriggerLimiterSnapshot {
   admittedAt: number[];
   quarantined?: TriggerQuarantine;
   consecutiveFailures: number;
+  consecutiveRateDenials?: number;
 }
 
 const isRecord = (value: unknown): value is Record<string, unknown> =>
@@ -126,6 +127,7 @@ export class TriggerRateLimiter {
   private admittedAt: number[] = [];
   private quarantined: TriggerQuarantine | undefined;
   private consecutiveFailures = 0;
+  private consecutiveRateDenials = 0;
 
   constructor(rate: TriggerRate, options?: { maxFailures?: number; cooldownMinutes?: number }) {
     const valid = validTriggerRate(rate);
@@ -179,11 +181,12 @@ export class TriggerRateLimiter {
     pruneDay(this.admittedAt, t);
     const counts = countWindows(this.admittedAt, t);
     if (counts.minute >= this.rate.maxPerMinute || counts.hour >= this.rate.maxPerHour || counts.day >= this.rate.maxPerDay)
-      return this.fail(t, "rate limit", "rate limit exceeded");
+      return this.fail(t, "rate limit", "rate limit exceeded", true);
 
     const gated = gate?.(t);
     if (gated) return { admitted: false, reason: gated };
 
+    this.consecutiveRateDenials = 0;
     insertAscending(this.admittedAt, t);
     return { admitted: true };
   }
@@ -207,6 +210,7 @@ export class TriggerRateLimiter {
   public releaseQuarantine(): void {
     this.quarantined = undefined;
     this.consecutiveFailures = 0;
+    this.consecutiveRateDenials = 0;
   }
 
   public snapshot(): TriggerLimiterSnapshot {
@@ -215,6 +219,7 @@ export class TriggerRateLimiter {
       admittedAt: [...this.admittedAt],
       ...(this.quarantined ? { quarantined: { ...this.quarantined } } : {}),
       consecutiveFailures: this.consecutiveFailures,
+      consecutiveRateDenials: this.consecutiveRateDenials,
     };
   }
 
@@ -229,6 +234,7 @@ export class TriggerRateLimiter {
     if (problem === undefined) return true;
     this.admittedAt = [];
     this.consecutiveFailures = 0;
+    this.consecutiveRateDenials = 0;
     this.quarantined = {
       until: MAX_EPOCH_MS,
       reason: `restored limiter state was invalid (${problem}); an operator must release it`.slice(0, MAX_REASON),
@@ -240,7 +246,7 @@ export class TriggerRateLimiter {
 
   private tryRestore(raw: unknown): string | undefined {
     if (!isRecord(raw)) return "not an object";
-    if (!onlyKeys(raw, ["rate", "admittedAt", "quarantined", "consecutiveFailures"])) return "unexpected key";
+    if (!onlyKeys(raw, ["rate", "admittedAt", "quarantined", "consecutiveFailures", "consecutiveRateDenials"])) return "unexpected key";
     const rate = validTriggerRate(raw.rate);
     if (!rate) return "rate";
     const stamps = raw.admittedAt;
@@ -251,6 +257,10 @@ export class TriggerRateLimiter {
     const failures = raw.consecutiveFailures;
     if (typeof failures !== "number" || !Number.isInteger(failures) || failures < 0 || failures > this.maxFailures)
       return "consecutiveFailures";
+    // Legacy counters combined failure classes. Preserve the count as job failures,
+    // and preserve any existing quarantine and its original expiry.
+    const rateDenials = raw.consecutiveRateDenials ?? 0;
+    if (typeof rateDenials !== "number" || !Number.isInteger(rateDenials) || rateDenials < 0 || rateDenials > this.maxFailures) return "consecutiveRateDenials";
     let quarantined: TriggerQuarantine | undefined;
     if (raw.quarantined !== undefined) {
       quarantined = validQuarantine(raw.quarantined);
@@ -259,6 +269,7 @@ export class TriggerRateLimiter {
     this.rate = rate;
     this.admittedAt = [...(stamps as number[])].sort((a, b) => a - b);
     this.consecutiveFailures = failures;
+    this.consecutiveRateDenials = rateDenials;
     this.quarantined = quarantined;
     return undefined;
   }
@@ -270,16 +281,17 @@ export class TriggerRateLimiter {
     // Cooldown passed: release, reset the failure count.
     this.quarantined = undefined;
     this.consecutiveFailures = 0;
+    this.consecutiveRateDenials = 0;
     return undefined;
   }
 
-  private fail(nowMs: number, reason: string, why: string): RateLimitDecision {
-    this.consecutiveFailures++;
-    if (this.consecutiveFailures >= this.maxFailures) {
+  private fail(nowMs: number, reason: string, why: string, rateDenial = false): RateLimitDecision {
+    const count = rateDenial ? ++this.consecutiveRateDenials : ++this.consecutiveFailures;
+    if (count >= this.maxFailures) {
       this.quarantined = {
         until: nowMs + this.cooldownMs,
         reason: `${why} ${this.maxFailures} times in a row`.slice(0, MAX_REASON),
-        failures: this.consecutiveFailures,
+        failures: count,
       };
       return { admitted: false, reason: "quarantined", quarantined: this.quarantined };
     }
@@ -374,6 +386,13 @@ export class WorkspaceRateLimiter {
     if (!limiter) return;
     limiter.recordSuccess();
     this.mirrorQuarantine(limiterKey(workspace, triggerId), limiter, now);
+  }
+
+  /** Read the current quarantine without creating a limiter. */
+  public quarantineFor(workspace: string, triggerId: string, now: Date): TriggerQuarantine | undefined {
+    const key = limiterKey(workspace, triggerId);
+    const q = this.limiters.get(key)?.quarantineState(now) ?? this.quarantines.get(key);
+    return q && (q.operatorClear || now.getTime() < q.until) ? { ...q } : undefined;
   }
 
   /** The operator's release of one trigger's quarantine (the firer's `nexus triggers release`). */

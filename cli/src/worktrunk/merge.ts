@@ -1,3 +1,4 @@
+import { hunkSealProblem, hunkQualificationProblem } from "../core/hunk_feedback.js";
 /**
  * `nexus worktree merge` and `prune` (WP-1312).
  *
@@ -183,6 +184,8 @@ export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions 
 
   // Receipt gate (the named-worktree equivalent of CAND-003): the exact state being merged needs a recorded passing
   // verification, or an explicit operator waiver with a reason. Checked before anything is changed.
+  const hunkProblem = hunkSealProblem(source.path) || hunkQualificationProblem(source.path);
+  if (hunkProblem) throw new WorktreeError(hunkProblem);
   const gateState = workingState(source.path, state.total > 0);
   const registry = readRegistry(repo.commonDir).registry;
   let waiver: string | undefined;

@@ -295,6 +295,17 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
     for (const resource of s.resources) {
       if (!resource || typeof resource !== "object" || Array.isArray(resource)) throw new OperationSpecError("each resource must be an object");
       rejectUnknown("resource", resource, RESOURCE_KEYS);
+      if (typeof resource.id !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(resource.id)) {
+        throw new OperationSpecError("each resource needs a non-empty id containing only letters, digits, '.', '_' or '-'");
+      }
+      if (typeof resource.model !== "string" || !resource.model.trim()) throw new OperationSpecError(`resource '${resource.id}' needs a non-empty model`);
+      if (resource.endpoint !== undefined && (typeof resource.endpoint !== "string" || !originOf(resource.endpoint))) {
+        throw new OperationSpecError(`resource '${resource.id}' endpoint must be a valid URL`);
+      }
+      if (resource.providerId !== undefined && (typeof resource.providerId !== "string" || !providerDefinition(resource.providerId))) {
+        throw new OperationSpecError(`resource '${resource.id}' has an unknown providerId`);
+      }
+      if (!resource.endpoint && !resource.providerId) throw new OperationSpecError(`resource '${resource.id}' needs an endpoint or providerId`);
       try {
         validateResourceSlots([resource]);
       } catch (error: any) {
@@ -348,10 +359,36 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
         throw new OperationSpecError(`work unit '${unit.id}' 'requires' must be an object`);
       }
       rejectUnknown(`unit '${unit.id}' requires`, unit.requires, REQUIREMENT_KEYS);
+      const requirements = unit.requires as Record<string, unknown>;
+      if (requirements.capabilities !== undefined && (!Array.isArray(requirements.capabilities)
+          || requirements.capabilities.length > 64
+          || requirements.capabilities.some((value) => typeof value !== "string" || !value.trim() || value.length > 100))) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.capabilities must be an array of up to 64 non-empty strings`);
+      }
+      if (requirements.qualification !== undefined && (typeof requirements.qualification !== "string" || !requirements.qualification.trim() || requirements.qualification.length > 100)) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.qualification must be a non-empty string`);
+      }
+      if (requirements.minContext !== undefined && (!Number.isSafeInteger(requirements.minContext) || Number(requirements.minContext) < 1 || Number(requirements.minContext) > 10_000_000)) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.minContext must be a positive token count`);
+      }
+      if (requirements.independentOf !== undefined && (!Array.isArray(requirements.independentOf)
+          || requirements.independentOf.length > 128
+          || requirements.independentOf.some((value) => typeof value !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(value))
+          || new Set(requirements.independentOf).size !== requirements.independentOf.length)) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.independentOf must contain unique work-unit ids`);
+      }
+      if (requirements.minTrust !== undefined && !["local", "private", "public"].includes(String(requirements.minTrust))) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.minTrust must be local, private, or public`);
+      }
     }
   }
   const resourceProblem = parallelResourceBudgetProblem(s.policy, s.units);
   if (resourceProblem) throw new OperationSpecError(resourceProblem);
+  try {
+    newOperation(s.id ?? "operation-validation", s.objective, s.units as WorkUnitSpec[], [], 0, s.policy ?? {});
+  } catch (error: unknown) {
+    throw new OperationSpecError(String(error instanceof Error ? error.message : error).replace(/^operation \(new\): /, ""));
+  }
 }
 
 export function normalizeResources(spec: OperationSpec, config: HarnessConfig, identity: ReturnType<typeof createOperationAccountIdentity>): ResourceDescriptor[] {
@@ -541,6 +578,12 @@ export function registerOperationCommands(program: Command): void {
         throw new OperationSpecError(`cannot read operation spec ${specPath}: ${String(error?.message ?? error)}`);
       }
       validateOperationSpec(spec);
+      const config = buildConfig(options);
+      try {
+        mergeOperationPolicy(config.operationPolicy, spec.policy);
+      } catch (error: unknown) {
+        throw new OperationSpecError(String(error instanceof Error ? error.message : error));
+      }
       if (options.json) console.log(JSON.stringify({ valid: true, objective: spec.objective, units: spec.units.map((u) => ({ id: u.id, dependsOn: u.dependsOn ?? [] })) }, null, 2));
       else {
         console.log(pc.green(`Operation spec is valid: ${safeTerminal(spec.objective)}`));
@@ -785,6 +828,11 @@ export function registerOperationCommands(program: Command): void {
         changeId: change.binding.changeId,
         sourceUnitId: change.binding.sourceUnitId,
         headTree: change.binding.headTree,
+        checkRuns: change.checkRuns.map((run) => ({
+          runId: run.runId, checkId: run.checkId, applicability: run.applicability, outcome: run.outcome,
+          startedAt: run.startedAt, ...(run.completedAt ? { completedAt: run.completedAt } : {}),
+          ...(run.failureReason ? { failureReason: run.failureReason.slice(0, 1024) } : {}),
+        })),
         reviewRuns: change.reviewRuns.map((run) => ({
           runId: run.runId, role: run.role, outcome: run.outcome,
           findings: (run.report?.findings ?? run.legacy?.structuredReport?.findings ?? []).map((finding) => ({
@@ -792,7 +840,10 @@ export function registerOperationCommands(program: Command): void {
             disposition: [...change.findingDispositions].reverse().find((item) => item.reviewRunId === run.runId && item.findingId === finding.id),
           })),
         })),
-        legacyFindings: change.reviewRuns.flatMap((run) => (run.legacy?.findings ?? []).map((finding) => ({ runId: run.runId, role: run.role, ...finding }))),
+        legacyFindings: change.reviewRuns.flatMap((run) => (run.legacy?.findings ?? []).map((finding) => ({
+          runId: run.runId, role: run.role, evidence: "legacy", ...finding,
+          disposition: [...change.findingDispositions].reverse().find((item) => item.reviewRunId === run.runId && item.findingId === finding.findingId),
+        }))),
       })),
       };
       if (options.json) return void console.log(JSON.stringify(result, null, 2));
@@ -811,7 +862,16 @@ export function registerOperationCommands(program: Command): void {
             console.log("    " + safeTerminal(finding.id) + " [" + safeTerminal(severity) + "] " + safeTerminal(finding.title) + location + disposition);
           }
         }
-        for (const item of change.legacyFindings) console.log("  Legacy " + safeTerminal(item.role) + " review " + safeTerminal(item.runId) + " finding " + safeTerminal(item.findingId) + ": " + safeTerminal(item.summary) + " (not dispositionable from legacy evidence)");
+        for (const check of change.checkRuns) {
+          console.log("  Check " + safeTerminal(check.checkId) + " (" + safeTerminal(check.applicability) + "): " + safeTerminal(check.outcome)
+            + (check.failureReason ? " — " + safeTerminal(check.failureReason) : ""));
+        }
+        for (const item of change.legacyFindings) {
+          const disposition = item.disposition
+            ? " — " + safeTerminal(item.disposition.decision) + " (" + safeTerminal(item.disposition.actor) + ": " + safeTerminal(item.disposition.reason) + ")"
+            : " — UNRESOLVED";
+          console.log("  Legacy " + safeTerminal(item.role) + " review " + safeTerminal(item.runId) + " finding " + safeTerminal(item.findingId) + ": " + safeTerminal(item.summary) + disposition);
+        }
       }
       for (const decision of result.decisions) console.log("Available decision for " + safeTerminal(decision.unitId) + ": nexus operation decide " + safeTerminal(id) + " " + safeTerminal(decision.decisionId) + " <option-id> (" + safeTerminal(decision.options.map((option: any) => option.id).join(", ")) + ")");
     }));

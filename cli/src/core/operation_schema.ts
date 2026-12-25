@@ -816,6 +816,23 @@ export function validateOperationState(state: DurableOperationState): void {
   for (const field of ["resources", "conditions", "events", "qualityChanges"] as const) {
     if (!Array.isArray(state[field])) throw new InvalidOperationStateError(`operation ${state.id}: ${field} is not an array`);
   }
+  try {
+    validateResourceSlots(state.resources);
+  } catch (error) {
+    throw new InvalidOperationStateError(`operation ${state.id}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  for (const resource of state.resources) {
+    for (const field of ["configuredAttributes", "discoveredAttributes"] as const) {
+      const attributes = resource[field];
+      if (attributes === undefined) continue;
+      if (!qualityObject(attributes) || !Array.isArray(attributes.capabilities)
+          || attributes.capabilities.some((capability) => typeof capability !== "string" || !capability.trim() || capability.length > 100)
+          || (attributes.contextLength !== undefined && (!Number.isSafeInteger(attributes.contextLength) || Number(attributes.contextLength) < 1))
+          || (attributes.pool !== undefined && (typeof attributes.pool !== "string" || !attributes.pool.trim() || attributes.pool.length > 256))) {
+        throw new InvalidOperationStateError(`operation ${state.id}: resource '${resource.id}' has invalid ${field}`);
+      }
+    }
+  }
   validateQualityChanges(state);
   if (!state.policy || typeof state.policy !== "object" || Array.isArray(state.policy)) {
     throw new InvalidOperationStateError(`operation ${state.id}: policy is not an object`);
@@ -958,6 +975,9 @@ export function validateOperationState(state: DurableOperationState): void {
   }
   if (state.activeHost !== undefined && typeof state.activeHost !== "string") {
     throw new InvalidOperationStateError(`operation ${state.id}: activeHost must be a string`);
+  }
+  if (state.discoverCatalog !== undefined && typeof state.discoverCatalog !== "boolean") {
+    throw new InvalidOperationStateError(`operation ${state.id}: discoverCatalog must be a boolean`);
   }
   if (state.pauseReason !== undefined && typeof state.pauseReason !== "string") {
     throw new InvalidOperationStateError(`operation ${state.id}: pauseReason must be a string`);
@@ -1225,7 +1245,15 @@ export function clampUnisolatedConcurrency(state: Pick<DurableOperationState, "p
  * discovering it at load would make an operation that was accepted once permanently unreadable.
  */
 export function validateResourceSlots(resources: Array<{ id?: string; maxConcurrentUnits?: unknown }>): void {
+  const ids = new Set<string>();
   for (const resource of resources) {
+    if (resource.id !== undefined) {
+      if (typeof resource.id !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(resource.id)) {
+        throw new InvalidOperationStateError(`(new): resource id '${String(resource.id)}' must be a non-empty identifier`);
+      }
+      if (ids.has(resource.id)) throw new InvalidOperationStateError(`(new): duplicate resource id '${resource.id}'`);
+      ids.add(resource.id);
+    }
     validateConcurrency("(new)", `resource '${resource.id ?? "?"}'.maxConcurrentUnits`, resource.maxConcurrentUnits);
   }
 }

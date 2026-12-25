@@ -39,6 +39,8 @@ export const SIDECAR_CAPABILITIES = [
   "answer",
   /** `checkpoint.choice`: the answer to a `checkpoint.choice.request` event. */
   "checkpoint.choice",
+  "child.subscribe",
+  "child.unsubscribe",
   "gate.status",
   /** `model.select`: switch model between turns; answered with `model.result`. */
   "model.select",
@@ -120,7 +122,19 @@ export interface TurnUsage {
   costUsd?: number;
 }
 
+export type ChildKey = { session: string; parent: string; child: string };
+export type ChildKind = "progress" | "tool" | "rules" | "inputs" | "gate" | "waiver" | "approval" | "status";
+export type ChildEvent = ChildKey & { seq: number; kind: ChildKind; text: string };
+export type ChildSnapshot = ChildKey & {
+  seq: number;
+  lost: boolean;
+  events: ChildEvent[];
+  decisions: { rules?: string; inputs?: string; gate?: string; waiver?: string; approval?: string; status?: string };
+};
+
 export type SidecarEvent =
+  | { type: "child.detail"; event: ChildEvent }
+  | { type: "child.snapshot"; snapshot: ChildSnapshot }
   | {
       type: "hello";
       /** The version the sidecar speaks by default. */
@@ -308,6 +322,8 @@ export type SidecarEvent =
   | { type: "model.result"; id: string; success: boolean; message: string };
 
 export type SidecarCommand =
+  | { type: "child.subscribe"; key: ChildKey }
+  | { type: "child.unsubscribe"; key: ChildKey }
   /**
    * Optional negotiation, answered with `initialized` (or `error` / `UNSUPPORTED_PROTOCOL` when the ranges share no
    * version). A client that never sends it gets the behaviour of protocol 1 as first published. `protocol_min` and
@@ -334,6 +350,7 @@ export type SidecarCommand =
   | { type: "tool.detail"; id: string; evidence: string }
   | { type: "receipt"; id: string }
   | { type: "models.list"; id: string }
+  /** For a provisional local endpoint, id is the originating provider.connect request ID. */
   | { type: "model.select"; id: string; provider: string; model: string }
   /** `key` only for method "api-key"; it is never echoed back or logged. */
   | { type: "provider.connect"; id: string; provider: string; method: string; key?: string; endpoint?: string }
@@ -464,6 +481,13 @@ export function parseCommand(line: string): SidecarCommand {
       const command = msg.command;
       if (typeof command !== "string" || !command.trim()) throw new ProtocolError("slash requires command", requestId);
       return { type: "slash", id: requestId, command, args: typeof msg.args === "string" ? msg.args : "" };
+    }
+    case "child.subscribe":
+    case "child.unsubscribe": {
+      const key = msg.key as Record<string, unknown> | undefined;
+      if (!key || ![key.session, key.parent, key.child].every(v => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 160))
+        throw new ProtocolError("Child detail requires a bounded session, parent and child key");
+      return { type: msg.type, key: { session: key.session as string, parent: key.parent as string, child: key.child as string } };
     }
     case "tool.detail": {
       const requestId = requireId("tool.detail");

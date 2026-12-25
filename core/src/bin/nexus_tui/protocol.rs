@@ -1,6 +1,9 @@
 //! Client side of the Nexus sidecar protocol v1 (`cli/src/protocol.ts`). The sidecar is the authority on every
 //! outcome; these types carry what it reports and nothing more.
 use serde::{Deserialize, Serialize};
+
+#[path = "child_detail.rs"]
+pub mod child_detail;
 use serde_json::Value;
 use std::fmt;
 
@@ -266,6 +269,12 @@ fn turn_saved_by_default() -> bool {
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Event {
+    #[serde(rename = "child.detail")]
+    ChildDetail { event: child_detail::ChildEvent },
+    #[serde(rename = "child.snapshot")]
+    ChildSnapshot {
+        snapshot: child_detail::ChildSnapshot,
+    },
     #[serde(rename = "hello")]
     Hello {
         protocol: u64,
@@ -584,6 +593,10 @@ pub struct ClientInfo {
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(tag = "type")]
 pub enum Command {
+    #[serde(rename = "child.subscribe")]
+    ChildSubscribe { key: child_detail::ChildKey },
+    #[serde(rename = "child.unsubscribe")]
+    ChildUnsubscribe { key: child_detail::ChildKey },
     /// Optional capability negotiation, answered with `initialized`. The live view does not send it in this
     /// release (it accepts or refuses the sidecar from `hello` alone); the variant fixes the bytes a client sends,
     /// checked against the shared golden corpus.
@@ -1684,6 +1697,20 @@ mod tests {
     fn command_representatives() -> Vec<Command> {
         let id = || "c1".to_string();
         vec![
+            Command::ChildSubscribe {
+                key: child_detail::ChildKey {
+                    session: "s1".into(),
+                    parent: "p1".into(),
+                    child: "e1".into(),
+                },
+            },
+            Command::ChildUnsubscribe {
+                key: child_detail::ChildKey {
+                    session: "s1".into(),
+                    parent: "p1".into(),
+                    child: "e1".into(),
+                },
+            },
             Command::Initialize {
                 id: id(),
                 client: ClientInfo {

@@ -5,7 +5,7 @@
  * Schema: docs/protocol/job-receipt-v<N>.schema.json (cli/scripts/gen_job_receipt_schema.mjs).
  */
 import type { DurableOperationState, EscalationDecision, OperationOrigin, QualityCheckRun, WorkUnit } from "./operation.js";
-import type { JobBudgets, JobPolicy, JobRecord, TerminalJobState } from "./runner_store.js";
+import { isTerminal, RunnerStoreError, type JobBudgets, type JobPolicy, type JobRecord, type TerminalJobState } from "./runner_store.js";
 import { unattendedApprovalMode } from "./unattended.js";
 
 export const JOB_RECEIPT_SCHEMA_VERSION = 2;
@@ -76,7 +76,7 @@ export interface JobReceipt {
 /** The document `docs/protocol/job-receipt-v<N>.schema.json` describes. */
 export type JobReceiptDocument = JobReceipt;
 
-export const JOB_STATUS_SCHEMA_VERSION = 2;
+export const JOB_STATUS_SCHEMA_VERSION = 3;
 
 /** What `nexus job status <id> --json` prints: the job record, a summary of its operation, and its receipt once it ended. */
 export interface JobStatusOutput {
@@ -261,4 +261,22 @@ export function buildJobReceipt(job: JobRecord, operation: DurableOperationState
     })),
     missed: end.missed ?? null,
   };
+}
+
+
+export function validateJobReceipt(value: unknown, job: JobRecord): JobReceipt {
+  const r = value as Partial<JobReceipt> | undefined;
+  const version: unknown = r?.schema_version;
+  const invalid = (): never => { throw new RunnerStoreError(`Job ${job.id} has missing or inconsistent receipt evidence.`); };
+  if (!isTerminal(job.state) || !r || r.format !== "nexus-job-receipt" || (version !== 1 && version !== JOB_RECEIPT_SCHEMA_VERSION)
+    || r.job_id !== job.id || r.operation_id !== job.operationId || r.outcome !== job.state || r.unattended !== true
+    || r.workspace !== job.workspace || r.base_commit !== job.baseCommit || r.policy !== job.policy
+    || r.attempts !== job.attempts.length || r.schedule_id !== (job.origin.kind === "schedule" ? job.origin.scheduleId : null)
+    || (job.origin.kind === "trigger" && (r.trigger_id !== job.origin.triggerId || r.trigger_event?.id !== job.origin.eventId
+      || r.trigger_event.kind !== job.origin.eventKind || r.trigger_event.approved_sha256 !== job.origin.approvedSha256))
+    || (job.origin.kind === "schedule" && r.schedule_occurrence !== job.origin.dueAt)
+    || typeof r.summary !== "string" || typeof r.ended_at !== "string" || !Number.isFinite(Date.parse(r.ended_at))
+    || !Array.isArray(r.units) || r.units.some(u => !u || typeof u.id !== "string" || typeof u.status !== "string")
+    || !Array.isArray(r.pending_decisions) || r.pending_decisions.some(d => !d || typeof d.id !== "string" || typeof d.question !== "string" || typeof d.decide !== "string")) return invalid();
+  return r as JobReceipt;
 }

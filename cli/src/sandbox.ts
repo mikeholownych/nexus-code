@@ -991,7 +991,7 @@ export interface SandboxedWorkerLaunch {
   hostProxyEnvironment?: Record<string, string>;
 }
 
-export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network"> {
+export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network" | "hideDirectories"> {
   /** Engines to try, in order. Default: Bubblewrap only. */
   engines?: readonly ("bwrap" | "docker" | "seatbelt")[];
   /** Injectable platform probes and resource creation for deterministic launch tests. */

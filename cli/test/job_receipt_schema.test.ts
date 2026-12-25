@@ -169,7 +169,7 @@ test("the job status document: checked-in schema, ledger, and what `job status -
   assert.deepEqual(validate(JSON.parse(JSON.stringify(ended)), statusSchema, statusSchema), []);
   assert.deepEqual(ended.operation, { id: j.operationId, status: "RUNNING", origin: { kind: "job", jobId: j.id, unattended: true }, units: [{ id: "task", status: op.units[0].status }, { id: "second", status: op.units[1].status }] });
   assert.equal(buildJobStatus(j, operation(j.operationId), undefined).operation?.origin, null);
-  assert.ok(validate({ ...queued, schema_version: 3 }, statusSchema, statusSchema).length > 0);
+  assert.ok(validate({ ...queued, schema_version: JOB_STATUS_SCHEMA_VERSION + 1 }, statusSchema, statusSchema).length > 0);
   assert.ok(validate({ job: j, operation: null, receipt: null }, statusSchema, statusSchema).length > 0);
 });
 

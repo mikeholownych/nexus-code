@@ -1,3 +1,5 @@
+import { firstChatModel } from "./model_catalog.js";
+import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
@@ -67,6 +69,7 @@ import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
 import type { SessionApprovalSink } from "./core/denied_approvals.js";
@@ -1668,6 +1671,25 @@ export class AutonomousAgent {
     return this.activeWorktree;
   }
 
+  public restoreSessionWorktree(recovery: TaskRecoveryResult): void {
+    const binding = recovery.state.worktreeBinding;
+    if (!binding) return;
+    if (recovery.worktreeStatus !== "consistent") {
+      throw new Error(`Session worktree binding is ${recovery.worktreeStatus}; the recorded checkout was not opened.`);
+    }
+    this.activeWorktree = {
+      taskId: binding.taskId,
+      worktreePath: binding.worktreePath,
+      branch: binding.branch,
+      kind: binding.kind ?? "task",
+      ...readWorktreeDestination(binding),
+      ...(readWorktreeMergedTip(binding) ? { mergedTip: readWorktreeMergedTip(binding) } : {}),
+    };
+    this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
+    this.switchWorktreeWorkspace(binding.worktreePath);
+  }
+
+
   /**
    * Merges the task checkout into the destination it was created for. The head, ref and checkout recorded at creation
    * (and persisted in the durable binding) are rechecked first: a destination that has only advanced needs
@@ -2534,6 +2556,26 @@ export class AutonomousAgent {
     this.observer = observer;
   }
 
+  public addObserver(observer: AgentObserver | undefined): void {
+    if (!observer) return;
+    const previous = this.observer;
+    if (!previous) {
+      this.observer = observer;
+      return;
+    }
+    const combined: Record<string, unknown> = { ...previous };
+    for (const [key, next] of Object.entries(observer)) {
+      const current = combined[key];
+      combined[key] = typeof current === "function" && typeof next === "function"
+        ? (...args: unknown[]) => {
+            current.apply(previous, args);
+            next.apply(observer, args);
+          }
+        : next;
+    }
+    this.observer = combined as AgentObserver;
+  }
+
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
     return this.completionSummary;
   }
@@ -2811,6 +2853,12 @@ export class AutonomousAgent {
       requirements: reviewCtx.requirements,
       validation: reviewCtx.validation,
     });
+    if (scope === "session") {
+      try {
+        const feedback = listHunkFeedback(this.config.workspace, this.sessionDiff);
+        snapshot.hunkFeedback = { ...feedback, anchors: feedback.anchors.map(({ id, path, index }) => ({ id, path, index })) };
+      } catch { /* Hunk actions require a provable Git candidate and protected journal. */ }
+    }
     const engineeringReview = this.getEngineeringReviewStore().buildDiffAnnotationSummary(snapshot);
     if (engineeringReview) {
       snapshot.engineeringReview = engineeringReview;
@@ -2820,7 +2868,32 @@ export class AutonomousAgent {
         } catch {}
       }
     }
+    if (options.writeArtifact && snapshot.snapshotPath) {
+      writePrivateFile(snapshot.snapshotPath, JSON.stringify(snapshot));
+    }
     return snapshot;
+  }
+
+  /** Invalidate current proof after an approved hunk write, including when undo restores old bytes. */
+  public noteHunkMutation(): void {
+    this.mutationSeq++;
+    if (this.objective) {
+      invalidateVerified(this.objective, "Hunk edit changed the workspace");
+      invalidateValidationChecks(this.objective, "Hunk edit changed the workspace");
+      invalidateContextEvidence(this.objective, "Hunk edit changed the workspace");
+    }
+    this.setUnverifiedChanges(true);
+    this.verificationEvidence = undefined;
+    this.activeValidationReceipt = undefined;
+    this.candidateTracker.invalidateReceipts("Hunk edit changed the workspace");
+    reloadRulesConfigForWorkspace(this.config);
+    const reserves = this.getContextReserves();
+    const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+      ...(this.config.rules ? { rules: this.config.rules } : {}),
+      readOnly: Boolean(this.config.readOnly),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.total),
+    });
+    if (rules.contextLimitReached) throw new RulesContextLimitError(rules.warnings);
   }
 
   /** Run an independent, read-only, policy-isolated engineering review over the current change. */
@@ -6026,6 +6099,41 @@ export class AutonomousAgent {
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
   }
 
+  private prefixSourceRevision?: string;
+  private prefixPromptDigest?: string;
+
+  /** Revalidate persisted or previously assembled policy before each main request. */
+  private refreshPromptPrefix(): string {
+    const trusted = isWorkspaceTrusted(this.config.workspace);
+    // Normal CLI configurations retain the operator flags needed to reload rules settings.
+    if (this.isolatedSystemPrompt === undefined && this.config.rulesFlags !== undefined) {
+      reloadRulesConfigForWorkspace(this.config);
+    }
+    const reserves = this.getContextReserves();
+    const rules = this.isolatedSystemPrompt !== undefined || this.config.rulesConfigError ? undefined
+      : resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+    const knowledge = this.isolatedSystemPrompt === undefined ? this.knowledge?.exportPromptSection() : undefined;
+    const revision = createHash("sha256").update(JSON.stringify([
+      trusted, Boolean(this.config.readOnly), rules?.generation, rules?.prompt, this.config.rulesConfigError,
+      knowledge, this.role, Boolean(this.objective?.requirements.length), this.isolatedSystemPrompt,
+    ])).digest("hex");
+    const first = this.messages[0];
+    const currentDigest = first?.role === "system" && typeof first.content === "string"
+      ? createHash("sha256").update(first.content).digest("hex") : undefined;
+    if (revision !== this.prefixSourceRevision || !currentDigest || currentDigest !== this.prefixPromptDigest) {
+      const prompt = this.buildSystemPrompt();
+      const replacement: ChatMessage = { role: "system", content: prompt };
+      this.messages = first?.role === "system" ? [replacement, ...this.messages.slice(1)] : [replacement, ...this.messages];
+      this.prefixSourceRevision = revision;
+      this.prefixPromptDigest = createHash("sha256").update(prompt).digest("hex");
+    }
+    return revision;
+  }
+
   private buildSystemPrompt(): string {
     if (this.isolatedSystemPrompt !== undefined) {
       this.memoryPromptProvenance = undefined;
@@ -6314,7 +6422,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.pendingModelDetection = (async () => {
       try {
         const models = await this.client.listModels();
-        if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+        const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
       } catch {
         // Keep the placeholder; the request will surface the connection problem.
       }
@@ -6328,7 +6437,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.modelDetectionDeferred = false;
     try {
       const models = await this.client.listModels();
-      if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+      const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
     } catch {
       // Keep the placeholder; the request will surface the connection problem.
     }
@@ -6938,7 +7048,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let assistantMessage: ChatMessage;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
+      const prefixRevision = this.refreshPromptPrefix();
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
+activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       let dispatchedMessages: ChatMessage[] = [];
       let dispatchedTools: ToolDefinition[] = [];
       try {
@@ -7042,6 +7154,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let inputState = state;
       for (const call of parsed.toolCalls) {
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
@@ -7175,7 +7288,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const response = await submit();
-      this.safeEndTraceSpan(span, "ok");
+      this.safeEndTraceSpan(span, "ok", promptPrefixTraceAttributes(client.getPromptPrefixMeasurement?.()));
       return response;
     } catch (error) {
       this.safeEndTraceSpan(span, "error");
