@@ -324,8 +324,13 @@ export class SidecarClient {
     const id = this.nextId();
     try {
       const result = await this.request({ type: "session.resume", id, session }, id, "session.resumed");
+      if (result.session !== session) throw new SidecarClientError("PROTOCOL_ERROR", "resumed session identity does not match the request");
       this.resumeUnconfirmed = false;
       return result;
+    } catch (error) {
+      // These responses are emitted before the server changes the live session.
+      if (error instanceof SidecarClientError && (error.code === "NOT_FOUND" || error.code === "NOT_PERMITTED")) this.resumeUnconfirmed = false;
+      throw error;
     } finally { this.resuming = false; }
   }
 

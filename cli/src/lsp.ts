@@ -305,8 +305,9 @@ function findCommand(cmd: string, pathVar: string, cwd: string): string | null {
   return null;
 }
 
-const timedOut = (err: unknown): boolean => (err as any)?.code === "LSP_TIMEOUT";
-const cancelled = (err: unknown): boolean => (err as any)?.code === "LSP_CANCELLED";
+const errorCode = (err: unknown): unknown => err !== null && typeof err === "object" && "code" in err ? err.code : undefined;
+const timedOut = (err: unknown): boolean => errorCode(err) === "LSP_TIMEOUT";
+const cancelled = (err: unknown): boolean => errorCode(err) === "LSP_CANCELLED";
 /** LSP `ServerCancelled`: the server abandoned a pull request; its data says whether to ask again. */
 const SERVER_CANCELLED = -32802;
 /** JSON-RPC: the answer to a server request this client does not implement, and to one it cannot take. */
@@ -333,10 +334,20 @@ const SEVERITIES = ["error", "warning", "information", "hint"] as const;
 export const LSP_DEFAULT_SEVERITY: LspDiagnostic["severity"] = "error";
 
 /** A protocol range with whole, non-negative numbers, or null when it is not one. */
-function toRange(range: any): LspRange | null {
-  const position = (p: any): LspPosition | null => (Number.isSafeInteger(p?.line) && p.line >= 0 && Number.isSafeInteger(p?.character) && p.character >= 0 ? { line: p.line, character: p.character } : null);
-  const start = position(range?.start);
-  const end = position(range?.end);
+function protocolRecord(value: unknown): Record<string, unknown> {
+  return value !== null && typeof value === "object" ? value as Record<string, unknown> : {};
+}
+
+function toRange(range: unknown): LspRange | null {
+  const position = (value: unknown): LspPosition | null => {
+    const p = protocolRecord(value);
+    return typeof p.line === "number" && Number.isSafeInteger(p.line) && p.line >= 0 &&
+      typeof p.character === "number" && Number.isSafeInteger(p.character) && p.character >= 0
+      ? { line: p.line, character: p.character } : null;
+  };
+  const r = protocolRecord(range);
+  const start = position(r.start);
+  const end = position(r.end);
   return start && end ? { start, end } : null;
 }
 
@@ -349,18 +360,23 @@ interface DiagnosticList {
 }
 
 /** `toModel`: a range as the server counts it, to the model's unit (`LspClient.incoming`). */
-function toDiagnostics(items: any[], toModel: (range: LspRange) => LspRange): DiagnosticList {
-  const severity = (d: any): number => Number.isInteger(d?.severity) && d.severity >= 1 && d.severity <= 4 ? d.severity : 1;
-  const rank = (d: any): number => severity(d) - 1;
-  // Over the bound, the most severe are the ones kept (in the server's order among equals): the first fifty hints must not hide the error after them.
+function toDiagnostics(items: unknown[], toModel: (range: LspRange) => LspRange): DiagnosticList {
+  const severity = (value: unknown): number => {
+    const n = protocolRecord(value).severity;
+    return typeof n === "number" && Number.isInteger(n) && n >= 1 && n <= 4 ? n : 1;
+  };
+  const rank = (value: unknown): number => severity(value) - 1;
   const kept = items.length > LSP_MAX_DIAGNOSTICS ? [...items].sort((a, b) => rank(a) - rank(b)).slice(0, LSP_MAX_DIAGNOSTICS) : items;
-  const list = kept.map((d: any): LspDiagnostic => ({
-    range: toModel(toRange(d?.range) ?? NO_RANGE),
-    severity: SEVERITIES[rank(d)] ?? LSP_DEFAULT_SEVERITY,
-    message: String(d?.message ?? "").slice(0, LSP_MAX_DIAGNOSTIC_TEXT),
-    source: typeof d?.source === "string" ? d.source.slice(0, LSP_MAX_LABEL) : undefined,
-    ...(typeof d?.code === "number" ? { code: d.code } : d?.code !== undefined && d?.code !== null ? { code: String(d.code).slice(0, LSP_MAX_LABEL) } : {}),
-  }));
+  const list = kept.map((value): LspDiagnostic => {
+    const d = protocolRecord(value);
+    return {
+      range: toModel(toRange(d.range) ?? NO_RANGE),
+      severity: SEVERITIES[rank(value)] ?? LSP_DEFAULT_SEVERITY,
+      message: String(d.message ?? "").slice(0, LSP_MAX_DIAGNOSTIC_TEXT),
+      source: typeof d.source === "string" ? d.source.slice(0, LSP_MAX_LABEL) : undefined,
+      ...(typeof d.code === "number" ? { code: d.code } : d.code !== undefined && d.code !== null ? { code: String(d.code).slice(0, LSP_MAX_LABEL) } : {}),
+    };
+  });
   return { list, omitted: items.length - list.length };
 }
 

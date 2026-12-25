@@ -451,7 +451,7 @@ test("gate inspection replies and errors reach only their caller and use no stre
       const gateReply = async () => {
         const gate = f.commands().filter((command) => command.type === "gate.status").at(-1);
         await f.say(outcome === "success"
-          ? { type: "gate.status.result", id: gate.id, status: { ok: true } }
+          ? { type: "gate.status.result", id: gate.id, status: { schema_version: 1, valid: false, reason: "absent", branch: null, head: null, tree: null, checked_at: "now" } }
           : { type: "error", id: gate.id, code: "NOT_FOUND", message: "no such workspace" });
       };
       const inspect = async () => {

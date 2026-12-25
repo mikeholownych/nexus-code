@@ -1579,15 +1579,26 @@ export class SidecarServer {
     let session: SessionData | null;
     try {
       session = preloadedSession ?? (!id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id));
-    } catch (err: any) {
-      return { ok: false, message: err.message };
+    } catch (err: unknown) {
+      return { ok: false, message: errorText(err) };
     }
     if (!session) return { ok: false, message: `Session not found: ${id || "latest"}` };
     if (!Array.isArray(session.messages)) return { ok: false, message: `Session ${session.id} is unreadable: it has no message list.` };
     if (protocolRequestId && session.workspace && path.resolve(session.workspace) !== path.resolve(this.app.getConfig().workspace ?? process.cwd())) {
       return { ok: false, message: "The requested session belongs to a different workspace." };
     }
-    if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    const agent = this.app.getAgent();
+    const recovery = manager.recoverLoadedSession(session, {
+      expectedWorkspace: this.app.getConfig().workspace,
+      workspacePaths: [agent.getWorkspacePathIdentity()],
+      candidateTracker: agent.getCandidateTracker(),
+      worktreeManager: agent.getWorktreeManager(),
+      authorityEngine: agent.getAuthorityEngine(),
+      currentConfig: { readOnly: this.app.getConfig().readOnly, fullAccess: this.app.getConfig().fullAccess },
+    });
+    if (recovery.state.worktreeBinding) agent.restoreSessionWorktree(recovery);
+    else if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    else return { ok: false, message: `Session workspace is unavailable: ${session.workspace || "unknown"}` };
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.childStream.clear();
     this.childSubscriptions.clear();
@@ -1709,10 +1720,10 @@ export class SidecarServer {
       } else if (m.role === "assistant") {
         if (complete ? body.length > 0 : body.trim()) entries.push({ role: "assistant", text: body });
         for (const call of m.tool_calls ?? []) {
-          let args: Record<string, any> = {};
+          let args: Record<string, unknown> = {};
           try {
             const parsed: unknown = JSON.parse(call.function.arguments || "{}");
-            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, any>;
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
           } catch {}
           const toolCallId = `hist-${++toolSequence}`;
           if (historyToolIds.has(call.id)) unpairedToolResult = true;

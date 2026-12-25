@@ -355,7 +355,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       const operatorMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
-        nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" },
+        ...{ nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" } },
       };
       this.messages.push(operatorMessage);
       this.memoryTurnStartMarker = operatorMessage;

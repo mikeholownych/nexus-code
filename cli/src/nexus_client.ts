@@ -221,6 +221,8 @@ export class NexusClient implements AsyncDisposable {
 
   /** Returns the sidecar's evidence receipt unchanged. */
   async receipt(): Promise<Receipt> {
+    if (this.resuming) throw new NexusClientError("BUSY", "session resume is in progress");
+    if (this.sessionUnconfirmed) throw new NexusClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
     try {
@@ -246,12 +248,15 @@ export class NexusClient implements AsyncDisposable {
       this.checkReply({ type: "session.resume", id: "", session: sessionId }, result, "session.resumed");
       this.sessionUnconfirmed = false;
     } catch (error) {
+      if (error instanceof SidecarClientError && (error.code === "NOT_FOUND" || error.code === "NOT_PERMITTED")) this.sessionUnconfirmed = false;
       throw this.fromTurn(error);
     } finally { this.resuming = false; }
   }
 
   /** Verifies the current sidecar session's flight-recorder log and returns its explicit verdict. */
   async verifyReceiptChain(): Promise<ChainVerdict> {
+    if (this.resuming) throw new NexusClientError("BUSY", "session resume is in progress");
+    if (this.sessionUnconfirmed) throw new NexusClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
     if (this.options.experimental !== true || !this.negotiatedExperimental.has("receipt.verify")) {

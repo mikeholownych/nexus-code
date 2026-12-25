@@ -421,6 +421,7 @@ const FIX_REPLIES: Reply[] = [
 function sidecarEnv(home: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, XDG_CONFIG_HOME: `${home}/.config`, XDG_DATA_HOME: `${home}/.local/share`, XDG_STATE_HOME: `${home}/.local/state`, XDG_CACHE_HOME: `${home}/.cache`, GIT_CONFIG_GLOBAL: `${home}/gitconfig` };
   for (const key of Object.keys(env)) if (/^(LOCAL_LLM_|LOCAL_HARNESS_|NEXUS_)/.test(key)) delete env[key];
+  if (process.env.NEXUS_CORE_BIN) env.NEXUS_CORE_BIN = process.env.NEXUS_CORE_BIN;
   delete env.NODE_TEST_CONTEXT;
   return env;
 }
@@ -431,7 +432,7 @@ async function realTurn(replies: Reply[], onApproval: "approve" | undefined): Pr
   const home = makeHome();
   let pid: number | undefined;
   try {
-    const client = await spawnSidecar({ workspace: repo, endpoint: gateway.url, model: "m", deliverableFiles: ["math.js"], extraArgs: ["-s", "8", "--no-continuation"], env: sidecarEnv(home), readyTimeoutMs: 120_000 });
+    const client = await spawnSidecar({ workspace: repo, endpoint: gateway.url, model: "m", authoritativeVerifier: "npm test", deliverableFiles: ["math.js"], extraArgs: ["-s", "8", "--no-continuation"], env: sidecarEnv(home), readyTimeoutMs: 120_000 });
     pid = client.pid;
     const written: any[] = [];
     // What actually reached the sidecar's stdin, read from the child's own pipe.
@@ -459,8 +460,8 @@ test("a real sidecar through the lib completes a VERIFIED task, each request app
   assert.equal(run.outcome, "VERIFIED");
   assert.equal(run.math, "exports.add = (a, b) => a + b;\n");
   const approves = run.written.filter((command) => command.type === "approve");
-  // The model's two commands, and the verifier the sidecar found (npm test), which it runs before the first change.
-  assert.deepEqual(run.approvals, ["run_command", "verifier", "run_command"], "one request per call: an approval never carried over to the next");
+  // The model runs two commands, then the configured verifier runs npm test.
+  assert.deepEqual(run.approvals, ["run_command", "run_command", "verifier"], "one request per call: an approval never carried over to the next");
   assert.equal(approves.length, 3);
   assert.ok(approves.every((command) => command.always === false), "approve-once only");
   assert.equal(run.written.some((command) => command.always === true), false);
