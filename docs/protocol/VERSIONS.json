@@ -138,5 +138,10 @@
     "protocol": 1,
     "schemaSha256": "c2b496ef98230c0e517ce72b8f24fdb249375ad5dd6d6626e17d5e976b20b539",
     "note": "Add optional opaque destination identity to model references. Existing protocol v1 fields retain their meaning."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "a2c6bcd31ffcf12d7410d72f488d90f8df8e80284fa79cc0927f67a061d73727",
+    "note": "Combine sandbox posture and current sidecar protocol additions; existing fields retain their meaning."
   }
 ]

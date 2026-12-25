@@ -129,6 +129,8 @@ export interface HarnessConfig {
   /** Operator approval-persistence settings (`[approval]` in nexus.toml; `retain_denied_diffs` defaults to true). */
   approval?: { retainDeniedDiffs?: boolean };
   yes?: boolean;             // Run non-interactively without confirmation prompts (forces auto mode)
+  /** Explicit operator CLI opt-in. Never loaded from workspace configuration. */
+  dangerouslyBypassApprovalsAndSandbox?: boolean;
   fullAccess?: boolean;      // Broad full-access mode executing without confirmation prompts (AUTH-007, AUTH-008)
   taskClass?: string;        // Routing hint sent to the gateway as X-Task-Class (e.g. "review", "architecture")
   plannerTaskClass?: string; // Same, for the planner client

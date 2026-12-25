@@ -63,7 +63,10 @@ function collectDeliverableFile(value: string, previous: string[] = []): string[
 /** Configuration errors (unknown provider, missing model or base URL) end the command with a message, not a trace. */
 function buildConfig(options: any): HarnessConfig {
   try {
-    return buildConfigOrThrow(options);
+    const dangerousBypass = options.dangerouslyBypassApprovalsAndSandbox === true || options.dangerouslySkipPermissions === true;
+    const config = buildConfigOrThrow(options, { dangerousBypass });
+    if (dangerousBypass) console.error("WARNING: DANGEROUS BYPASS active. Approvals and sandboxing are disabled.");
+    return config;
   } catch (err: any) {
     console.error(pc.red(`Configuration error: ${formatDiagnosticForOutput(err)}`));
     process.exit(2);
@@ -432,6 +435,8 @@ program
   .option("-r, --resume [id]", "Resume previous session (defaults to latest if id omitted)")
   .option("--fork-session <id>", "Start in a new copy of the named session (the original is never changed; prints the new id)")
   .option("--fork-at <n>", "With --fork-session: copy only the first n messages (default: all)")
+  .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run commands without sandbox or approval prompts")
+  .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
   .option("--approve", "Require human approval before destructive actions (edits, shell commands)")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -515,6 +520,8 @@ program
   .option("--planner-endpoint <url>", "Dedicated inference endpoint for planner model")
   .option("--coder-model <name>", "High-throughput model for surgical code implementation (Qwen 2.5 Coder)")
   .option("--coder-endpoint <url>", "Dedicated inference endpoint for coder model")
+  .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run commands without sandbox or approval prompts")
+  .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
   .option("--approve", "Require human approval before destructive actions (edits, shell commands)")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -558,6 +565,8 @@ program
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
   .option("--read-only", "Reject all mutating tool executions and commands")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
+  .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run commands without sandbox or approval prompts")
+  .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
   .option("--approve", "Require human approval before destructive actions (forces review mode)")
   .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
   .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")

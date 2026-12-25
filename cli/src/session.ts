@@ -62,6 +62,8 @@ export interface SessionData extends DurableTaskState {
   id: string;
   workspace: string;
   model: string;
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
 }
 
 export interface SessionIndexEntry {
@@ -265,6 +267,7 @@ export class SessionManager {
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
+      ...((session.sandbox_mode === "dangerously_bypassed" || previous?.sandbox_mode === "dangerously_bypassed") ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
       createdAt: session.createdAt || previous?.createdAt || now,
       updatedAt: now,
@@ -304,7 +307,7 @@ export class SessionManager {
       ...(session.verificationConfigAttempts !== undefined ? { verificationConfigAttempts: session.verificationConfigAttempts } : {}),
       ...(session.commandRuleDecisions !== undefined ? { commandRuleDecisions: session.commandRuleDecisions } : {}),
       ...(session.history !== undefined ? { history: session.history } : {}),
-      ...(session.forkedFrom !== undefined ? { forkedFrom: session.forkedFrom } : {}),
+      ...(session.forkedFrom ?? previous?.forkedFrom ? { forkedFrom: session.forkedFrom ?? previous?.forkedFrom } : {}),
     };
 
     this.stateManager.saveTaskState(fullState, selectedWorkspace ? [selectedWorkspace] : []);
@@ -559,7 +562,8 @@ export class SessionManager {
           ...(source.durableNotes !== undefined ? { durableNotes: source.durableNotes } : {}),
           ...(source.activePlan ? { activePlan: source.activePlan } : {}),
           ...(whole && source.objective !== undefined ? { objective: source.objective } : {}),
-          forkedFrom: { sessionId: source.id, atMessage, at },
+          forkedFrom: { sessionId: source.id, atMessage, at,
+            ...(source.sandbox_mode === "dangerously_bypassed" || source.forkedFrom?.sourceBypass ? { sourceBypass: true as const } : {}) },
         }, undefined, forkWorktree ? WorkspacePath.fromSelectedWorkspace(forkWorktree.manager.getGitRoot()) : undefined);
       } catch (err) {
         if (this.stateManager.hasTaskState(id)) {

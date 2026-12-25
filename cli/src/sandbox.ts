@@ -1,3 +1,4 @@
+import { readSmallFile, MAX_POINTER_BYTES } from "./core/checkout_trust.js";
 import { execFileSync } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -422,6 +423,75 @@ export function isDockerAvailable(): boolean {
 
 const SEATBELT_EXECUTABLE = "/usr/bin/sandbox-exec";
 
+/** Resolve a linked checkout without invoking Git or trusting repository configuration. */
+export function linkedWorktreeMetadata(workspace: string): { common: string; gitDir: string; objects: string } | undefined {
+  try {
+    const root = fs.realpathSync(workspace);
+    const marker = path.join(root, ".git");
+    const contents = readSmallFile(marker, MAX_POINTER_BYTES);
+    if (contents === undefined) return undefined;
+    const match = /^gitdir: ([^\r\n]+)\r?\n?$/.exec(contents);
+    if (!match) return undefined;
+    const gitDir = fs.realpathSync(path.resolve(root, match[1]));
+    const common = fs.realpathSync(path.resolve(gitDir, "../.."));
+    if (path.basename(common) !== ".git" || path.dirname(gitDir) !== path.join(common, "worktrees")) return undefined;
+    if ((readSmallFile(path.join(gitDir, "commondir"), MAX_POINTER_BYTES) ?? "").trim() !== "../..") return undefined;
+    const backlink = readSmallFile(path.join(gitDir, "gitdir"), MAX_POINTER_BYTES)?.trim();
+    if (!backlink) return undefined;
+    if (fs.realpathSync(path.resolve(gitDir, backlink)) !== marker) return undefined;
+    const objects = path.join(common, "objects");
+    if (fs.realpathSync(objects) !== objects || !fs.statSync(objects).isDirectory()) return undefined;
+    return { common, gitDir, objects };
+  } catch { return undefined; }
+}
+
+/** Expose only Git's repository format settings, never the host configuration. */
+function maskLinkedConfig(args: string[], linked: { common: string; gitDir: string }): string {
+  const config = path.join(linked.common, "config");
+  const stat = fs.lstatSync(config);
+  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > 64 * 1024) throw new Error("Unsafe linked Git configuration.");
+  const git = trustedSystemTool("git");
+  if (!git) throw new Error("A trusted Git is required to project linked Git configuration.");
+  const entries = execFileSync(git, ["config", "--no-includes", "--file", config, "--null", "--list"], {
+    env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent" }, timeout: 2000, maxBuffer: 64 * 1024, encoding: "utf8",
+  }).split("\0").filter(Boolean).map(entry => {
+    const split = entry.indexOf("\n");
+    return split < 0 ? [entry.toLowerCase(), "true"] as const
+      : [entry.slice(0, split).toLowerCase(), entry.slice(split + 1)] as const;
+  });
+  const value = (key: string) => entries.filter(([name]) => name === key).at(-1)?.[1];
+  if (entries.some(([key]) => /^(?:include|includeif)\./.test(key) ||
+      (key.startsWith("extensions.") && !["extensions.objectformat", "extensions.worktreeconfig"].includes(key)))) {
+    throw new Error("Unsupported linked Git repository configuration.");
+  }
+  const version = value("core.repositoryformatversion") ?? "0";
+  const format = value("extensions.objectformat");
+  const worktreeConfig = value("extensions.worktreeconfig");
+  if (!["0", "1"].includes(version) || (format !== undefined && !["sha1", "sha256"].includes(format)) ||
+      (worktreeConfig !== undefined && !["true", "false", "yes", "no", "on", "off", "1", "0"].includes(worktreeConfig.toLowerCase()))) {
+    throw new Error("Unsupported linked Git repository format.");
+  }
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-git-config-"));
+  try {
+    const projected = path.join(dir, "config");
+    let contents = `[core]\n\trepositoryformatversion = ${version}\n\tbare = false\n`;
+    if (format || worktreeConfig) {
+      contents += "[extensions]\n";
+      if (format) contents += `\tobjectformat = ${format}\n`;
+      if (worktreeConfig) contents += `\tworktreeconfig = ${worktreeConfig}\n`;
+    }
+    fs.writeFileSync(projected, contents, { mode: 0o600, flag: "wx" });
+    args.push("--ro-bind", projected, config);
+    const worktree = path.join(linked.gitDir, "config.worktree");
+    try {
+      const entry = fs.lstatSync(worktree);
+      if (!entry.isFile() || entry.isSymbolicLink()) throw new Error("Unsafe linked Git worktree configuration.");
+      args.push("--dev-bind", "/dev/null", worktree);
+    } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
+    return dir;
+  } catch (error) { fs.rmSync(dir, { recursive: true, force: true }); throw error; }
+}
+
 function resolveSeatbeltWorkspace(workspace: string): string {
   const resolved = path.resolve(workspace);
   try { return fs.realpathSync(resolved); } catch { /* retain paths for workspaces planned before creation */ }
@@ -447,6 +517,7 @@ export function seatbeltCommand(cmd: string, workspace: string, options: Pick<Sa
 }
 
 function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
+  if (linkedWorktreeMetadata(absWorkspace)) throw new Error("Seatbelt cannot safely isolate linked Git configuration; use Bubblewrap on Linux or a standalone checkout.");
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
@@ -488,7 +559,21 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   for (const parent of pathParents) {
     allow.push(`(allow file-read-metadata (literal ${quoteProfilePath(parent)}))`);
   }
+  const linked = linkedWorktreeMetadata(absWorkspace);
+  if (linked) {
+    allow.push(`(allow file-read* (subpath ${quoteProfilePath(linked.common)}))`);
+    if (tempDirectory && options.readOnlyHost) allow.push(`(allow file-read* (subpath ${quoteProfilePath(tempDirectory)}))`);
+    if (!options.readOnlyHost) {
+      for (const dir of [linked.gitDir, linked.objects]) {
+        allow.push(`(allow file-write* (subpath ${quoteProfilePath(dir)}))`);
+      }
+    }
+  }
   const deny: string[] = [];
+  if (linked) {
+    // Keep repository-local configuration private while retaining the linked worktree metadata Git needs.
+    deny.push(`(deny file-read* (literal ${quoteProfilePath(path.join(linked.common, "config"))}))`);
+  }
   const hardVisibilityMasks = new Set(directoriesToHide(state.root));
   const verifierMasks = new Set(directoriesToHide(undefined, options.hideDirectories));
   const visibilityMasks = new Set([...hardVisibilityMasks, ...verifierMasks]);
@@ -583,10 +668,14 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);
   }
+  if (linked) for (const config of [path.join(linked.common, "config"), path.join(linked.gitDir, "config.worktree")]) {
+    allow.push(`(deny file-read* (literal ${quoteProfilePath(config)}))`);
+  }
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
+  const scopedCommand = command;
   const script = tempDirectory && !options.readOnlyHost
-    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
-    : command;
+    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(scopedCommand)}`
+    : scopedCommand;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), shell, "-c", script];
 }
 
@@ -1290,6 +1379,10 @@ export function wrapSandboxedCommand(
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
+    if (linkedWorktreeMetadata(absWorkspace)) {
+      const reason = "Seatbelt cannot safely isolate linked Git configuration; use a standalone checkout.";
+      return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "policy", reason } };
+    }
     if (networkRequested) {
       const reason = "Proxy-only network access is currently available only with Bubblewrap; Seatbelt network opt-in is refused.";
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "network", reason } };
@@ -1300,7 +1393,8 @@ export function wrapSandboxedCommand(
     }
     let tempDirectory: string | undefined;
     try {
-      tempDirectory = options.readOnlyHost ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
+      tempDirectory = options.readOnlyHost && !linkedWorktreeMetadata(absWorkspace)
+        ? undefined : (dependencies.createSeatbeltTempDirectory ?? createSeatbeltTempDirectory)();
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       const reason = `macOS Seatbelt could not allocate its temporary policy directory: ${detail}; no command was run.`;
@@ -1330,6 +1424,7 @@ export function wrapSandboxedCommand(
       };
     }
 
+    let linkedConfigDir: string | undefined;
     const userHome = path.resolve(process.env.HOME || os.homedir());
     const architecture: SeccompArchitecture | undefined = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "aarch64" : undefined;
     if (!architecture) {
@@ -1378,7 +1473,11 @@ export function wrapSandboxedCommand(
       }
 
       bwrapArgs.push("--tmpfs", "/");
+      const linked = linkedWorktreeMetadata(absWorkspace);
       const knownDirectories = new Set<string>(["/"]);
+      const linkedNeedsLaterCreation = linked && (isPathWithin(linked.common, "/tmp") ||
+        (userHome !== "/" && isPathWithin(linked.common, userHome)));
+      if (linked && !linkedNeedsLaterCreation) appendDirectoryTree(bwrapArgs, linked.common, knownDirectories);
       for (const mountpoint of ["/dev", "/proc", "/tmp"]) {
         appendDirectoryTree(bwrapArgs, mountpoint, knownDirectories);
       }
@@ -1410,9 +1509,17 @@ export function wrapSandboxedCommand(
         const containingMount = homeIsUsable && isPathWithin(absWorkspace, userHome) ? userHome : "/tmp";
         appendDirectoryTree(bwrapArgs, absWorkspace, new Set(["/", containingMount]));
       }
+      if (linked) {
+        if (linkedNeedsLaterCreation) {
+          const containingMount = userHome !== "/" && isPathWithin(linked.common, userHome) ? userHome : "/tmp";
+          appendDirectoryTree(bwrapArgs, linked.common, new Set(["/", containingMount]));
+        }
+        bwrapArgs.push("--ro-bind", linked.common, linked.common);
+      }
       // Bind through inherited fd 3 so a rename or replacement of the source
       // pathname cannot redirect Bubblewrap to a different directory.
       bwrapArgs.push("--ro-bind", "/proc/self/fd/3", absWorkspace);
+      if (linked) linkedConfigDir = maskLinkedConfig(bwrapArgs, linked);
       const workspaceOverlays = sandboxWorkspaceOverlays(absWorkspace);
       // A read-only workspace cannot plant missing credentials. Overlay only existing
       // mount points, since bwrap cannot create a target inside the read-only bind.
@@ -1460,7 +1567,14 @@ export function wrapSandboxedCommand(
       // HOME=/ means the host root remains visible read-only in this profile. If
       // Nexus credentials already exist there, mask them before binding a workspace.
       if (userHome === "/" && fs.existsSync("/.config/nexus")) bwrapArgs.push("--tmpfs", "/.config/nexus");
+      const linked = linkedWorktreeMetadata(absWorkspace);
+      if (linked) {
+        // Keep shared refs, configuration and hooks read-only.
+        bwrapArgs.push("--ro-bind", linked.common, linked.common,
+          "--bind", linked.gitDir, linked.gitDir, "--bind", linked.objects, linked.objects);
+      }
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
+      if (linked) linkedConfigDir = maskLinkedConfig(bwrapArgs, linked);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
       // The workspace bind above would re-expose credential paths when the workspace is, or contains, $HOME.
@@ -1473,7 +1587,23 @@ export function wrapSandboxedCommand(
       // environment, so a sandboxed command cannot see the operator's credentials either (read-only branch above
       // already starts from --clearenv with a fixed PATH/HOME).
       bwrapArgs.push("--clearenv");
-      for (const [name, value] of Object.entries(buildCommandEnvironment())) {
+      const commandEnv = buildCommandEnvironment();
+      // Resolve a workspace-local Cargo target through existing symlinks before passing it to the shell.
+      const target = commandEnv.CARGO_TARGET_DIR;
+      if (target && path.isAbsolute(target)) {
+        const absolute = path.resolve(target);
+        let parent = absolute;
+        const suffix: string[] = [];
+        while (!fs.existsSync(parent) && parent !== path.dirname(parent)) {
+          suffix.unshift(path.basename(parent));
+          parent = path.dirname(parent);
+        }
+        try {
+          const canonical = path.join(fs.realpathSync(parent), ...suffix);
+          if (isPathWithin(canonical, absWorkspace)) commandEnv.CARGO_TARGET_DIR = canonical;
+        } catch { /* leave an unresolved target unchanged */ }
+      }
+      for (const [name, value] of Object.entries(commandEnv)) {
         bwrapArgs.push("--setenv", name, value);
       }
     }
@@ -1509,6 +1639,7 @@ export function wrapSandboxedCommand(
       const detail = String(error instanceof Error ? error.message : error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 240);
       const reason = `Bubblewrap seccomp filter setup failed; no command was run: ${detail}`;
       if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+      if (linkedConfigDir) fs.rmSync(linkedConfigDir, { recursive: true, force: true });
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
     bwrapArgs.push("--seccomp", String(seccompFd));
@@ -1535,6 +1666,7 @@ export function wrapSandboxedCommand(
     const cleanup = () => {
       try { seccomp.close(); } finally {
         if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
+        if (linkedConfigDir) fs.rmSync(linkedConfigDir, { recursive: true, force: true });
       }
     };
     const hostProxyEnvironment: Record<string, string> = {};

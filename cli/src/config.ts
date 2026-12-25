@@ -466,8 +466,8 @@ function configuredBatchVerifierCommands(): string[] | undefined {
  * The configuration for these options, under the managed policy of this process (GV-1). A managed policy file that
  * exists and cannot be used throws `ManagedPolicyError`: nothing is configured without it.
  */
-export function buildConfig(options: any): HarnessConfig {
-  return buildConfigWithPolicy(options, managedPolicy());
+export function buildConfig(options: any, operatorCli: { dangerousBypass?: boolean } = {}): HarnessConfig {
+  return buildConfigWithPolicy(options, managedPolicy(), operatorCli);
 }
 
 /**
@@ -475,10 +475,19 @@ export function buildConfig(options: any): HarnessConfig {
  * precedence (flags, environment, settings files), so nothing the operator or a project sets outranks it: what the
  * policy disables is refused when it was asked for explicitly, and what it requires is switched on.
  */
-export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): HarnessConfig {
+export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, operatorCli: { dangerousBypass?: boolean } = {}): HarnessConfig {
   // A build that is refused part-way must not leave the network choice of an earlier build in force.
   setSandboxNetworkFlag(false);
   setSandboxNetworkProfile(undefined);
+  const dangerousBypass = operatorCli.dangerousBypass === true;
+  const modeOption = options.mode ? String(options.mode).trim().toLowerCase() : undefined;
+  if (!dangerousBypass && (options.dangerouslyBypassApprovalsAndSandbox || options.dangerouslySkipPermissions)) {
+    throw new Error("Dangerous bypass requires an explicit CLI flag.");
+  }
+  if (dangerousBypass && (options.readOnly || options.approve || (modeOption === "read-only" || modeOption === "review") ||
+      options.worktree || options.worktreeBranch !== undefined || options.sandbox !== undefined || options.sandboxNetwork)) {
+    throw new Error("Dangerous bypass cannot be combined with read-only, approval, sandbox, or worktree options.");
+  }
   if (operatorJsonOperationPolicyError) throw operatorJsonOperationPolicyError;
   // `appliance: true` resolves the appliance connection regardless of any provider selection (the model picker's
   // appliance entry).
@@ -517,7 +526,6 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   let readOnly = Boolean(options.readOnly);
   const yes = Boolean(options.yes);
   const approve = Boolean(options.approve);
-  const modeOption = options.mode ? String(options.mode).trim().toLowerCase() : undefined;
   const envMode = (operatorSetting("NEXUS_APPROVAL_MODE") || process.env.NEXUS_APPROVAL_MODE)?.trim().toLowerCase();
 
   let approvalMode: ApprovalMode;
@@ -530,6 +538,11 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     // An explicit read-only request wins over --yes, --approve and --full-access on the same command line.
     approvalMode = "read-only";
     fullAccess = false;
+  } else if (dangerousBypass) {
+    approvalMode = "auto";
+    fullAccess = true;
+    modeOrigin = "--dangerously-bypass-approvals-and-sandbox";
+    fullAccessOrigin = modeOrigin;
   } else if (yes) {
     approvalMode = "auto";
     fullAccess = true;
@@ -562,13 +575,14 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const networkEnv = /^(1|true|yes|on)$/i.test((operatorSetting("NEXUS_SANDBOX_NETWORK") ?? "").trim());
   const expanded = expandSandboxProfile(options, networkEnv);
   for (const notice of expanded.notices) warnOnce(notice);
+  if (dangerousBypass && expanded.profile) throw new Error("Dangerous bypass cannot be combined with a sandbox profile.");
   if (expanded.profile === ":read-only") {
     // :read-only is the read-only profile; it wins like --read-only and must not be weakened by --yes/--approve.
     readOnly = true;
     approvalMode = "read-only";
     fullAccess = false;
   }
-  let sandbox = expanded.options.sandbox
+  let sandbox = dangerousBypass ? "none" : expanded.options.sandbox
     ? (typeof expanded.options.sandbox === "string" ? expanded.options.sandbox : true)
     : defaultSandboxEngineForPlatform(process.platform);
   if (sandbox === undefined) {
@@ -577,6 +591,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   // GV-1: `sandbox.required` refuses an explicit `none`. The platform engine above is already set, so the policy
   // does not rewrite an unset sandbox to `auto`.
   const sandboxAsked = typeof sandbox === "string" ? (sandbox.trim().toLowerCase() === "none" ? "none" : sandbox) : sandbox ? "auto" : undefined;
+  if (expanded.options.sandboxNetwork && (sandboxAsked === "none" || readOnly)) {
+    throw new Error("--sandbox-network requires an enabled writable sandbox and cannot be used with --sandbox none or read-only mode.");
+  }
+  if (networkEnv && (sandboxAsked === "none" || readOnly)) {
+    warnOnce("NEXUS_SANDBOX_NETWORK is ignored when the sandbox is disabled or read-only.");
+  }
   const sandboxOrigin = expanded.profile ? `--sandbox ${String(options.sandbox)}` : `--sandbox ${String(sandbox)}`;
   const sandboxDecision = clampSandbox(policy, { mode: sandboxAsked, origin: sandboxOrigin });
   if (!sandboxDecision.allowed) throw new Error(sandboxDecision.message);
@@ -596,7 +616,6 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   // configuration build so repeated config construction cannot retain an earlier run's choice.
   setSandboxNetworkFlag(Boolean(expanded.options.sandboxNetwork));
   setSandboxNetworkProfile(profileNetwork);
-  if (expanded.options.sandboxNetwork && !sandbox) warnOnce("--sandbox-network has no effect without --sandbox.");
   if (provider && options.fallback) warnOnce(`--fallback is ignored for provider '${provider}': a provider connection is pinned to its own endpoint.`);
   const fallbackEndpoints = options.fallback && !provider ? options.fallback.split(",").map((s: string) => s.trim()) : undefined;
   const contextLimit = options.contextLimit ? parseInt(options.contextLimit, 10) : (effectiveSetting("NEXUS_CONTEXT_LIMIT") ? parseInt(effectiveSetting("NEXUS_CONTEXT_LIMIT")!, 10) : undefined);
@@ -704,6 +723,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     approvalMode,
     yes,
     fullAccess,
+    ...(dangerousBypass ? { dangerouslyBypassApprovalsAndSandbox: true } : {}),
     ...(rules ? { rules } : {}),
     rulesFlags,
     ...(rulesConfigError ? { rulesConfigError } : {}),

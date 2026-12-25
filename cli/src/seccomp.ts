@@ -17,7 +17,7 @@ const COMMON = [
   ["add_key", 217, EPERM], ["request_key", 218, EPERM], ["keyctl", 219, EPERM],
   ["bpf", 321, EPERM], ["perf_event_open", 298, EPERM], ["userfaultfd", 323, EPERM],
   ["open_by_handle_at", 304, EPERM], ["name_to_handle_at", 303, EPERM], ["setns", 308, EPERM], ["unshare", 272, EPERM],
-  ["io_uring_setup", 425, EPERM], ["io_uring_enter", 426, EPERM], ["io_uring_register", 427, EPERM],
+  ["io_uring_setup", 425, ENOSYS], ["io_uring_enter", 426, EPERM], ["io_uring_register", 427, EPERM],
   // The new mount API shares one syscall number per call on every supported ABI. A namespace-less process cannot use
   // it, but a child from clone(CLONE_NEWUSER) holds full capabilities, so deny it as defence in depth.
   ["open_tree", 428, EPERM], ["move_mount", 429, EPERM], ["fsopen", 430, EPERM], ["fsconfig", 431, EPERM],

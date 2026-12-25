@@ -1449,7 +1449,7 @@ impl LiveState {
                     branch: git.as_ref().map(|git| git.branch.clone()),
                     dirty: git.map_or(0, |git| git.dirty),
                     busy,
-                    posture,
+                    posture: posture.map(|posture| *posture),
                     read_only,
                     context_tokens,
                     context_limit,

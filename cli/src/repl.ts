@@ -171,8 +171,8 @@ export class InteractiveRepl {
     }
     this.config.surface = "repl";
     this.agent.setSurface("repl");
-    this.agent.setApprovalMode(this.approvalMode);
-    if (this.approvalMode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) this.approvalMode = "review";
+    if (!this.agent.setApprovalMode(this.approvalMode)) this.approvalMode = this.agent.getApprovalMode();
+    if (this.approvalMode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) this.setApprovalMode("review");
     // Compaction archives the originals beside the current session before the session names it as committed.
     this.agent.setArchiveSink((compactionId, messages, record) => this.sessionManager.appendArchivedHistory(this.currentSessionId, messages, compactionId, record));
     this.historyFile = path.join(os.homedir(), ".nexus_history");
@@ -212,10 +212,11 @@ export class InteractiveRepl {
     return this.approvalMode;
   }
 
-  public setApprovalMode(mode: ApprovalMode): void {
-    this.agent.setApprovalMode(mode);
-    if (mode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) return;
+  public setApprovalMode(mode: ApprovalMode): boolean {
+    if (mode === "auto" && this.autoModeRefusal("Approval mode 'auto'")) return false;
+    if (!this.agent.setApprovalMode(mode)) return false;
     this.approvalMode = mode;
+    return true;
   }
 
   /**
@@ -341,6 +342,7 @@ export class InteractiveRepl {
       updatedAt: new Date().toISOString(),
       workspace: this.config.workspace,
       model: this.config.model,
+      ...(durableState.sandbox_mode === "dangerously_bypassed" || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       endpoint: persistableEndpoint(this.config.endpoint),
       messages,
       ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
@@ -422,7 +424,8 @@ export class InteractiveRepl {
     const facts = surfaceFacts(this.app, this.currentSessionId);
     const trusted = isWorkspaceTrusted(this.config.workspace, Boolean(this.config.readOnly));
     // SB-1: the one describer; the source is derived from the settings in force, never assumed to be managed policy.
-    const sandboxStatus = sandboxPostureText(sandboxPostureInputFromConfig(this.config));
+    const sandboxStatus = this.config.dangerouslyBypassApprovalsAndSandbox
+      ? "DANGEROUS BYPASS" : sandboxPostureText(sandboxPostureInputFromConfig(this.config));
     const trustStatus = trusted ? "trusted" : "untrusted (nexus trust .)";
     console.log(pc.dim(`mode: ${facts.mode} · sandbox: ${sandboxStatus} · workspace: ${trustStatus}`));
 
@@ -1115,16 +1118,13 @@ export class InteractiveRepl {
             if (autoRefused) {
               console.log(pc.yellow(`${autoRefused}\n`));
             } else if (arg === "auto" || arg === "autonomous") {
-              this.approvalMode = "auto";
-              this.agent.setApprovalMode("auto");
+              if (!this.setApprovalMode("auto")) continue;
               console.log(pc.green("✔ Mode switched to: auto (autonomous tool execution)\n"));
             } else if (arg === "review" || arg === "ask") {
-              this.approvalMode = "review";
-              this.agent.setApprovalMode("review");
+              if (!this.setApprovalMode("review")) continue;
               console.log(pc.yellow("✔ Mode switched to: review (requires user confirmation before changes)\n"));
             } else if (arg === "read-only" || arg === "readonly") {
-              this.approvalMode = "read-only";
-              this.agent.setApprovalMode("read-only");
+              if (!this.setApprovalMode("read-only")) continue;
               console.log(pc.yellow("✔ Mode switched to: read-only (rejects mutating tool executions)\n"));
             } else {
               console.log(`Current mode: ${this.approvalMode === "auto" ? pc.green("auto") : pc.yellow(this.approvalMode)}. Use: /mode auto, /mode review, or /mode read-only\n`);

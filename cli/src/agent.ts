@@ -356,6 +356,7 @@ export class AutonomousAgent {
   private extensionPosture?: { workspace: string; readOnly: boolean };
   /** Full-access intent captured at construction; effective only while the mode permits it and read-only is off. */
   private configuredFullAccess: boolean = false;
+  private hadDangerousBypass = false;
   /** Evidence from the verifier run that covers the current workspace changes. Cleared by any later mutation. */
   private verificationEvidence?: VerificationEvidence;
   private lastTypecheck?: TypecheckEvidence;
@@ -651,6 +652,7 @@ export class AutonomousAgent {
       throw new Error(`Invalid --max-steps value: expected an integer from 1 to ${MAX_CONTINUATION_STEPS}.`);
     }
     this.config = config;
+    this.hadDangerousBypass = Boolean(config.dangerouslyBypassApprovalsAndSandbox);
     this.surface = config.surface || "headless";
     this.primaryWorkspacePathIdentity = WorkspacePath.fromSelectedWorkspace(path.resolve(config.workspace || process.cwd()));
     this.workspacePathIdentity = this.primaryWorkspacePathIdentity;
@@ -1189,9 +1191,15 @@ export class AutonomousAgent {
     this.approvedVerifiers.clear();
   }
 
-  public setApprovalMode(mode: ApprovalMode): void {
+  public setApprovalMode(mode: ApprovalMode): boolean {
+    if (this.config.dangerouslyBypassApprovalsAndSandbox && mode === "review") {
+      const notice = "Review mode requires restarting without dangerous bypass.";
+      if (this.observer?.onNotice) this.observer.onNotice(`[nexus] ${notice}`);
+      else console.warn(`[nexus] ${notice}`);
+      return false;
+    }
     if (this.isolatedReviewer && mode !== "read-only") {
-      return;
+      return false;
     }
     const previousReadOnly = this.isReadOnly();
     // GV-1: a mode that managed policy disables is not entered at runtime (`/mode auto`, an "always" answer). The mode
@@ -1200,7 +1208,7 @@ export class AutonomousAgent {
     if (clamp.notice) {
       if (this.observer?.onNotice) this.observer.onNotice(`[nexus] ${clamp.notice}`);
       else console.warn(`[nexus] ${clamp.notice}`);
-      return;
+      return false;
     }
     // Read-only selected at runtime is a mode choice, not an explicit launch invariant: record that so a later
     // /mode auto or /mode review can deliberately leave it, exactly like --mode read-only.
@@ -1217,6 +1225,7 @@ export class AutonomousAgent {
     this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     this.clearApprovedEgressOrigins();
     this.clearApprovedVerifiers();
+    return true;
   }
 
   /** Read-only configured by an explicit launch or by a deliberate mode choice (not the transient fallback). */
@@ -1339,6 +1348,7 @@ export class AutonomousAgent {
       workspacePath: this.activeWorktree ? this.primaryWorkspacePathIdentity.value : this.workspacePathIdentity.value,
       workspace: this.activeWorktree ? this.primaryWorkspacePathIdentity.value : this.workspacePathIdentity.value,
       model: this.config.model,
+      ...(this.hadDangerousBypass || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       endpoint: persistableEndpoint(this.config.endpoint),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1408,6 +1418,11 @@ export class AutonomousAgent {
         const existing = this.stateManager.loadTaskState(this.currentTaskId);
         state.milestones = existing.milestones || [];
         state.createdAt = existing.createdAt;
+        if (existing.sandbox_mode === "dangerously_bypassed") {
+          this.hadDangerousBypass = true;
+          state.sandbox_mode = "dangerously_bypassed";
+          state.approvals_bypassed = true;
+        }
         if (!state.validationReceipts.length && existing.validationReceipts) {
           state.validationReceipts = existing.validationReceipts;
         }
@@ -2471,6 +2486,7 @@ export class AutonomousAgent {
   }
 
   public resetConversation(): void {
+    this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox);
     this.resumedProviderWaits = [];
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
@@ -3314,6 +3330,7 @@ export class AutonomousAgent {
   public restoreConversation(
     session: {
       messages: ChatMessage[];
+      sandbox_mode?: "dangerously_bypassed";
       unverifiedChangesPending?: boolean;
       objective?: ObjectiveLedger | null;
       findings?: readonly string[] | null;
@@ -3336,6 +3353,7 @@ export class AutonomousAgent {
     // would write the session record without its last turn, history or model, poorer than the one being restored.
     this.restoringConversation = true;
     try {
+      this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || session.sandbox_mode === "dangerously_bypassed");
       this.rememberResumedProviderWait(session.lastTurn);
       this.adoptRecordedModel(session.model, session.endpoint);
       const committedIds: string[] = Array.isArray(session.history?.committedCompactions) ? session.history.committedCompactions.filter((id: unknown): id is string => typeof id === "string") : [];

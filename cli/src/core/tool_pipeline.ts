@@ -513,7 +513,11 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
       recordTestEdit(this.objective, { path: c.path, before: c.beforeText, after: c.afterText ?? "" });
     }
   } : undefined);
-  const verificationAuthority: VerificationEditContext = { role: this.role, fullAccess: policyContext.fullAccess, operator: Boolean(onConfirm) };
+  const verificationAuthority: VerificationEditContext = {
+    role: this.role,
+    fullAccess: policyContext.fullAccess || (Boolean(this.config.dangerouslyBypassApprovalsAndSandbox) && !this.isReadOnly()),
+    operator: Boolean(onConfirm),
+  };
   let verificationEdit = verificationSecurity.verificationEditDecision(toolName, args, verificationAuthority);
   let verificationQuestion: NeedsInputQuestion | undefined;
   if (verificationEdit?.action === "deny" && verificationEdit.needsDecision) {
@@ -629,11 +633,10 @@ export function decideToolCall(this: any, input: ToolApprovalState): ToolApprova
   const ruleAsks = ruleVerdict?.decision === "prompt" && !policyContext.fullAccess;
   if (ruleVerdict && ruleSkipsPrompt && policyAsk) recordRule(ruleVerdict, "allowed without prompt");
   else if (ruleVerdict && ruleAsks && !policyAsk) recordRule(ruleVerdict, "prompted");
-  const askOperator = (policyAsk && !ruleSkipsPrompt)
-    || ruleAsks
-    || verificationEdit?.action === "ask"
-    || injectionAsk
-    || reissuesInterrupted;
+  const askOperator = verificationEdit?.action === "ask" ||
+    (this.config.dangerouslyBypassApprovalsAndSandbox && !human && !reissuesInterrupted
+      ? false
+      : (policyAsk && !ruleSkipsPrompt) || ruleAsks || injectionAsk || reissuesInterrupted);
 
   if (toolName === "activate_skill") {
     const skillName = args?.name;
@@ -885,7 +888,7 @@ export async function confirmToolCall(
     if (human) console.log(`⚠️ ${human.message}`);
     // Where managed policy requires a human or disables automatic approval, a front end's own "approve everything"
     // state must not answer: the operator decides this call.
-    const operatorMustDecide = reissuesInterrupted || Boolean(human) || managed.approval.disable_auto.value;
+    const operatorMustDecide = reissuesInterrupted || Boolean(human) || verificationEdit?.action === "ask" || managed.approval.disable_auto.value;
     let approvalCtx: ApprovalDecisionContext | undefined;
     const approved = await onConfirm(toolName, args, undefined, {
       ...(operatorMustDecide ? { requireOperatorDecision: true } : {}),

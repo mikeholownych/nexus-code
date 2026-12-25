@@ -24,6 +24,10 @@ pub struct PostureInfo {
     pub mode: String,
     pub sandbox: String,
     pub trusted: bool,
+    #[serde(default)]
+    pub sandbox_mode: Option<String>,
+    #[serde(default)]
+    pub approvals_bypassed: bool,
     /// The effective sandbox profile (`:workspace`, `:read-only`, `:network` or `unconfined`). Absent from an older sidecar.
     #[serde(default)]
     pub profile: Option<String>,
@@ -330,7 +334,7 @@ pub enum Event {
         #[serde(default)]
         session: Option<String>,
         #[serde(default)]
-        posture: Option<PostureInfo>,
+        posture: Option<Box<PostureInfo>>,
         /// Surface facts (v1.1.4 I-3); each is absent from older sidecars.
         #[serde(default)]
         read_only: Option<bool>,
@@ -745,6 +749,8 @@ mod tests {
     #[test]
     fn profile_to_show_hides_an_unconfined_profile_when_the_sandbox_text_is_off_or_none() {
         let posture = |sandbox: &str, profile: Option<&str>| PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "review".into(),
             sandbox: sandbox.into(),
             trusted: true,
@@ -817,12 +823,14 @@ mod tests {
                 git: None,
                 busy: false,
                 session: None,
-                posture: Some(PostureInfo {
+                posture: Some(Box::new(PostureInfo {
+                    sandbox_mode: None,
+                    approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: "off".into(),
                     trusted: false,
                     profile: None,
-                }),
+                })),
                 read_only: None,
                 context_tokens: None,
                 context_limit: None,
@@ -846,12 +854,14 @@ mod tests {
                 git: None,
                 busy: false,
                 session: None,
-                posture: Some(PostureInfo {
+                posture: Some(Box::new(PostureInfo {
+                    sandbox_mode: None,
+                    approvals_bypassed: false,
                     mode: "review".into(),
                     sandbox: ":workspace (bwrap, network off, --sandbox :workspace)".into(),
                     trusted: true,
                     profile: Some(":workspace".into()),
-                }),
+                })),
                 read_only: None,
                 context_tokens: None,
                 context_limit: None,
