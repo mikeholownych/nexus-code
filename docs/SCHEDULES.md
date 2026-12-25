@@ -56,7 +56,7 @@ A slot is **missed** when the runner could not serve it: it was not running, the
 
 ## Delivery
 
-Each run's receipt is the job receipt (`schedule_id`, `schedule_occurrence`, `missed`, `unattended: true`). The runner also records the outcome in the schedule (`last outcome`) and writes `<id>.latest.json`, a pointer `{jobId, receipt, outcome, integrationBranch, at}`. Results stay on the job's integration branch; nothing is merged and nothing is written into your checkout.
+Each run's receipt is the job receipt (`schedule_id`, `schedule_occurrence`, `missed`, `unattended: true`). The runner also records the outcome in the schedule (`last outcome`) and writes `<id>.latest.json`, a pointer `{jobId, receipt, outcome, integrationBranch, at}`. `status` shows the pointer only when it names a job of the current schedule instance and says on stderr when it ignores one; `add` clears files an interrupted removal left under the same name, and says so. Results stay on the job's integration branch; nothing is merged and nothing is written into your checkout.
 
 ## Storage and what a schedule cannot protect against
 

@@ -7,8 +7,8 @@ import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { listJobs, newJobIds, newJobRecord, writeJob, ensureRunnerTree } from "../src/core/runner_store.js";
-import { listSchedules, MAX_SCHEDULES, newScheduleState, readSchedule, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
+import { listJobs, newJobIds, newJobRecord, writeJob, writePrivateJson, ensureRunnerTree } from "../src/core/runner_store.js";
+import { listSchedules, MAX_SCHEDULES, newScheduleState, readSchedule, SCHEDULE_FILE_VERSION, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
 import { DEFAULT_JOB_BUDGETS } from "../src/core/runner_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
 import { runnerWorld, stalledGateway, type RunnerWorld } from "./helpers/runner_fixture.js";
@@ -248,5 +248,41 @@ test("status and run-now ignore a job made by an earlier schedule of the same na
     const runNow = await world.run(["schedule", "run-now", "nightly"]);
     assert.doesNotMatch(runNow.stderr, /still has a running job/);
     assert.equal(listJobs(world.paths).jobs.length, 1, "the old job is still there");
+  });
+});
+
+// DR45 (D79): a pointer left by an interrupted removal is not the result of a schedule added later under its name.
+test("status shows a result pointer only when it names a job of the current schedule instance", { timeout: 180_000 }, async () => {
+  await withWorld(async (world, repo, trusted) => {
+    await trusted();
+    const paths = schedulePaths(world.paths);
+    const jobFor = (instanceId?: string) => newJobRecord({ ...newJobIds(), workspace: repo, baseCommit: "a".repeat(40), specSha256: "b".repeat(64), origin: { kind: "schedule", scheduleId: "nightly", dueAt: "2020-01-01T03:00:00.000Z", ...(instanceId ? { instanceId } : {}) }, unattended: true, policy: "read-only", verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS } }, new Date("2020-01-01T03:00:01.000Z"));
+    const point = (jobId: string) => writePrivateJson(paths.latest("nightly"), { format: "nexus-schedule-latest", version: SCHEDULE_FILE_VERSION, scheduleId: "nightly", jobId, receipt: world.paths.receipt(jobId), outcome: "COMPLETE", integrationBranch: null, at: "2020-01-01T03:05:00.000Z" });
+    const status = async () => JSON.parse((await world.run(["schedule", "status", "nightly", "--json"])).stdout);
+    const text = async () => (await world.run(["schedule", "status", "nightly"])).stdout;
+
+    assert.equal((await add(world, repo, "--name", "nightly", "--every", "15m")).code, 0);
+    const old = jobFor(readSchedule(paths, "nightly")!.instanceId);
+    writeJob(world.paths, old);
+    point(old.id);
+    fs.rmSync(paths.record("nightly")); // removal interrupted after the record: the pointer stays
+    const again = await add(world, repo, "--name", "nightly", "--every", "15m");
+    assert.equal(again.code, 0);
+    assert.match(again.stderr, /Cleared 1 leftover file of an earlier schedule named nightly/);
+    assert.equal(fs.existsSync(paths.latest("nightly")), false, "adding a schedule clears a pointer left under its name");
+
+    // A pointer that turns up anyway (a late write, a restored file) is still not shown.
+    point(old.id);
+    assert.equal((await status()).pointer, null, "another instance's job");
+    assert.doesNotMatch(await text(), /newest result/);
+    assert.match((await world.run(["schedule", "status", "nightly"])).stderr, /Ignoring the result pointer: job-[0-9a-f]+ is not a job of this schedule/);
+    point("job-000000000000");
+    assert.equal((await status()).pointer, null, "a job that does not exist");
+
+    const own = jobFor(readSchedule(paths, "nightly")!.instanceId);
+    writeJob(world.paths, own);
+    point(own.id);
+    assert.equal((await status()).pointer.jobId, own.id);
+    assert.match(await text(), /newest result/);
   });
 });
