@@ -355,6 +355,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       const operatorMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
+        ...{ nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" } },
       };
       this.messages.push(operatorMessage);
       this.memoryTurnStartMarker = operatorMessage;
@@ -467,12 +468,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         : `at least ${tracker.data.toolInvocations}/${maxToolInvocations}; tool history before this version is unknown`;
       stopDetail = `tool invocation budget exhausted (${count} dispatcher admissions)`;
     };
-    const notDispatchedForBudget = (call: ToolCall) => ({
+    const replayTool = <T extends object>(message: T, status: "completed" | "failed" | "denied"): T =>
+      Object.assign(message, { nexusReplay: { status } });
+    const notDispatchedForBudget = (call: ToolCall) => replayTool({
       role: "tool" as const,
       tool_call_id: call.id,
       name: call.function.name,
       content: `Not executed: ${stopDetail ?? persistenceFailure ?? "tool invocation budget unavailable"}.`,
-    });
+    }, "failed");
 
     let stopReason: TurnReason | undefined = initialTaskTimeStopReason(taskElapsedState, persistenceFailure);
     let stopDetail: string | undefined;
@@ -495,12 +498,12 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         ...extra,
       };
     };
-    const cancelledToolMessage = (call: ToolCall) => ({
+    const cancelledToolMessage = (call: ToolCall) => replayTool({
       role: "tool" as const,
       tool_call_id: call.id,
       name: call.function.name,
       content: "Cancelled by operator before execution. No action was taken.",
-    });
+    }, "failed");
 
     // Continuation: `maxSteps` is a segment, a durable checkpoint. The total-step budget is objective-scoped and
     // survives resumes; the active invocation may also have an explicit time limit. Without continuation
@@ -633,8 +636,11 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         const now = inputStateFor();
         return now !== "unknown" && now !== stepStateBefore && !tracker.data.seenStates.includes(now);
       };
+      const beforeSteering = this.messages.length;
       let operatorInputApplied = this.applyQueuedSteering(currentStep) > 0;
+      for (const message of this.messages.slice(beforeSteering)) Object.assign(message, { nexusReplay: { origin: "steering" } });
       if (operatorInputApplied) {
+        this.persistProgress({ messages: true });
         completionNudges = 0;
         tracker.operatorInput(cumulativeStep, "operator steering applied");
       }
@@ -1331,7 +1337,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         for (const call of parsed.toolCalls) {
           const refusal = refused.get(call);
           if (refusal !== undefined) {
-            this.messages.push({ role: "tool", tool_call_id: call.id, name: call.function.name, content: refusal });
+            this.messages.push(replayTool({ role: "tool" as const, tool_call_id: call.id, name: call.function.name, content: refusal }, "failed"));
             continue;
           }
           const item = executed.find((entry) => entry.call === call)!;
@@ -1346,12 +1352,12 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             }
           }
           const displayed = item.toolName === "run_command" || item.toolName === "run_tests" ? foldVoluminousOutput(content) : content;
-          this.messages.push(withObservationDelivery({
+          this.messages.push(replayTool(withObservationDelivery({
             role: "tool",
             tool_call_id: item.call.id,
             name: item.toolName,
             content: item.receipt.success ? this.toolResultContent(item.call, displayed, currentStep, maxTotalSteps) : displayed,
-          }, item.receipt.success && displayed === content));
+          }, item.receipt.success && displayed === content), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
         }
         this.persistProgress({ messages: true });
         if (reservation.exhausted && !persistenceFailure) stopForToolBudget();
@@ -1411,13 +1417,13 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         }
         // Recovery stopped the turn earlier in this batch: nothing more runs.
         if (stopReason) {
-          for (const rest of parsed.toolCalls.slice(ci)) this.messages.push(notExecutedMessage(rest, stopDetail ?? stopReason));
+          for (const rest of parsed.toolCalls.slice(ci)) this.messages.push(replayTool(notExecutedMessage(rest, stopDetail ?? stopReason), "failed"));
           break;
         }
         // Constrained recovery: an observation that would only return what the conversation holds does not run.
         const refusal = refuse(call);
         if (refusal !== undefined) {
-          this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: refusal });
+          this.messages.push(replayTool({ role: "tool" as const, tool_call_id: call.id, name: toolName, content: refusal }, "failed"));
           this.persistProgress({ messages: true });
           continue;
         }
@@ -1435,9 +1441,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           const error = delegate.error ?? "Not started: batch invalid. Correct the invalid inputs and retry.";
           this.observer?.onToolEnd?.({dispatch: ++this.toolDispatchSeq, callId: call.id, tool: toolName, success:false, output:"", error,
             delegate: {profile: delegate.profile, outcome: delegate.error ? "invalid" : "not_started"}});
-          this.messages.push({role: "tool", tool_call_id: call.id, name: toolName, content: JSON.stringify({
+          this.messages.push(replayTool({role: "tool" as const, tool_call_id: call.id, name: toolName, content: JSON.stringify({
             profile: delegate.profile, status: delegate.error ? "invalid" : "not_started", error
-          })});
+          })}, "failed"));
           this.persistProgress({messages:true});
           continue;
         }
@@ -1469,12 +1475,12 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           finalContent = folded;
         }
 
-        this.messages.push(withObservationDelivery({
+        this.messages.push(replayTool(withObservationDelivery({
           role: "tool",
           tool_call_id: call.id,
           name: toolName,
           content: receipt.success ? this.toolResultContent(call, finalContent, currentStep, maxTotalSteps) : finalContent,
-        }, deliveryComplete));
+        }, deliveryComplete), receipt.status === "DENIED" ? "denied" : receipt.success ? "completed" : "failed"));
         this.persistProgress({ messages: true });
 
         if (this.objectiveBudgetPersistenceFailure) {

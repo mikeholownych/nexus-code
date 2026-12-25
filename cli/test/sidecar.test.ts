@@ -11,7 +11,7 @@ import { CheckpointManager } from "../src/checkpoint.js";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
 import { isSandboxAvailable } from "../src/sandbox.js";
 import { hasPendingStateRestore, restoreFromSources } from "../src/core/state_restore.js";
-import { SidecarOptions, SidecarServer } from "../src/sidecar.js";
+import { SidecarOptions, SidecarServer, formatSafeSidecarEvent } from "../src/sidecar.js";
 import { slashCatalog } from "../src/slash/catalog.js";
 import { startGateway, makeRepo, makeHome, processGone, waitForEvent, waitUntil, Reply } from "./helpers/fixtures.js";
 
@@ -1459,5 +1459,69 @@ describe("SidecarServer: a named worktree is established before the first turn's
         `expected updatedAt to advance across turns (${afterFirstTurn.updatedAt} -> ${afterSecondTurn.updatedAt})`,
       );
     });
+  });
+});
+
+test("complete history keeps literal text, structured outcomes and full safe content", () => {
+  const server = Object.create(SidecarServer.prototype) as any;
+  const events: any[] = [];
+  server.readDeniedApprovalsFor = () => [];
+  server.emit = (event: any) => events.push(formatSafeSidecarEvent(event));
+  const call = (id: string) => ({ id, type: "function", function: { name: "read_file", arguments: "{}" } });
+  const long = "界".repeat(5000);
+  server.emitHistory("s", [
+    { role: "user", content: "hello\n[Git Status: literal]" },
+    { role: "user", content: "[Operator steering guide" },
+    { role: "user", content: "actual\n\n[Git Status: generated]", nexusReplay: { origin: "user", contextSuffix: "\n\n[Git Status: generated]" } },
+    { role: "user", content: "[Operator steering id]: steer", nexusReplay: { origin: "steering" } },
+    { role: "assistant", content: long, tool_calls: [call("a"), call("b")] },
+    { role: "tool", tool_call_id: "a", content: "Error executing literal", nexusReplay: { status: "completed" } },
+    { role: "tool", tool_call_id: "b", content: long, nexusReplay: { status: "failed" } },
+    { role: "user", content: long },
+  ], null, true);
+  const entries = events.flatMap(e => e.messages);
+  assert.deepEqual(entries.filter(e => ["user", "steering"].includes(e.role)).map(e => [e.role, e.text]), [
+    ["user", "hello\n[Git Status: literal]"], ["user", "[Operator steering guide"], ["user", "actual"], ["steering", "steer"], ["user", long],
+  ]);
+  assert.equal(entries.find(e => e.role === "assistant").text, long);
+  assert.deepEqual(entries.filter(e => e.role === "tool_result").map(e => e.status), ["completed", "failed"]);
+  assert.equal(entries.filter(e => e.role === "tool_result")[1].text, long);
+});
+
+test("complete history refuses ambiguous results, duplicates and oversized entries", () => {
+  const server = Object.create(SidecarServer.prototype) as any;
+  const events: any[] = [];
+  server.readDeniedApprovalsFor = () => [];
+  server.emit = (event: any) => events.push(event);
+  const call = { role: "assistant", content: "", tool_calls: [{ id: "a", type: "function", function: { name: "read_file", arguments: "{}" } }] };
+  const result = { role: "tool", tool_call_id: "a", content: "unknown" };
+  for (const messages of [[call, result], [call, { ...result, nexusReplay: { status: "completed" } }, result], [call], [{ role: "user", content: "界".repeat(30000) }]]) {
+    events.length = 0;
+    server.emitHistory("s", messages, null, true);
+    assert.equal(events.length, 1);
+    assert.ok(events[0].error);
+    assert.deepEqual(events[0].messages, []);
+  }
+});
+
+test("recorded turn provenance survives saving and replays literal text and successful tool output", async () => {
+  await withSidecar(n => n === 1
+    ? { kind: "tools", calls: [{ name: "read_file", args: { path: "sample.txt" } }] }
+    : { kind: "text", content: "done" }, "auto", async ({ server, events, repo, app, send }) => {
+    fs.writeFileSync(path.join(repo, "sample.txt"), "Error executing sample is literal file content");
+    const prompt = "[Operator steering guide\n[Git Status: literal]";
+    await send({ type: "prompt.submit", id: "t", text: prompt });
+    await server.idle();
+    const saved = app.getSessionManager().getLatestSession();
+    assert.ok(saved);
+    const start = events.length;
+    (server as any).emitHistory(saved.id, saved.messages, null, true);
+    const pages = events.slice(start).filter(e => e.type === "history");
+    assert.ok(pages.every(e => !e.error));
+    const entries = pages.flatMap(e => e.messages);
+    assert.equal(entries.find(e => e.role === "user").text, prompt);
+    const result = entries.find(e => e.role === "tool_result");
+    assert.equal(result.status, "completed");
+    assert.match(result.text, /Error executing sample is literal file content/);
   });
 });
