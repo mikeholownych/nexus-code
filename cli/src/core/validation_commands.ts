@@ -1114,12 +1114,30 @@ export class ValidationCommandManager {
     let raw = fs.readFileSync(logRef).toString("utf8");
     if (!terminal) {
       raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
-      // A later append can complete a multiline secret and change earlier redacted
-      // offsets. Hold the suffix beginning at a potential secret until the log closes.
-      const sensitive = /\bBearer\s|-----BEGIN|\b(?:authorization|password|passwd|secret|token|api[_-]?key|access_key)["\']?\s*[:=]\s*["\']?\s*$/im.exec(raw);
-      if (sensitive) raw = raw.slice(0, raw.lastIndexOf("\n", sensitive.index) + 1);
+      // Only an unfinished multiline construct can change the redaction of an
+      // already complete line. Keep that suffix private until it is resolved.
+      const tail = raw.trimEnd();
+      const pending = [
+        /\bBearer$/i,
+        /\b(?:authorization|password|passwd|secret|token|api[_-]?key|access_key)["']?$/i,
+        /\b(?:authorization|password|passwd|secret|token|api[_-]?key|access_key)["']?\s*[:=]\s*["']?$/i,
+        /\b(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:basic|bearer|token)$/i,
+      ];
+      let hold = tail.length;
+      for (const pattern of pending) {
+        const match = pattern.exec(tail);
+        if (match) hold = Math.min(hold, match.index);
+      }
+      const pem = /-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----|-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----/g;
+      let open = -1;
+      for (const match of raw.matchAll(pem)) {
+        if (match[0].startsWith("-----BEGIN")) open = match.index!;
+        else open = -1;
+      }
+      if (open >= 0) hold = Math.min(hold, open);
+      if (hold < tail.length) raw = raw.slice(0, raw.lastIndexOf("\n", hold) + 1);
     }
-    raw = raw.replace(/-----BEGIN[ A-Z0-9_-]*PRIVATE KEY-----[\s\S]*?(?:-----END[ A-Z0-9_-]*PRIVATE KEY-----|$)/g,
+    raw = raw.replace(/-----BEGIN (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:RSA |EC |DSA |OPENSSH )?PRIVATE KEY-----|$)/g,
       "[REDACTED_PRIVATE_KEY]");
     return Buffer.from(safeTerminal(redactDiagnosticForOutput(raw)), "utf8");
   }

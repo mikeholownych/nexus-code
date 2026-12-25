@@ -622,7 +622,9 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
     const allowAll = async () => ({ allowed: true });
     const counterFile = path.join(stateDir.dir, "run-count.txt");
 
-    const cmd = `node -e 'require("fs").appendFileSync(${JSON.stringify(counterFile)}, "x"); setTimeout(() => process.exit(0), 1500);'`;
+    // Keep the check alive until recovery and deduplication have both observed it.
+    const releaseFile = path.join(stateDir.dir, "release-check");
+    const cmd = `node -e 'const fs = require("fs"); fs.appendFileSync(${JSON.stringify(counterFile)}, "x"); setInterval(() => { if (fs.existsSync(${JSON.stringify(releaseFile)})) process.exit(0); if (!fs.existsSync(${JSON.stringify(stateDir.dir)})) process.exit(2); }, 50); setTimeout(() => process.exit(2), 120000).unref();'`;
     const started = await mgrBeforeCrash.startCheck({
       taskId: "task-crash-1",
       workspace: repo.dir,
@@ -649,6 +651,8 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
     });
     assert.equal(retryAttempt.deduplicated, true);
     assert.equal(retryAttempt.record.checkId, started.record.checkId);
+
+    fs.writeFileSync(releaseFile, "continue");
 
     // Wait for natural completion -> fresh recovery settles it cleanly to `passed`
     const settled = await waitFor(
@@ -1229,5 +1233,21 @@ test("polling keeps its cursor stable when a later append completes a secret", (
     fs.appendFileSync(log, "abcdefghijklmno\ndiagnostic\n");
     const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
     assert.equal(first.chunk + second.chunk, "start\nBearer [REDACTED_TOKEN]\ndiagnostic\n");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test("polling streams past completed credentials without holding the rest of the log", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-poll-"));
+  try {
+    const log = path.join(dir, "output.log");
+    const reader = Object.create(ValidationCommandManager.prototype) as any;
+    fs.writeFileSync(log, "start\nAuthorization: Bearer abcdefghijklmnop1234\nworking...\nMARKER\n");
+    const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+    assert.match(first.chunk, /MARKER/);
+    assert.doesNotMatch(first.chunk, /abcdefghijklmnop1234/);
+    fs.appendFileSync(log, "token=" + " ".repeat(65536) + "x\nnext\n");
+    const second = reader.readRedactedLogChunk(log, first.nextOffset, 100000, false);
+    assert.match(second.chunk, /next/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
