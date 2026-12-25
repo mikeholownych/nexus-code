@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -1023,11 +1024,13 @@ export class RustCoreBridge {
   private workerLaunch(workerArgs: string[], role: WorkerRole = "all"): { command: string; args: string[]; sandboxed: boolean; engine: "bwrap" | "docker" | "seatbelt" | "none"; cleanup?: () => void; seccompFd?: number; hostProxyEnvironment?: Record<string, string> } | { refused: string } {
     const useBinary = Boolean(this.coreBinaryPath && fs.existsSync(this.coreBinaryPath));
     const mode = this.workerSandboxMode();
+    const hideChildMemory = hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined;
     const coreArgs = ["--workspace", this.workspace, ...(role === "files" ? ["--files-only"] : []), ...workerArgs];
     if (mode !== "off" && useBinary) {
       const launch = wrapSandboxedWorker(this.coreBinaryPath!, coreArgs, this.workspace, {
         engines: this.workerEngines(),
         network: role === "files" ? false : undefined,
+        hideDirectories: hideChildMemory,
         sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
@@ -2079,6 +2082,9 @@ export class RustCoreBridge {
       return { success: false, output: "", error: "Background commands require a nonblank service_name and cannot use PTY." };
     }
     if (toolName === "run_command") {
+      if (hasChildMemoryContext() && (this.sandbox === undefined || this.sandbox === false || this.sandbox === "none")) {
+        return { success: false, output: "", error: "Child memory isolation requires an enforcing command sandbox; run_command was refused." };
+      }
       const maxSecs = maxToolTimeoutSecs(toolName);
       if (typeof args.timeout_secs === "number" && args.timeout_secs > maxSecs) {
         clampedNotice = `[Notice: timeout_secs clamped from ${args.timeout_secs} to ${maxSecs} (${timeoutClampSetting(toolName)})]\n`;
@@ -2156,6 +2162,7 @@ export class RustCoreBridge {
               readOnlyHost: true,
               workspaceFd,
               network: false,
+              hideDirectories: hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined,
             });
             commandSandboxCleanup = sandboxed.cleanup;
             if (!sandboxed.sandboxed || !supportsReadOnlySandboxEngine(sandboxed.engine) || !sandboxed.argv) {
@@ -2203,6 +2210,7 @@ export class RustCoreBridge {
               shell: args.shell,
               readOnlyHost: this.readOnly,
               network: this.readOnly ? false : undefined,
+              hideDirectories: hasChildMemoryContext() ? [path.join(this.workspace, ".nexus")] : undefined,
             });
         commandSandboxCleanup = sandboxed.cleanup;
         const explicitlyRequestedSandbox = Boolean(this.sandbox) && configuredMode !== "none";

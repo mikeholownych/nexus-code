@@ -231,7 +231,9 @@ pub fn git_diff(args: GitDiffArgs, base_dir: &Path) -> Result<GitDiffResult, Str
 
     let mut diff_opts = DiffOptions::new();
     if let Some(ref filter) = args.path_filter {
-        diff_opts.pathspec(filter);
+        diff_opts
+            .pathspec(filter)
+            .map_err(|e| format!("Failed to set git diff path filter: {e}"))?;
     }
 
     let diff = if args.staged {

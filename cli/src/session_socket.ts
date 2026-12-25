@@ -76,6 +76,7 @@ export interface SocketInfo {
  */
 const CONTROLLER_COMMANDS: ReadonlySet<SidecarCommand["type"]> = new Set([
   "prompt.submit", "steer", "cancel", "approve", "deny", "receipt", "tool.detail",
+  "child.subscribe", "child.unsubscribe",
 ]);
 /** Commands that put work in motion: refused while the session approves everything. */
 const WORK_COMMANDS: ReadonlySet<SidecarCommand["type"]> = new Set(["prompt.submit", "steer"]);
@@ -145,9 +146,9 @@ export class SessionSocketServer {
   }
 
   /** Sends one already-formatted protocol line to every attached client. */
-  broadcast(line: string): void {
+  broadcast(line: string, controllerOnly = false): void {
     for (const connection of this.connections) {
-      if (connection.role) this.write(connection, line);
+      if (connection.role && (!controllerOnly || connection.role === "control")) this.write(connection, line);
     }
   }
 

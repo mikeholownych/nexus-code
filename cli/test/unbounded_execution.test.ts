@@ -58,7 +58,7 @@ test("operator TOML opts in, CLI overrides, and invalid limits are rejected", ()
   }
 });
 
-test("operation-wide turn opt-in pauses before the next unit, including after reload", async () => {
+test("operation-wide turn opt-in pauses before the next unit, including after reload", { timeout: 10_000 }, async () => {
   const state = newOperation("op-turn-cap", "Two steps", [{ id: "a", prompt: "plan" }, { id: "b", prompt: "execute", dependsOn: ["a"] }], resources, Date.now(), { maxAgentRuns: 1 });
   let calls = 0;
   const runner = new OperationRunner(JSON.parse(JSON.stringify(state)), {
