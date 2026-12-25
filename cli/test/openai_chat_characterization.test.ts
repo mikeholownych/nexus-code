@@ -120,8 +120,8 @@ test("request bodies: key order and tool_choice for streamed and non-streamed re
   async (client, _b, raw) => {
     await client.chatCompletionStream(user, [tool("alpha")]);
     await client.chatCompletion(user, [tool("alpha")]);
-    assert.deepEqual(Object.keys(JSON.parse(raw[0])), ["model", "messages", "temperature", "stream", "tools", "tool_choice", "max_tokens", "stream_options"]);
-    assert.deepEqual(Object.keys(JSON.parse(raw[1])), ["model", "messages", "temperature", "max_tokens", "tools", "tool_choice"]);
+    assert.deepEqual(Object.keys(JSON.parse(raw[0])), ["model", "tools", "max_tokens", "stream", "stream_options", "temperature", "tool_choice", "messages"]);
+    assert.deepEqual(Object.keys(JSON.parse(raw[1])), ["model", "tools", "max_tokens", "temperature", "tool_choice", "messages"]);
   });
 });
 
