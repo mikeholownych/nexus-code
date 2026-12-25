@@ -3000,6 +3000,7 @@ mod tests {
             ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
         let target = root.join("pipe");
         let alias = root.join("pipe-alias");
         let c_path = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
@@ -3923,6 +3924,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn descriptor_confinement_rejects_sibling_with_shared_prefix() {
         let root = std::env::temp_dir().join(format!(
@@ -4084,7 +4086,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_dec01_descriptor_confinement() {
         let root = std::env::temp_dir().join(format!("test_dec01_{}", std::process::id()));
         let workspace = root.join("workspace");
