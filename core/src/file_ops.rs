@@ -158,7 +158,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 }
 
 fn hash_file_if_exists(target: &Path, base_canon: &Path) -> Result<Option<String>, String> {
-    match File::open(target) {
+    match open_file_for_confinement(target) {
         Ok(file) => {
             verify_descriptor_confinement(&file, base_canon)?;
             let size = file
@@ -224,10 +224,8 @@ fn verify_write_precondition(
 
 /// Verifies that an open file descriptor's target actually resides within the authorized workspace jail.
 /// Implements Option C of DEC-01 (Descriptor-Level Verification).
-pub fn verify_descriptor_confinement<F: AsRawFd>(
-    file: &F,
-    base_canon: &Path,
-) -> Result<(), String> {
+#[cfg(unix)]
+pub fn verify_descriptor_confinement(file: &File, base_canon: &Path) -> Result<(), String> {
     #[cfg(target_os = "linux")]
     {
         let fd = file.as_raw_fd();
@@ -288,29 +286,202 @@ pub fn verify_descriptor_confinement<F: AsRawFd>(
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = file;
-        let _ = base_canon;
+        let _ = (file, base_canon);
+        return Err(
+            "Security Violation: Descriptor confinement is unsupported on this platform".into(),
+        );
+    }
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_handle_path(file: &File) -> io::Result<std::path::PathBuf> {
+    use std::ffi::{OsString, c_void};
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::fs::MetadataExt;
+    use std::os::windows::io::AsRawHandle;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+    const FILE_TYPE_DISK: u32 = 1;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileType(handle: *mut c_void) -> u32;
+        fn GetFinalPathNameByHandleW(
+            handle: *mut c_void,
+            path: *mut u16,
+            length: u32,
+            flags: u32,
+        ) -> u32;
+    }
+
+    if file.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "reparse point",
+        ));
+    }
+    // SAFETY: the borrowed handle stays open throughout the calls. No ownership is transferred.
+    if unsafe { GetFileType(file.as_raw_handle()) } != FILE_TYPE_DISK {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a disk file",
+        ));
+    }
+    let mut buf = vec![0u16; 512];
+    loop {
+        // FILE_NAME_NORMALIZED | VOLUME_NAME_DOS returns the normalized final path.
+        // SAFETY: the buffer has room for buf.len() UTF-16 code units.
+        let len = unsafe {
+            GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+        } as usize;
+        if len == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if len < buf.len() {
+            let path = std::path::PathBuf::from(OsString::from_wide(&buf[..len]));
+            if !path.is_absolute() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "non-absolute handle path",
+                ));
+            }
+            return Ok(path);
+        }
+        if len >= 65536 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "handle path too long",
+            ));
+        }
+        buf.resize(len + 1, 0);
+    }
+}
+
+#[cfg(windows)]
+pub fn verify_descriptor_confinement(file: &File, base_canon: &Path) -> Result<(), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x02000000;
+    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+    let failure =
+        |e: io::Error| format!("Security Violation: Failed to verify handle confinement: {e}");
+    // Open the canonical workspace as a directory and compare paths obtained from both handles.
+    let root = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(base_canon)
+        .map_err(failure)?;
+    let root_path = windows_handle_path(&root).map_err(failure)?;
+    if root_path != base_canon {
+        return Err(
+            "Security Violation: Workspace root changed while verifying confinement".into(),
+        );
+    }
+    let file_path = windows_handle_path(file).map_err(failure)?;
+    if !file_path.starts_with(&root_path) {
+        return Err(format!(
+            "Security Violation: File handle points outside workspace jail: {}",
+            file_path.display()
+        ));
     }
     Ok(())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool> {
-    use std::os::unix::fs::MetadataExt;
+#[cfg(not(any(unix, windows)))]
+pub fn verify_descriptor_confinement(_file: &File, _base_canon: &Path) -> Result<(), String> {
+    Err("Security Violation: Descriptor confinement is unsupported on this platform".into())
+}
 
-    let mut opened = std::mem::MaybeUninit::<libc::stat>::uninit();
-    // SAFETY: `opened` points to writable storage for a libc stat structure.
-    if unsafe { libc::fstat(file.as_raw_fd(), opened.as_mut_ptr()) } != 0 {
-        return Err(io::Error::last_os_error());
+fn open_file_for_confinement(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the final reparse point itself so the handle verifier can reject it.
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x00200000;
+        fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
     }
-    // SAFETY: fstat initialized the structure after returning success.
-    let opened = unsafe { opened.assume_init() };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+}
+
+#[cfg(any(target_os = "macos", all(unix, test)))]
+fn descriptor_matches_path(file: &File, path: &Path) -> io::Result<bool> {
+    use std::os::unix::fs::MetadataExt;
+    let opened = file.metadata()?;
     let named = fs::metadata(path)?;
-    #[cfg(target_os = "macos")]
-    let identity_matches = opened.st_dev as u64 == named.dev() && opened.st_ino == named.ino();
-    #[cfg(target_os = "linux")]
-    let identity_matches = opened.st_dev == named.dev() && opened.st_ino == named.ino();
-    Ok(identity_matches)
+    Ok(opened.dev() == named.dev() && opened.ino() == named.ino())
+}
+
+/// Open without truncation and verify the same inode before modifying shared links.
+#[cfg(unix)]
+fn write_linked_file(
+    target: &Path,
+    base_canon: &Path,
+    expected: &fs::Metadata,
+    expected_sha256: Option<&str>,
+    content: &[u8],
+) -> Result<(), String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let mut file = fs::OpenOptions::new()
+        .read(expected_sha256.is_some())
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(target)
+        .map_err(|e| format!("Failed to open file: {e}"))?;
+    verify_descriptor_confinement(&file, base_canon)?;
+    let opened = file
+        .metadata()
+        .map_err(|e| format!("Failed to stat file: {e}"))?;
+    if !opened.is_file() || opened.dev() != expected.dev() || opened.ino() != expected.ino() {
+        return Err("CONFLICT_TOCTOU: linked file identity changed before write".into());
+    }
+    if let Some(expected_hash) = expected_sha256 {
+        let mut bytes = Vec::new();
+        (&mut file)
+            .take((MAX_READ_BYTES + 1) as u64)
+            .read_to_end(&mut bytes)
+            .map_err(|e| format!("Failed to read file for precondition check: {e}"))?;
+        if bytes.len() > MAX_READ_BYTES || sha256_hex(&bytes) != expected_hash {
+            return Err("CONFLICT_TOCTOU: linked file content changed before write".into());
+        }
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| format!("Failed to seek file: {e}"))?;
+    }
+    file.set_len(0)
+        .map_err(|e| format!("Failed to truncate file: {e}"))?;
+    file.write_all(content)
+        .map_err(|e| format!("Failed to write file: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("Failed to sync file: {e}"))
 }
 
 static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -414,16 +585,13 @@ pub fn write_file_atomically_checked(
                     expected_absent,
                     &label,
                 )?;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
-                    .truncate(true)
-                    .open(&effective_target)
-                    .map_err(|e| format!("Failed to open file: {e}"))?;
-                verify_descriptor_confinement(&file, base_canon)?;
-                file.write_all(content)
-                    .map_err(|e| format!("Failed to write file: {e}"))?;
-                file.sync_all()
-                    .map_err(|e| format!("Failed to sync file: {e}"))?;
+                write_linked_file(
+                    &effective_target,
+                    base_canon,
+                    meta,
+                    expected_sha256,
+                    content,
+                )?;
                 return Ok(());
             }
         }
@@ -2824,6 +2992,39 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_write_refuses_swapped_path_without_changing_either_inode() {
+        use std::os::unix::fs::symlink;
+        let root = std::env::temp_dir().join(format!(
+            "nexus-linked-swap-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let workspace = root.join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let target = workspace.join("target");
+        let original = workspace.join("original");
+        let outside = root.join("outside");
+        fs::write(&target, b"original bytes").unwrap();
+        fs::hard_link(&target, &original).unwrap();
+        fs::write(&outside, b"outside bytes").unwrap();
+        let expected = fs::metadata(&target).unwrap();
+        fs::remove_file(&target).unwrap();
+        symlink(&outside, &target).unwrap();
+        let result = write_linked_file(
+            &target,
+            &workspace.canonicalize().unwrap(),
+            &expected,
+            None,
+            b"replacement",
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(&original).unwrap(), b"original bytes");
+        assert_eq!(fs::read(&outside).unwrap(), b"outside bytes");
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn regex_contents_do_not_participate_in_delimiter_checks() {
