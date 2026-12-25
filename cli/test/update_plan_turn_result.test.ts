@@ -74,8 +74,10 @@ test("an interrupted durable researcher plan update does not become carried work
     assert.equal(resumed.hasUnverifiedChanges(), false, "recovery must not restore workspace-verification debt from update_plan");
 
     const completed = await resumed.runTurn("Finish the read-only research task.", undefined, { resume: true, step: true });
-    assert.equal(completed.outcome, "NOT_REQUIRED");
-    assert.equal(completed.unverifiedChangesPending, false);
+    // The resumed turn cannot attest to a tool output absent from its restored context.
+    assert.equal(completed.outcome, "UNVERIFIED");
+    assert.equal(completed.reason, "CONTEXT_EVIDENCE_NOT_RETAINED");
+    assert.equal(completed.unverifiedChangesPending, false, "no workspace changes were carried");
     const workspaceFiles = fs.readdirSync(repo).filter((entry) => entry !== ".git");
     assert.deepEqual(workspaceFiles, ["base.txt"], "read-only researcher leaves the workspace unchanged");
   } finally {

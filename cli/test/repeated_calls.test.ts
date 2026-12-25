@@ -518,6 +518,7 @@ test("dispatch releases only the failed invocation and retries partial batches",
     let result: any = failure;
     const agent = Object.assign(Object.create(AutonomousAgent.prototype), {
       duplicateReads: guard, turnStartState: "known", config: { workspace },
+      memoryToolObservationPaths: new Map(),
       workspaceStateIdentity: () => "state",
       safeStartTraceSpan: () => undefined, safeEndTraceSpan: () => {},
       dispatchToolCallImpl: async () => {

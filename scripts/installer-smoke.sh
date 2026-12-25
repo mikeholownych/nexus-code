@@ -485,7 +485,7 @@ if HOME="$BINHOME" NEXUS_PREFIX="$TMP/badbin-prefix" \
   echo "--binary accepted a bad checksum" >&2; exit 1
 fi
 grep -q 'SHA-256 verification failed' "$TMP/binbad.out" || { echo "--binary bad-checksum message missing" >&2; exit 1; }
-printf '#!/bin/sh\necho single 9.9.9\n' > "$TMP/single"; chmod +x "$TMP/single"
+printf '#!/bin/sh\necho 9.9.9 single\n' > "$TMP/single"; chmod +x "$TMP/single"
 HOME="$BINHOME" NEXUS_PREFIX="$TMP/single-prefix" \
   sh "$INSTALLER" --binary "$TMP/single" > "$TMP/single.out" 2>&1
 grep -q 'single binary; provenance not verified' "$TMP/single.out" || { echo "single-binary warning missing" >&2; exit 1; }
