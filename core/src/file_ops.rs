@@ -3046,6 +3046,17 @@ mod tests {
             completed_without_reader.unwrap().is_err(),
             "a FIFO must be refused"
         );
+        let reader = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&target)
+            .unwrap();
+        let with_reader = write_file_atomically(&target, b"must not be written", &root);
+        assert!(
+            with_reader.is_err(),
+            "a FIFO must be refused even when a reader is present"
+        );
+        drop(reader);
         assert!(fs::metadata(&target).unwrap().file_type().is_fifo());
         fs::remove_dir_all(root).unwrap();
     }
@@ -3939,7 +3950,7 @@ mod tests {
     fn windows_reparse_points_are_rejected() {
         use std::os::windows::fs::symlink_file;
         let root = std::env::temp_dir().join(format!(
-            "nexus-reparse-{}-{}",
+            "nexus-reparse-{}-{}&junction",
             std::process::id(),
             ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
@@ -3977,15 +3988,20 @@ mod tests {
 
         // Junction creation does not require the file symlink privilege.
         let junction = workspace.join("junction");
-        let result = std::process::Command::new("cmd")
-            .args(["/C", "mklink", "/J"])
-            .arg(&junction)
-            .arg(&outside)
+        let result = std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "New-Item -ItemType Junction -Path $env:NEXUS_FILE_OPS_JUNCTION_PATH -Target $env:NEXUS_FILE_OPS_JUNCTION_TARGET | Out-Null",
+            ])
+            .env("NEXUS_FILE_OPS_JUNCTION_PATH", &junction)
+            .env("NEXUS_FILE_OPS_JUNCTION_TARGET", &outside)
             .output()
             .unwrap();
         assert!(
             result.status.success(),
-            "mklink failed: {}",
+            "junction creation failed: {}",
             String::from_utf8_lossy(&result.stderr)
         );
         let escaped = open_file_for_confinement(&junction.join("secret")).unwrap();
