@@ -571,7 +571,10 @@ pub fn write_file_atomically_checked(
                     .map_err(|e| format!("Failed to inspect opened file: {e}"))?
                     .is_file()
                 {
-                    return Err(format!("Refusing to write non-regular file: {}", effective_target.display()));
+                    return Err(format!(
+                        "Refusing to write non-regular file: {}",
+                        effective_target.display()
+                    ));
                 }
                 file.set_len(0)
                     .map_err(|e| format!("Failed to truncate file: {e}"))?;
@@ -2982,7 +2985,6 @@ mod tests {
     use std::fs::OpenOptions;
     use std::io::Write;
 
-
     #[cfg(unix)]
     #[test]
     fn hard_link_fifo_is_refused_without_blocking_the_worker() {
@@ -3010,7 +3012,8 @@ mod tests {
         let worker_target = target.clone();
         let worker_root = root.clone();
         let worker = std::thread::spawn(move || {
-            let result = write_file_atomically(&worker_target, b"must not be written", &worker_root);
+            let result =
+                write_file_atomically(&worker_target, b"must not be written", &worker_root);
             let _ = send.send(result);
         });
 
@@ -3024,15 +3027,25 @@ mod tests {
                     .open(&target)
                     .unwrap();
                 drop(reader);
-                let result = receive.recv_timeout(Duration::from_secs(1)).expect("blocked FIFO open was released");
+                let result = receive
+                    .recv_timeout(Duration::from_secs(1))
+                    .expect("blocked FIFO open was released");
                 assert!(result.is_err(), "a FIFO is not a regular writable file");
                 None
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("FIFO writer ended without reporting its result"),
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                panic!("FIFO writer ended without reporting its result")
+            }
         };
         worker.join().unwrap();
-        assert!(completed_without_reader.is_some(), "a hard-linked FIFO blocked while waiting for a reader");
-        assert!(completed_without_reader.unwrap().is_err(), "a FIFO must be refused");
+        assert!(
+            completed_without_reader.is_some(),
+            "a hard-linked FIFO blocked while waiting for a reader"
+        );
+        assert!(
+            completed_without_reader.unwrap().is_err(),
+            "a FIFO must be refused"
+        );
         assert!(fs::metadata(&target).unwrap().file_type().is_fifo());
         fs::remove_dir_all(root).unwrap();
     }
