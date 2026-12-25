@@ -140,9 +140,6 @@
             "dueAt": {
               "type": "string"
             },
-            "instanceId": {
-              "type": "string"
-            },
             "kind": {
               "const": "schedule"
             },

@@ -322,10 +322,6 @@
         "id": {
           "type": "string"
         },
-        "instanceId": {
-          "description": "Durable identity of this record: jobs it makes carry it, so a name removed and added again is another schedule. Absent on records made before it existed.",
-          "type": "string"
-        },
         "onMissed": {
           "$ref": "#/$defs/ScheduleOnMissed"
         },

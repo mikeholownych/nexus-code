@@ -9,7 +9,7 @@
  * The directory name starts with `nexus-triggers`, which Nexus's own file tools refuse (security.ts), so the agent a
  * triggered job runs cannot reset a limit or a quarantine. That is not a defence against your own account.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
@@ -58,6 +58,8 @@ export interface TriggerRuntime {
   outcomesInitialized?: boolean;
   /** The newest terminal trigger job whose outcome has been folded into the persisted failure counter. */
   lastOutcome?: { createdAt: string; jobId: string };
+  /** Highest settled attempt seen for each job, including the upgrade baseline. */
+  outcomeAttempts?: Array<[string, number]>;
   lastRefusal?: { at: string; reason: string };
   dropped: TriggerDrops;
   /** Webhook: the URL path that delivers to it. */
@@ -77,6 +79,8 @@ export interface TriggerStateDoc {
   /** The webhook listener, while it is open. */
   listener?: { host: string; port: number; pid: number; startedAt: string };
   triggers: TriggerRuntime[];
+  /** Recently applied release IDs, persisted before their inbox files are removed. */
+  appliedReleases?: string[];
 }
 
 export interface TriggerStatePaths {
@@ -102,7 +106,7 @@ export function ensureTriggerDir(paths: TriggerStatePaths): void {
 }
 
 function parseRuntime(label: string, value: unknown): TriggerRuntime {
-  const t = strictObject(label, value, ["workspace", "id", "kind", "status", "armed", "fired", "refused", "dropped"], ["note", "seenApproved", "lastFire", "outcomesInitialized", "lastOutcome", "lastRefusal", "webhookPath", "watchedDirs"]);
+  const t = strictObject(label, value, ["workspace", "id", "kind", "status", "armed", "fired", "refused", "dropped"], ["note", "seenApproved", "lastFire", "outcomesInitialized", "lastOutcome", "outcomeAttempts", "lastRefusal", "webhookPath", "watchedDirs"]);
   const drops = strictObject(`${label}.dropped`, t.dropped, Object.keys(NO_DROPS));
   const runtime: TriggerRuntime = {
     workspace: text(`${label}.workspace`, t.workspace, 4096),
@@ -121,6 +125,17 @@ function parseRuntime(label: string, value: unknown): TriggerRuntime {
     const f = strictObject(`${label}.lastFire`, t.lastFire, ["at", "jobId", "eventId"]);
     runtime.lastFire = { at: timestamp(`${label}.lastFire.at`, f.at), jobId: text(`${label}.lastFire.jobId`, f.jobId, 32), eventId: text(`${label}.lastFire.eventId`, f.eventId, 64) };
   }
+  if (t.outcomeAttempts !== undefined) {
+    if (!Array.isArray(t.outcomeAttempts) || t.outcomeAttempts.length > 2048) throw new RunnerStoreError("Invalid outcome history.");
+    const ids = new Set<string>();
+    runtime.outcomeAttempts = t.outcomeAttempts.map(pair => {
+      if (!Array.isArray(pair) || pair.length !== 2) throw new RunnerStoreError("Invalid outcome identity.");
+      const id = text("outcome job", pair[0], 16, /^job-[0-9a-f]{12}$/);
+      if (ids.has(id)) throw new RunnerStoreError("Duplicate outcome identity.");
+      ids.add(id);
+      return [id, integer("outcome attempt", pair[1], 1, 64)];
+    });
+  }
   if (t.lastOutcome !== undefined) {
     const o = strictObject(`${label}.lastOutcome`, t.lastOutcome, ["createdAt", "jobId"]);
     runtime.lastOutcome = { createdAt: timestamp(`${label}.lastOutcome.createdAt`, o.createdAt), jobId: text(`${label}.lastOutcome.jobId`, o.jobId, 32) };
@@ -138,10 +153,14 @@ function parseRuntime(label: string, value: unknown): TriggerRuntime {
 export function readTriggerState(paths: TriggerStatePaths): TriggerStateDoc | undefined {
   const value = readPrivateJson(paths.state, { label: "Trigger state", limit: STATE_LIMIT });
   if (value === undefined) return undefined;
-  const d = strictObject("trigger state", value, ["format", "version", "updatedAt", "triggers"], ["limiter", "limiterProblem", "listener"]);
+  const d = strictObject("trigger state", value, ["format", "version", "updatedAt", "triggers"], ["limiter", "limiterProblem", "listener", "appliedReleases"]);
   if (d.format !== "nexus-trigger-state" || d.version !== TRIGGER_STATE_VERSION) throw new RunnerStoreError("trigger state: unsupported format or version.");
   if (!Array.isArray(d.triggers) || d.triggers.length > MAX_TRACKED_TRIGGERS) throw new RunnerStoreError("trigger state.triggers must be a list of at most 256 triggers.");
   const doc: TriggerStateDoc = { format: "nexus-trigger-state", version: TRIGGER_STATE_VERSION, updatedAt: timestamp("trigger state.updatedAt", d.updatedAt), triggers: d.triggers.map((t, i) => parseRuntime(`trigger state.triggers[${i}]`, t)) };
+  if (d.appliedReleases !== undefined) {
+    if (!Array.isArray(d.appliedReleases) || d.appliedReleases.length > 256 || !d.appliedReleases.every(x => typeof x === "string" && /^[0-9a-f]{32}$/.test(x))) throw new RunnerStoreError("Invalid applied release IDs.");
+    doc.appliedReleases = d.appliedReleases;
+  }
   if (d.limiter !== undefined) doc.limiter = d.limiter;
   if (d.limiterProblem !== undefined) doc.limiterProblem = text("trigger state.limiterProblem", d.limiterProblem, 500);
   if (d.listener !== undefined) {
@@ -166,35 +185,55 @@ export interface TriggerRelease {
   id: string | null;
   /** Also unlock the whole limiter after a state file that was refused. */
   limiter: boolean;
+  requestId?: string;
+  /** Fingerprint of the quarantine observed when the operator confirmed. */
+  quarantine?: string | null;
+  limiterLock?: string | null;
+  file?: string;
 }
 
 /** Leaves a release request for the runner. */
 export function queueRelease(paths: TriggerStatePaths, request: TriggerRelease, now: Date): string {
   ensureTriggerDir(paths);
-  const file = paths.release(request.workspace, request.id);
-  writePrivateJson(file, { format: "nexus-trigger-release", version: 1, workspace: request.workspace, id: request.id, limiter: request.limiter, at: now.toISOString() });
+  const requestId = randomBytes(16).toString("hex");
+  const file = path.join(paths.dir, `release-${requestId}.json`);
+  let state: TriggerStateDoc | undefined;
+  let unreadable = false;
+  try { state = readTriggerState(paths); } catch { unreadable = true; }
+  const view = request.id ? limiterView(state?.limiter, request.workspace, request.id, now.getTime()) : undefined;
+  writePrivateJson(file, { format: "nexus-trigger-release", version: 2, workspace: request.workspace, id: request.id,
+    limiter: request.limiter, at: now.toISOString(), requestId,
+    quarantine: view?.quarantine ? quarantineFingerprint(view.quarantine) : null,
+    limiterLock: unreadable ? "unreadable" : state?.limiterProblem ?? null });
   return file;
 }
 
-/** The pending release requests (removed as they are read). A request that does not parse is removed and reported in `invalid`. */
+export function quarantineFingerprint(q: NonNullable<LimiterView["quarantine"]>): string {
+  return createHash("sha256").update(JSON.stringify([q.until, q.reason, q.operatorClear])).digest("hex");
+}
+
+/** Read pending requests without removing them. The runner acknowledges after its state is durable. */
 export function takeReleases(paths: TriggerStatePaths): { requests: TriggerRelease[]; invalid: string[] } {
   const out = { requests: [] as TriggerRelease[], invalid: [] as string[] };
   let names: string[];
   try {
-    names = fs.readdirSync(paths.dir).filter((name) => /^release-[0-9a-f]{16}\.json$/.test(name)).sort().slice(0, MAX_RELEASES_PER_PASS);
-  } catch {
-    return out;
-  }
+    names = fs.readdirSync(paths.dir).filter(n => /^release-(?:[0-9a-f]{16}|[0-9a-f]{32})\.json$/.test(n)).sort().slice(0, MAX_RELEASES_PER_PASS);
+  } catch { return out; }
   for (const name of names) {
     const file = path.join(paths.dir, name);
     try {
-      const r = strictObject(name, readPrivateJson(file, { label: "Trigger release request", limit: RELEASE_LIMIT }), ["format", "version", "workspace", "id", "limiter", "at"]);
-      if (r.format !== "nexus-trigger-release" || r.version !== 1) throw new RunnerStoreError("unsupported format or version");
-      out.requests.push({ workspace: text("workspace", r.workspace, 4096), id: r.id === null ? null : text("id", r.id, 63, /^[a-z0-9][a-z0-9-]{0,62}$/), limiter: r.limiter === true });
-    } catch (error) {
-      out.invalid.push(`${name}: ${error instanceof Error ? error.message : String(error)}`);
-    }
-    fs.rmSync(file, { force: true });
+      const value = readPrivateJson(file, { label: "Trigger release request", limit: RELEASE_LIMIT });
+      const v = (value as { version?: number } | undefined)?.version;
+      const r = strictObject(name, value, ["format", "version", "workspace", "id", "limiter", "at"], v === 2 ? ["requestId", "quarantine", "limiterLock"] : []);
+      if (r.format !== "nexus-trigger-release" || (v !== 1 && v !== 2) || typeof r.limiter !== "boolean") throw new RunnerStoreError("unsupported release request");
+      const requestId = v === 2 ? text("requestId", r.requestId, 32, /^[0-9a-f]{32}$/) : createHash("sha256").update(name).digest("hex").slice(0, 32);
+      if (v === 2 && name !== `release-${requestId}.json`) throw new RunnerStoreError("release identity mismatch");
+      out.requests.push({ workspace: text("workspace", r.workspace, 4096), id: r.id === null ? null : text("id", r.id, 63, /^[a-z0-9][a-z0-9-]{0,62}$/),
+        limiter: r.limiter, requestId, file,
+        ...(v === 2 ? { quarantine: r.quarantine === null ? null : text("quarantine", r.quarantine, 64, /^[0-9a-f]{64}$/),
+          limiterLock: r.limiterLock === null ? null : text("limiterLock", r.limiterLock, 500) } : {}) });
+      timestamp("release.at", r.at);
+    } catch (error) { out.invalid.push(`${name}: ${error instanceof Error ? error.message : String(error)}`); }
   }
   return out;
 }

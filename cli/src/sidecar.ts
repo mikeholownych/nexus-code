@@ -1,5 +1,6 @@
 import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
+import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -14,7 +15,7 @@ import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
 import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
-import { auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, type ApprovalDecisionContext } from "./core/agent_support.js";
+import { auditCompactionsOnResume, type ApprovalDecisionContext } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
 import { isNexusDirPermissive } from "./doctor.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
@@ -27,9 +28,8 @@ import { DENIED_BY_OPERATOR, EvidenceLedger, LastTurn, MAX_DETAIL, MAX_DIFF_DETA
 import { countDiffLines, previewDiff, visibleControls } from "./file_diff.js";
 import type { ChatMessage, ApprovalMode } from "./types.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
-import { STEERING_PREFIX } from "./core/objective.js";
 import type { ValidationReceipt } from "./core/candidate.js";
-import { UsageLedger, type InferenceReceipt } from "./usage.js";
+import { UsageLedger, type TurnUsageReceipt } from "./usage.js";
 import type { TurnUsage } from "./protocol.js";
 
 /** A receipt is attributable only to this turn's own passing verification and still-valid candidate. */
@@ -50,7 +50,7 @@ export function bindTurnReceiptId(receipt: ValidationReceipt | null, turn: TurnR
 }
 
 /** Sum complete provider-reported fields for one turn; ambiguous requests suppress the aggregate. */
-export function sumTurnUsage(receipts: readonly InferenceReceipt[]): TurnUsage | undefined {
+export function sumTurnUsage(receipts: readonly TurnUsageReceipt[]): TurnUsage | undefined {
   if (receipts.length === 0 || receipts.some((receipt) => receipt.usageConfidence !== "provider" || receipt.usage === undefined)) {
     return undefined;
   }
@@ -88,6 +88,7 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
   if (name === "review" || name === "rules") return true;
+  if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
@@ -135,12 +136,12 @@ import { SlashHost, SlashOutcome, SlashSpec, errorText, findSlash, secondaryWork
 import { routeSlash } from "./slash/router.js";
 import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
-import { cancelLocalEndpointSetup, clearLocalEndpointSetup, clearLocalEndpointSetupAfterSelectionFailure, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
+import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
-import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
+import { AmbiguousSessionResumeError, SessionIdentityMismatchError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
 import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, sandboxStartupRefusal } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
@@ -150,7 +151,7 @@ export interface SidecarOptions {
   sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
-  write: (line: string) => void;
+  write: (line: string, controllerOnly?: boolean) => void;
   mode?: ApprovalMode;
   onShutdown?: () => void;
   /** Session to continue: an id, or "latest". */
@@ -166,7 +167,7 @@ export interface SidecarOptions {
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
 export class SidecarServer {
   private readonly app: ApplicationCore;
-  private readonly write: (line: string) => void;
+  private readonly write: (line: string, controllerOnly?: boolean) => void;
   private readonly onShutdown: () => void;
   private mode: ApprovalMode;
   private alwaysApprove = false;
@@ -197,6 +198,8 @@ export class SidecarServer {
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
   private activeSpec?: SlashSpec;
   private readonly evidence = new EvidenceLedger();
+  private readonly childStream = new ChildDetailStream();
+  private readonly childSubscriptions = new Set<string>();
   /** Evidence id → the complete diff written for that call (outlives the in-memory record). */
   private readonly diffFiles = new Map<string, string>();
   /** Evidence id → callId for operator-denied calls (outlives in-memory EvidenceLedger eviction). */
@@ -272,8 +275,8 @@ export class SidecarServer {
     } catch (err) {
       resumed = { ok: false, message: `Could not resume ${this.resume ?? "latest"}: ${errorText(err)}` };
     }
-    // A resume that found nothing to restore is a fresh start: the model detection it skipped runs now.
-    if (this.resume && !resumed?.ok) void this.app.getAgent().detectPlaceholderModel();
+    // A failed requested resume remains blocked instead of silently creating a replacement conversation.
+    if (this.resume && !resumed?.ok) this.resumeRecoveryRequired = true;
     this.emitSessionState();
     if (resumed) this.emit({ type: "notice", text: resumed.message });
     if (isNexusDirPermissive()) {
@@ -393,6 +396,24 @@ export class SidecarServer {
         }
         this.slash(command.id, command.command, command.args);
         return;
+      case "child.subscribe":
+      case "child.unsubscribe": {
+        const key = command.key;
+        const id = childKey(key);
+        if (command.type === "child.unsubscribe") {
+          this.childSubscriptions.delete(id);
+          return;
+        }
+        const snapshot = key.session === this.sessionId ? this.childStream.snapshot(key) : undefined;
+        if (!snapshot) {
+          this.emit({ type: "error", id: "child:" + key.child, code: "NOT_FOUND", message: "Child detail is unavailable for this session." });
+          return;
+        }
+        this.childSubscriptions.add(id);
+        if (this.childSubscriptions.size > 256) this.childSubscriptions.delete(this.childSubscriptions.values().next().value!);
+        this.emit({ type: "child.snapshot", snapshot });
+        return;
+      }
       case "tool.detail":
       case "receipt":
         try {
@@ -512,8 +533,8 @@ export class SidecarServer {
   /** Switching models between turns is the operator's choice; during a turn it is refused like any command. */
   private modelSelect(id: string, provider: string, model: string): void {
     if (this.rejectBusy(id)) return;
-    const r = selectModel(this.app.getAgent(), this.app.getConfig(), { provider, model });
-    if (!r.ok && provider === "appliance") clearLocalEndpointSetupAfterSelectionFailure();
+    const r = selectModel(this.app.getAgent(), this.app.getConfig(), { provider, model }, id);
+    if (!r.ok && provider === "appliance") clearLocalEndpointSetup(id);
     this.emit({ type: "model.result", id, success: r.ok, message: r.message });
     if (r.ok) this.emitSessionState();
   }
@@ -649,8 +670,7 @@ export class SidecarServer {
   }
 
   private cancel(): void {
-    for (const f of this.followUps) this.steerAck(f.id, "cancelled", "Cancelled with the turn before it could start; your message is back in the composer.", f.text);
-    this.followUps = [];
+    this.returnFollowUps();
     this.dropPendingCompactions("cancelled with the running work");
     const spec = this.activeSpec;
     if (this.activeTurn && spec && !spec.cancellable) {
@@ -659,6 +679,10 @@ export class SidecarServer {
       return;
     }
     this.turnAbort?.abort(new Error("operator cancel"));
+  }
+
+  private returnFollowUps(): void {
+    for (const f of this.followUps.splice(0)) this.steerAck(f.id, "cancelled", "Cancelled before it could start; your message is back in the composer.", f.text);
   }
 
   /** Reports BUSY for `id` when a turn or command is running or the sidecar is shutting down. */
@@ -725,8 +749,16 @@ export class SidecarServer {
           settle();
           this.runJob(pending[0].ids[0], findSlash("compact"), async (signal) => {
             for (const p of pending) {
-              const result = await this.app.getAgent().compactNow(p.llm, signal);
-              this.compactionResult(p.ids, result.ok, result.message);
+              if (signal.aborted || this.shutdownPromise) {
+                this.compactionResult(p.ids, false, "/compact was not run: cancelled.");
+                continue;
+              }
+              try {
+                const result = await this.app.getAgent().compactNow(p.llm, signal);
+                this.compactionResult(p.ids, result.ok, result.message);
+              } catch (error) {
+                this.compactionResult(p.ids, false, errorText(error));
+              }
             }
           });
           return;
@@ -785,9 +817,14 @@ export class SidecarServer {
 
   private observerFor(turnId: string, durable = false): AgentObserver {
     const open = new Map<number, string>();
+    const children = new Map<number, ChildKey>();
     const refusals = new Set<number>();
     // The evidence ledger is a sink of its own, so its copy of the tool name is sanitized before it is stored; the events carry the raw name.
     return {
+      onChildDetail: ({ dispatch, kind, text }) => {
+        const key = children.get(dispatch);
+        if (key && key.session === this.sessionId) this.appendChildDetail(key, kind, text);
+      },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
       onToolStart: ({ dispatch, callId, tool: rawTool, args }) => {
         const tool = rawTool;
@@ -795,6 +832,10 @@ export class SidecarServer {
         const detail = tool === "spawn_subagent" ? delegateInputLabels(subject, args.inputs, durable) : args;
         const evidence = this.evidence.start(turnId, redactThenCap(rawTool, 200), subject, detail);
         open.set(dispatch, evidence);
+        if (tool === "spawn_subagent" && [this.sessionId, callId, evidence].every(v => v.length > 0 && Buffer.byteLength(v) <= 160)) {
+          children.set(dispatch, { session: this.sessionId, parent: callId, child: evidence });
+          this.appendChildDetail(children.get(dispatch)!, "status", "running");
+        }
         this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
       },
       onToolEnd: ({ dispatch, callId, tool: rawTool, success, output, error, denied, delegate }) => {
@@ -805,6 +846,11 @@ export class SidecarServer {
         const evidence = open.get(dispatch) ?? (refused ? this.evidence.start(turnId, tool, delegate.profile, {}) : "");
         if (tool === "spawn_subagent" && !evidence) return;
         open.delete(dispatch);
+        const child = children.get(dispatch);
+        if (child) {
+          this.appendChildDetail(child, "status", delegate?.outcome ?? (denied ? "denied" : success ? "completed" : "failed"));
+          this.childStream.finish(child);
+        }
         const declined = denied === true && this.operatorDeclined;
         if (denied === true) this.operatorDeclined = false;
         this.evidence.end(evidence, success, output, error, declined);
@@ -887,6 +933,13 @@ export class SidecarServer {
         else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, text);
       },
     };
+  }
+
+  private appendChildDetail(key: ChildKey, kind: ChildKind, text: string): void {
+    if (key.session !== this.sessionId) return;
+    if (!this.childStream.has(key) && !(kind === "status" && text === "running")) return;
+    const event = this.childStream.append(key, kind, text);
+    if (event && this.childSubscriptions.has(childKey(key))) this.emit({ type: "child.detail", event });
   }
 
   /** The running turn's budget as the client shows it: total steps (across segments) and the time limit. */
@@ -1002,13 +1055,19 @@ export class SidecarServer {
     this.sessionTitle = label;
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     agent.setProgressListener(() => this.saveSession(label));
-    const usageStart = UsageLedger.global().all().length;
     const droppedStart = agent.integratorEventsDropped();
     let turn: TurnResult;
+    let receipts: TurnUsageReceipt[];
     try {
-      turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
-    } catch (err) {
-      turn = failedTurnFromError(err, this.budget().max_steps, agent.hasUnverifiedChanges());
+      const measured = await UsageLedger.global().withTurnUsage(async () => {
+        try {
+          return await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
+        } catch (err) {
+          return failedTurnFromError(err, this.budget().max_steps, agent.hasUnverifiedChanges());
+        }
+      });
+      turn = measured.value;
+      receipts = measured.receipts;
     } finally {
       agent.setObserver(undefined);
       agent.setProgressListener(() => this.saveSession(this.sessionTitle));
@@ -1030,7 +1089,7 @@ export class SidecarServer {
     } catch {
       // A receipt lookup failure must not stop or mislabel a completed turn.
     }
-    const usage = sumTurnUsage(UsageLedger.global().all().slice(usageStart));
+    const usage = sumTurnUsage(receipts);
     const dropped = agent.integratorEventsDropped() - droppedStart;
     agent.observeIntegrator({ kind: "turn.result", turn_id: turnId, heading: forIntegrator(heading), line: forIntegrator(line), execution: projected.execution });
     this.emit({
@@ -1278,7 +1337,12 @@ export class SidecarServer {
     const units = new Map<string,number>();
     let sequence = 0;
     return {
-      onDelegate: ({unitId,profile,result,reason}) => {
+      onDelegate: ({unitId,profile,result,reason,detail}) => {
+        if (detail) {
+          const dispatch = units.get(unitId);
+          if (dispatch !== undefined) observer.onChildDetail?.({ dispatch, ...detail });
+          return;
+        }
         const dispatch = units.get(unitId) ?? ++sequence;
         const identity = {dispatch,callId:"team-" + dispatch,tool:"spawn_subagent"};
         if (!result) {
@@ -1301,6 +1365,8 @@ export class SidecarServer {
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
+        this.childStream.clear();
+        this.childSubscriptions.clear();
         this.sessionId = sessionId;
         // A new id is a new record: it is stamped when it is first saved.
         this.sessionCreatedAt = undefined;
@@ -1513,16 +1579,29 @@ export class SidecarServer {
     let session: SessionData | null;
     try {
       session = preloadedSession ?? (!id || id === "latest" ? manager.getLatestSession() : manager.loadSession(id));
-    } catch (err: any) {
-      return { ok: false, message: err.message };
+    } catch (err: unknown) {
+      return { ok: false, message: errorText(err) };
     }
     if (!session) return { ok: false, message: `Session not found: ${id || "latest"}` };
     if (!Array.isArray(session.messages)) return { ok: false, message: `Session ${session.id} is unreadable: it has no message list.` };
     if (protocolRequestId && session.workspace && path.resolve(session.workspace) !== path.resolve(this.app.getConfig().workspace ?? process.cwd())) {
       return { ok: false, message: "The requested session belongs to a different workspace." };
     }
-    if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    const agent = this.app.getAgent();
+    const recovery = manager.recoverLoadedSession(session, {
+      expectedWorkspace: this.app.getConfig().workspace,
+      workspacePaths: [agent.getWorkspacePathIdentity()],
+      candidateTracker: agent.getCandidateTracker(),
+      worktreeManager: agent.getWorktreeManager(),
+      authorityEngine: agent.getAuthorityEngine(),
+      currentConfig: { readOnly: this.app.getConfig().readOnly, fullAccess: this.app.getConfig().fullAccess },
+    });
+    if (recovery.state.worktreeBinding) agent.restoreSessionWorktree(recovery);
+    else if (session.workspace && fs.existsSync(session.workspace)) this.setWorkspace(session.workspace);
+    else return { ok: false, message: `Session workspace is unavailable: ${session.workspace || "unknown"}` };
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
+    this.childStream.clear();
+    this.childSubscriptions.clear();
     this.sessionId = session.id;
     this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;
     this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
@@ -1576,6 +1655,8 @@ export class SidecarServer {
     } catch (err) {
       if (err instanceof AmbiguousSessionResumeError) {
         this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session id is ambiguous: ${sessionId}` });
+      } else if (err instanceof SessionIdentityMismatchError) {
+        this.emit({ type: "error", id: requestId, code: "NOT_PERMITTED", message: errorText(err) });
       } else {
         this.emit({ type: "error", id: requestId, code: "INTERNAL", message: `Could not read session ${sessionId}: ${errorText(err)}` });
       }
@@ -1616,15 +1697,6 @@ export class SidecarServer {
     const deniedByCallId = new Map(
       this.readDeniedApprovalsFor(sessionId).map((record) => [record.callId, record]),
     );
-    const toolResultBodies = new Map<string, string>();
-    for (const m of messages) {
-      if (m.role === "tool" && typeof m.tool_call_id === "string" && m.tool_call_id.trim()) {
-        toolResultBodies.set(m.tool_call_id, text(m));
-      }
-    }
-    const isOperatorRejectionText = (body: string): boolean =>
-      body.includes("Error: Execution was rejected by the user.") ||
-      body.includes("Error: The operator did not approve retrying this interrupted call.");
     const entries: HistoryEntry[] = [];
     const historyToolIds = new Map<string, string>();
     let toolSequence = 0;
@@ -1633,24 +1705,36 @@ export class SidecarServer {
     for (const m of messages) {
       if (complete && (m.role === "user" || m.role === "assistant" || m.role === "tool") && !replayableContent(m.content)) unrepresentableContent = true;
       const body = text(m);
+      const replay = (m as ChatMessage & { nexusReplay?: { origin?: string; contextSuffix?: string; status?: string } }).nexusReplay;
       if (m.role === "user") {
-        if (!body.trim() || isHarnessNote(m)) continue;
-        // Steering is stored as "[Operator steering <id>]: text": shown as steering, without the marker.
-        const typed = body.replace(/(\n+\[(?:Git Status|Active Plan): [^\n]*\])+\s*$/, "");
-        if (typed.startsWith(STEERING_PREFIX)) entries.push({ role: "steering", text: typed.slice(typed.indexOf("]:") + 2).trim() });
-        else entries.push({ role: "user", text: typed });
+        if ((!complete && !body.trim()) || isHarnessNote(m)) continue;
+        let typed = body;
+        if (replay?.origin === "user" && replay.contextSuffix) {
+          if (typed.endsWith(replay.contextSuffix)) typed = typed.slice(0, -replay.contextSuffix.length);
+          else unrepresentableContent = true;
+        }
+        const marker = /^\[Operator steering [^\]\r\n]+\]: /.exec(typed);
+        if (replay?.origin === "steering" && marker) entries.push({ role: "steering", text: typed.slice(marker[0].length) });
+        else {
+          if (replay?.origin === "steering") unrepresentableContent = true;
+          entries.push({ role: "user", text: typed });
+        }
       } else if (m.role === "assistant") {
-        if (body.trim()) entries.push({ role: "assistant", text: body });
+        if (complete ? body.length > 0 : body.trim()) entries.push({ role: "assistant", text: body });
         for (const call of m.tool_calls ?? []) {
-          let args: Record<string, any> = {};
+          let args: Record<string, unknown> = {};
           try {
-            args = JSON.parse(call.function.arguments || "{}");
+            const parsed: unknown = JSON.parse(call.function.arguments || "{}");
+            if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
           } catch {}
           const toolCallId = `hist-${++toolSequence}`;
+          if (historyToolIds.has(call.id)) unpairedToolResult = true;
           historyToolIds.set(call.id, toolCallId);
           const deniedRecord = deniedByCallId.get(call.id);
-          const wasDenied = Boolean(deniedRecord) || isOperatorRejectionText(toolResultBodies.get(call.id) ?? "");
-          const entry: HistoryEntry = { role: "tool", tool: call.function.name, text: toolSubject(args, call.function.name) };
+          const wasDenied = Boolean(deniedRecord);
+          const fullSubject = args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? args.name;
+          const subject = complete ? (typeof fullSubject === "string" ? fullSubject : call.function.arguments) : toolSubject(args, call.function.name);
+          const entry: HistoryEntry = { role: "tool", tool: call.function.name, text: subject };
           if (call.function.name === "run_command") entry.display_title = shellTitle(args);
           if (deniedRecord?.approvalId) entry.approvalId = deniedRecord.approvalId;
           if (complete) {
@@ -1668,21 +1752,20 @@ export class SidecarServer {
           continue;
         }
         const deniedRecord = rawCallId ? deniedByCallId.get(rawCallId) : undefined;
-        const denied = Boolean(deniedRecord) || isOperatorRejectionText(body);
-        const failed = denied || body.startsWith("Error executing ") || body.startsWith(RECOVERY_REFUSAL_PREFIX) || body.startsWith("Not executed:") ||
-          body.startsWith("Cancelled by operator before execution.") || body.startsWith("No result was recorded for this call:");
+        historyToolIds.delete(rawCallId!);
+        const status = replay?.status ?? (deniedRecord ? "denied" : undefined);
+        if (status !== "completed" && status !== "failed" && status !== "denied") unrepresentableContent = true;
         entries.push({
           role: "tool_result",
           toolCallId,
-          status: denied ? "denied" : failed ? "failed" : "completed",
-          ...(deniedRecord?.approvalId ? { approvalId: deniedRecord.approvalId } : {}),
+          status: status === "completed" || status === "denied" ? status : "failed",
+          ...(status === "denied" && deniedRecord?.approvalId ? { approvalId: deniedRecord.approvalId } : {}),
           text: body,
         });
       }
     }
     const conversation = entries.filter((entry) => entry.role !== "tool" && entry.role !== "tool_result" && entry.role !== "outcome").length;
-    const resultIds = new Set(entries.filter((entry) => entry.role === "tool_result").map((entry) => entry.toolCallId));
-    const unresolvedToolCall = complete && entries.some((entry) => entry.role === "tool" && !resultIds.has(entry.toolCallId));
+    const unresolvedToolCall = complete && historyToolIds.size > 0;
     if (complete && (unpairedToolResult || unresolvedToolCall || unrepresentableContent)) {
       this.emit({ type: "history", session: sessionId, total: conversation, page: 0, pages: 0, messages: [], error: "Retained session history cannot be replayed faithfully." });
       return;
@@ -1738,6 +1821,8 @@ export class SidecarServer {
     for (const list of this.modelLists.values()) list.abort();
     this.shutdownPromise ??= (async () => {
       this.startupProbeAbort.abort();
+      this.returnFollowUps();
+      this.dropPendingCompactions("the sidecar is shutting down");
       this.sideQuestionAbort?.abort(new Error("sidecar shutdown"));
       this.turnAbort?.abort(new Error("sidecar shutdown"));
       await this.idle();
@@ -1780,6 +1865,7 @@ export class SidecarServer {
       context_tokens: facts.context_tokens,
       context_limit: facts.context_limit,
       endpoint_kind: facts.endpoint_kind,
+      ...(agent.getEffectiveRoleRoutes?.().length ? { role_routes: agent.getEffectiveRoleRoutes() } : {}),
       posture: {
         mode: facts.mode,
         sandbox: sandboxPostureText(sandboxInput),
@@ -1791,7 +1877,8 @@ export class SidecarServer {
 
   private emit(event: SidecarEvent): void {
     const safe = formatSafeSidecarEvent(event);
-    if (safe) this.write(encodeEvent(safe));
+    if (safe) this.write(encodeEvent(safe), event.type === "child.detail" || event.type === "child.snapshot" ||
+      (event.type === "error" && event.id?.startsWith("child:") === true));
   }
 }
 
@@ -1799,6 +1886,10 @@ export class SidecarServer {
 function busySafe(command: string, args: string): boolean {
   const name = command.trim().replace(/^\//, "").toLowerCase();
   if (name === "rules") return true;
+  if (name === "memory") {
+    const value = args.trim().toLowerCase();
+    return value === "" || /^(?:list|show)(?:\s|$)/.test(value);
+  }
   if (name === "doctor") return !args.split(/\s+/).includes("--fix");
   if (name === "diff") {
     const first = args.trim().split(/\s+/)[0]?.toLowerCase() ?? "";
@@ -1891,7 +1982,7 @@ function limitEventFields(event: any): void {
     if (value.length <= max + CAP_MARKER_ROOM && CAP_MARKER.test(value)) continue;
     event[field] = capText(value, max);
   }
-  if (event.type === "history") {
+  if (event.type === "history" && event.pages === undefined) {
     for (const entry of event.messages as HistoryEntry[]) {
       if (typeof entry.approvalId === "string") entry.approvalId = capText(entry.approvalId, 160);
       if (entry.role === "outcome") continue;
@@ -2063,9 +2154,9 @@ async function main(argv: string[]): Promise<void> {
     app,
     mode: config.approvalMode,
     resume: typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
-    write: (line) => {
+    write: (line, controllerOnly) => {
       protocolWrite(line);
-      hub?.broadcast(line);
+      hub?.broadcast(line, controllerOnly);
     },
     onShutdown: () => {
       hub?.closeSync();

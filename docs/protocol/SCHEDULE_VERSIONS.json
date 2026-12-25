@@ -10,8 +10,13 @@
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
   },
   {
-    "schema_version": 2,
-    "schemaSha256": "577e6865896ff83924170c72e6f4b9623faba512a7b449f3e6fd35a1771eed69",
-    "note": "DR45: a schedule record gains the optional `instanceId`, its durable identity, written when the schedule is added; records made before it have none. Version stays 2 because v2 is first published by v1.4.2, which is unreleased."
+    "schema_version": 3,
+    "schemaSha256": "03bb35a443cf19ae274a6073ca96eb25946a60cb3d0b2af6821b2ee1b2d0b4db",
+    "note": "Add optional delivery attempts to the latest-result pointer. Bump because older strict readers reject the new member; this build also reads versions 1 and 2."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "e993ddd7b519e85fc6593b042378ab9281a84dac3345883910e5a3a80e4cc4be",
+    "note": "DR45: a schedule record gains the optional `instanceId`, its durable identity, written when the schedule is added; records made before it have none. v3 is first published by the unreleased v1.4.2."
   }
 ]

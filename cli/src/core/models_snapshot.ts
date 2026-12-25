@@ -58,6 +58,7 @@ export function providerViolations(p: SnapshotProvider, pins: Record<string, Pro
   if (typeof p?.name !== "string" || !p.name || p.name.length > 200) out.push("name");
   if (typeof p?.protocol !== "string" || !(/^(openai-chat|openai-responses|anthropic-messages)$/.test(p.protocol) || /^native:.{1,200}$/.test(p.protocol))) out.push("protocol");
   const env = Array.isArray(p?.env) ? p.env : [];
+  if (!Array.isArray(p?.models)) out.push("models");
   if (!Array.isArray(p?.env)) out.push("env");
   for (const e of env) {
     if (typeof e !== "string" || !ENV_NAME.test(e)) out.push("env name");
@@ -103,7 +104,20 @@ export function parseSnapshot(raw: unknown, pins: Record<string, ProviderPin>): 
       continue;
     }
     seen.add(p.id);
-    providers.push({ ...p, models: (Array.isArray(p.models) ? p.models : []).filter((m) => !unsafeId(m?.id, 200)) });
+    const models: SnapshotModel[] = [];
+    const ids = new Set<string>();
+    const duplicates = new Set<string>();
+    for (const m of Array.isArray(p.models) ? p.models : []) {
+      if (unsafeId(m?.id, 200)) continue;
+      if (ids.has(m.id)) duplicates.add(m.id);
+      ids.add(m.id);
+      const price = m.price;
+      const validPrice = price && Number.isFinite(price.input) && price.input >= 0 && Number.isFinite(price.output) && price.output >= 0;
+      const { price: _price, ...rest } = m;
+      models.push(validPrice ? { ...rest, price } : rest as SnapshotModel);
+    }
+    if (duplicates.size) rejected.push(`${p.id}: duplicate model IDs`);
+    providers.push({ ...p, models: models.filter((m) => !duplicates.has(m.id)) });
   }
   const snapshot: ModelsSnapshot = {
     date: typeof r.date === "string" ? r.date : "unknown",

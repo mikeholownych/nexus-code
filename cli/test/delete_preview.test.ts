@@ -226,11 +226,17 @@ describe("D-13: a delete approval says what will be deleted", () => {
     assert.match(text, /resolves to keep\.txt/);
   });
 
-  test("an old sidecar's review and a missing path argument still produce a review, never a throw", () => {
+  test("malformed delete requests produce a non-actionable preview", () => {
     const ws = workspace();
-    assert.doesNotThrow(() => approvalReview("delete_file", {}, ws));
-    assert.doesNotThrow(() => approvalReview("delete_file", { path: 7 }, ws));
-    assert.doesNotThrow(() => approvalReview("delete_file", { path: "a\u0000b" }, ws));
-    assert.doesNotThrow(() => approvalReview("delete_file", { path: "x" }, "/does/not/exist"));
+    try {
+      for (const args of [{}, { path: 7 }, { path: "a\u0000b" }]) {
+        const text = preview(ws, args);
+        assert.match(text, /delete will be refused|delete will fail/);
+        assert.doesNotMatch(text, /Only this file is removed|Only the link is removed/);
+      }
+      assert.match(preview(path.join(ws, "missing"), { path: "x" }), /could not be inspected.*withhold approval/);
+    } finally {
+      fs.rmSync(ws, { recursive: true, force: true });
+    }
   });
 });

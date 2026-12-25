@@ -13,7 +13,7 @@ import path from "node:path";
 import { loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, resumeOutcome, runnerAlive, specDigest, submitRequest } from "../src/core/job_runner.js";
 import { newOperation } from "../src/core/operation.js";
 import { sameProcess } from "../src/core/process_identity.js";
-import { ensureRunnerTree, MAX_QUEUED_JOBS, parseJobSpecFile, RUNNER_FILE_VERSION, writePrivateJson } from "../src/core/runner_store.js";
+import { DEFAULT_JOB_BUDGETS, ensureRunnerTree, MAX_QUEUED_JOBS, newJobIds, newJobRecord, parseJobSpecFile, RUNNER_FILE_VERSION, writeJob, writePrivateJson } from "../src/core/runner_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
 import { bench, runnerWorld, stalledGateway, startedJobId, until, type StandIn } from "./helpers/runner_fixture.js";
 
@@ -521,4 +521,56 @@ test("an unrelated private file at the archive name is not evidence: a resume wi
     assert.equal(w.b.job(w.id).state, "BLOCKED");
     assert.equal(w.b.job(w.id).attempts.length, attempts);
   } finally { await w.done(); }
+});
+
+
+test("failed startup releases its guard without disturbing a subsequent runner", async () => {
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    ensureRunnerTree(b.paths.root);
+    fs.mkdirSync(b.paths.runnerJson);
+    const runner = b.runner();
+    assert.throws(() => runner.start());
+    assert.equal(runnerAlive(b.paths), false);
+    fs.rmdirSync(b.paths.runnerJson);
+    runner.start();
+    assert.equal(runnerAlive(b.paths), true);
+    assert.throws(() => b.runner().start(), /already serving/);
+    assert.equal(runnerAlive(b.paths), true);
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+test("a prepared acknowledgement whose request the job record already names is finalised, not resumed a second time", async () => {
+  const w = await blockedBench();
+  try {
+    const attempts = w.b.job(w.id).attempts.length;
+    const requestId = "req-eeeeeeeeeeeeeeee";
+    w.ack(requestId, {});
+    writeJob(w.b.paths, { ...w.b.job(w.id), lastResumeRequest: requestId });
+    w.request(requestId);
+    const runner = restart(w);
+    runner.tick();
+    assert.equal(w.b.job(w.id).state, "BLOCKED");
+    assert.equal(w.b.job(w.id).attempts.length, attempts);
+    const outcome = resumeOutcome(w.b.paths, requestId, w.id);
+    assert.ok(outcome && "accepted" in outcome, JSON.stringify(outcome));
+  } finally { await w.done(); }
+});
+
+test("a refused `job resume` names the cause, says the job is unchanged and what to do next", { timeout: 120_000 }, async () => {
+  const world = runnerWorld();
+  const repo = makeRepo({ "README.md": "base\n" });
+  try {
+    ensureRunnerTree(world.paths.root);
+    const job = { ...newJobRecord({ ...newJobIds(), workspace: repo, baseCommit: "a".repeat(40), specSha256: "b".repeat(64), origin: { kind: "cli" }, unattended: true, policy: "read-only", verifier: null, deliverables: [], provider: {}, budgets: { ...DEFAULT_JOB_BUDGETS } }, new Date()), state: "BLOCKED" as const, outcome: { status: "BLOCKED" as const, receipt: "receipt.json" } };
+    writeJob(world.paths, job); // BLOCKED with no receipt: nothing to archive
+    await world.startRunner();
+    const result = await world.run(["job", "resume", job.id]);
+    assert.notEqual(result.code, 0);
+    assert.match(result.stderr, /has no receipt to archive.*start a new one with `nexus job start`/s);
+    assert.match(result.stderr, new RegExp(`Job ${job.id} is unchanged.*nexus job status ${job.id}`, "s"));
+  } finally {
+    await world.cleanup();
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
 });

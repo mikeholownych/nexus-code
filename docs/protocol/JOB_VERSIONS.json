@@ -15,8 +15,13 @@
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
   },
   {
-    "schema_version": 2,
-    "schemaSha256": "7e8e040a4508ca3597cd0e4bcb49b33cdab718f37e3aa70ead528a0f505e0304",
-    "note": "DR45: a schedule job's `origin` gains the optional member `instanceId`, the durable identity of the schedule record that made it, so a schedule removed and added again under one name is not given the old jobs. Version stays 2: v2 is first published by v1.4.2, which is unreleased, and no published reader meets the member."
+    "schema_version": 3,
+    "schemaSha256": "f3d45a7488802ae566400512d0e28b32581c157907befbb8613ba44f083a819f",
+    "note": "v3 persists the first stop decision and its timestamp. The reader accepts v1 and v2 records without a stop decision, using the recorded update time for legacy STOPPING records."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "f49581e73c0dc957d3613b097076ab9acefadf2ae86a65c7faa0fc07c2d7f403",
+    "note": "DR45: a schedule job's `origin` gains the optional member `instanceId`, the durable identity of the schedule record that made it. An added optional member keeps v3, which is first published by the unreleased v1.4.2."
   }
 ]

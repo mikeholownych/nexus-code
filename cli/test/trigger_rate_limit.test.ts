@@ -137,8 +137,9 @@ test("admission does not reset consecutive run failures; only a completed run do
   const limiter = new TriggerRateLimiter(rate, { maxFailures: 3, cooldownMinutes: 60 });
   limiter.checkAndRecord(advance(0)); // admitted
   limiter.checkAndRecord(advance(0)); // admitted (cap 2/min reached)
-  limiter.checkAndRecord(advance(0)); // denied fail 1
-  limiter.checkAndRecord(advance(minute + 1)); // admitted again -> resets failures
+  limiter.checkAndRecord(advance(0)); // rate denial
+  limiter.recordFailure(advance(0), "job failed");
+  limiter.checkAndRecord(advance(minute + 1)); // admitted again
   assert.equal(limiter.snapshot().consecutiveFailures, 1, "admitting another run is not evidence that the prior run succeeded");
   limiter.recordSuccess();
   assert.equal(limiter.snapshot().consecutiveFailures, 0);
@@ -397,4 +398,24 @@ test("DR214 restart after a cap reduction preserves prior admissions and expiry"
   const expired = new WorkspaceRateLimiter();
   assert.ok(expired.restore(saved));
   assert.ok(expired.checkAndRecord(WS, "lint", lower, advance(day)).admitted);
+});
+
+
+test("rate denials and unsuccessful jobs have independent streaks through restore", () => {
+  const rate = { maxPerMinute: 1, maxPerHour: 10, maxPerDay: 100 };
+  const limiter = new TriggerRateLimiter(rate);
+  assert.equal(limiter.checkAndRecord(t).admitted, true);
+  limiter.recordFailure(t, "failed job");
+  assert.equal(limiter.checkAndRecord(t).reason, "rate limit");
+  assert.equal(limiter.checkAndRecord(t).reason, "rate limit");
+  const restored = new TriggerRateLimiter(rate);
+  assert.equal(restored.restore(limiter.snapshot()), true);
+  assert.equal(restored.checkAndRecord(t).reason, "quarantined");
+  assert.match(restored.quarantineState(t)!.reason, /rate limit/);
+  const mixed = new TriggerRateLimiter(rate);
+  mixed.checkAndRecord(t); mixed.recordFailure(t, "failed job");
+  mixed.checkAndRecord(t); mixed.checkAndRecord(t);
+  assert.equal(mixed.quarantineState(t), undefined);
+  mixed.recordSuccess();
+  assert.equal(mixed.checkAndRecord(t).reason, "quarantined");
 });

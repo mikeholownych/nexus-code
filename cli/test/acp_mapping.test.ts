@@ -667,3 +667,17 @@ test("no custom field at the root of a type of the specification: every outbound
   assert.deepEqual([...new Set(updates.map((update) => update.sessionUpdate))].sort(), ["agent_message_chunk", "session_info_update", "tool_call", "tool_call_update", "user_message_chunk"]);
   assert.deepEqual([...new Set(updates.map((update) => update.status).filter(Boolean))].sort(), ["completed", "failed", "in_progress", "pending"]);
 });
+
+test("complete replay requires one result per call across pages, permitting later reuse", async () => {
+  const { historyToolPairsValid } = await import("../src/acp/mapping.js");
+  const call = { role: "tool" as const, text: "read", toolCallId: "a", status: "pending" as const };
+  const result = { role: "tool_result" as const, text: "Error executing literal", toolCallId: "a", status: "completed" as const };
+  const page = (messages: Array<typeof call | typeof result>) => ({ type: "history" as const, session: SESSION, total: 0, messages });
+  assert.equal(historyToolPairsValid([page([call]), page([result, call, result])]), true);
+  assert.equal(historyToolPairsValid([page([call]), page([result, result])]), false);
+  assert.equal(historyToolPairsValid([page([result])]), false);
+  assert.equal(historyToolPairsValid([page([call])]), false);
+  assert.equal(historyToolPairsValid([page([call, call, result])]), false);
+  const replay = historyToReplay(page([call, result]));
+  assert.equal((replay.updates[1] as any).status, "completed");
+});

@@ -26,6 +26,7 @@ const when = (value: string | null | undefined) => (value ? safeTerminal(value) 
 
 /** The next `count` slots after `from`, for `add` to show. */
 function upcoming(record: ScheduleRecord, from: number, count: number): string[] {
+  count = Math.min(count, record.remainingRuns ?? count);
   const slots: string[] = [];
   for (let cursor = from; slots.length < count;) {
     const slot = nextAfter(record.trigger, Date.parse(record.createdAt), cursor);
@@ -249,6 +250,7 @@ export function registerScheduleCommands(program: Command): void {
         const record = readSchedule(paths, id);
         if (!record) throw new BackgroundUsageError(`There is no schedule ${safeTerminal(id)}.`);
         if (record.remainingRuns === 0) throw new BackgroundUsageError(`Schedule ${id} has used all its runs; add a new one.`);
+        if (record.enabled) throw new BackgroundUsageError(`Schedule ${id} is already enabled.`);
         const now = Date.now();
         const next = nextAfter(record.trigger, Date.parse(record.createdAt), now);
         if (next === undefined) throw new BackgroundUsageError(`Schedule ${id} has no slot left (${describeTrigger(record.trigger)}); add a new one.`);

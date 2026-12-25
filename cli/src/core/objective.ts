@@ -638,7 +638,18 @@ const NO_NEED = new RegExp(String.raw`\b(?:dont|do not|never|no need to|no need 
 const NO_LONGER = new RegExp(String.raw`\b${TARGET}\s+(?:no longer\s+(?:applies|apply|matters|needed|required|relevant)|(?:is|are)\s+(?:no longer\s+(?:needed|required|relevant|applicable)|obsolete|cancelled|canceled|void|not needed|unnecessary|dropped)|can be\s+(?:dropped|skipped|ignored|removed)|should be\s+(?:dropped|removed|skipped|ignored))`, "g");
 
 const DEFERRED = /\b(?:yet|for now|until|later|temporarily|first)\b/;
-const unquoted = (text: string) => text.replace(/```[\s\S]*?(?:```|$)/g, " ").replace(/`[^`\n]*`/g, " ").replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, " ");
+const unquoted = (text: string) => text
+  .replace(/```[\s\S]*?(?:```|$)/g, " ")
+  .replace(/`[^`\n]*`/g, " ")
+  .replace(/"[^"\n]*"|\u201c[^\u201d\n]*\u201d/g, " ")
+  .replace(/(^|[\s([{])'[^'\n]*'(?=$|[\s.,!?;:)])/gm, "$1 ")
+  .replace(/\u2018[^\u2019\n]*\u2019/g, " ");
+
+/** Split independent clauses while keeping conjunctions inside a numbered target list intact. */
+const steeringClauses = (sentence: string) => sentence
+  .split(/;|,\s*(?=(?:but|then|however|whereas|while|yet|and\s+(?:drop|remove|ignore|skip|disregard|abandon|cancel|scrap|descope|do\b|dont\b|do not\b|never\b))\b)|\b(?:but|then|however|whereas|while)\b|\byet\s+(?=(?:drop|remove|ignore|skip|disregard|abandon|cancel|scrap|descope)\b)/i)
+  .map((part) => part.trim())
+  .filter(Boolean);
 
 const normalizeClause = (text: string) => text.toLowerCase().replace(/['\u2019]/g, "").replace(/\s*[,&]\s*/g, " and ").replace(/[^a-z0-9]+/g, " ").trim();
 
@@ -650,8 +661,8 @@ const normalizeClause = (text: string) => text.toLowerCase().replace(/['\u2019]/
 export function steeringNegations(ledger: ObjectiveLedger, text: string): string[] {
   const live = gatingRequirements(ledger).filter((r) => !requirementDone(r));
   const found = new Set<string>();
-  for (const sentence of unquoted(text).split(/[.!?;\n]+/)) {
-    const clause = normalizeClause(sentence);
+  for (const sentence of unquoted(text).split(/[.!?\n]+/)) for (const rawClause of steeringClauses(sentence)) {
+    const clause = normalizeClause(rawClause);
     if (!clause || DEFERRED.test(clause)) continue;
     const refs: string[] = [];
     for (const m of clause.matchAll(DROP)) {
@@ -826,7 +837,7 @@ function failingTestScan(output: string): { names: string[]; total: number } {
 }
 
 /**
- * Structured evidence of a failed verifier run. A timed-out run is never classified. With failing tests named, the
+ * Structured evidence of a failed verifier run. A timed-out or cancelled run is never classified. With failing tests named, the
  * run reached the candidate, so exit 126/127 and environment-shaped text prove nothing. Otherwise ENVIRONMENT needs
  * exit 126/127, an executor failure with no exit code, or environment-shaped output from a run that printed no
  * runner summary.
@@ -834,7 +845,7 @@ function failingTestScan(output: string): { names: string[]; total: number } {
 export function attemptEvidence(
   output: string,
   exitCode?: number | null,
-  opts: { timedOut?: boolean; executorFailed?: boolean } = {},
+  opts: { timedOut?: boolean; executorFailed?: boolean; cancelled?: boolean } = {},
 ): Pick<VerificationAttempt, "classification" | "exitCode" | "failingTests" | "failingTotal" | "failingTruncated" | "excerpt"> {
   const text = stripAnsi(output);
   const { names: failingTests, total } = failingTestScan(text);
@@ -851,7 +862,8 @@ export function attemptEvidence(
     excerpt = Buffer.from(excerpt).subarray(-MAX_ATTEMPT_EXCERPT_BYTES).toString("utf8").replace(/^\uFFFD+/, "");
   }
   return {
-    ...(opts.timedOut ? {} : { classification: environment ? "ENVIRONMENT" : "CANDIDATE_FAILED" }),
+    // A timeout or a cancellation is never classified: its partial output says nothing about the candidate.
+    ...(opts.timedOut || opts.cancelled ? {} : { classification: environment ? "ENVIRONMENT" : "CANDIDATE_FAILED" }),
     ...(typeof exitCode === "number" ? { exitCode } : {}),
     ...(failingTests.length ? { failingTests, failingTotal: total, ...(total > failingTests.length ? { failingTruncated: true } : {}) } : {}),
     ...(excerpt ? { excerpt } : {}),

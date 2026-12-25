@@ -25,8 +25,13 @@
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
   },
   {
-    "schema_version": 2,
-    "schemaSha256": "c6a710b2a3116d7c29cb37e0f723fa0fda1eca48b1811b9e032df46b42e7d31b",
+    "schema_version": 3,
+    "schemaSha256": "a6c7d9a69c15abe54048723b61bb62f89a447eb004182efbc69d8bfe71c8821f",
+    "note": "v3 embeds the v3 job record with the durable stop decision. Earlier stored records are normalized by the reader."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "b3b206d5884c0b35c19fc916b7f51999b432afd7cbc795804ba5a74b23953f0a",
     "note": "DR45: the job record inside a status document gains the optional origin member `instanceId` (see JOB_VERSIONS.json). An added optional member keeps the version."
   }
 ]
