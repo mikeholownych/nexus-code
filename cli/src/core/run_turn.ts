@@ -194,10 +194,10 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   this.memoryTurnStartIndex = undefined;
   const signal = turn.controller.signal;
   this.bridge.setTurnSignal(signal);
-  if (options?.signal) {
-    if (options.signal.aborted) this.requestCancel("external signal");
-    else options.signal.addEventListener("abort", () => this.requestCancel("external signal"), { once: true });
-  }
+  const externalSignal = options?.signal;
+  const onExternalAbort = () => {
+    if (this.activeTurn === turn) this.requestCancel("external signal");
+  };
   let deadlineTimer: ReturnType<typeof setTimeout> | undefined;
   this.completionSummary = undefined;
   this.turnPersistenceFailures = this.initialStatePersistenceFailure ? [this.initialStatePersistenceFailure] : [];
@@ -318,6 +318,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   const taskElapsedRemainingMs = taskElapsedState.remainingMs;
 
   try {
+    if (externalSignal?.aborted) onExternalAbort();
+    else externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
     if (this.flightRecorder) {
       if (!this.flightRecorder.isSessionActive()) {
         this.flightRecorder.startSession({
@@ -1684,6 +1686,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     this.ui.turnSummary(result, this.completionSummary);
     return result;
   } finally {
+    externalSignal?.removeEventListener("abort", onExternalAbort);
     this.activeTurn = undefined;
     this.memoryTurnStartMarker = undefined;
     this.memoryTurnStartIndex = undefined;

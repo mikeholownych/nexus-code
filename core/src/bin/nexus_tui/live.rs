@@ -209,7 +209,7 @@ pub struct LiveApp {
 
 impl LiveApp {
     pub fn start(spec: SidecarSpec) -> LiveApp {
-        let (_, messages) = mpsc::channel();
+        let (_, messages) = mpsc::sync_channel(crate::sidecar::EVENT_QUEUE_CAPACITY);
         let mut app = LiveApp {
             state: LiveState::new(),
             presentation: LivePresentation::default(),
@@ -222,7 +222,7 @@ impl LiveApp {
     }
 
     fn spawn(&mut self) {
-        let (sender, messages) = mpsc::channel();
+        let (sender, messages) = mpsc::sync_channel(crate::sidecar::EVENT_QUEUE_CAPACITY);
         self.messages = messages;
         match Sidecar::spawn(&self.spec, sender) {
             Ok(sidecar) => self.sidecar = Some(sidecar),
@@ -237,10 +237,20 @@ impl LiveApp {
         }
     }
 
-    /// Applies every pending sidecar message. Returns true when the screen needs a redraw.
+    /// Apply a bounded batch so input and cancellation are serviced between bursts.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        while self.sidecar.is_some() {
+        if self.sidecar.as_ref().is_some_and(Sidecar::io_failed) {
+            self.stop(
+                "The agent sidecar exceeded its event queue or its input pipe failed.",
+                Duration::ZERO,
+            );
+            return true;
+        }
+        for _ in 0..64 {
+            if self.sidecar.is_none() {
+                break;
+            }
             let Ok(message) = self.messages.try_recv() else {
                 break;
             };
@@ -318,8 +328,12 @@ impl LiveApp {
                     if matches!(command, Command::PromptSubmit { .. }) {
                         sidecar.forget_stderr();
                     }
-                    // A failed write means the child is gone; its Closed message reports that.
-                    let _ = sidecar.send(&command);
+                    if let Err(err) = sidecar.send(&command) {
+                        self.stop(
+                            &format!("Could not send a command to the agent sidecar: {err}"),
+                            Duration::ZERO,
+                        );
+                    }
                 }
                 true
             }

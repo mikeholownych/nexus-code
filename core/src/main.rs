@@ -226,22 +226,54 @@ fn execute_request(
     }
 }
 
-/**
- * Asynchronous Non-Blocking JSON-RPC Stdio Server using Tokio (Candidate #05)
- */
+// Bound both input allocation and the number of requests awaiting execution or output.
+const RPC_LINE_CAP: usize = 16 * 1024 * 1024;
+const RPC_IN_FLIGHT: usize = 64;
+const RPC_CONTROL_IN_FLIGHT: usize = 4;
+const RPC_RESPONSE_QUEUE: usize = 64;
+
+async fn read_rpc_line(
+    reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    line: &mut Vec<u8>,
+) -> std::io::Result<usize> {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt};
+    line.clear();
+    let size = reader
+        .take(RPC_LINE_CAP as u64 + 1)
+        .read_until(b'\n', line)
+        .await?;
+    if size > RPC_LINE_CAP {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "RPC line exceeds byte limit",
+        ));
+    }
+    Ok(size)
+}
+
 async fn run_rpc_async(workspace: &Path) {
     use std::sync::Arc;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::io::{AsyncWriteExt, BufReader};
+    use tokio::sync::{Semaphore, mpsc};
 
-    let stdin = tokio::io::stdin();
-    let reader = BufReader::new(stdin);
-    let mut lines = reader.lines();
-
-    let stdout = Arc::new(tokio::sync::Mutex::new(tokio::io::stdout()));
+    let mut reader = BufReader::new(tokio::io::stdin());
     let ws = Arc::new(workspace.to_path_buf());
+    let ordinary = Arc::new(Semaphore::new(RPC_IN_FLIGHT));
+    let control = Arc::new(Semaphore::new(RPC_CONTROL_IN_FLIGHT));
+    let (responses, mut output) = mpsc::channel::<RpcResponse>(RPC_RESPONSE_QUEUE);
+    tokio::spawn(async move {
+        let mut stdout = tokio::io::stdout();
+        while let Some(response) = output.recv().await {
+            let Ok(mut json) = serde_json::to_vec(&response) else {
+                shutdown_and_exit(1).await;
+            };
+            json.push(b'\n');
+            if stdout.write_all(&json).await.is_err() || stdout.flush().await.is_err() {
+                shutdown_and_exit(1).await;
+            }
+        }
+    });
 
-    // The engine owns the commands it started: when its client goes away (stdin closes), or it is told to stop, every
-    // command group still running (and every background process they left) is ended before it exits (REQ-SEC-106).
     #[cfg(unix)]
     {
         use tokio::signal::unix::{SignalKind, signal};
@@ -260,56 +292,79 @@ async fn run_rpc_async(workspace: &Path) {
         }
     }
 
-    while let Ok(Some(line)) = lines.next_line().await {
-        let trimmed = line.trim().to_string();
-        if trimmed.is_empty() {
+    let mut line = Vec::new();
+    loop {
+        match read_rpc_line(&mut reader, &mut line).await {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(_) => shutdown_and_exit(1).await,
+        }
+        if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
-
-        let stdout_clone = Arc::clone(&stdout);
-        let ws_clone = Arc::clone(&ws);
-
-        tokio::spawn(async move {
-            let response = match serde_json::from_str::<RpcRequest>(&trimmed) {
-                Ok(req) => {
-                    let method = req.method;
-                    let params = req.params;
-                    let id = req.id;
-                    let key = id.as_ref().map(|v| v.to_string());
-                    let exec_res = tokio::task::spawn_blocking(move || {
-                        execute_request(&method, params, &ws_clone, key)
-                    })
-                    .await;
-
-                    match exec_res {
-                        Ok(Ok(result)) => RpcResponse {
-                            id,
-                            result: Some(result),
-                            error: None,
-                        },
-                        Ok(Err(err)) => RpcResponse {
-                            id,
-                            result: None,
-                            error: Some(err),
-                        },
-                        Err(join_err) => RpcResponse {
-                            id,
-                            result: None,
-                            error: Some(format!("Task execution failed: {join_err}")),
-                        },
-                    }
-                }
-                Err(e) => RpcResponse {
+        let req = match serde_json::from_slice::<RpcRequest>(&line) {
+            Ok(req) => req,
+            Err(err) => {
+                let response = RpcResponse {
                     id: None,
                     result: None,
-                    error: Some(format!("Invalid JSON-RPC request: {e}")),
+                    error: Some(format!("Invalid JSON-RPC request: {err}")),
+                };
+                if responses.try_send(response).is_err() {
+                    shutdown_and_exit(1).await;
+                }
+                continue;
+            }
+        };
+        // Cancellation has reserved capacity and never waits behind ordinary tool work.
+        let permits = if matches!(req.method.as_str(), "cancel" | "end_background") {
+            &control
+        } else {
+            &ordinary
+        };
+        let permit = match Arc::clone(permits).try_acquire_owned() {
+            Ok(permit) => permit,
+            Err(_) => {
+                let response = RpcResponse {
+                    id: req.id,
+                    result: None,
+                    error: Some("RPC server busy; retry request".into()),
+                };
+                if responses.try_send(response).is_err() {
+                    shutdown_and_exit(1).await;
+                }
+                continue;
+            }
+        };
+        let ws = Arc::clone(&ws);
+        let responses = responses.clone();
+        tokio::spawn(async move {
+            let _permit = permit;
+            let RpcRequest { id, method, params } = req;
+            let key = id.as_ref().map(|v| v.to_string());
+            let result =
+                tokio::task::spawn_blocking(move || execute_request(&method, params, &ws, key))
+                    .await;
+            let response = match result {
+                Ok(Ok(result)) => RpcResponse {
+                    id,
+                    result: Some(result),
+                    error: None,
+                },
+                Ok(Err(err)) => RpcResponse {
+                    id,
+                    result: None,
+                    error: Some(err),
+                },
+                Err(err) => RpcResponse {
+                    id,
+                    result: None,
+                    error: Some(format!("Task execution failed: {err}")),
                 },
             };
-
-            if let Ok(json) = serde_json::to_string(&response) {
-                let mut out = stdout_clone.lock().await;
-                let _ = out.write_all(format!("{json}\n").as_bytes()).await;
-                let _ = out.flush().await;
+            // Keep the permit while waiting for output capacity. The input loop remains free to cancel.
+            if responses.send(response).await.is_err() {
+                shutdown_and_exit(1).await;
             }
         });
     }
@@ -317,7 +372,7 @@ async fn run_rpc_async(workspace: &Path) {
 }
 
 /// Ends every command group the engine started, then exits.
-async fn shutdown_and_exit(code: i32) {
+async fn shutdown_and_exit(code: i32) -> ! {
     #[cfg(unix)]
     {
         let _ = tokio::task::spawn_blocking(|| runner::end_all_commands(CANCEL_GRACE)).await;
@@ -378,5 +433,32 @@ async fn main() {
             }
             run_rpc_async(&workspace).await;
         }
+    }
+}
+
+#[cfg(test)]
+mod rpc_limit_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn rejects_oversized_rpc_lines_without_reading_the_remainder() {
+        let data = vec![b'x'; RPC_LINE_CAP + 2];
+        let mut reader = tokio::io::BufReader::new(data.as_slice());
+        let mut line = Vec::new();
+        let err = read_rpc_line(&mut reader, &mut line).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(line.len(), RPC_LINE_CAP + 1);
+    }
+
+    #[tokio::test]
+    async fn accepts_complete_lines_at_the_limit() {
+        let mut data = vec![b'x'; RPC_LINE_CAP - 1];
+        data.push(b'\n');
+        let mut reader = tokio::io::BufReader::new(data.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(
+            read_rpc_line(&mut reader, &mut line).await.unwrap(),
+            RPC_LINE_CAP
+        );
     }
 }

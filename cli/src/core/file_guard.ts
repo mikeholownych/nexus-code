@@ -91,6 +91,6 @@ export function acquireFileGuard(guardPath: string, options: FileGuardOptions = 
 
 export function releaseFileGuard(guard: FileGuard | null): void {
   if (!guard || released.has(guard)) return;
+  fs.closeSync(guard.fd);
   released.add(guard);
-  try { fs.closeSync(guard.fd); } catch {}
 }
