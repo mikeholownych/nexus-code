@@ -553,11 +553,26 @@ pub fn write_file_atomically_checked(
                     expected_absent,
                     &label,
                 )?;
-                let mut file = std::fs::OpenOptions::new()
-                    .write(true)
+                let mut options = std::fs::OpenOptions::new();
+                options.write(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    // A hard-linked FIFO must not suspend the worker while waiting for a reader. The opened
+                    // descriptor is checked below before any truncation or write.
+                    options.custom_flags(libc::O_NONBLOCK);
+                }
+                let mut file = options
                     .open(&effective_target)
                     .map_err(|e| format!("Failed to open file: {e}"))?;
                 verify_descriptor_confinement(&file, base_canon)?;
+                if !file
+                    .metadata()
+                    .map_err(|e| format!("Failed to inspect opened file: {e}"))?
+                    .is_file()
+                {
+                    return Err(format!("Refusing to write non-regular file: {}", effective_target.display()));
+                }
                 file.set_len(0)
                     .map_err(|e| format!("Failed to truncate file: {e}"))?;
                 file.write_all(content)
@@ -2966,6 +2981,61 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
+
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_link_fifo_is_refused_without_blocking_the_worker() {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::FileTypeExt;
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "nexus-hardlink-fifo-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("pipe");
+        let alias = root.join("pipe-alias");
+        let c_path = std::ffi::CString::new(target.as_os_str().as_bytes()).unwrap();
+        // SAFETY: c_path is NUL-terminated and points to a valid path buffer.
+        assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+        fs::hard_link(&target, &alias).unwrap();
+        assert!(fs::metadata(&target).unwrap().file_type().is_fifo());
+
+        let (send, receive) = mpsc::channel();
+        let worker_target = target.clone();
+        let worker_root = root.clone();
+        let worker = std::thread::spawn(move || {
+            let result = write_file_atomically(&worker_target, b"must not be written", &worker_root);
+            let _ = send.send(result);
+        });
+
+        let completed_without_reader = match receive.recv_timeout(Duration::from_secs(1)) {
+            Ok(result) => Some(result),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                // Release a regression that opened the FIFO in blocking mode, then fail the boundedness assertion.
+                let reader = std::fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(libc::O_NONBLOCK)
+                    .open(&target)
+                    .unwrap();
+                drop(reader);
+                let result = receive.recv_timeout(Duration::from_secs(1)).expect("blocked FIFO open was released");
+                assert!(result.is_err(), "a FIFO is not a regular writable file");
+                None
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => panic!("FIFO writer ended without reporting its result"),
+        };
+        worker.join().unwrap();
+        assert!(completed_without_reader.is_some(), "a hard-linked FIFO blocked while waiting for a reader");
+        assert!(completed_without_reader.unwrap().is_err(), "a FIFO must be refused");
+        assert!(fs::metadata(&target).unwrap().file_type().is_fifo());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn regex_contents_do_not_participate_in_delimiter_checks() {
