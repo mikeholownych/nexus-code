@@ -444,8 +444,8 @@ export class AcpStdioServer {
     const requested = parsed.value.receiptId ?? this.latestReceipts.get(parsed.value.sessionId);
     const receiptId = requested !== undefined && !this.receipts.has(requested) ? (this.receiptAliases.get(requested) ?? requested) : requested;
     // A verification receipt is read by its id only: a request without one returns turn receipts, as it always has.
-    if (explicitReceiptId) {
-      const verificationReceipt = this.verifyService.receipt(receiptId, parsed.value.sessionId);
+    if (parsed.value.receiptId !== undefined) {
+      const verificationReceipt = this.verifyService.receipt(parsed.value.receiptId, parsed.value.sessionId);
       if (verificationReceipt) {
         this.send(resultResponse(id, { ...verificationReceipt, surface: "acp", session_id: parsed.value.sessionId }));
         return;

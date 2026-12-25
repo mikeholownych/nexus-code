@@ -185,6 +185,8 @@ test("ACP verification uses operator settings, pins its base, names what it cove
     send({ jsonrpc: "2.0", id: 6, method: "_nexus/receipt/get", params: { sessionId: "session_20261123_010098_abcdefgh", receiptId: summary.receipt_id } });
     const crossSession = await until(output, (items) => items.some((item) => item.id === 6 && item.error));
     assert.equal(crossSession.find((item) => item.id === 6).error.code, -32602);
+    // A later turn can alias the same validation receipt. Explicit verification lookup must still win.
+    server["receiptAliases"].set(summary.receipt_id, "turn:missing:later");
     send({ jsonrpc: "2.0", id: 7, method: "_nexus/receipt/get", params: { sessionId, receiptId: summary.receipt_id } });
     const explicitReceipt = await until(output, (items) => items.some((item) => item.id === 7 && item.result?.receipt_id));
     const receipt = explicitReceipt.find((item) => item.id === 7).result;
