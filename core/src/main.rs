@@ -253,6 +253,20 @@ fn busy_response(id: Option<Value>) -> RpcResponse {
     }
 }
 
+// The single input reader must keep accepting cancellation even if stdout
+// stalls. Once the bounded rejection lane is full, excess unaccepted requests
+// receive no reply and must time out at the caller. Already queued replies keep
+// their IDs. No accepted work is discarded.
+fn queue_rejection(
+    rejections: &tokio::sync::mpsc::Sender<RpcResponse>,
+    response: RpcResponse,
+) -> bool {
+    match rejections.try_send(response) {
+        Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => true,
+        Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+    }
+}
+
 async fn read_rpc_line(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
@@ -339,7 +353,7 @@ async fn run_rpc_async(workspace: &Path) {
                     result: None,
                     error: Some(format!("Invalid JSON-RPC request: {err}")),
                 };
-                if rejections.send(response).await.is_err() {
+                if !queue_rejection(&rejections, response) {
                     shutdown_and_exit(1).await;
                 }
                 continue;
@@ -350,7 +364,7 @@ async fn run_rpc_async(workspace: &Path) {
             Ok(permit) => permit,
             Err(_) => {
                 let response = busy_response(req.id);
-                if rejections.send(response).await.is_err() {
+                if !queue_rejection(&rejections, response) {
                     shutdown_and_exit(1).await;
                 }
                 continue;
@@ -477,19 +491,26 @@ mod rpc_limit_tests {
     }
 
     #[tokio::test]
-    async fn a_full_response_lane_does_not_drop_the_busy_reply() {
+    async fn saturated_output_lanes_do_not_prevent_control_admission() {
         let (ordinary, _receiver) = tokio::sync::mpsc::channel::<RpcResponse>(1);
-        ordinary.send(busy_response(None)).await.unwrap();
         let (rejections, mut rejected) = tokio::sync::mpsc::channel::<RpcResponse>(1);
-        rejections
-            .send(busy_response(Some(serde_json::json!(7))))
-            .await
-            .unwrap();
-        assert!(ordinary.try_send(busy_response(None)).is_err());
+        ordinary.send(busy_response(None)).await.unwrap();
+        assert!(queue_rejection(
+            &rejections,
+            busy_response(Some(serde_json::json!(7)))
+        ));
+        assert!(queue_rejection(
+            &rejections,
+            busy_response(Some(serde_json::json!(8)))
+        ));
+        let ordinary_permits = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+        let control = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        assert!(admit_rpc("cancel", &ordinary_permits, &control).is_ok());
         assert_eq!(
             rejected.recv().await.unwrap().id,
             Some(serde_json::json!(7))
         );
+        assert!(rejected.try_recv().is_err());
     }
 
     #[tokio::test]
