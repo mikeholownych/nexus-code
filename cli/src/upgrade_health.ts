@@ -62,7 +62,17 @@ export function verifyInstalledRuntime(root: string, expectedVersion: string, ti
     if (fs.readFileSync(path.join(absolute, "VERSION"), "utf8").trim().replace(/^[vV]/, "") !== normalized) throw new Error("VERSION does not match expected release");
     const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-upgrade-health-"));
     try {
-      const env = { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config"), XDG_STATE_HOME: path.join(home, ".local/state"), NEXUS_HOME: absolute, NEXUS_UPGRADE_HEALTH_CHECK: "1" };
+      // Package probes must not inherit the caller's worker, credentials, or runtime overrides.
+      const env: NodeJS.ProcessEnv = {
+        PATH: process.env.PATH,
+        ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
+        HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        XDG_STATE_HOME: path.join(home, ".local/state"),
+        XDG_CACHE_HOME: path.join(home, ".cache"),
+        NEXUS_HOME: absolute,
+        NEXUS_UPGRADE_HEALTH_CHECK: "1",
+      };
       const version = boundedPackageProbe(path.join(absolute, "bin/nexus"), ["--version"], timeoutMs, env);
       const reported = version.stdout.trim().match(/^(?:Nexus(?: Code)?\s+)?[vV]?(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)(?:\s+\([^\n]*\))?$/i);
       if (!version.ok || reported?.[1] !== normalized) throw new Error(version.error || "launcher reported a different or invalid release version");

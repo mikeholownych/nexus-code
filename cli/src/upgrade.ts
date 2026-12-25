@@ -1185,9 +1185,9 @@ export async function performUpgrade(
           throw new Error("SHA-256 verification failed for compatibility.json; no installation was changed.");
         }
       }
-    } catch (err: any) {
+    } catch (err: unknown) {
       // Release may omit standalone compatibility asset
-      if (!String(err?.message ?? err).includes("HTTP 404")) throw err;
+      if (!String(err instanceof Error ? err.message : err).includes("HTTP 404")) throw err;
     }
 
     // Optional attestation check via a trusted gh if present. Do not resolve it from PATH: a shim that exits 0

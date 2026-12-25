@@ -16,6 +16,7 @@ import {
   PublishedRelease,
 } from "../src/upgrade.js";
 import { readJournal } from "../src/upgrade_journal.js";
+import { verifyInstalledRuntime } from "../src/upgrade_health.js";
 
 describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () => {
   let tmpPrefix: string;
@@ -35,7 +36,7 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
       schemaVersion: 1,
       product: "nexus-code",
       version: normalizedVersion,
-      revision: "commit-123456",
+      revision: "0123456789abcdef0123456789abcdef01234567",
       builtAt: "2026-10-18T12:00:00Z",
       minimumUpdaterVersion: "0.1.0-alpha.2",
       components: { cli: normalizedVersion, core: normalizedVersion, tui: normalizedVersion, harness: normalizedVersion },
@@ -573,6 +574,24 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
     assert.equal(approved, true);
     assert.equal(approvalPayload.tool, "nexus_upgrade");
     assert.equal(approvalPayload.targetVersion, "v1.0.0");
+  });
+
+  it("isolates package probes from caller worker settings", () => {
+    const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
+    const launcher = path.join(root, "bin", "nexus");
+    fs.writeFileSync(launcher, '#!/bin/sh\nif [ -n "${NEXUS_CORE_BIN:-}" ] || [ -n "${NODE_TEST_CONTEXT:-}" ]; then exit 1; fi\necho "nexus v1.0.0"\n', { mode: 0o755 });
+    const previousCore = process.env.NEXUS_CORE_BIN;
+    const previousWorker = process.env.NODE_TEST_CONTEXT;
+    try {
+      process.env.NEXUS_CORE_BIN = "/unrelated/worker";
+      process.env.NODE_TEST_CONTEXT = "child-v8";
+      assert.deepEqual(verifyInstalledRuntime(root, "v1.0.0"), { healthy: true });
+    } finally {
+      if (previousCore === undefined) delete process.env.NEXUS_CORE_BIN;
+      else process.env.NEXUS_CORE_BIN = previousCore;
+      if (previousWorker === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = previousWorker;
+    }
   });
 
   it("rolls back launcher symlink to previous working version when post-switch self-test fails", async () => {
