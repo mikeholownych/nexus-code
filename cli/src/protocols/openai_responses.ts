@@ -123,6 +123,29 @@ export function parseResponsesResponse(data: any, owner: string, keepReasoning: 
   return assemble(data.output, data.status, data.incomplete_details?.reason, owner, keepReasoning, usageOf(data.usage), data.id, data.model);
 }
 
+/** The text of the refusal a stream event carries ("" when it names none), or undefined when it carries no refusal. */
+function refusalOf(ev: any): string | undefined {
+  const inParts = (parts: any): string | undefined => {
+    const part = Array.isArray(parts) ? parts.find((p) => p?.type === "refusal") : undefined;
+    return part ? String(part.refusal ?? "") : undefined;
+  };
+  switch (ev?.type) {
+    case "response.refusal.delta": return String(ev.delta ?? "");
+    case "response.refusal.done": return String(ev.refusal ?? "");
+    case "response.content_part.done": return inParts([ev.part]);
+    case "response.output_item.done": return ev.item?.type === "message" ? inParts(ev.item.content) : undefined;
+    default: return undefined;
+  }
+}
+
+/** A refusal said by any event of a stream, including a terminal payload that states one. */
+export function responsesRefusal(_name: string | undefined, ev: any): boolean {
+  if (refusalOf(ev) !== undefined) return true;
+  if (ev?.type !== "response.completed" && ev?.type !== "response.incomplete") return false;
+  if (ev.response?.incomplete_details?.reason === "content_filter") return true;
+  return Array.isArray(ev.response?.output) && ev.response.output.some((item: any) => refusalOf({ type: "response.output_item.done", item }) !== undefined);
+}
+
 export function responsesStreamParser(owner: string, keepReasoning: boolean, onToken?: (t: string) => void): StreamParser {
   const done: any[] = [];
   let final: any;
@@ -131,36 +154,24 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
   // abort/partial-text path or progress observer ever sees it unredacted. Only the sanitized terminal error carries it.
   let refused = false;
   let refusal = "";
-  // Any completed refusal evidence (delta, done, content part, message item) latches; the longest text wins as the same
-  // refusal is reported by several events.
-  const latch = (said: unknown): void => {
-    refused = true;
-    if (typeof said === "string" && said.length >= refusal.length) refusal = said;
-  };
   return {
     text: () => text,
     event(_name, ev) {
       if (final) throw new ProviderStreamError("Received stream event after the response terminal event", undefined, text, true);
+      // Deltas accumulate; every other refusal event repeats the whole text, so the longest wins.
+      const said = refusalOf(ev);
+      if (said !== undefined) {
+        refused = true;
+        if (ev.type === "response.refusal.delta") refusal += said;
+        else if (said.length >= refusal.length) refusal = said;
+      }
       switch (ev?.type) {
         case "response.output_text.delta":
           text += ev.delta ?? "";
           if (ev.delta) onToken?.(ev.delta);
           return;
-        case "response.refusal.delta":
-          refused = true;
-          refusal += ev.delta ?? "";
-          return;
-        case "response.refusal.done":
-          latch(ev.refusal);
-          return;
-        case "response.content_part.done":
-          if (ev.part?.type === "refusal") latch(ev.part.refusal);
-          return;
         case "response.output_item.done":
-          if (ev.item) {
-            done[ev.output_index ?? done.length] = ev.item;
-            if (ev.item.type === "message") for (const part of ev.item.content ?? []) if (part?.type === "refusal") latch(part.refusal);
-          }
+          if (ev.item) done[ev.output_index ?? done.length] = ev.item;
           return;
         case "response.completed":
         case "response.incomplete":

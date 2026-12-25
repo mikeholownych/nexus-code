@@ -122,6 +122,10 @@ function finishOf(stop: string | undefined, hasTools: boolean): NativeFinish {
   return "stop";
 }
 
+export function bedrockRefusal(name: string | undefined, ev: any): boolean {
+  return name === "messageStop" && finishOf(ev?.stopReason, false) === "refusal";
+}
+
 function usageOf(u: any): UsageReport | undefined {
   if (!u || typeof u !== "object") return undefined;
   return {
@@ -225,7 +229,7 @@ export function bedrockStreamParser(owner: string, onToken?: (t: string) => void
       }
     },
     result() {
-      if (!stopped || open.size > 0) {
+      if (finishOf(stop, false) !== "refusal" && (!stopped || open.size > 0)) {
         return { message: { role: "assistant", content: text || null }, finish: "incomplete", usage, text };
       }
       for (const b of blocks) {
