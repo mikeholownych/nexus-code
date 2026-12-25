@@ -496,7 +496,7 @@ static ATOMIC_WRITE_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::Atomi
 /// - On any failure the temporary file is removed.
 ///
 /// Ownership, ACLs and extended attributes of an existing file are not carried over to the new inode.
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn write_file_atomically(
     target: &Path,
     content: &[u8],
@@ -647,10 +647,10 @@ pub fn write_file_atomically_checked(
         fs::rename(&temp_path, &effective_target)
             .map_err(|e| format!("Security Violation: Failed to commit write: {e}"))?;
         // Fsync parent directory after rename (REQ-PER-107, Task 10)
-        if let Some(parent) = effective_target.parent() {
-            if let Ok(dir) = std::fs::File::open(parent) {
-                let _ = dir.sync_all();
-            }
+        if let Some(parent) = effective_target.parent()
+            && let Ok(dir) = std::fs::File::open(parent)
+        {
+            let _ = dir.sync_all();
         }
         // Post-write content verification (detects torn/partial writes or unexpected immediate divergence)
         if content.len() <= MAX_READ_BYTES {
@@ -708,13 +708,6 @@ fn bounded_line_count(file: &File, opened_size: u64) -> Result<Option<usize>, St
     let newlines = bytes.iter().filter(|&&b| b == b'\n').count();
     let has_trailing = bytes.last().map(|&b| b != b'\n').unwrap_or(false);
     Ok(Some(if has_trailing { newlines + 1 } else { newlines }))
-}
-
-/// Helper to verify a file is not binary
-#[allow(dead_code)]
-fn is_binary_file(path: &Path) -> io::Result<bool> {
-    let file = File::open(path)?;
-    is_binary_file_descriptor(&file)
 }
 
 /// Zero-based byte coordinates for a numbered page. Line numbers on a page
@@ -950,13 +943,13 @@ pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResul
                 args.path
             ));
         }
-    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp") {
-        if let Err(msg) = validate_syntax_delimiters(&args.content, ext) {
-            return Err(format!(
-                "Pre-flight syntax validation rejected write to {}: {msg}. The file was not modified.",
-                args.path
-            ));
-        }
+    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp")
+        && let Err(msg) = validate_syntax_delimiters(&args.content, ext)
+    {
+        return Err(format!(
+            "Pre-flight syntax validation rejected write to {}: {msg}. The file was not modified.",
+            args.path
+        ));
     }
 
     let content_sha256 = sha256_hex(args.content.as_bytes());
@@ -1376,10 +1369,10 @@ impl JsTokens {
         }
         if ch == '/' && !self.value {
             let i = input.len() - 1;
-            if let Some(bits) = &self.candidates {
-                if bits[i / 8] & (1 << (i % 8)) == 0 {
-                    return 1;
-                }
+            if let Some(bits) = &self.candidates
+                && bits[i / 8] & (1 << (i % 8)) == 0
+            {
+                return 1;
             }
             if let Some(len) = js_regex_len(input) {
                 self.value = true;
@@ -1695,13 +1688,13 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
     };
 
     let pre_read_hash = sha256_hex(raw_original.as_bytes());
-    if let Some(expected) = args.expected_sha256.as_deref() {
-        if pre_read_hash != expected {
-            return Err(format!(
-                "CONFLICT_TOCTOU: '{}' changed on disk before edit (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
-                args.path, expected, pre_read_hash
-            ));
-        }
+    if let Some(expected) = args.expected_sha256.as_deref()
+        && pre_read_hash != expected
+    {
+        return Err(format!(
+            "CONFLICT_TOCTOU: '{}' changed on disk before edit (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
+            args.path, expected, pre_read_hash
+        ));
     }
 
     let replace_all = args.replace_all.unwrap_or(false);
@@ -1819,13 +1812,13 @@ pub fn edit_file(args: EditFileArgs, base_dir: &Path) -> Result<EditFileResult, 
                 args.path
             ));
         }
-    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp") {
-        if let Err(msg) = validate_syntax_delimiters(&new_file_content, ext) {
-            return Err(format!(
-                "Pre-flight syntax validation rejected edit on {}: {msg}. The file was not modified. Please adjust your edit to maintain valid syntax.",
-                args.path
-            ));
-        }
+    } else if matches!(ext, "rs" | "ts" | "tsx" | "js" | "jsx" | "go" | "c" | "cpp")
+        && let Err(msg) = validate_syntax_delimiters(&new_file_content, ext)
+    {
+        return Err(format!(
+            "Pre-flight syntax validation rejected edit on {}: {msg}. The file was not modified. Please adjust your edit to maintain valid syntax.",
+            args.path
+        ));
     }
 
     // Generate unified diff
@@ -2090,13 +2083,13 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
         });
     }
 
-    if let Ok(canon) = target.canonicalize() {
-        if !canon.starts_with(&base_canon) {
-            return Err(format!(
-                "Security Violation: Path escapes workspace jail: {}",
-                args.path
-            ));
-        }
+    if let Ok(canon) = target.canonicalize()
+        && !canon.starts_with(&base_canon)
+    {
+        return Err(format!(
+            "Security Violation: Path escapes workspace jail: {}",
+            args.path
+        ));
     }
 
     let sym_meta = fs::symlink_metadata(&target).map_err(|e| format!("Metadata error: {e}"))?;
@@ -2109,18 +2102,17 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
     let mut line_count = None;
     let mut is_bin = false;
 
-    if is_file {
-        if let Ok(file) = File::open(&target) {
-            if verify_descriptor_confinement(&file, &base_canon).is_ok() {
-                // The binary probe reads only 1 KB and applies at every size; only line counting walks the file.
-                is_bin = is_binary_file_descriptor(&file).unwrap_or(false);
-                // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
-                // metadata read earlier: the file may have grown or been replaced since.
-                let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                if !is_bin {
-                    line_count = bounded_line_count(&file, opened_size)?;
-                }
-            }
+    if is_file
+        && let Ok(file) = File::open(&target)
+        && verify_descriptor_confinement(&file, &base_canon).is_ok()
+    {
+        // The binary probe reads only 1 KB and applies at every size; only line counting walks the file.
+        is_bin = is_binary_file_descriptor(&file).unwrap_or(false);
+        // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
+        // metadata read earlier: the file may have grown or been replaced since.
+        let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        if !is_bin {
+            line_count = bounded_line_count(&file, opened_size)?;
         }
     }
 
@@ -2594,15 +2586,15 @@ fn parse_unified_patch(patch: &str, path: &Path) -> Result<Vec<PatchHunk>, Strin
         if line == "GIT binary patch" || line.starts_with("Binary files ") {
             return Err("Unsupported binary patch".into());
         }
-        if line.starts_with("--- ") && lines.peek().is_some_and(|s| s.starts_with("+++ ")) {
-            if let Some(hunk) = &current {
-                // Within a counted body, these can also be real deleted and added text.
-                if hunk.header.is_none_or(|header| {
-                    hunk.old_lines.len() >= header.old_count
-                        || hunk.new_lines.len() >= header.new_count
-                }) {
-                    return Err("Unsupported multi-file patch".into());
-                }
+        if line.starts_with("--- ")
+            && lines.peek().is_some_and(|s| s.starts_with("+++ "))
+            && let Some(hunk) = &current
+        {
+            // Within a counted body, these can also be real deleted and added text.
+            if hunk.header.is_none_or(|header| {
+                hunk.old_lines.len() >= header.old_count || hunk.new_lines.len() >= header.new_count
+            }) {
+                return Err("Unsupported multi-file patch".into());
             }
         }
         if line.starts_with("@@") {
@@ -2930,13 +2922,13 @@ pub fn patch_file(args: PatchFileArgs, base_dir: &Path) -> Result<PatchFileResul
     };
 
     let pre_read_hash = sha256_hex(original_content.as_bytes());
-    if let Some(expected) = args.expected_sha256.as_deref() {
-        if pre_read_hash != expected {
-            return Err(format!(
-                "CONFLICT_TOCTOU: '{}' changed on disk before patch (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
-                args.path, expected, pre_read_hash
-            ));
-        }
+    if let Some(expected) = args.expected_sha256.as_deref()
+        && pre_read_hash != expected
+    {
+        return Err(format!(
+            "CONFLICT_TOCTOU: '{}' changed on disk before patch (expected_sha256={}, current_sha256={}). Re-read the file and re-apply.",
+            args.path, expected, pre_read_hash
+        ));
     }
 
     // `target` keeps the caller's spelling. On macOS that is `/var/...` while

@@ -150,16 +150,15 @@ fn resolve_spec(
                 tried.push(p);
             }
         }
-        if found.is_none() {
-            if let Some(ref exe) = exe {
-                if let Some(root) = exe.ancestors().nth(4) {
-                    let p = root.join("cli/dist/sidecar.js");
-                    if p.is_file() {
-                        found = Some(p);
-                    } else {
-                        tried.push(p);
-                    }
-                }
+        if found.is_none()
+            && let Some(ref exe) = exe
+            && let Some(root) = exe.ancestors().nth(4)
+        {
+            let p = root.join("cli/dist/sidecar.js");
+            if p.is_file() {
+                found = Some(p);
+            } else {
+                tried.push(p);
             }
         }
         match found {
@@ -753,13 +752,13 @@ fn route_burst(
 ) -> Option<Action> {
     let paste = burst_text(keys);
     for (index, &key) in keys.iter().enumerate() {
-        if !presentation.inspector_owns_input(state) {
-            if let Some(text) = &paste {
-                // burst_text emits one scalar per key, including Tab and Enter.
-                let start = text.char_indices().nth(index)?.0;
-                state.on_paste(&text[start..]);
-                return None;
-            }
+        if !presentation.inspector_owns_input(state)
+            && let Some(text) = &paste
+        {
+            // burst_text emits one scalar per key, including Tab and Enter.
+            let start = text.char_indices().nth(index)?.0;
+            state.on_paste(&text[start..]);
+            return None;
         }
         if let Some(action) = route_key(presentation, state, width, key) {
             return Some(action);

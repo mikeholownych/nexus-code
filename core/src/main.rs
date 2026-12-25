@@ -382,10 +382,10 @@ async fn shutdown_and_exit(code: i32) -> ! {
 
 fn parse_flexible_json(input: &str) -> Result<Value, String> {
     if let Ok(v) = serde_json::from_str::<Value>(input) {
-        if let Value::String(ref s) = v {
-            if let Ok(nested) = serde_json::from_str::<Value>(s) {
-                return Ok(nested);
-            }
+        if let Value::String(ref s) = v
+            && let Ok(nested) = serde_json::from_str::<Value>(s)
+        {
+            return Ok(nested);
         }
         return Ok(v);
     }

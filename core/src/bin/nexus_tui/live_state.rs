@@ -1159,10 +1159,11 @@ impl LiveState {
                     // Connected: show that provider's models.
                     if let Some(action) = self.open_models(false, Some(provider)) {
                         self.outbox.push(action);
-                        if local_setup && success {
-                            if let Some(Overlay::Models(picker)) = &mut self.overlay {
-                                picker.local_endpoint_setup_id = Some(id.clone());
-                            }
+                        if local_setup
+                            && success
+                            && let Some(Overlay::Models(picker)) = &mut self.overlay
+                        {
+                            picker.local_endpoint_setup_id = Some(id.clone());
                         }
                     }
                 }
@@ -1204,10 +1205,10 @@ impl LiveState {
                 return Some(tool.as_str());
             }
         }
-        if let Some(activity) = &self.activity {
-            if let Some(tool) = &activity.tool {
-                return Some(tool.as_str());
-            }
+        if let Some(activity) = &self.activity
+            && let Some(tool) = &activity.tool
+        {
+            return Some(tool.as_str());
         }
         None
     }
@@ -1352,12 +1353,12 @@ impl LiveState {
             // Never requested (see above); a stray one changes nothing.
             Event::Initialized { .. } => {}
             Event::ChildDetail { event } => {
-                if let Some(detail) = &mut self.child_detail {
-                    if detail.event(event) {
-                        self.outbox.push(Action::Send(Command::ChildSubscribe {
-                            key: detail.key.clone(),
-                        }));
-                    }
+                if let Some(detail) = &mut self.child_detail
+                    && detail.event(event)
+                {
+                    self.outbox.push(Action::Send(Command::ChildSubscribe {
+                        key: detail.key.clone(),
+                    }));
                 }
             }
             Event::ChildSnapshot { snapshot } => {
@@ -2135,10 +2136,10 @@ impl LiveState {
                 if let Some(Overlay::Detail(detail)) = &mut self.overlay
                     && detail.request == id
                 {
-                    if detail.tool == "spawn_subagent" {
-                        if let Some(profile) = profile {
-                            detail.subject = profile;
-                        }
+                    if detail.tool == "spawn_subagent"
+                        && let Some(profile) = profile
+                    {
+                        detail.subject = profile;
                     }
                     let status = outcome.unwrap_or(status);
                     let output = if effects_unknown {
@@ -3900,12 +3901,12 @@ impl LiveState {
                         };
                     let banner = Some((if ok { Tone::Good } else { Tone::Bad }, message));
                     session.banner = banner.clone();
-                    if ok && let ReviewScope::Session { scope } = review.scope {
-                        if let Some(action) =
+                    if ok
+                        && let ReviewScope::Session { scope } = review.scope
+                        && let Some(action) =
                             self.open_session_review_with_banner(scope, true, banner)
-                        {
-                            self.outbox.push(action);
-                        }
+                    {
+                        self.outbox.push(action);
                     }
                 }
             }

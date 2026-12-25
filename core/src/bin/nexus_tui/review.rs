@@ -113,11 +113,15 @@ fn review_rows(review: &Review) -> Vec<ReviewLine> {
                     format!("{} {row}", if index == 0 { "$" } else { " " }),
                 )
             }));
-            if let Some(script) = script {
-                if script != command {
-                    lines.push(line(LineKind::Meta, "script:"));
-                    lines.extend(script.lines().map(|row| line(LineKind::Context, format!("  {row}"))));
-                }
+            if let Some(script) = script
+                && script != command
+            {
+                lines.push(line(LineKind::Meta, "script:"));
+                lines.extend(
+                    script
+                        .lines()
+                        .map(|row| line(LineKind::Context, format!("  {row}"))),
+                );
             }
             false
         }

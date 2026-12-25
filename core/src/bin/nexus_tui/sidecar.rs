@@ -125,10 +125,8 @@ impl Sidecar {
                     Err(mpsc::TrySendError::Disconnected(_)) => false,
                 }
             });
-            if open {
-                if let Err(mpsc::TrySendError::Full(_)) = events.try_send(SidecarMsg::Closed) {
-                    reader_failed.store(true, Ordering::Release);
-                }
+            if open && let Err(mpsc::TrySendError::Full(_)) = events.try_send(SidecarMsg::Closed) {
+                reader_failed.store(true, Ordering::Release);
             }
         });
 
