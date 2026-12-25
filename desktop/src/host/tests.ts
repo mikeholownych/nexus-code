@@ -1,6 +1,8 @@
 import { spawn, execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { randomUUID } from "node:crypto";
+import { createRequire } from "node:module";
+import * as path from "node:path";
 import { DesktopError } from "../contracts/protocol.js";
 import type { StreamRegistry } from "../contracts/streams.js";
 import type { Workspace } from "./workspace.js";
@@ -8,6 +10,7 @@ import type { Files } from "./files.js";
 import { outputPump, stopTree } from "./terminals.js";
 
 const exec = promisify(execFile);
+const require = createRequire(typeof __filename === "string" ? __filename : path.join(process.cwd(), "package.json"));
 export class Tests {
   private targets = new Map<string, { exe: string; args: string[] }>();
   constructor(private readonly workspace: Workspace, private readonly files: Files, private readonly streams: StreamRegistry) {}
@@ -27,7 +30,7 @@ export class Tests {
             if (e.directory) { if (![".git", "node_modules", "target", "dist"].includes(e.name)) queue.push(e.uri); }
             else if (/\.(test|spec)\.[cm]?[jt]s$/.test(e.name)) {
               const file = await this.files.resolve(e.uri);
-              add(e.uri.split("/").slice(3).map(decodeURIComponent).join("/"), process.execPath, ["--experimental-strip-types", "--test", file]);
+              add(e.uri.split("/").slice(3).map(decodeURIComponent).join("/"), process.execPath, ["--import", require.resolve("tsx"), "--test", file]);
             }
           }
         } catch { partial = true; }
@@ -61,7 +64,7 @@ export class Tests {
     stdout.on("data", (b: Buffer) => { tail = (tail + b.toString("utf8")).slice(-4096); pump.data(b); });
     stderr.on("data", (b: Buffer) => pump.data(b));
     child.on("error", () => pump.end(false));
-    child.on("close", code => pump.end(code === 0 && !/# tests 0\b|running 0 tests/.test(tail)));
+    child.on("close", code => pump.end(code === 0 && !/# tests 0\b|ℹ tests 0\b|running 0 tests/.test(tail)));
     return { stream: stream.id };
   }
 }

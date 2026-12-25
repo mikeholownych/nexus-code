@@ -24,8 +24,8 @@ export async function sshLaunch(ssh: string, profile: Profile, jump: Profile | u
       `Host nexus-${i}`, `  HostName ${p.host}`, `  User ${p.user}`, `  Port ${p.port}`,
       `  HostKeyAlias nexus-${i}`, `  UserKnownHostsFile ${configValue(known)}`,
       "  GlobalKnownHostsFile none", "  StrictHostKeyChecking yes", "  UpdateHostKeys no",
-      "  BatchMode yes", "  IdentitiesOnly yes", "  ForwardAgent no", "  ForwardX11 no", "  ClearAllForwardings yes", "  PermitLocalCommand no",
-      "  ProxyCommand none", "  ControlMaster no", "  ControlPath none", "  RequestTTY no",
+      "  BatchMode yes", ...(p.identity ? ["  IdentitiesOnly yes"] : ["  IdentitiesOnly no"]), "  ForwardAgent no", "  ForwardX11 no", "  ClearAllForwardings yes", "  PermitLocalCommand no",
+      "  ControlMaster no", "  ControlPath none", "  RequestTTY no",
       ...(p.identity ? [`  IdentityFile ${configValue(p.identity)}`] : []),
       ...(i === 0 && jump ? ["  ProxyJump nexus-1"] : []),
     ].join("\n")).join("\n");

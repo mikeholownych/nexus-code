@@ -115,6 +115,7 @@ export function AgentPanel({ connected, root, host, documents, report }: {
   const run = async (fn: () => Promise<void>) => { try { await fn(); } catch (e) { report(e instanceof Error ? e.message : "Agent unavailable"); } };
   const refresh = async () => { setInfo(await feature("agent.info", {})); };
   useEffect(() => {
+    submitting.current = false; setBusy(false);
     setFiles([]); setEvents([]); setApproval(undefined); setTurn(""); setReceipt(undefined); setGate(undefined);
     setCatalog(undefined); setInfo(undefined); setPreview(undefined); setExportText(""); setInspect(false);
     try { setPrompt(localStorage.getItem(draftKey) ?? ""); } catch { setPrompt(""); }

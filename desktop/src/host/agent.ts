@@ -318,18 +318,30 @@ export class Agent {
     if (!r.success) return hash([tree, this.posture]);
     try {
       const { workspaceUri } = await import("../contracts/uri.js");
-      const parts = r.data.path.split("/");
+      const normalized = path.posix.normalize(r.data.path.replaceAll("\\", "/"));
+      if (normalized === "." || normalized.startsWith("../") || path.posix.isAbsolute(normalized)) throw new Error("Invalid target");
+      const parts = normalized.split("/");
       const uri = workspaceUri(this.workspace.scope.workspaceId, parts);
-      const parent = await this.files.resolve(workspaceUri(this.workspace.scope.workspaceId, parts.slice(0, -1)));
-      const target = path.join(parent, parts[parts.length - 1]);
+      let parentParts = parts.slice(0, -1), parent: string | undefined;
+      while (parent === undefined) {
+        try { parent = await this.files.resolve(workspaceUri(this.workspace.scope.workspaceId, parentParts)); }
+        catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT" || !parentParts.length) throw e;
+          parentParts = parentParts.slice(0, -1);
+        }
+      }
       let revision: string | null;
-      try {
-        const stat = await fs.lstat(target);
-        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsupported target");
-        revision = (await this.files.document(uri)).revision;
-      } catch (e) {
-        if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
-        revision = null;
+      if (parentParts.length !== parts.length - 1) revision = null;
+      else {
+        const target = path.join(parent, parts[parts.length - 1]);
+        try {
+          const stat = await fs.lstat(target);
+          if (!stat.isFile() || stat.isSymbolicLink()) throw new Error("Unsupported target");
+          revision = (await this.files.document(uri)).revision;
+        } catch (e) {
+          if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e;
+          revision = null;
+        }
       }
       return hash([tree, this.posture, uri, revision]);
     } catch { throw new DesktopError("conflict", "Action target changed or unavailable"); }

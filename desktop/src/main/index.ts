@@ -156,7 +156,11 @@ app.whenReady().then(() => {
     // Renderer cannot introduce or replace a trusted key.
     if (p.key !== old?.key) throw new DesktopError("denied", "Use host verification");
     const changedTarget = old && (old.host !== p.host || old.port !== p.port || old.user !== p.user);
-    if (old && JSON.stringify(old) !== JSON.stringify(p)) await disconnectProfiles(p.id);
+    if (old && JSON.stringify(old) !== JSON.stringify(p)) {
+      await disconnectProfiles(p.id);
+      const current = (await profiles.list()).find(v => v.id === p.id);
+      if (current?.key !== p.key || !current) throw new DesktopError("conflict", "Profile trust changed; reload before saving");
+    }
     await profiles.put(changedTarget ? { ...p, key: undefined } : p);
   });
   handle("profiles.remove", async (_entry, arg) => {
@@ -181,18 +185,25 @@ app.whenReady().then(() => {
     if (!p.key) {
       if (!await confirm(entry.window, "Verify SSH host fingerprint", `${p.user}@${p.host}:${p.port}\n${fingerprint(key.key)}\nCompare with a trusted source before continuing.`))
         throw new DesktopError("denied", "Host key declined");
-      await profiles.put({ ...p, key: key.key });
+      const current = (await profiles.list()).find(v => v.id === p.id);
+      if (!current || current.host !== p.host || current.port !== p.port || current.user !== p.user ||
+        current.directory !== p.directory || current.jumpId !== p.jumpId || current.key !== p.key)
+        throw new DesktopError("conflict", "Profile changed during host verification; verify again");
+      await profiles.put({ ...current, key: key.key });
     }
     return key.fingerprint;
   });
   handle("profiles.connect", async (entry, arg) => {
     const all = await profiles.list(), p = all.find(v => v.id === profileId.parse(arg));
     if (!p?.key) throw new DesktopError("denied", "Verify the host first");
+    if (entry.profile) throw new DesktopError("conflict", "Close the current remote workspace before connecting");
     if (!await confirm(entry.window, "Trust this remote workspace?", `${p.user}@${p.host}:${p.port}\n${p.directory}\n${fingerprint(p.key)}`))
       throw new DesktopError("denied", "Trust declined");
+    const currentAll = await profiles.list(), current = currentAll.find(v => v.id === p.id);
+    if (!current || JSON.stringify(current) !== JSON.stringify(p)) throw new DesktopError("conflict", "Profile changed during connection confirmation");
     entry.profile = p.id;
-    try { return await entry.session.remote(p, all.find(v => v.id === p.jumpId), sshTool("ssh"), path.join(app.getPath("userData"), "ssh-sessions")); }
-    catch (e) { entry.profile = undefined; throw e; }
+    try { return await entry.session.remote(current, currentAll.find(v => v.id === current.jumpId), sshTool("ssh"), path.join(app.getPath("userData"), "ssh-sessions")); }
+    catch (e) { if (entry.profile === p.id) entry.profile = undefined; throw e; }
   });
   createWindow();
   app.on("activate", () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });

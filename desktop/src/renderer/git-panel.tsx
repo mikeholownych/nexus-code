@@ -16,6 +16,7 @@ export function GitPanel({ report, open, switchWorktree, root }: { report(s: str
   const [message, setMessage] = useState("");
   const [fileReview, setFileReview] = useState<Output<"fs.document">>();
   const reviewGeneration = useRef(0);
+  const [loadingPatch, setLoadingPatch] = useState(false);
   const run = async (fn: () => Promise<void>) => { try { await fn(); } catch (e) { report(String(e)); } };
   const refresh = async () => {
     const generation = ++reviewGeneration.current;
@@ -31,9 +32,11 @@ export function GitPanel({ report, open, switchWorktree, root }: { report(s: str
   }, [root]);
   const review = async (file: string, index: boolean) => {
     const generation = ++reviewGeneration.current;
-    setPatch(undefined); setSelection({});
-    const next = await feature("git.patch", { path: file, staged: index });
-    if (reviewGeneration.current === generation) { setName(file); setStaged(index); setPatch(next); }
+    setPatch(undefined); setSelection({}); setLoadingPatch(true);
+    try {
+      const next = await feature("git.patch", { path: file, staged: index });
+      if (reviewGeneration.current === generation) { setName(file); setStaged(index); setPatch(next); }
+    } finally { if (reviewGeneration.current === generation) setLoadingPatch(false); }
   };
   const parsed = hunks(patch?.patch ?? "");
   const current = parsed.hunks.flatMap(h => h.lines);
@@ -71,6 +74,7 @@ export function GitPanel({ report, open, switchWorktree, root }: { report(s: str
       <button onClick={() => { open(fileReview.uri.split("/").slice(3).map(decodeURIComponent).join("/")); setFileReview(undefined); }}>Edit file</button>
       <button onClick={() => setFileReview(undefined)}>Close</button>
     </div>}
+    {loadingPatch && <p role="status">Loading reviewed diff…</p>}
     {patch && <div className="review">
       <button onClick={() => setPatch(undefined)}>Close review</button><h3>{name} · {staged ? "HEAD → index" : "Index → working tree"}</h3>
       {patch.partial && <p role="alert">Diff truncated; staging disabled.</p>}
