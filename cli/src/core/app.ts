@@ -173,18 +173,9 @@ export class ApplicationCore extends EventEmitter {
   }
 
   public getActiveValidationReceipt(): ValidationReceipt | null {
-    const fromAgent = this.agent.getActiveValidationReceipt();
-    if (fromAgent) return fromAgent;
-    const taskId = this.agent.getTaskId();
-    if (this.stateManager.hasTaskState(taskId)) {
-      try {
-        const state = this.stateManager.loadTaskState(taskId);
-        if (state.validationReceipts && state.validationReceipts.length > 0) {
-          return state.validationReceipts[state.validationReceipts.length - 1];
-        }
-      } catch {}
-    }
-    return null;
+    // Historical receipts remain in durable state for audit. Only the agent's
+    // post-reconciliation selection can authorize current reporting.
+    return this.agent.getActiveValidationReceipt() ?? null;
   }
 
   /**

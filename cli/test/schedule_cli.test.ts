@@ -233,3 +233,26 @@ test("add warns that a read-only run does not run its verifier", { timeout: 120_
     assert.match(fast.stderr, /at least 5 minutes apart/);
   });
 });
+
+
+test("an enabled schedule cannot skip overdue slots by resuming", async () => {
+  const world = runnerWorld();
+  const repo = makeRepo();
+  try {
+    const added = await add(world, repo, "--name", "overdue", "--every", "1h", "--max-runs", "1", "--json");
+    // Trust is required by add, as in the other CLI tests.
+    if (added.code !== 0) {
+      const trusted = await world.run(["trust", repo]);
+      assert.equal(trusted.code, 0, trusted.stderr);
+    }
+    const actual = added.code === 0 ? added : await add(world, repo, "--name", "overdue", "--every", "1h", "--max-runs", "1", "--json");
+    assert.equal(actual.code, 0, actual.stderr);
+    const result = JSON.parse(actual.stdout);
+    assert.equal(result.upcoming.length, 1);
+    const before = await world.run(["schedule", "status", "overdue", "--json"]);
+    const resumed = await world.run(["schedule", "resume", "overdue"]);
+    assert.equal(resumed.code, 2);
+    const after = await world.run(["schedule", "status", "overdue", "--json"]);
+    assert.equal(after.stdout, before.stdout);
+  } finally { await world.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

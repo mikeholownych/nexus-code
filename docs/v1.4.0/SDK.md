@@ -303,7 +303,7 @@ export type NexusClientErrorCode =
 | `CLOSED` | after `close()`, or sidecar input closed | no |
 | `BUSY` | a turn or command is already running | yes |
 | `ABORTED` | `signal` already aborted before send | yes |
-| `PROTOCOL_ERROR` | malformed line, unknown version, or version outside the SDK's supported range | no (fail closed) |
+| `PROTOCOL_ERROR` | malformed or oversized line, unknown version, version outside the SDK's supported range, or a `turn.result` without a supported `execution` and `outcome`; the affected `connect()`, turn or request rejects at once and the discarded line is not delivered | no (fail closed) |
 | `NOT_FOUND`, `BAD_REQUEST` | passed through from the sidecar | yes |
 > [DEC] Q3 (2026-12-09): v1.4.0 accepts string prompts only. `outputSchema`, `local_image`, and `TextBlock[]` are deferred to SDK-1a in v1.4.x.
 
@@ -730,6 +730,8 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 |---|---|---|---|
 | `approve` | command | exposed | SidecarClient sends this command with `always: false`. |
 | `cancel` | command | exposed | SidecarClient sends this command. |
+| `child.subscribe` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
+| `child.unsubscribe` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `deny` | command | exposed | SidecarClient sends this command. |
 | `initialize` | command | exposed | SidecarClient sends this command. |
 | `prompt.submit` | command | exposed | SidecarClient sends this command. |
@@ -750,6 +752,8 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `steer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `tool.detail` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `activity` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `child.detail` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `child.snapshot` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `approval.request` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `assistant.delta` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `checkpoint.choice.request` | event | observable | SidecarClient emits this event and cancels the turn. An embedder cannot answer it (Q20, decided 2026-12-09). |

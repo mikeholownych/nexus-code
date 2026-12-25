@@ -18,12 +18,14 @@ export interface TestRunResult {
   exitCode?: number;
   /** The executor itself failed (it returned failure, threw, or gave no exit status): the command may never have run. */
   executorFailed?: boolean;
+  /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
+  cancelled?: boolean;
   rawOutput: string;
   failures: string[];
   diagnostics: Diagnostic[];
 }
 
-export type TestCommandExecutor = (command: string) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean }>;
+export type TestCommandExecutor = (command: string) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }>;
 
 export const DEFAULT_VERIFIER_TIMEOUT_SECS = 300;
 
@@ -471,9 +473,11 @@ export interface TypecheckRun {
   introducedCount?: number;
   /** Every located error, as `file<NL>message` signatures; what a baseline stores. */
   signatures?: string[];
+  /** The run was cancelled: its partial output was not classified against the candidate. */
+  cancelled?: boolean;
 }
 
-export type TimedExecutor = (command: string, timeoutSecs: number) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean }>;
+export type TimedExecutor = (command: string, timeoutSecs: number) => Promise<{ success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }>;
 
 /** A located error's identity across runs: the file relative to the workspace and the message, never the line (edits move it). */
 export function typecheckSignatures(check: Pick<DiscoveredTypecheck, "configPath">, output: string, workspace: string): string[] {
@@ -554,6 +558,8 @@ export async function runTypecheck(
   }
   const base = { exitCode: run.exitCode ?? null, version, output: run.rawOutput };
   if (run.timedOut) return { ...base, status: "TIMED_OUT" };
+  // An interrupted run's partial output says nothing about the candidate: stop before diagnostics or baseline capture.
+  if (run.cancelled) return { ...base, status: "ENVIRONMENT", cancelled: true };
   if (run.succeeded) return { ...base, status: "PASSED" };
   if (run.exitCode === undefined || run.exitCode === null || run.exitCode === 126 || run.exitCode === 127) return { ...base, status: "ENVIRONMENT" };
   const { status, diagnostics, introducedCount, signatures } = classifyTypecheck(check, run.rawOutput, workspace, modified, baseline);
@@ -838,39 +844,65 @@ export function runTestSuite(workspace: string, filterPattern?: string): TestRun
 
   const ran = runVerifierShell(command, root, verifierTimeoutSecs() * 1000);
   const rawOutput = ran.exitCode === 127 ? `${ran.output}\n${environmentHint()}` : ran.output;
-  const success = ran.success;
-
-  return summarizeTestRun(command, success, rawOutput);
+  const summary = summarizeTestRun(command, ran.success && !ran.timedOut, rawOutput);
+  return {
+    ...summary,
+    ...(typeof ran.exitCode === "number" ? { exitCode: ran.exitCode } : {}),
+    ...(ran.timedOut ? { timedOut: true } : {}),
+    // No exit status and no deadline: the shell never produced an outcome (spawn failure), not a product failure.
+    ...(ran.exitCode === null && !ran.timedOut ? { executorFailed: true } : {}),
+  };
 }
 
 export interface ParsedExecution {
   succeeded: boolean;
   timedOut: boolean;
+  /** The run was cancelled; carried separately from timedOut and never a success. */
+  cancelled?: boolean;
+  /** The executor returned no usable execution evidence (malformed output, or an exit-less result that was neither a timeout nor a cancellation). */
+  evidenceMissing?: boolean;
   /** Undefined when the runner returned no execution envelope (the command's exit status is then unknown). */
   exitCode?: number | null;
   rawOutput: string;
 }
 
-/** Unwrap the runner's envelope; a killed or timed-out command has `exit_code: null`. */
-export function parseExecution(result: { success: boolean; output: string; error?: string; timedOut?: boolean }): ParsedExecution {
+/**
+ * Unwrap the runner's envelope; a killed or timed-out command has `exit_code: null`. A timeout or cancellation reported
+ * by either layer (the transport result or the envelope) is kept: a zero exit in the other layer cannot turn it into success.
+ */
+export function parseExecution(result: { success: boolean; output: string; error?: string; timedOut?: boolean; cancelled?: boolean }): ParsedExecution {
   let succeeded = false;
   let timedOut = result.timedOut === true;
+  let cancelled = result.cancelled === true;
+  let evidenceMissing = false;
   let exitCode: number | null | undefined;
   let rawOutput = [result.output, result.error].filter(Boolean).join("\n");
   if (result.success) {
+    evidenceMissing = true;
     try {
       const execution = JSON.parse(result.output);
-      if (execution && typeof execution === "object" && "exit_code" in execution) {
-        timedOut = execution.timed_out === true;
-        exitCode = typeof execution.exit_code === "number" ? execution.exit_code : null;
-        succeeded = exitCode === 0 && !timedOut;
+      if (execution && typeof execution === "object" && ("exit_code" in execution || "timed_out" in execution || "cancelled" in execution)) {
+        // Interruption signals are kept whatever else the envelope says. A flag that is present but not a boolean, or an
+        // exit that is not an integer (or null), is malformed evidence: it can never be success.
+        const flagValid = (v: unknown) => v === undefined || typeof v === "boolean";
+        const exitValid = execution.exit_code === null || Number.isSafeInteger(execution.exit_code);
+        const valid = flagValid(execution.timed_out) && flagValid(execution.cancelled) && exitValid;
+        timedOut = timedOut || execution.timed_out === true;
+        cancelled = cancelled || execution.cancelled === true;
+        exitCode = Number.isSafeInteger(execution.exit_code) ? execution.exit_code : execution.exit_code === null || timedOut || cancelled ? null : undefined;
+        succeeded = valid && exitCode === 0 && !timedOut && !cancelled;
+        evidenceMissing = !timedOut && !cancelled && (!valid || exitCode === null || exitCode === undefined);
         rawOutput = [execution.stdout, execution.stderr, result.error].filter(Boolean).join("\n");
       }
     } catch {
       // Unknown executor output is not proof that the command exited successfully.
     }
   }
-  return { succeeded, timedOut, exitCode, rawOutput };
+  return {
+    succeeded, timedOut, exitCode, rawOutput,
+    ...(cancelled ? { cancelled } : {}),
+    ...(evidenceMissing ? { evidenceMissing } : {}),
+  };
 }
 
 /** Execute test discovery or an explicit verifier through the caller's mutation boundary. */
@@ -883,13 +915,15 @@ export async function runTestSuiteWithExecutor(
   if (command === "none") return summarizeTestRun("none", false, "no verifier: no verification command is configured or discovered in this workspace.");
   try {
     const result = await execute(command);
-    const { succeeded: commandSucceeded, timedOut, exitCode: parsedExit, rawOutput } = parseExecution(result);
-    const exitCode = typeof parsedExit === "number" ? parsedExit : undefined;
+    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, exitCode: parsedExit, rawOutput } = parseExecution(result);
+    // A cancelled run's exit status describes the interrupted process, not the candidate: it is not carried.
+    const exitCode = typeof parsedExit === "number" && !cancelled ? parsedExit : undefined;
     const summary = summarizeTestRun(command, commandSucceeded, rawOutput);
     const withExit = {
       ...summary,
       ...(exitCode === undefined ? {} : { exitCode }),
-      ...(!result.success ? { executorFailed: true } : {}),
+      ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
+      ...(cancelled ? { cancelled: true } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {
@@ -1058,10 +1092,10 @@ export function hasExecutedTests(rawOutput: string): boolean {
     const pass = [...rawOutput.matchAll(/ℹ\s+pass\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const fail = [...rawOutput.matchAll(/ℹ\s+fail\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const hasPassOrFail = /ℹ\s+(?:pass|fail)\s+\d+/.test(rawOutput);
-    if (hasPassOrFail) return pass + fail > nodeFileWrappers(rawOutput).length;
+    if (hasPassOrFail && pass + fail > nodeFileWrappers(rawOutput).length) return true;
     const skipped = [...rawOutput.matchAll(/ℹ\s+skipped\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
     const todo = [...rawOutput.matchAll(/ℹ\s+todo\s+(\d+)/g)].reduce((sum, m) => sum + Number(m[1]), 0);
-    return totalTests - skipped - todo > 0;
+    if (!hasPassOrFail && totalTests - skipped - todo > 0) return true;
   }
 
   // Node 20's default node:test reporter uses TAP summary lines; Node 22+ may emit the spec summary above.
@@ -1074,18 +1108,17 @@ export function hasExecutedTests(rawOutput: string): boolean {
     if (Number(summary[2]) + Number(summary[3]) > nodeFileWrappers(report).length) return true;
     start = summary.index + summary[0].length;
   }
-  if (start > 0) return false;
 
   // 2. Cargo (Rust)
   const cargo = [...rawOutput.matchAll(/test result: \w+\. (\d+) passed; (\d+) failed/g)];
-  if (cargo.length) return cargo.some((m) => Number(m[1]) + Number(m[2]) > 0);
+  if (cargo.some((m) => Number(m[1]) + Number(m[2]) > 0)) return true;
 
   // 3. Jest
   const jest = rawOutput.match(/Tests:\s+(?:(\d+)\s+failed,?\s*)?(?:(\d+)\s+passed,?\s*)?(?:(\d+)\s+skipped,?\s*)?(\d+)\s+total/);
   if (jest) {
     const failed = Number(jest[1] || 0);
     const passed = Number(jest[2] || 0);
-    return passed + failed > 0;
+    if (passed + failed > 0) return true;
   }
 
   // 4. Vitest
@@ -1094,10 +1127,7 @@ export function hasExecutedTests(rawOutput: string): boolean {
   if (vitestPassed || vitestFailed) {
     const passed = Number(vitestPassed ? vitestPassed[1] : 0);
     const failed = Number(vitestFailed ? vitestFailed[1] : 0);
-    return passed + failed > 0;
-  }
-  if (/\bTests\s+\d+\s+skipped\b/.test(rawOutput) && !/\bTests\s+\d+\s+passed\b/.test(rawOutput)) {
-    return false;
+    if (passed + failed > 0) return true;
   }
 
   // 5. Pytest. Quiet and decorated reporters share the same counts and

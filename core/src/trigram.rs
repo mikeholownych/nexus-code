@@ -222,14 +222,14 @@ pub fn execute_trigram_search(
                 if matches.len() >= args.max_results {
                     break;
                 }
-                if let Ok(line) = line_res {
-                    if line.to_lowercase().contains(&lower_q) {
-                        matches.push(TrigramMatch {
-                            file: rel.clone(),
-                            line_number: idx + 1,
-                            line: line.trim().to_string(),
-                        });
-                    }
+                if let Ok(line) = line_res
+                    && line.to_lowercase().contains(&lower_q)
+                {
+                    matches.push(TrigramMatch {
+                        file: rel.clone(),
+                        line_number: idx + 1,
+                        line: line.trim().to_string(),
+                    });
                 }
             }
         }

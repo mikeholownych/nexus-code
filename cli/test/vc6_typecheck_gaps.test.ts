@@ -11,6 +11,7 @@ import { classifyTypecheck, discoverTypecheck, discoverTypechecks, parseTypechec
 import { workspaceChangedPaths } from "../src/git.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, Reply } from "./helpers/fixtures.js";
+import type { ObjectiveLedger, VerificationAttempt } from "../src/core/objective.js";
 
 // VC-6: callers broken in untouched files, shell-changed files, Go, Python.
 
@@ -404,5 +405,69 @@ describe("VC-6: UNAVAILABLE evidence", () => {
     const r = await runTypecheck({ ...check, missingTool: true }, async () => { ran = true; return { success: true, output: "" }; }, os.tmpdir(), new Set(), 10);
     assert.equal(r.status, "UNAVAILABLE");
     assert.equal(ran, false, "a missing tool is never run");
+  });
+});
+
+// DR72 / D142 (docs/v1.4.2/DEFECT_REMEDIATION_PLAN.md, Batch 36): a mandatory compiler failure keeps the candidate out of
+// reusable passing evidence while the runtime test result stays visible. The deliverable (math.js) is the file both the
+// runtime test imports and the compiler checks, so the run is bound to it.
+describe("DR72 (D142): a mandatory type-check failure is not reusable passing evidence", () => {
+  const JS_TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noEmit: true, allowJs: true, checkJs: true, target: "es2020", module: "commonjs", types: [] }, include: ["math.js"] });
+  const BASE = "/** @param {number} a @param {number} b */\nexports.add = (a, b) => a - b;\n";
+  const MATH_BAD = "/** @type {string} */\nexports.label = 5;\n/** @param {number} a @param {number} b */\nexports.add = (a, b) => a + b;\n";
+  const MATH_GOOD = "/** @type {number} */\nexports.label = 5;\n/** @param {number} a @param {number} b */\nexports.add = (a, b) => a + b;\n";
+  const files = { "tsconfig.json": JS_TSCONFIG, "math.js": BASE };
+  const PROMPT = "npm test fails; fix math.js.\n\nRequirements:\n1. add(2, 3) returns 5.";
+  const bad = write("math.js", MATH_BAD);
+  const good = write("math.js", MATH_GOOD);
+  const runTests: Reply = { kind: "tools", calls: [{ name: "run_tests", args: {} }] };
+  const verify: Reply = { kind: "tools", calls: [{ name: "update_requirements", args: { requirements: [{ id: "R1", status: "verified", evidence: ["math.js adds"] }] } }] };
+
+  type Inner = { objective: ObjectiveLedger; currentPassingAttempt(): VerificationAttempt | undefined };
+  const inner = (agent: AutonomousAgent): Inner => agent as unknown as Inner;
+  const r1 = (agent: AutonomousAgent) => inner(agent).objective.requirements.find((r) => r.id === "R1");
+  const general = (agent: AutonomousAgent) => inner(agent).objective.verification.filter((a) => !/\btsc\b/.test(a.command) && !a.requirementId && a.status !== "SKIPPED_UNCHANGED_INPUTS");
+
+  test("a runtime pass with a failing compiler does not verify the requirement; component results stay visible", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [bad, verify, done] }, async (agent) => {
+      const turn = await agent.runTurn(PROMPT);
+      assert.equal(turn.verification?.typecheck?.status, "FAILED");
+      assert.notEqual(turn.outcome, "VERIFIED");
+      assert.notEqual(r1(agent)?.status, "verified");
+      assert.equal(general(agent).at(-1)?.status, "PASSED", "the runtime result stays visible on its own attempt");
+      assert.ok(inner(agent).objective.validationChecks?.some((c) => c.outcome === "failed"), "validation records the failure");
+    });
+  });
+
+  test("a runtime-only retry on the same inputs cannot verify the requirement", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [bad, done, runTests, verify, done] }, async (agent) => {
+      await agent.runTurn(PROMPT);
+      assert.notEqual(r1(agent)?.status, "verified", "the retry's bound pass is not reusable while the compiler failure stands");
+    });
+  });
+
+  test("after correction the requirement can be verified", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [bad, done, good, runTests, verify, done] }, async (agent) => {
+      const turn = await agent.runTurn(PROMPT);
+      assert.equal(turn.verification?.typecheck?.status, "PASSED");
+      assert.equal(r1(agent)?.status, "verified");
+    });
+  });
+
+  test("a record-only compiler failure does not block verification", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [bad, runTests, verify, done], config: { typecheck: "record" } }, async (agent) => {
+      await agent.runTurn(PROMPT);
+      assert.equal(r1(agent)?.status, "verified");
+    });
+  });
+
+  test("a reloaded ledger reports no reusable pass while the failure stands", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [bad, done, runTests, done] }, async (agent) => {
+      await agent.runTurn(PROMPT);
+      inner(agent).objective = JSON.parse(JSON.stringify(inner(agent).objective));
+      (agent as unknown as { lastTypecheck?: unknown }).lastTypecheck = undefined;
+      const { reusablePassingAttempt } = await import("../src/core/spine_handlers.js");
+      assert.equal(reusablePassingAttempt.call(agent as never), undefined);
+    });
   });
 });

@@ -247,8 +247,9 @@ describe("note with compaction, the TUI, resume and redaction", () => {
       await second.runTurn("Say hello.");
       const sent = (gw.requests[gw.requests.length - 1] as any).messages;
       assert.equal(saved.filter((m: any) => isSkillNote(m)).length, 1, "the saved note keeps its provenance marker");
-      assert.ok(sent.every((m: any) => !("harness" in m)), "the marker is never sent to the provider");
-      assert.deepEqual(sent.slice(0, saved.length), saved.map(({ harness, ...m }: any) => m));
+      assert.ok(saved[0]?.memoryPromptProvenance, "the saved system prompt keeps its memory provenance");
+      assert.ok(sent.every((m: any) => !("harness" in m) && !("memoryPromptProvenance" in m) && !("nexusReplay" in m)), "private provenance fields are never sent to the provider");
+      assert.deepEqual(sent.slice(0, saved.length), saved.map(({ harness, memoryPromptProvenance, nexusReplay, ...m }: any) => m));
       assert.equal(notes({ messages: sent }).length, 1);
       second.shutdown();
     });

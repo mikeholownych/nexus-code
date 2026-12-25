@@ -379,3 +379,14 @@ test("verification JSON preserves only known failure classifications and safe de
   assert.equal(report.steps[0].condition, undefined);
   assert.doesNotMatch(JSON.stringify(report), /sk-test-secret|Bearer|Authorization/);
 });
+
+test("keyless declarations are connected only with a usable URL", async () => {
+  const { connectionOf } = await import("../src/model_catalog.js");
+  const { setOperatorProviders } = await import("../src/providers.js");
+  const { parseProvidersDocument } = await import("../src/provider_file.js");
+  try {
+    setOperatorProviders(parseProvidersDocument({ providers: { sample: { label: "Sample", baseUrl: "https://example.org/v1", auth: "none" } } }));
+    assert.equal(connectionOf("sample").connected, true);
+    assert.equal(connectionOf("compatible").connected, false);
+  } finally { setOperatorProviders([]); }
+});
