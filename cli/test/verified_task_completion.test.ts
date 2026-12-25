@@ -620,11 +620,16 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
     const valDir = path.join(stateDir.dir, "val-cmds");
     const mgrBeforeCrash = new ValidationCommandManager({ baseDir: valDir });
     const allowAll = async () => ({ allowed: true });
-    const counterFile = path.join(stateDir.dir, "run-count.txt");
-
+    const counterFile = path.join(repo.dir, ".git", "nexus-test-count");
+    const releaseFile = path.join(repo.dir, ".git", "nexus-test-release");
     // Keep the check alive until recovery and deduplication have both observed it.
-    const releaseFile = path.join(stateDir.dir, "release-check");
-    const cmd = `node -e 'const fs = require("fs"); fs.appendFileSync(${JSON.stringify(counterFile)}, "x"); setInterval(() => { if (fs.existsSync(${JSON.stringify(releaseFile)})) process.exit(0); if (!fs.existsSync(${JSON.stringify(stateDir.dir)})) process.exit(2); }, 50); setTimeout(() => process.exit(2), 120000).unref();'`;
+    fs.writeFileSync(path.join(repo.dir, ".git", "nexus-wait.cjs"), `
+      const fs = require("fs");
+      fs.appendFileSync(".git/nexus-test-count", "x");
+      setInterval(() => { if (fs.existsSync(".git/nexus-test-release")) process.exit(0); }, 50);
+      setTimeout(() => process.exit(2), 120000).unref();
+    `);
+    const cmd = "node .git/nexus-wait.cjs";
     const started = await mgrBeforeCrash.startCheck({
       taskId: "task-crash-1",
       workspace: repo.dir,
@@ -1249,5 +1254,32 @@ test("polling streams past completed credentials without holding the rest of the
     fs.appendFileSync(log, "token=" + " ".repeat(65536) + "x\nnext\n");
     const second = reader.readRedactedLogChunk(log, first.nextOffset, 100000, false);
     assert.match(second.chunk, /next/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test("prefixed credentials and incomplete encrypted keys remain safe across polls", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-poll-"));
+  const reader = Object.create(ValidationCommandManager.prototype) as any;
+  try {
+    for (const prefix of ["xBearer", "xauthorization: basic", "xpassword=", "xapi_key="]) {
+      const log = path.join(dir, "output.log");
+      fs.writeFileSync(log, "start\n" + prefix + "\n".repeat(100));
+      const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+      fs.appendFileSync(log, "abcdefghijklmno\ndiagnostic\n");
+      const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
+      assert.ok(second.nextOffset >= first.nextOffset, prefix);
+      assert.match(first.chunk + second.chunk, /diagnostic/, prefix);
+      assert.doesNotMatch(first.chunk + second.chunk, /abcdefghijklmno/, prefix);
+    }
+    const log = path.join(dir, "pem.log");
+    fs.writeFileSync(log, "start\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJDRA==\n");
+    const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+    const terminal = reader.readRedactedLogChunk(log, 0, 4096, true);
+    assert.doesNotMatch(first.chunk + terminal.chunk, /QUJDRA==/);
+    fs.appendFileSync(log, "-----END ENCRYPTED PRIVATE KEY-----\ndiagnostic\n");
+    const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
+    assert.doesNotMatch(second.chunk, /QUJDRA==/);
+    assert.match(second.chunk, /diagnostic/);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

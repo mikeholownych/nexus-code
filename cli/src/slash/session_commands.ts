@@ -88,7 +88,7 @@ async function requirements({ host, args, signal }: SlashContext): Promise<Slash
         ? JSON.stringify({ canClaimComplete: false, error: "Validation recovery failed; recorded evidence may be stale." })
         : "Validation recovery failed; recorded evidence may be stale. Completion cannot be claimed.", false);
     }
-    try { host.saveSession(); } catch {
+    try { if (host.saveSession() === false) throw new Error("Session was not saved."); } catch {
       return reply("requirements", wantsJson
         ? JSON.stringify({ canClaimComplete: false, error: "Recovered validation state could not be saved." })
         : "Recovered validation state could not be saved. Completion cannot be claimed.", false);
