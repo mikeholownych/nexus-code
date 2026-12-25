@@ -44,7 +44,8 @@ export class ProfileStore {
   async put(profile: Profile): Promise<void> {
     const p = profileSchema.parse(profile);
     await this.update(async profiles => {
-      if (p.jumpId === p.id || (p.jumpId && !profiles.some(v => v.id === p.jumpId && !v.jumpId))) throw new DesktopError("invalid", "Invalid jump profile");
+      if (p.jumpId === p.id || (p.jumpId && !profiles.some(v => v.id === p.jumpId && !v.jumpId)) ||
+        (p.jumpId && profiles.some(v => v.jumpId === p.id))) throw new DesktopError("invalid", "Invalid jump profile");
       const old = profiles.find(v => v.id === p.id);
       if (old && (old.host !== p.host || old.port !== p.port || old.user !== p.user) && p.key) throw new DesktopError("denied", "Changed destination requires new host trust");
       await this.save([...profiles.filter(v => v.id !== p.id), p]);

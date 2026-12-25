@@ -15,6 +15,7 @@ if (smoke && process.env.NEXUS_DESKTOP_SMOKE_ROOT && path.isAbsolute(process.env
   app.setPath("userData", process.env.NEXUS_DESKTOP_SMOKE_ROOT);
 
 const windows = new Map<number, { window: BrowserWindow; session: Session; profile?: string }>();
+const pendingCloses = new Set<Promise<void>>();
 const page = path.join(__dirname, "renderer.html");
 const profileId = z.string().uuid();
 let profiles: ProfileStore;
@@ -35,7 +36,11 @@ function createWindow(): void {
   window.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   window.webContents.on("will-navigate", e => e.preventDefault());
   window.webContents.on("will-attach-webview", e => e.preventDefault());
-  window.on("closed", () => { windows.delete(id); void owned.close(); });
+  window.on("closed", () => {
+    windows.delete(id);
+    const closing = owned.close(); pendingCloses.add(closing);
+    void closing.then(() => pendingCloses.delete(closing), () => pendingCloses.delete(closing));
+  });
   void window.loadFile(page);
   if (smoke) {
     window.webContents.once("did-finish-load", () => {
@@ -213,5 +218,5 @@ let quitting = false;
 app.on("before-quit", event => {
   if (quitting) return;
   event.preventDefault(); quitting = true;
-  void Promise.all([...windows.values()].map(v => v.session.close())).finally(() => app.quit());
+  void Promise.all([...pendingCloses, ...[...windows.values()].map(v => v.session.close())]).finally(() => app.quit());
 });

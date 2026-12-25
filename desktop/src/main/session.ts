@@ -18,6 +18,7 @@ export class Session {
   private connecting = false;
   private cancellation?: AbortController;
   private epoch = 0;
+  private closePromise?: Promise<void>;
   private remoteState?: { profile: Profile; jump?: Profile; ssh: string; tempRoot: string; generation: string; publicKey: string };
   private streams = new Set<string>();
   private worktrees = new Set<string>();
@@ -92,6 +93,8 @@ export class Session {
     const controller = this.controller, scope = this.scope, host = this.host;
     if (!controller || !scope || !host) throw new DesktopError("denied", "No workspace");
     const result = await controller.request(method, input);
+    if (controller !== this.controller || scope !== this.scope || host !== this.host)
+      throw new DesktopError("cancelled", "Workspace closed during request");
     if (method === "git.inspect") this.worktrees = new Set((result as unknown as { worktrees: string[] }).worktrees);
     const stream = (result as unknown as { stream?: string }).stream;
     if (stream) {
@@ -150,7 +153,15 @@ export class Session {
     if (!this.controller) throw new DesktopError("denied", "No workspace");
     return this.controller.request("runtime.check", {});
   }
-  async close(): Promise<void> {
+  close(): Promise<void> {
+    if (this.closePromise) return this.closePromise;
+    const pending = this.closeSession();
+    this.closePromise = pending;
+    void pending.then(() => { if (this.closePromise === pending) this.closePromise = undefined; },
+      () => { if (this.closePromise === pending) this.closePromise = undefined; });
+    return pending;
+  }
+  private async closeSession(): Promise<void> {
     this.epoch++;
     this.cancellation?.abort();
     const host = this.host, cleanup = this.cleanup;

@@ -15,6 +15,11 @@ test("profiles preserve trust and reject injection and invalid jump relationship
   try {
     await store.put(p);
     const copy = await store.duplicate(p.id);
+    const downstream = { ...p, id: randomUUID(), name: "Downstream", jumpId: p.id };
+    const alternate = { ...p, id: randomUUID(), name: "Alternate" };
+    await store.put(downstream); await store.put(alternate);
+    await assert.rejects(store.put({ ...p, jumpId: alternate.id }), /Invalid jump profile/);
+    await store.remove(downstream.id); await store.remove(alternate.id);
     assert.notEqual(copy.id, p.id);
     await assert.rejects(store.put({ ...p, jumpId: p.id }));
     assert.ok(!profileSchema.safeParse({ ...p, host: "-oProxyCommand=bad" }).success);

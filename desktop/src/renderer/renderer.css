@@ -16,7 +16,7 @@ small, label { display: block; } small, .path { color: #a0a8b4; overflow-wrap: a
 .actions { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 6px; }
 input, select { max-width: 100%; margin: 4px; }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 20px; }
-.overlay { position: fixed; inset: 0; background: #0009; display: grid; place-items: center; }
+.overlay { position: fixed; z-index: 10; inset: 0; background: #0009; display: grid; place-items: center; }
 .dialog { background: #14171d; padding: 16px; min-width: 300px; }
 @media (max-width: 850px) { .workbench { grid-template-columns: 190px 1fr; } aside:last-child { grid-column: 1 / -1; } }
 /* Workbench */
