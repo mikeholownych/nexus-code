@@ -1251,3 +1251,9 @@ describe("the resumed provider wait (fake recovery clock)", () => {
   });
 });
 });
+
+test("automatic discovery chooses the first chat-capable model", async () => {
+  const { firstChatModel } = await import("../src/model_catalog.js");
+  assert.equal(firstChatModel(["", "text-embedding-3-large", "chat-1"]), "chat-1");
+  assert.equal(firstChatModel(["text-embedding-3-large"]), undefined);
+});

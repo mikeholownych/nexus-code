@@ -54,6 +54,7 @@ export class SessionIdentityMismatchError extends Error {
   }
 }
 
+
 /**
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
  */

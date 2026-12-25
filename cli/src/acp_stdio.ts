@@ -20,7 +20,7 @@ import {
 } from "./acp/jsonrpc.js";
 import {
   approvalToPermissionRequest, assistantDeltaToUpdate, bindApprovalToToolCall, cancelledRequestError,
-  fileDiffToUpdate, historyToReplay, initializeResult, loadSessionResult, newSessionResult, nexusReceipt,
+  fileDiffToUpdate, historyToReplay, historyToolPairsValid, initializeResult, loadSessionResult, newSessionResult, nexusReceipt,
   permissionReplyToCommand, promptResult, sessionUpdate, sidecarErrorToRpc, toolEndToUpdate, toolStartToUpdate,
   turnToStop, verificationFromTurn, verificationUpdate, verdictChunk,
 } from "./acp/mapping.js";
@@ -80,6 +80,8 @@ export class AcpStdioServer {
   private startingSessions = 0;
   private initialized = false;
   private closed = false;
+  private closePromise?: Promise<void>;
+  private readonly receiving = new Set<Promise<void>>();
 
   constructor(private readonly options: AcpStdioOptions) {
     this.write = options.write ?? ((line) => process.stdout.write(line));
@@ -112,12 +114,20 @@ export class AcpStdioServer {
         this.write(encodeMessage(oversizedLineError()));
         if (this.reader.oversizedLines >= ACP_MAX_OVERSIZED_LINES) void this.close();
       }
-      else void this.receive(event.text);
+      else {
+        const work = this.receive(event.text);
+        this.receiving.add(work);
+        void work.then(() => this.receiving.delete(work), () => this.receiving.delete(work));
+      }
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
     this.closed = true;
+    return this.closePromise ??= this.finishClose();
+  }
+
+  private async finishClose(): Promise<void> {
     const shutdowns: Promise<void>[] = [];
     const sessions = [...this.sessions.values()];
     for (const session of sessions) {
@@ -129,7 +139,7 @@ export class AcpStdioServer {
     this.sessions.clear();
     this.pending.clear();
     this.latestReceipts.clear();
-    await Promise.allSettled(shutdowns);
+    await Promise.allSettled([...shutdowns, ...this.receiving]);
     for (const session of sessions) {
       session.admission?.release();
       delete session.admission;
@@ -384,7 +394,7 @@ export class AcpStdioServer {
             return value.role === "outcome" && (value.heading === undefined || typeof value.heading === "string") &&
               (value.text === undefined || typeof value.text === "string");
           })));
-      if (!valid || !first) {
+      if (!valid || !first || !historyToolPairsValid(pages)) {
         await session.sidecar.handleLine(JSON.stringify({ v: PROTOCOL_VERSION, type: "shutdown" }));
         this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: first?.error ?? "session history is incomplete or invalid; no history was replayed" });
         return;

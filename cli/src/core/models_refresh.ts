@@ -50,7 +50,8 @@ function buildModel(m: any): SnapshotModel {
 /** Convert a models.dev `api.json` document; providers failing validation are dropped and listed in `rejected`. */
 export function snapshotFromApi(api: unknown, date: string, pins: Record<string, ProviderPin>): { snapshot: ModelsSnapshot; rejected: string[] } {
   if (!api || typeof api !== "object" || Array.isArray(api)) throw new Error("models.dev data is not an object of providers");
-  const providers: SnapshotProvider[] = Object.keys(api).sort(cmp).map((key) => {
+  const rejectedCollections: string[] = [];
+  const providers: SnapshotProvider[] = Object.keys(api).sort(cmp).flatMap((key) => {
     const p = (api as Record<string, any>)[key] ?? {};
     const id = typeof p.id === "string" ? p.id : key;
     const entry: SnapshotProvider = { id, name: p.name, env: Array.isArray(p.env) ? [...p.env] : [], protocol: protocolClass(p.npm), models: [] };
@@ -59,10 +60,15 @@ export function snapshotFromApi(api: unknown, date: string, pins: Record<string,
     else if (pin?.defaultBaseUrl && entry.protocol === "openai-chat") entry.baseUrl = pin.defaultBaseUrl;
     if (entry.baseUrl && (entry.baseUrl.startsWith("${") || (entry.baseUrl.split("://")[1] ?? "").split(/[/?#]/)[0]!.includes("${"))) entry.hostFromEnv = true;
     if (!entry.baseUrl && entry.protocol === "openai-chat") entry.needsBaseUrl = true;
-    entry.models = Object.values(p.models ?? {}).filter(keepModel).sort((a: any, b: any) => cmp(a.id, b.id)).map(buildModel);
-    return entry;
+    if (!p.models || typeof p.models !== "object" || Array.isArray(p.models)) {
+      rejectedCollections.push(`${id}: invalid models collection`);
+      return [];
+    }
+    entry.models = Object.values(p.models).filter(keepModel).sort((a: any, b: any) => cmp(a.id, b.id)).map(buildModel);
+    return [entry];
   });
-  return parseSnapshot({ date, license: "MIT", source: MODELS_API_URL, providers }, pins);
+  const parsed = parseSnapshot({ date, license: "MIT", source: MODELS_API_URL, providers }, pins);
+  return { snapshot: parsed.snapshot, rejected: [...rejectedCollections, ...parsed.rejected] };
 }
 
 export interface RefreshResult {
@@ -76,7 +82,10 @@ export interface RefreshResult {
 /** The response body as text, refusing more than `maxBytes` bytes: by the declared length first, then while reading, so an oversized body is never held whole. */
 async function readCapped(res: Response, maxBytes: number): Promise<string> {
   const declared = Number(res.headers.get("content-length"));
-  if (Number.isFinite(declared) && declared > maxBytes) throw new Error("models.dev data is larger than the 30 MiB limit");
+  if (Number.isFinite(declared) && declared > maxBytes) {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error("models.dev data is larger than the 30 MiB limit");
+  }
   if (!res.body) {
     const text = await res.text();
     if (Buffer.byteLength(text) > maxBytes) throw new Error("models.dev data is larger than the 30 MiB limit");
@@ -90,7 +99,7 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
     if (done) break;
     total += value.byteLength;
     if (total > maxBytes) {
-      await reader.cancel();
+      try { await reader.cancel(); } catch {}
       throw new Error("models.dev data is larger than the 30 MiB limit");
     }
     chunks.push(Buffer.from(value));
@@ -105,7 +114,10 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
 export async function refreshModelsCache(opts: { pins: Record<string, ProviderPin>; fetchImpl?: typeof fetch; home?: string; now?: Date; signal?: AbortSignal }): Promise<RefreshResult> {
   const doFetch = opts.fetchImpl ?? fetch;
   const res = await doFetch(MODELS_API_URL, { signal: opts.signal ?? AbortSignal.timeout(30_000), redirect: "error" });
-  if (!res.ok) throw new Error(`models.dev answered HTTP ${res.status}`);
+  if (!res.ok) {
+    try { await res.body?.cancel(); } catch {}
+    throw new Error(`models.dev answered HTTP ${res.status}`);
+  }
   const text = await readCapped(res, MAX_API_BYTES);
   let api: unknown;
   try {

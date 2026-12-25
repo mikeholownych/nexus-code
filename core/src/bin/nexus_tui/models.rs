@@ -53,7 +53,10 @@ pub struct Picker {
 #[derive(Clone, Debug, PartialEq)]
 pub enum PickerIntent {
     Close,
-    Select { provider: String, model: String },
+    Select {
+        provider: String,
+        model: String,
+    },
     /// Open the connect panel, optionally straight at one provider.
     Connect(Option<String>),
 }
@@ -117,8 +120,9 @@ impl Picker {
                 .find(|p| p.id == id)
                 .map_or_else(|| id.to_string(), |p| p.label.clone())
         };
-        let is_current =
-            |provider: &str, model: &str| catalog.current.provider == provider && catalog.current.model == model;
+        let is_current = |provider: &str, model: &str| {
+            catalog.current.provider == provider && catalog.current.model == model
+        };
         let model_row = |provider: &str, model: &str| Row::Model {
             provider: provider.to_string(),
             model: model.to_string(),
@@ -139,7 +143,14 @@ impl Picker {
         let recent: Vec<_> = catalog
             .recent
             .iter()
-            .filter(|r| shown(&r.provider) && connected(&r.provider))
+            .filter(|r| {
+                shown(&r.provider)
+                    && connected(&r.provider)
+                    && catalog
+                        .models
+                        .iter()
+                        .any(|m| m.provider == r.provider && m.id == r.model)
+            })
             .collect();
         if self.only.is_none() && !recent.is_empty() {
             rows.push(Row::Header {
@@ -148,7 +159,8 @@ impl Picker {
             });
             rows.extend(recent.iter().map(|r| model_row(&r.provider, &r.model)));
         }
-        let mut providers: Vec<&CatalogProvider> = catalog.providers.iter().filter(|p| shown(&p.id)).collect();
+        let mut providers: Vec<&CatalogProvider> =
+            catalog.providers.iter().filter(|p| shown(&p.id)).collect();
         // Connected providers first, otherwise in the sidecar's order (appliance first).
         providers.sort_by_key(|p| !p.connected);
         for p in providers {
@@ -239,10 +251,17 @@ impl Picker {
             KeyCode::PageUp => self.step(false, 10),
             KeyCode::PageDown => self.step(true, 10),
             KeyCode::Enter => match self.selected() {
-                Some((_, Row::Model { provider, model, .. })) => {
+                Some((
+                    _,
+                    Row::Model {
+                        provider, model, ..
+                    },
+                )) => {
                     return Some(PickerIntent::Select { provider, model });
                 }
-                Some((_, Row::Connect { provider, .. })) => return Some(PickerIntent::Connect(Some(provider))),
+                Some((_, Row::Connect { provider, .. })) => {
+                    return Some(PickerIntent::Connect(Some(provider)));
+                }
                 _ => {}
             },
             KeyCode::Backspace => {
@@ -276,13 +295,34 @@ pub struct AuthInfo {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Step {
-    Providers { pick: usize },
-    Methods { provider: String, pick: usize },
-    Key { provider: String, input: String, error: Option<String> },
-    LocalEndpoint { input: String, error: Option<String> },
-    LocalKey { endpoint: String, input: Secret, error: Option<String> },
+    Providers {
+        pick: usize,
+    },
+    Methods {
+        provider: String,
+        pick: usize,
+    },
+    Key {
+        provider: String,
+        input: String,
+        error: Option<String>,
+    },
+    LocalEndpoint {
+        input: String,
+        error: Option<String>,
+    },
+    LocalKey {
+        endpoint: String,
+        input: Secret,
+        error: Option<String>,
+    },
     /// The sidecar is verifying a key or waiting for a sign-in; `auth` arrives for sign-ins.
-    Waiting { request: String, provider: String, method: String, auth: Option<AuthInfo> },
+    Waiting {
+        request: String,
+        provider: String,
+        method: String,
+        auth: Option<AuthInfo>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -300,15 +340,29 @@ pub enum ConnectIntent {
     /// Back to the model picker.
     Back,
     /// Send provider.connect (`key` only for API keys).
-    Connect { provider: String, method: String, key: Option<String> },
-    LocalEndpoint { endpoint: String, key: Option<Secret> },
-    Cancel { request: String },
-    Disconnect { provider: String },
+    Connect {
+        provider: String,
+        method: String,
+        key: Option<String>,
+    },
+    LocalEndpoint {
+        endpoint: String,
+        key: Option<Secret>,
+    },
+    Cancel {
+        request: String,
+    },
+    Disconnect {
+        provider: String,
+    },
 }
 
 /// Connectable cloud providers and the local appliance endpoint setup entry.
 fn connectable(providers: &[CatalogProvider]) -> Vec<&CatalogProvider> {
-    providers.iter().filter(|p| p.id == "appliance" || !p.methods.is_empty()).collect()
+    providers
+        .iter()
+        .filter(|p| p.id == "appliance" || p.connected || !p.methods.is_empty())
+        .collect()
 }
 
 impl Connect {
@@ -339,20 +393,28 @@ impl Connect {
     }
 
     pub fn methods(&self, id: &str) -> Vec<ConnectMethod> {
-        self.provider(id).map(|p| p.methods.clone()).unwrap_or_default()
+        self.provider(id)
+            .map(|p| p.methods.clone())
+            .unwrap_or_default()
     }
 
     /// One method goes straight to it; several ask which.
     fn choose_provider(&mut self, id: String) -> Option<ConnectIntent> {
         if id == "appliance" {
-            self.step = Step::LocalEndpoint { input: String::new(), error: None };
+            self.step = Step::LocalEndpoint {
+                input: String::new(),
+                error: None,
+            };
             return None;
         }
         let methods = self.methods(&id);
         if methods.len() == 1 {
             return self.choose_method(id, methods[0].clone());
         }
-        self.step = Step::Methods { provider: id, pick: 0 };
+        self.step = Step::Methods {
+            provider: id,
+            pick: 0,
+        };
         None
     }
 
@@ -378,10 +440,17 @@ impl Connect {
             input.extend(text.chars().filter(|c| !c.is_whitespace()));
             *error = None;
         } else if let Step::LocalEndpoint { input, error } = &mut self.step {
-            input.extend(text.chars().filter(|c| !c.is_control()).take(2048usize.saturating_sub(input.chars().count())));
+            input.extend(
+                text.chars()
+                    .filter(|c| !c.is_control())
+                    .take(2048usize.saturating_sub(input.chars().count())),
+            );
             *error = None;
         } else if let Step::LocalKey { input, error, .. } = &mut self.step {
-            input.0.extend(text.chars().filter(|c| !c.is_whitespace() && !c.is_control()));
+            input.0.extend(
+                text.chars()
+                    .filter(|c| !c.is_whitespace() && !c.is_control()),
+            );
             *error = None;
         }
     }
@@ -393,10 +462,23 @@ impl Connect {
                 let ids: Vec<String> = self.list().iter().map(|p| p.id.clone()).collect();
                 match key.code {
                     KeyCode::Esc => return Some(ConnectIntent::Back),
-                    KeyCode::Up => self.step = Step::Providers { pick: pick.saturating_sub(1) },
-                    KeyCode::Down => self.step = Step::Providers { pick: (pick + 1).min(ids.len().saturating_sub(1)) },
+                    KeyCode::Up => {
+                        self.step = Step::Providers {
+                            pick: pick.saturating_sub(1),
+                        }
+                    }
+                    KeyCode::Down => {
+                        self.step = Step::Providers {
+                            pick: (pick + 1).min(ids.len().saturating_sub(1)),
+                        }
+                    }
                     KeyCode::Char('d') if ctrl => {
-                        return ids.get(pick).filter(|id| id.as_str() != "appliance").map(|id| ConnectIntent::Disconnect { provider: id.clone() });
+                        return ids
+                            .get(pick)
+                            .filter(|id| id.as_str() != "appliance")
+                            .map(|id| ConnectIntent::Disconnect {
+                                provider: id.clone(),
+                            });
                     }
                     KeyCode::Enter => {
                         let id = ids.get(pick)?.clone();
@@ -410,9 +492,17 @@ impl Connect {
                 let methods = self.methods(&provider);
                 match key.code {
                     KeyCode::Esc => self.back_to_providers(&provider),
-                    KeyCode::Up => self.step = Step::Methods { provider, pick: pick.saturating_sub(1) },
+                    KeyCode::Up => {
+                        self.step = Step::Methods {
+                            provider,
+                            pick: pick.saturating_sub(1),
+                        }
+                    }
                     KeyCode::Down => {
-                        self.step = Step::Methods { provider, pick: (pick + 1).min(methods.len().saturating_sub(1)) }
+                        self.step = Step::Methods {
+                            provider,
+                            pick: (pick + 1).min(methods.len().saturating_sub(1)),
+                        }
                     }
                     KeyCode::Enter => {
                         let method = methods.get(pick)?.clone();
@@ -422,7 +512,11 @@ impl Connect {
                     _ => {}
                 }
             }
-            Step::Key { provider, mut input, mut error } => {
+            Step::Key {
+                provider,
+                mut input,
+                mut error,
+            } => {
                 match key.code {
                     KeyCode::Esc => {
                         if self.methods(&provider).len() > 1 {
@@ -450,50 +544,110 @@ impl Connect {
                     }
                     _ => {}
                 }
-                self.step = Step::Key { provider, input, error };
+                self.step = Step::Key {
+                    provider,
+                    input,
+                    error,
+                };
             }
-            Step::LocalEndpoint { mut input, mut error } => {
+            Step::LocalEndpoint {
+                mut input,
+                mut error,
+            } => {
                 let mut transitioned = false;
                 match key.code {
                     KeyCode::Esc => self.back_to_providers("appliance"),
                     KeyCode::Enter if !input.trim().is_empty() => {
-                        self.step = Step::LocalKey { endpoint: input.trim().to_string(), input: Secret(String::new()), error: None };
+                        self.step = Step::LocalKey {
+                            endpoint: input.trim().to_string(),
+                            input: Secret(String::new()),
+                            error: None,
+                        };
                         transitioned = true;
                     }
                     KeyCode::Enter => error = Some("Enter an endpoint URL.".into()),
-                    KeyCode::Backspace => { input.pop(); error = None; }
-                    KeyCode::Char('u') if ctrl => { input.clear(); error = None; }
-                    KeyCode::Char(c) if !ctrl && !key.modifiers.contains(KeyModifiers::ALT) && !c.is_control() => {
-                        if input.chars().count() < 2048 { input.push(c); }
+                    KeyCode::Backspace => {
+                        input.pop();
+                        error = None;
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        input.clear();
+                        error = None;
+                    }
+                    KeyCode::Char(c)
+                        if !ctrl
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                            && !c.is_control() =>
+                    {
+                        if input.chars().count() < 2048 {
+                            input.push(c);
+                        }
                         error = None;
                     }
                     _ => {}
                 }
-                if matches!(key.code, KeyCode::Esc) { return None; }
-                if !transitioned { self.step = Step::LocalEndpoint { input, error }; }
+                if matches!(key.code, KeyCode::Esc) {
+                    return None;
+                }
+                if !transitioned {
+                    self.step = Step::LocalEndpoint { input, error };
+                }
             }
-            Step::LocalKey { endpoint, mut input, mut error } => {
+            Step::LocalKey {
+                endpoint,
+                mut input,
+                mut error,
+            } => {
                 match key.code {
-                    KeyCode::Esc => { self.step = Step::LocalEndpoint { input: endpoint, error: None }; return None; }
+                    KeyCode::Esc => {
+                        self.step = Step::LocalEndpoint {
+                            input: endpoint,
+                            error: None,
+                        };
+                        return None;
+                    }
                     KeyCode::Enter => {
                         return Some(ConnectIntent::LocalEndpoint {
                             endpoint,
-                            key: if input.0.is_empty() { None } else { Some(input) },
+                            key: if input.0.is_empty() {
+                                None
+                            } else {
+                                Some(input)
+                            },
                         });
                     }
-                    KeyCode::Backspace => { input.0.pop(); error = None; }
-                    KeyCode::Char('u') if ctrl => { input.0.clear(); error = None; }
-                    KeyCode::Char(c) if !ctrl && !c.is_whitespace() && !c.is_control() => { input.0.push(c); error = None; }
+                    KeyCode::Backspace => {
+                        input.0.pop();
+                        error = None;
+                    }
+                    KeyCode::Char('u') if ctrl => {
+                        input.0.clear();
+                        error = None;
+                    }
+                    KeyCode::Char(c) if !ctrl && !c.is_whitespace() && !c.is_control() => {
+                        input.0.push(c);
+                        error = None;
+                    }
                     _ => {}
                 }
-                self.step = Step::LocalKey { endpoint, input, error };
+                self.step = Step::LocalKey {
+                    endpoint,
+                    input,
+                    error,
+                };
             }
-            Step::Waiting { request, provider, method, auth } => {
+            Step::Waiting {
+                request,
+                provider,
+                method,
+                auth,
+            } => {
                 if key.code == KeyCode::Esc {
                     self.back_to_providers(&provider);
                     // Key checks finish on their own; local discovery must be canceled so a late result
                     // cannot activate a setup the operator just discarded.
-                    return (auth.is_some() || method == "local-endpoint").then_some(ConnectIntent::Cancel { request });
+                    return (auth.is_some() || method == "local-endpoint")
+                        .then_some(ConnectIntent::Cancel { request });
                 }
             }
         }
@@ -501,13 +655,23 @@ impl Connect {
     }
 
     fn back_to_providers(&mut self, provider: &str) {
-        let pick = self.list().iter().position(|p| p.id == provider).unwrap_or(0);
+        let pick = self
+            .list()
+            .iter()
+            .position(|p| p.id == provider)
+            .unwrap_or(0);
         self.step = Step::Providers { pick };
     }
 
     /// The sidecar's answer to the attempt `request`. Success returns true (the caller reopens the picker).
     pub fn on_result(&mut self, request: &str, success: bool, message: String) -> bool {
-        let Step::Waiting { request: waiting, provider, method, .. } = &self.step else {
+        let Step::Waiting {
+            request: waiting,
+            provider,
+            method,
+            ..
+        } = &self.step
+        else {
             return false;
         };
         if waiting != request {
@@ -555,12 +719,20 @@ mod tests {
         CatalogProvider {
             id: id.into(),
             label: id.to_uppercase(),
-            disclosure: if id == "appliance" { "local".into() } else { "cloud".into() },
+            disclosure: if id == "appliance" {
+                "local".into()
+            } else {
+                "cloud".into()
+            },
             connected,
             source: connected.then(|| "$KEY".to_string()),
             external: false,
             methods,
-            status: if connected { "ok".into() } else { "disconnected".into() },
+            status: if connected {
+                "ok".into()
+            } else {
+                "disconnected".into()
+            },
             error: None,
         }
     }
@@ -568,17 +740,39 @@ mod tests {
         Catalog {
             providers: vec![
                 provider("appliance", true, vec![]),
-                provider("openrouter", true, vec![method("api-key", "key"), method("openrouter-oauth", "browser")]),
+                provider(
+                    "openrouter",
+                    true,
+                    vec![
+                        method("api-key", "key"),
+                        method("openrouter-oauth", "browser"),
+                    ],
+                ),
                 provider("anthropic", false, vec![method("api-key", "key")]),
                 provider("chatgpt", false, vec![method("chatgpt-oauth", "browser")]),
             ],
             models: vec![
-                CatalogModel { provider: "appliance".into(), id: "engineering/b0".into() },
-                CatalogModel { provider: "openrouter".into(), id: "anthropic/claude-x".into() },
-                CatalogModel { provider: "openrouter".into(), id: "meta/llama:free".into() },
+                CatalogModel {
+                    provider: "appliance".into(),
+                    id: "engineering/b0".into(),
+                },
+                CatalogModel {
+                    provider: "openrouter".into(),
+                    id: "anthropic/claude-x".into(),
+                },
+                CatalogModel {
+                    provider: "openrouter".into(),
+                    id: "meta/llama:free".into(),
+                },
             ],
-            current: ModelRef { provider: "appliance".into(), model: "engineering/b0".into() },
-            recent: vec![ModelRef { provider: "openrouter".into(), model: "anthropic/claude-x".into() }],
+            current: ModelRef {
+                provider: "appliance".into(),
+                model: "engineering/b0".into(),
+            },
+            recent: vec![ModelRef {
+                provider: "openrouter".into(),
+                model: "anthropic/claude-x".into(),
+            }],
         }
     }
     fn ready() -> Picker {
@@ -595,7 +789,9 @@ mod tests {
             .iter()
             .map(|r| match r {
                 Row::Header { title, .. } => format!("# {title}"),
-                Row::Model { model, current, .. } => format!("{}{model}", if *current { "*" } else { "" }),
+                Row::Model { model, current, .. } => {
+                    format!("{}{model}", if *current { "*" } else { "" })
+                }
                 Row::Connect { provider, .. } => format!("+ {provider}"),
                 Row::Note(n) => format!("! {n}"),
             })
@@ -603,23 +799,57 @@ mod tests {
         assert_eq!(
             titles,
             vec![
-                "# Recent", "anthropic/claude-x",
-                "# APPLIANCE", "*engineering/b0",
-                "# OPENROUTER", "anthropic/claude-x", "meta/llama:free",
-                "# ANTHROPIC", "+ anthropic",
-                "# CHATGPT", "+ chatgpt",
+                "# Recent",
+                "anthropic/claude-x",
+                "# APPLIANCE",
+                "*engineering/b0",
+                "# OPENROUTER",
+                "anthropic/claude-x",
+                "meta/llama:free",
+                "# ANTHROPIC",
+                "+ anthropic",
+                "# CHATGPT",
+                "+ chatgpt",
             ]
         );
     }
 
     #[test]
+    fn recent_models_must_still_be_in_the_connected_catalog() {
+        let mut c = catalog();
+        c.recent.push(ModelRef {
+            provider: "openrouter".into(),
+            model: "removed".into(),
+        });
+        c.recent.push(ModelRef {
+            provider: "anthropic".into(),
+            model: "anthropic/claude-x".into(),
+        });
+        let mut picker = Picker::new("m1".into());
+        picker.catalog = Fetch::Ready(c);
+        assert!(
+            !picker
+                .rows()
+                .iter()
+                .any(|r| matches!(r, Row::Model { model, .. } if model == "removed"))
+        );
+        assert!(picker.rows().iter().any(|r| matches!(r, Row::Model { provider, model, .. } if provider == "openrouter" && model == "anthropic/claude-x")));
+    }
+
+    #[test]
     fn opens_on_the_current_model_and_enter_selects() {
         let mut p = ready();
-        assert!(matches!(p.selected(), Some((_, Row::Model { current: true, .. }))));
+        assert!(matches!(
+            p.selected(),
+            Some((_, Row::Model { current: true, .. }))
+        ));
         p.on_key(key(KeyCode::Down));
         assert_eq!(
             p.on_key(key(KeyCode::Enter)),
-            Some(PickerIntent::Select { provider: "openrouter".into(), model: "anthropic/claude-x".into() })
+            Some(PickerIntent::Select {
+                provider: "openrouter".into(),
+                model: "anthropic/claude-x".into()
+            })
         );
     }
 
@@ -640,47 +870,109 @@ mod tests {
         let mut p = ready();
         assert_eq!(p.on_key(ctrl('p')), Some(PickerIntent::Connect(None)));
         let mut waiting = Picker::new("m2".into());
-        assert_eq!(waiting.on_key(ctrl('p')), None, "no provider list before the catalog arrives");
+        assert_eq!(
+            waiting.on_key(ctrl('p')),
+            None,
+            "no provider list before the catalog arrives"
+        );
         for _ in 0..10 {
             p.on_key(key(KeyCode::Down));
         }
-        assert_eq!(p.on_key(key(KeyCode::Enter)), Some(PickerIntent::Connect(Some("chatgpt".into()))));
+        assert_eq!(
+            p.on_key(key(KeyCode::Enter)),
+            Some(PickerIntent::Connect(Some("chatgpt".into())))
+        );
     }
 
     #[test]
     fn api_key_flow_sends_the_trimmed_pasted_key() {
         let (mut c, _) = Connect::new(catalog().providers, Some("anthropic"));
-        assert!(matches!(c.step, Step::Key { .. }), "single key method opens the key field");
+        assert!(
+            matches!(c.step, Step::Key { .. }),
+            "single key method opens the key field"
+        );
         c.on_paste("  sk-ant-123\n");
         assert_eq!(
             c.on_key(key(KeyCode::Enter)),
-            Some(ConnectIntent::Connect { provider: "anthropic".into(), method: "api-key".into(), key: Some("sk-ant-123".into()) })
+            Some(ConnectIntent::Connect {
+                provider: "anthropic".into(),
+                method: "api-key".into(),
+                key: Some("sk-ant-123".into())
+            })
         );
     }
 
     #[test]
     fn several_methods_ask_which_and_a_sign_in_can_be_cancelled() {
         let (mut c, _) = Connect::new(catalog().providers, None);
-        assert_eq!(c.list().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(), vec!["appliance", "openrouter", "anthropic", "chatgpt"]);
+        assert_eq!(
+            c.list().iter().map(|p| p.id.as_str()).collect::<Vec<_>>(),
+            vec!["appliance", "openrouter", "anthropic", "chatgpt"]
+        );
         c.on_key(key(KeyCode::Down));
         assert_eq!(c.on_key(key(KeyCode::Enter)), None);
         assert!(matches!(c.step, Step::Methods { .. }));
         c.on_key(key(KeyCode::Down));
         let intent = c.on_key(key(KeyCode::Enter));
-        assert_eq!(intent, Some(ConnectIntent::Connect { provider: "openrouter".into(), method: "openrouter-oauth".into(), key: None }));
-        c.step = Step::Waiting { request: "p3".into(), provider: "openrouter".into(), method: "openrouter-oauth".into(), auth: Some(AuthInfo { url: "u".into(), user_code: None, instructions: "i".into() }) };
-        assert_eq!(c.on_key(key(KeyCode::Esc)), Some(ConnectIntent::Cancel { request: "p3".into() }));
-        assert_eq!(c.step, Step::Providers { pick: 1 }, "cancel returns to the selected cloud provider after the new appliance option");
+        assert_eq!(
+            intent,
+            Some(ConnectIntent::Connect {
+                provider: "openrouter".into(),
+                method: "openrouter-oauth".into(),
+                key: None
+            })
+        );
+        c.step = Step::Waiting {
+            request: "p3".into(),
+            provider: "openrouter".into(),
+            method: "openrouter-oauth".into(),
+            auth: Some(AuthInfo {
+                url: "u".into(),
+                user_code: None,
+                instructions: "i".into(),
+            }),
+        };
+        assert_eq!(
+            c.on_key(key(KeyCode::Esc)),
+            Some(ConnectIntent::Cancel {
+                request: "p3".into()
+            })
+        );
+        assert_eq!(
+            c.step,
+            Step::Providers { pick: 1 },
+            "cancel returns to the selected cloud provider after the new appliance option"
+        );
     }
 
     #[test]
     fn a_rejected_key_returns_to_the_key_field_with_the_reason() {
         let (mut c, _) = Connect::new(catalog().providers, Some("anthropic"));
-        c.step = Step::Waiting { request: "p1".into(), provider: "anthropic".into(), method: "api-key".into(), auth: None };
-        assert!(!c.on_result("other", false, "x".into()), "answers for other requests are ignored");
+        c.step = Step::Waiting {
+            request: "p1".into(),
+            provider: "anthropic".into(),
+            method: "api-key".into(),
+            auth: None,
+        };
+        assert!(
+            !c.on_result("other", false, "x".into()),
+            "answers for other requests are ignored"
+        );
         assert!(!c.on_result("p1", false, "key rejected".into()));
-        assert_eq!(c.step, Step::Key { provider: "anthropic".into(), input: String::new(), error: Some("key rejected".into()) });
-        c.step = Step::Waiting { request: "p2".into(), provider: "anthropic".into(), method: "api-key".into(), auth: None };
+        assert_eq!(
+            c.step,
+            Step::Key {
+                provider: "anthropic".into(),
+                input: String::new(),
+                error: Some("key rejected".into())
+            }
+        );
+        c.step = Step::Waiting {
+            request: "p2".into(),
+            provider: "anthropic".into(),
+            method: "api-key".into(),
+            auth: None,
+        };
         assert!(c.on_result("p2", true, "connected".into()));
     }
 
@@ -695,23 +987,44 @@ mod tests {
         };
         assert_eq!(
             c.on_key(key(KeyCode::Esc)),
-            Some(ConnectIntent::Cancel { request: "local-discovery".into() }),
+            Some(ConnectIntent::Cancel {
+                request: "local-discovery".into()
+            }),
         );
     }
 
     #[test]
     fn a_sole_sign_in_method_starts_immediately() {
         let (c, intent) = Connect::new(catalog().providers, Some("chatgpt"));
-        assert_eq!(intent, Some(ConnectIntent::Connect { provider: "chatgpt".into(), method: "chatgpt-oauth".into(), key: None }));
-        assert!(matches!(c.step, Step::Providers { .. }), "the caller moves the flow to Waiting when it sends");
+        assert_eq!(
+            intent,
+            Some(ConnectIntent::Connect {
+                provider: "chatgpt".into(),
+                method: "chatgpt-oauth".into(),
+                key: None
+            })
+        );
+        assert!(
+            matches!(c.step, Step::Providers { .. }),
+            "the caller moves the flow to Waiting when it sends"
+        );
     }
 
     #[test]
     fn ctrl_d_asks_to_disconnect_the_highlighted_provider() {
         let (mut c, _) = Connect::new(catalog().providers, None);
-        assert_eq!(c.on_key(ctrl('d')), None, "the appliance setup is not a disconnectable cloud credential");
+        assert_eq!(
+            c.on_key(ctrl('d')),
+            None,
+            "the appliance setup is not a disconnectable cloud credential"
+        );
         c.on_key(key(KeyCode::Down));
-        assert_eq!(c.on_key(ctrl('d')), Some(ConnectIntent::Disconnect { provider: "openrouter".into() }));
+        assert_eq!(
+            c.on_key(ctrl('d')),
+            Some(ConnectIntent::Disconnect {
+                provider: "openrouter".into()
+            })
+        );
     }
 
     #[test]
@@ -741,9 +1054,12 @@ mod tests {
         let (mut flow, _) = Connect::new(catalog().providers, Some("appliance"));
         flow.on_paste("http://localhost:1234/v1");
         flow.on_key(key(KeyCode::Enter));
-        assert_eq!(flow.on_key(key(KeyCode::Enter)), Some(ConnectIntent::LocalEndpoint {
-            endpoint: "http://localhost:1234/v1".into(),
-            key: None,
-        }));
+        assert_eq!(
+            flow.on_key(key(KeyCode::Enter)),
+            Some(ConnectIntent::LocalEndpoint {
+                endpoint: "http://localhost:1234/v1".into(),
+                key: None,
+            })
+        );
     }
 }

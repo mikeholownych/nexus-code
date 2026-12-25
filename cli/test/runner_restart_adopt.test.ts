@@ -85,3 +85,30 @@ test("when the worker died with the runner, the new runner finds its lock free a
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+
+test("adopted workers above a lowered capacity prevent fresh dispatch", async () => {
+  const { bench } = await import("./helpers/runner_fixture.js");
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const fs = await import("node:fs");
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    const first = b.runner({ maxJobs: 2 }); first.start();
+    b.submit(); b.submit(); await b.drive(first, () => b.workers.length === 2);
+    const { acquireFileGuard, releaseFileGuard } = await import("../src/core/file_guard.js");
+    const { writePrivateJson, RUNNER_FILE_VERSION } = await import("../src/core/runner_store.js");
+    const guards = b.workers.map(w => {
+      const guard = acquireFileGuard(b.paths.workerGuard(w.jobId))!;
+      writePrivateJson(b.paths.workerJson(w.jobId), { format: "nexus-job-worker", version: RUNNER_FILE_VERSION,
+        jobId: w.jobId, attempt: 1, ...w.identity, startedAt: new Date().toISOString() });
+      return guard;
+    });
+    first.abandon();
+    const second = b.runner({ maxJobs: 1 }); second.start();
+    const queued = b.submit(); second.tick();
+    assert.equal(b.workers.length, 2);
+    assert.equal(b.job(queued).state, "QUEUED");
+    for (const guard of guards) releaseFileGuard(guard);
+    second.abandon();
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

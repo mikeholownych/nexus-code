@@ -66,7 +66,7 @@ function makeServer(records: Map<string, SessionRecord> = new Map(), sessionMana
     generateSessionId: () => "session_current",
     getSessionsDir: () => "/tmp/nexus-sessions",
     loadSession: (id: string) => records.get(id) ?? null,
-    recoverSession: (id: string) => records.has(id) ? { state: { sessionId: id, taskId: id } } : null,
+    recoverLoadedSession: (session: SessionRecord) => ({ state: { sessionId: session.id, taskId: session.id } }),
     readArchivedHistory: () => ({ messages: [], unreadableLines: 0, missingCompactions: [], byCompaction: new Map() }),
     appendArchivedHistory() {},
   };

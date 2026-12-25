@@ -233,3 +233,15 @@ test("DR07 minimum gaps include calendar spacing and invalid dates stay bounded"
   assert.ok(checks <= 400 * 29);
   assert.equal(cronNextAfter(parseCron("* * * * *"), Number.NEGATIVE_INFINITY), undefined);
 });
+
+
+test("truncated scans retain the latest slot for intervals and cron", () => {
+  const start = Date.parse("2026-01-01T00:00:00Z");
+  for (const trigger of [{ kind: "every", seconds: 300 } as const, cron("*/5 * * * *")]) {
+    for (const count of [3, 4, 21000]) {
+      const end = start + count * 300_000;
+      const scan = scanSlots(trigger, start, start, end, 3);
+      assert.deepEqual(scan, { count: 3, first: start + 300_000, last: end, truncated: count > 3 });
+    }
+  }
+});

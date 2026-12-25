@@ -208,7 +208,7 @@ function createResumeParityHarness(savedId: string, savedMessages: Array<{ role:
     generateSessionId: () => "session_20261210_120000_current1",
     getSessionsDir: () => path.join(os.tmpdir(), "nexus-sdk9-sessions"),
     loadSession: (id: string) => (id === savedId ? record : null),
-    recoverSession: () => ({ state: { sessionId: savedId, taskId: record.taskId } }),
+    recoverLoadedSession: () => ({ state: {} }),
     getLatestSession: () => record,
     listSessions: () => [record],
     saveSession: () => {},
