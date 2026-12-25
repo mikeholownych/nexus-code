@@ -105,3 +105,30 @@ test("tree memory: a descendant whose parent has exited is still remembered and 
     if (orphan && hostProcessIdentity.startTicks(orphan) !== undefined) process.kill(orphan, "SIGKILL");
   }
 });
+
+test("tree memory: start times come from the reader it is given, not from /proc", async () => {
+  const child = spawn("sh", ["-c", "sleep 60 & wait"], { stdio: "ignore", detached: true });
+  try {
+    // A host without /proc: only this reader can say when a process started.
+    const asked = new Set<number>();
+    const tree = new ProcessTreeMemory({ startTicks: (pid) => (asked.add(pid), `mac-start-${pid}`) });
+    await waitUntil(() => (tree.remember(child.pid), tree.survivors().length > 0), 20_000);
+    assert.ok(tree.survivors().every((pid) => asked.has(pid)), "every remembered process was identified by the given reader");
+  } finally {
+    process.kill(-child.pid!, "SIGKILL");
+    await stop(child);
+  }
+});
+
+test("tree memory: a reader that cannot read remembers nothing", async () => {
+  const child = spawn("sh", ["-c", "sleep 60 & wait"], { stdio: "ignore", detached: true });
+  try {
+    await waitUntil(() => descendants([child.pid!]).length > 0, 20_000);
+    const tree = new ProcessTreeMemory({ startTicks: () => undefined });
+    tree.remember(child.pid);
+    assert.deepEqual(tree.survivors(), [], "an unreadable identity is never signalled");
+  } finally {
+    process.kill(-child.pid!, "SIGKILL");
+    await stop(child);
+  }
+});
