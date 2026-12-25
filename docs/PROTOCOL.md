@@ -159,8 +159,6 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 |---|---|---|
 | `hello` | `commands`, `pid`, `protocol` | First line of every connection: the default protocol version, the sidecar's pid and the slash-command catalogue. Optional (absent from sidecars older than negotiation): `protocol_min`, `protocol_max`, `capabilities`, `experimental`. |
 | `initialized` | `capabilities`, `experimental`, `id`, `protocol` | Answer to `initialize`: the negotiated version, the stable capabilities, and the experimental features now enabled. |
-| `child.detail` | `event` | A bounded child detail event for a subscribed key. Reconnect by subscribing again. |
-| `child.snapshot` | `snapshot` | The current bounded detail snapshot for a subscribed child key. |
 | `session.resumed` | `id`, `session` | A successful experimental `session.resume`, followed by the saved conversation as `history` and the current `session.state`. |
 | `gate.status.result` | `id`, `status` | Read-only gate status with validity, reason, branch, head, tree and time checked. Optional `status.receipt_digest` is SHA-256 of the validated HMAC bytes, only for a match. Optional `waiver` records an explicit prior branch and HEAD waiver with time and redacted reason. It has no tree binding and cannot change gate validity. |
 | `receipt.verify.result` | `id`, `verdict` | The `ChainVerdict` for this sidecar session's flight-recorder log: `intact`, `unchained`, or `broken`. An `intact` chain is internal link consistency only; it does not authenticate the log or detect a rewritten file or removed tail. |
