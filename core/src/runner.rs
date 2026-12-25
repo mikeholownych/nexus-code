@@ -615,10 +615,11 @@ mod registry {
     }
 
     fn finish_locked(st: &mut State, key: &str) {
-        if let Some(run) = st.running.remove(key) {
-            if alive(run.pgid) && !st.services.values().any(|s| s.pgid == run.pgid) {
-                st.lingering.insert(run.pgid);
-            }
+        if let Some(run) = st.running.remove(key)
+            && alive(run.pgid)
+            && !st.services.values().any(|s| s.pgid == run.pgid)
+        {
+            st.lingering.insert(run.pgid);
         }
     }
 
@@ -655,6 +656,22 @@ mod registry {
 
     pub fn register_service(name: &str, pgid: libc::pid_t, command: &str) {
         let mut st = state().lock().unwrap();
+        if let Some(old) = st.services.remove(name)
+            && alive(old.pgid)
+            && old.pgid != pgid
+        {
+            // A replacement can arrive during startup cancellation. Share
+            // its escalation owner just as shutdown does.
+            let mut pending = Vec::new();
+            if st
+                .running
+                .values()
+                .find(|run| run.pgid == old.pgid)
+                .is_none_or(|run| run.begin_cancel(false, &mut pending))
+            {
+                cancel_groups(&[old.pgid], Duration::from_millis(500), pending);
+            }
+        }
         st.services.insert(
             name.to_string(),
             ServiceInfo {
@@ -1037,10 +1054,11 @@ pub fn is_dangerous_command(cmd: &str) -> Option<&'static str> {
         // Shell wrapper inspection: bash -c "..."
         if (exe == "bash" || exe == "sh" || exe == "zsh") && args.len() >= 2 {
             for (i, a) in args.iter().enumerate() {
-                if a == "-c" && i + 1 < args.len() {
-                    if let Some(r) = is_dangerous_command(&args[i + 1]) {
-                        return Some(r);
-                    }
+                if a == "-c"
+                    && i + 1 < args.len()
+                    && let Some(r) = is_dangerous_command(&args[i + 1])
+                {
+                    return Some(r);
                 }
             }
         }
@@ -1069,7 +1087,7 @@ pub fn run_command_tracked(
     run_command_inner(args, base_dir, key)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn run_command(args: RunCommandArgs, base_dir: &Path) -> Result<RunCommandResult, String> {
     run_command_inner(args, base_dir, None)
 }
@@ -1244,10 +1262,10 @@ fn run_with_startup_wait(
     let pgid = child.id() as libc::pid_t;
 
     #[cfg(unix)]
-    if args.background {
-        if let Some(ref sname) = args.service_name {
-            registry::register_service(sname.trim(), pgid, &args.command);
-        }
+    if args.background
+        && let Some(ref sname) = args.service_name
+    {
+        registry::register_service(sname.trim(), pgid, &args.command);
     }
     #[cfg(unix)]
     drop(service_reservation);

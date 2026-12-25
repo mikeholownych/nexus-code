@@ -886,6 +886,11 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
 
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
+// Keep client outstanding requests below the worker's bounded response lanes.
+const RPC_CLIENT_ORDINARY_LIMIT = 32;
+const RPC_CLIENT_CONTROL_LIMIT = 2;
+// Includes the newline, matching core/src/main.rs.
+const RPC_LINE_CAP = 16 * 1024 * 1024;
 
 let unsandboxedCommandWarningEmitted = false;
 
@@ -911,6 +916,7 @@ export class RustCoreBridge {
   private channels: { primary: WorkerChannel; files: WorkerChannel } = { primary: newWorkerChannel(), files: newWorkerChannel() };
   private fallbackWorkers = new Set<FallbackWorker>();
   private nextRequestId: number = 1;
+  private backgroundSweep?: { worker: ChildProcess; requested: boolean; promise: Promise<number> };
   private dryRun: boolean = false;
   private readOnly: boolean = false;
   private sandbox: boolean | string = false;
@@ -1434,7 +1440,7 @@ export class RustCoreBridge {
     const daemon = channel.process;
     if (!daemon?.stdin || daemon.stdin.destroyed) return;
     try {
-      daemon.stdin.write(JSON.stringify({ id: this.nextRequestId++, method: "cancel", params: { request_id: requestId } }) + "\n");
+      daemon.stdin.write(JSON.stringify({ method: "cancel", params: { request_id: requestId } }) + "\n");
     } catch {}
   }
 
@@ -1442,14 +1448,37 @@ export class RustCoreBridge {
    * Ends background processes that finished commands left running (`server &`), for a cancelled turn. Returns how many
    * process groups were ended, or 0 when the runner is not running.
    */
-  public async endBackground(): Promise<number> {
-    if (!this.rpcProcess) return 0;
-    const result = await this.executeViaRpc("end_background", {}, { ignoreTurnSignal: true });
-    try {
-      return Number(JSON.parse(result?.output ?? "{}").ended ?? 0);
-    } catch {
-      return 0;
+  public endBackground(): Promise<number> {
+    const worker = this.rpcProcess;
+    if (!worker) return Promise.resolve(0);
+    if (this.backgroundSweep?.worker === worker) {
+      this.backgroundSweep.requested = true;
+      return this.backgroundSweep.promise;
     }
+    // A later cancellation may leave new groups after the first sweep's snapshot.
+    const sweep = { worker, requested: false, promise: Promise.resolve(0) };
+    this.backgroundSweep = sweep;
+    sweep.promise = (async () => {
+      let ended = 0;
+      try {
+        do {
+          sweep.requested = false;
+          const result = await this.executeViaRpc("end_background", {}, { ignoreTurnSignal: true });
+          if (result?.success) {
+            try {
+              const response = JSON.parse(result.output ?? "{}") as { ended?: unknown } | null;
+              if (typeof response?.ended === "number" && Number.isFinite(response.ended)) ended += response.ended;
+            } catch (error) {
+              if (!(error instanceof SyntaxError)) throw error;
+            }
+          }
+        } while (sweep.requested && this.rpcProcess === worker);
+        return ended;
+      } finally {
+        if (this.backgroundSweep === sweep) this.backgroundSweep = undefined;
+      }
+    })();
+    return sweep.promise;
   }
 
   private async executeViaRpc(toolName: string, args: Record<string, any>, options: { ignoreTurnSignal?: boolean; channel?: WorkerChannel } = {}): Promise<ExecutionResult | null> {
@@ -1478,6 +1507,13 @@ export class RustCoreBridge {
       }
     }
 
+    const control = toolName === "cancel" || toolName === "end_background";
+    const outstanding = [...channel.pending.values()].filter((request) =>
+      (request.toolName === "cancel" || request.toolName === "end_background") === control
+    ).length;
+    if (outstanding >= (control ? RPC_CLIENT_CONTROL_LIMIT : RPC_CLIENT_ORDINARY_LIMIT)) {
+      return { success: false, output: "", error: "RPC client busy; request was not started, retry later" };
+    }
     const id = this.nextRequestId++;
     const deadlines = rpcDeadlines(toolName, args);
     // The runner's deadline is stated explicitly (never left to the Rust default) so the two timers cannot disagree.
@@ -1487,6 +1523,9 @@ export class RustCoreBridge {
       method: toolName,
       params,
     });
+    if (Buffer.byteLength(payload, "utf8") + 1 > RPC_LINE_CAP) {
+      return { success: false, output: "", error: `'${toolName}' was not started: RPC request exceeds the byte limit` };
+    }
 
     return new Promise<ExecutionResult>((outerResolve) => {
       let cancelTimer: NodeJS.Timeout | undefined;
