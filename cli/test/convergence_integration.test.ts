@@ -35,7 +35,7 @@ async function withEnv<T>(gws: Gateway[], fn: (env: Env) => Promise<T>): Promise
   fs.writeFileSync(path.join(repo, "notes.txt"), "the answer is 42\n");
   execSync("git init -q && git config user.name t && git config user.email t@t.invalid && git add . && git commit -qm base", { cwd: repo, stdio: "ignore" });
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-conv-state-"));
-  const base: HarnessConfig = { endpoint: gws[0].url, model: "unused", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash" };
+  const base: HarnessConfig = { endpoint: gws[0].url, model: "unused", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", sandbox: "auto" };
   const env: Env = {
     repo,
     stateDir,
