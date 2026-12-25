@@ -19,6 +19,7 @@ import {
   assertTaskCompletionInvariants,
   bindCorrectionRerun,
   computeValidationFingerprint,
+  completionObligationBlockers,
   deriveTaskCompletionReport,
   formatTaskCompletionReport,
   invalidateValidationChecks,
@@ -1193,4 +1194,40 @@ test("Batch 2: scoped checks become stale when external inputs change", () => {
     else process.env.PATH = originalPath;
     repo.cleanup();
   }
+});
+
+test("operator registration binds legacy plans without accepting legacy passes", () => {
+  const ledger = createLedger("fixture");
+  const plan = registerPlannedCheck(ledger, { command: "npm test", required: true, source: "operator" });
+  delete plan.commandKey;
+  const check = recordValidationCheck(ledger, {
+    checkId: "legacy-check", plannedCheckId: plan.id, command: "npm test", cwd: "/fixture",
+    worktreePath: "/fixture", environmentProfile: "test", startedAt: new Date().toISOString(),
+    outcome: "passed", required: true, diffFingerprint: "fixture",
+  });
+  delete check.commandKey;
+  const rebound = registerPlannedCheck(ledger, { command: "npm test", required: true, source: "operator" });
+  assert.ok(rebound.commandKey);
+  assert.equal(check.commandKey, rebound.commandKey);
+  assert.equal(check.stale, true);
+});
+
+test("completion reports unmet hard requirements", () => {
+  const ledger = createLedger("fixture");
+  ledger.requirements = createLedger("1. preserve boundary").requirements;
+  ledger.requirements[0].kind = "constraint";
+  assert.ok(completionObligationBlockers({ ledger }).some((issue) => issue.includes("Hard requirement")));
+});
+
+test("polling keeps its cursor stable when a later append completes a secret", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-poll-"));
+  try {
+    const log = path.join(dir, "output.log");
+    const reader = Object.create(ValidationCommandManager.prototype) as any;
+    fs.writeFileSync(log, "start\nBearer" + "\n".repeat(100));
+    const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+    fs.appendFileSync(log, "abcdefghijklmno\ndiagnostic\n");
+    const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
+    assert.equal(first.chunk + second.chunk, "start\nBearer [REDACTED_TOKEN]\ndiagnostic\n");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

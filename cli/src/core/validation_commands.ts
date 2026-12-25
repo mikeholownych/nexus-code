@@ -1112,7 +1112,13 @@ export class ValidationCommandManager {
   private safeLogBytes(logRef: string, terminal: boolean): Buffer {
     if (fs.statSync(logRef).size > MAX_LOG_BYTES) return Buffer.from("[validation log exceeds storage limit]");
     let raw = fs.readFileSync(logRef).toString("utf8");
-    if (!terminal) raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
+    if (!terminal) {
+      raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
+      // A later append can complete a multiline secret and change earlier redacted
+      // offsets. Hold the suffix beginning at a potential secret until the log closes.
+      const sensitive = /\bBearer\s|-----BEGIN|\b(?:authorization|password|passwd|secret|token|api[_-]?key|access_key)["\']?\s*[:=]\s*["\']?\s*$/im.exec(raw);
+      if (sensitive) raw = raw.slice(0, raw.lastIndexOf("\n", sensitive.index) + 1);
+    }
     raw = raw.replace(/-----BEGIN[ A-Z0-9_-]*PRIVATE KEY-----[\s\S]*?(?:-----END[ A-Z0-9_-]*PRIVATE KEY-----|$)/g,
       "[REDACTED_PRIVATE_KEY]");
     return Buffer.from(safeTerminal(redactDiagnosticForOutput(raw)), "utf8");

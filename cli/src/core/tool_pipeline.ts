@@ -1224,6 +1224,8 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     }
   }
 
+  receipt = enforceCompletionObligations(agent, toolName, receipt);
+
   if (agent.durable && agent.stateManager && durableTaskId) {
     const endFailure = recordOperationEndIfStarted(agent, durableTaskId, call.id, receipt, operationSeq, operationStart.persisted);
     if (endFailure) {
@@ -1368,7 +1370,7 @@ function verificationAttemptStatus(passed: boolean, timedOut: boolean): "PASSED"
 
 export async function afterToolCall(agent: any, state: ExecutedToolCall): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
   const { call, currentStep, toolName, args, dispatch, diffTarget, before } = state;
-  let receipt = enforceCompletionObligations(agent, toolName, state.receipt);
+  let receipt = state.receipt;
   await agent.pluginManager.notifyToolResult(toolName, {
     success: receipt.success,
     output: receipt.output,

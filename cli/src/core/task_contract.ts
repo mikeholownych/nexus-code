@@ -628,6 +628,24 @@ export function registerPlannedCheck(
   if (byId && !same(byId)) throw new Error(`Planned check ID ${check.id} is already used for another command or directory.`);
   const existing = byId ?? contract.plannedChecks.find(same);
   if (existing) {
+    // Explicit operator registration binds a legacy plan to the supplied exact command.
+    if (!existing.commandKey && check.source === "operator") {
+      existing.commandKey = commandKey;
+      for (const prior of ledger.validationChecks ?? []) {
+        if (!prior.commandKey && prior.outcome !== "unknown" && prior.outcome !== "running" && prior.outcome !== "starting" &&
+            prior.command === check.command && cleanCmd === check.command && check.command.length < 600 &&
+            path.resolve(prior.cwd) === path.resolve(prior.worktreePath, check.cwd ?? ".") &&
+            (!prior.plannedCheckId || prior.plannedCheckId === existing.id)) {
+          prior.commandKey = commandKey;
+          prior.plannedCheckId ??= existing.id;
+          // Legacy passes cannot prove the exact command was executed.
+          if (prior.outcome === "passed") {
+            prior.stale = true;
+            prior.staleReason = "Legacy command identity was not recorded.";
+          }
+        }
+      }
+    }
     existing.required = existing.required || check.required;
     if (check.criteriaIds?.length) {
       existing.criteriaIds = [...new Set([...(existing.criteriaIds ?? []), ...check.criteriaIds])];
@@ -1544,6 +1562,10 @@ export function completionObligationBlockers(input: DeriveTaskCompletionInput): 
       issues.push(`Check ${c.checkId} is ${c.stale ? "stale" : c.outcome}.`);
   }
   for (const c of report.checks.notRunOrSkipped) if (c.required) issues.push(`Required check ${c.id} is ${c.status}.`);
+  for (const criterion of report.criteria) {
+    if (criterion.kind !== "feature" && criterion.status !== "completed_with_evidence" && criterion.status !== "descoped_accepted")
+      issues.push(`Hard requirement ${criterion.id} is ${criterion.status}.`);
+  }
   if (report.humanReview.required && report.humanReview.status !== "approved")
     issues.push(`Human review is ${report.humanReview.status}.`);
   return [...new Set(issues)];

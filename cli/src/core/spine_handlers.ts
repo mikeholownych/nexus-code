@@ -485,7 +485,8 @@ export function setupSpineHandlersImpl(this: any): void {
           this.verificationEvidenceRawOutput = testRes.rawOutput || "";
           this.turnVerifierRuns.push({ command: verifierCommand, phase: "completion", passed: testsAndTypesPass });
           if (configured) this.turnConfiguredVerifier = testsAndTypesPass ? "PASSED" : "FAILED";
-          if (this.objective && candidateId) {
+          // A type-check block is not a failure of the passing primary verifier.
+          if (this.objective && candidateId && !typecheckBlock) {
             recordAttempt(this.objective, {
               command: verifierCommand,
               inputs: candidateId,
@@ -654,11 +655,6 @@ export function setupSpineHandlersImpl(this: any): void {
       verifier: this.verificationEvidence?.command || this.config.authoritativeVerifierCommand?.trim() || "verifier",
       before: verificationStateBefore,
     });
-    // Files a passing run covered are verified; ones it did not cover stay for a later run to cover.
-    if (verifierSucceeded && hasExecuted && this.verificationEvidence?.isDeliverableBound && this.verificationEvidence.definitionBound !== false) {
-      this.modifiedFiles.clear();
-      this.changeBaseline = undefined;
-    }
     if (this.activeWorktree) {
       const canValidate =
         verifierSucceeded &&
@@ -765,6 +761,11 @@ export function setupSpineHandlersImpl(this: any): void {
         ledger: this.objective, workspace: this.config.workspace, tracker: this.candidateTracker,
       });
       if (blockers.length) return { success: false, output: "", error: `Not complete: ${blockers.join("\n")}` };
+    }
+    // Files a passing run covered are verified; ones it did not cover stay for a later run to cover.
+    if (verifierSucceeded && hasExecuted && this.verificationEvidence?.isDeliverableBound && this.verificationEvidence.definitionBound !== false) {
+      this.modifiedFiles.clear();
+      this.changeBaseline = undefined;
     }
     this.completionSummary = { summary: args.summary || "Task completed.", notes: args.notes };
     return {
