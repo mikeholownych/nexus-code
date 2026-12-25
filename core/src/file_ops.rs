@@ -433,7 +433,7 @@ fn open_file_for_confinement(path: &Path) -> io::Result<File> {
     }
 }
 
-#[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn descriptor_matches_path<F: AsRawFd>(file: &F, path: &Path) -> io::Result<bool> {
     use std::os::unix::fs::MetadataExt;
 
@@ -4186,7 +4186,7 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     fn test_descriptor_path_identity_rejects_replaced_file() {
         let root =
             std::env::temp_dir().join(format!("test_descriptor_identity_{}", std::process::id()));
