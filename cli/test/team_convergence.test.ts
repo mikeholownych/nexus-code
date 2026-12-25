@@ -88,7 +88,7 @@ async function withTeam<T>(gws: Gateway[], fn: (env: TeamEnv) => Promise<T>, o: 
     const repo = makeRepo();
     const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-team-state-"));
     const clock = fakeClock();
-    const config: HarnessConfig = { endpoint: gws[0]?.url ?? "http://127.0.0.1:9/v1", model: "team-model", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", ...o };
+    const config: HarnessConfig = { endpoint: gws[0]?.url ?? "http://127.0.0.1:9/v1", model: "team-model", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash", sandbox: "auto", ...o };
     const store = new OperationStore(repo, stateDir);
     const executor = (base: Partial<HarnessConfig> = {}) =>
       new AgentWorkUnitExecutor({
@@ -247,7 +247,6 @@ describe("/team truthful outcome", () => {
           ...env.config,
           approvalMode: "auto",
           fullAccess: true,
-          sandbox: "auto",
           authoritativeVerifierCommand: "make test",
           trustedDeliverableFiles: ["math.js"],
         },
