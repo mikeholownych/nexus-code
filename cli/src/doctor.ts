@@ -1085,8 +1085,12 @@ function validMessageCursor(value: any): boolean {
     Number.isSafeInteger(value.count) && value.count >= 0);
 }
 
-function stateRecordProblem(data: any, filename: string): "corrupt" | "future" | "lifecycle" | undefined {
-  if (!data || typeof data !== "object" || Array.isArray(data)) return "corrupt";
+function stateRecordProblem(value: unknown, filename: string): "corrupt" | "future" | "lifecycle" | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return "corrupt";
+  const data = value as {
+    schemaVersion?: number; taskId?: string; sessionId?: string; id?: string; messages?: unknown;
+    messageLog?: unknown; operation?: unknown; status?: string; activePlan?: unknown; loop?: unknown;
+  };
   const version = data.schemaVersion ?? 0;
   if (!Number.isSafeInteger(version) || version < 0) return "corrupt";
   if (version > CURRENT_STATE_SCHEMA_VERSION) return "future";
@@ -1099,7 +1103,7 @@ function stateRecordProblem(data: any, filename: string): "corrupt" | "future" |
     try { migrateOperationState(data.operation); } catch { return "lifecycle"; }
   } else if (!["pending", "in_progress", "completed", "failed", "interrupted"].includes(data.status || (data.taskId && version > 0 ? "" : "completed"))) return "lifecycle";
   if (data.activePlan !== undefined && (!Array.isArray(data.activePlan) ||
-      data.activePlan.some((p: any) => !p || !["pending", "in_progress", "completed", "failed"].includes(p.status)))) return "lifecycle";
+      data.activePlan.some((p: { status?: string } | null) => !p || typeof p.status !== "string" || !["pending", "in_progress", "completed", "failed"].includes(p.status)))) return "lifecycle";
   if (data.loop != null && durableLoopStateProblem(data.loop)) return "lifecycle";
   if (version === 0 && !(data.taskId || data.sessionId || data.id)) return "corrupt";
   return undefined;
@@ -1606,7 +1610,7 @@ export async function runDoctor(optionsOrConfig: DoctorOptions | HarnessConfig |
 }
 
 function isDoctorOptions(value: unknown): value is DoctorOptions {
-  return Boolean(value && typeof value === "object" && ("signal" in (value as any) || "flags" in (value as any) || "sandboxAvailability" in (value as any) || "config" in (value as any) || "configError" in (value as any) || "context" in (value as any) || "deep" in (value as any) || "home" in (value as any) || "timeoutMs" in (value as any)));
+  return Boolean(value && typeof value === "object" && ("signal" in value || "flags" in value || "sandboxAvailability" in value || "config" in value || "configError" in value || "context" in value || "deep" in value || "home" in value || "timeoutMs" in value));
 }
 
 /** Exact secret values the report must never contain, whatever their shape. */
