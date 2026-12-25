@@ -1374,7 +1374,12 @@ impl LiveState {
                 }
                 Some(reason) => self.fail(reason, None, Vec::new()),
             },
-            Event::Initialized { id, protocol, capabilities, .. } => {
+            Event::Initialized {
+                id,
+                protocol,
+                capabilities,
+                ..
+            } => {
                 if self.goal_negotiating && id == "tui-goal-initialize" {
                     self.goal_negotiating = false;
                     self.goal_supported = protocol == crate::protocol::PROTOCOL_VERSION
