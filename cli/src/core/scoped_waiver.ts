@@ -19,7 +19,7 @@ export function validWaiverScope(v: unknown): v is WaiverScope {
   if (!v || typeof v !== "object" || Array.isArray(v)) return false;
   const s = v as Record<string, unknown>;
   return Object.keys(s).length === fields.length && fields.every(k => typeof s[k] === "string" &&
-    (k === "actionDigest" ? /^[a-f0-9]{64}$/.test(s[k] as string) : /^[A-Za-z0-9_-]{1,96}$/.test(s[k] as string)));
+    (k === "actionDigest" ? /^[a-f0-9]{64}$/.test(s[k] as string) : k === "turnId" ? (s[k] as string).length > 0 && (s[k] as string).length <= 8192 : /^[A-Za-z0-9_-]{1,96}$/.test(s[k] as string)));
 }
 export function waiverDigest(scope: Omit<WaiverScope, "actionDigest">, tool: string, args: unknown): string {
   return createHash("sha256").update(JSON.stringify([scope, tool, args])).digest("hex");
@@ -56,6 +56,10 @@ export class ScopedWaivers {
     this.pending.delete(reviewId);
     const receiptId = randomUUID();
     this.audit({ version: 1, event: "decided", receiptId, reviewId, scope, decision, at: new Date(this.now()).toISOString() });
+    if (decision === "grant" && entry.expiresAt <= this.now()) {
+      this.audit({ version: 1, event: "expired-after-audit", receiptId, reviewId, scope, decision: "deny", at: new Date(this.now()).toISOString() });
+      throw new Error("Waiver expired while recording the decision");
+    }
     return { receiptId, decision };
   }
   clear(): void { this.pending.clear(); }

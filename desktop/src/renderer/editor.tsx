@@ -14,7 +14,7 @@ export function restoreNewlines(original: string, edited: string): string {
   const normalize = (s: string) => s.replace(/\r\n|\r/g, "\n");
   if (normalize(original) === normalize(edited)) return original;
   const lines = original.match(/[^\r\n]*(?:\r\n|\r|\n)|[^\r\n]+$/g) ?? [];
-  const preferred = original.includes("\r\n") ? "\r\n" : "\n";
+  const preferred = original.includes("\r\n") ? "\r\n" : original.includes("\r") ? "\r" : "\n";
   let index = 0, out = "";
   for (const part of diffLines(normalize(original), normalize(edited))) {
     const count = (part.value.match(/\n/g) ?? []).length + (part.value.endsWith("\n") ? 0 : 1);
@@ -26,6 +26,9 @@ export function restoreNewlines(original: string, edited: string): string {
 }
 export function languageFor(uri: string) {
   return /\.rs(?:$|:)/i.test(uri) ? "rust" : /\.[cm]?tsx?(?:$|:)/i.test(uri) ? "typescript" : /\.[cm]?jsx?(?:$|:)/i.test(uri) ? "javascript" : "plaintext";
+}
+export function disposeEditorModel(uri: string) {
+  monaco.editor.getModel(monaco.Uri.parse("inmemory://nexus/" + encodeURIComponent(uri)))?.dispose();
 }
 export function Editor({ uri, value, onChange, onCursor }: {
   uri: string; value: string; onChange(value: string): void; onCursor?(line: number, column: number): void;

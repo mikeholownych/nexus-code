@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { ScopedWaivers, type WaiverScope } from "../src/core/scoped_waiver.js";
+import { ScopedWaivers, validWaiverScope, type WaiverScope } from "../src/core/scoped_waiver.js";
 import { parseCommand } from "../src/protocol.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { ApplicationCore } from "../src/core/app.js";
@@ -34,6 +34,26 @@ test("scoped waiver reviews are single-use, expiring and bound to every scope fi
   assert.equal(audit.length, 3);
   const broken = new ScopedWaivers(() => true, () => { throw new Error("disk full"); });
   assert.throws(() => broken.request(scope, scope, "reason", Date.now() + 10000), /disk full/);
+  assert.throws(() => parseCommand(JSON.stringify({ v: 1, type: "waiver.request", id: "bad", scope: { ...scope, actionDigest: "s" }, reason: "x" })), /Invalid scoped waiver request/);
+});
+
+test("waiver scopes accept supported prompt turn identifiers without changing other field limits", () => {
+  assert.equal(validWaiverScope({ ...scope, turnId: "turn.1" }), true);
+  assert.equal(validWaiverScope({ ...scope, turnId: `turn-${"x".repeat(100)}` }), true);
+  assert.equal(validWaiverScope({ ...scope, turnId: "" }), false);
+  assert.equal(validWaiverScope({ ...scope, workspaceId: `workspace-${"x".repeat(100)}` }), false);
+});
+
+test("a grant that expires during durable audit is rejected and records the expiry", () => {
+  let now = 100, writes = 0;
+  const audit: Record<string, unknown>[] = [];
+  const authority = new ScopedWaivers(() => true, record => {
+    audit.push(record as Record<string, unknown>);
+    if (++writes === 2) now = 200;
+  }, () => now);
+  const review = authority.request(scope, scope, "reason", 200);
+  assert.throws(() => authority.decide(review.reviewId, scope, scope, "grant"), /expired while recording/);
+  assert.equal(audit.at(-1)?.event, "expired-after-audit");
 });
 
 test("repository policy cannot enable scoped waivers", () => {
@@ -43,11 +63,25 @@ test("repository policy cannot enable scoped waivers", () => {
   assert.equal(mergePolicies(tier).approval.scoped_waivers.value, true);
   const deny = { document: validatePolicyDocument(parsePolicyToml("schema_version = 3\n[approval]\nscoped_waivers = false")).document };
   assert.equal(mergePolicies(tier, deny).approval.scoped_waivers.value, false);
+  const strict = { document: validatePolicyDocument(parsePolicyToml("schema_version = 3\n[approval]\nstrict = true")).document };
+  const strictDecision = mergePolicies(tier, strict).approval.scoped_waivers;
+  assert.equal(strictDecision.value, false);
+  assert.equal(strictDecision.source.tier, "user");
+  const human = { document: validatePolicyDocument(parsePolicyToml('schema_version = 3\n[approval]\nrequire_human = ["exec"]')).document };
+  const humanDecision = mergePolicies(tier, human).approval.scoped_waivers;
+  assert.equal(humanDecision.value, false);
+  assert.equal(humanDecision.source.tier, "user");
 });
 
 test("sidecar records a scoped disposition before settling the live action", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "waiver-test-"));
   const previous = process.env.NEXUS_STATE_DIR;
+  const previousHome = process.env.HOME;
+  const previousXdg = process.env.XDG_CONFIG_HOME;
+  const home = path.join(root, "home");
+  fs.mkdirSync(home);
+  process.env.HOME = home;
+  process.env.XDG_CONFIG_HOME = path.join(home, ".config");
   process.env.NEXUS_STATE_DIR = path.join(root, "state");
   const app = new ApplicationCore({ workspace: root, model: "fixture", endpoint: "http://127.0.0.1:1",
     approvalMode: "review", sandbox: "bwrap", maxSteps: 1, temperature: 0, shell: "bash" } as never);
@@ -84,6 +118,8 @@ test("sidecar records a scoped disposition before settling the live action", asy
   } finally {
     app.shutdown();
     if (previous === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = previous;
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    if (previousXdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previousXdg;
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

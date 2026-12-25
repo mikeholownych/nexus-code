@@ -50,8 +50,6 @@ test("every message has a minimal sample of exactly its required fields and a fu
 // The schema says what a command's fields are and their JSON types; parseCommand also checks values the schema does
 // not describe. A sample of fixed values ("s", 1) passes every such check but these, each refused for the reason given.
 const SAMPLE_REFUSED_BY_PARSER: Record<string, RegExp> = {
-  "waiver.request": /^Invalid scoped waiver request$/,
-  "waiver.decide": /^Invalid scoped waiver decision$/,
   answer: /^answer requires question: the 12-character needsInput\.id$/,
 };
 

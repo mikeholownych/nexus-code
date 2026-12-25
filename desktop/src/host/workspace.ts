@@ -29,7 +29,7 @@ export class Workspace {
       const stat = await fs.lstat(target);
       if (stat.isSymbolicLink()) throw new DesktopError("denied", "Links are not permitted");
     }
-    const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+    const handle = await fs.open(target, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
     try {
       const st = await handle.stat();
       const real = await fs.realpath(target);

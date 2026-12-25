@@ -195,8 +195,8 @@ export class SidecarServer {
   private readonly waiverHost = randomUUID();
   private waiverWorkspace = randomUUID();
   private waiverGeneration = randomUUID();
-  private lastWaiverTurnId?: string;
   private waiverReceipts: Array<{ turnId: string; receiptId: string; actionDigest: string; decision: string }> = [];
+  private lastWaiverReceipts: Array<{ turnId: string; receiptId: string; actionDigest: string; decision: string }> = [];
   private waiverPolicy() {
     try {
       const policy = this.app.getAgent().getBridge().getSecurityManager().getEffectivePolicy();
@@ -1087,6 +1087,7 @@ export class SidecarServer {
     agent.setProgressListener(() => this.saveSession(label));
     const usageStart = UsageLedger.global().all().length;
     const droppedStart = agent.integratorEventsDropped();
+    const waiverReceiptStart = this.waiverReceipts.length;
     let turn: TurnResult;
     try {
       turn = await agent.runTurn(prompt, this.confirmFor(turnId, signal), step ? { signal, step: true, resume: true } : { signal });
@@ -1106,7 +1107,7 @@ export class SidecarServer {
     const { heading, line } = summarizeTurn(turn);
     const projected = projectTurn(turn);
     this.lastTurn = { heading, turn: projected };
-    this.lastWaiverTurnId = turnId;
+    this.lastWaiverReceipts = this.waiverReceipts.slice(waiverReceiptStart).filter(r => r.turnId === turnId);
     const summary = turn.execution === "COMPLETED" ? agent.getCompletionSummary() : undefined;
     let receiptId: string | undefined;
     try {
@@ -1334,7 +1335,7 @@ export class SidecarServer {
         );
         return;
       }
-      if (outcome.command === "clear" && outcome.success) this.lastTurn = null;
+      if (outcome.command === "clear" && outcome.success) { this.lastTurn = null; this.lastWaiverReceipts = []; }
       this.emit({
         type: "slash.result",
         id,
@@ -1524,7 +1525,7 @@ export class SidecarServer {
 
   private receipt(): ReceiptSection[] {
     const sections = receiptSections(this.lastTurn, this.app.getActiveValidationReceipt() ?? null, this.app.getAgent().getObjective(), this.app.getAgent().getSandboxDenialEvents());
-    const receipts = this.waiverReceipts.filter(r => r.turnId === this.lastWaiverTurnId);
+    const receipts = this.lastWaiverReceipts;
     if (receipts.length) sections.push({ title: "Scoped waiver receipts", rows: receipts.map(r => [r.receiptId, r.decision + " · " + r.actionDigest]) });
     return sections;
   }
@@ -1645,6 +1646,7 @@ export class SidecarServer {
     if (archiveNotice) this.emit({ type: "notice", text: archiveNotice });
     if (Array.isArray(session.activePlan)) this.app.getAgent().setActivePlan(session.activePlan);
     this.lastTurn = null;
+    this.lastWaiverReceipts = [];
     if (this.fullHistoryReplay) {
       const archive = archiveRead ?? manager.readArchivedHistory(session.id, new Set(committedCompactions));
       const audit = auditCompactionsOnResume(session.messages, archive, committedCompactions);

@@ -52,7 +52,18 @@ export class Files {
       const stat = await handle.stat(), current = await fs.stat(await this.resolve(uri));
       if (!stat.isFile() || stat.dev !== current.dev || stat.ino !== current.ino) throw new DesktopError("conflict", "File changed");
       if (stat.size > LIMITS.chunk * 10) throw new DesktopError("overflow", "File too large");
-      const bytes = await handle.readFile();
+      const limit = LIMITS.chunk * 10;
+      const chunks: Buffer[] = [];
+      let size = 0;
+      for (;;) {
+        const buffer = Buffer.alloc(Math.min(64 * 1024, limit + 1 - size));
+        const { bytesRead } = await handle.read(buffer, 0, buffer.length, null);
+        if (bytesRead === 0) break;
+        chunks.push(buffer.subarray(0, bytesRead));
+        size += bytesRead;
+        if (size > limit) throw new DesktopError("overflow", "File too large");
+      }
+      const bytes = Buffer.concat(chunks, size);
       const after = await handle.stat();
       if (bytes.length !== stat.size || after.mtimeMs !== stat.mtimeMs || after.ctimeMs !== stat.ctimeMs) throw new DesktopError("conflict", "File changed");
       return { uri, revision: digest(bytes), ...decode(bytes) };
@@ -70,7 +81,7 @@ export class Files {
       if (bytes.length > LIMITS.chunk * 10) throw new DesktopError("overflow", "File too large");
       temp = path.join(path.dirname(target), ".nexus-save-" + randomUUID());
       const handle = await fs.open(temp, "wx", st.mode & 0o777);
-      try { await handle.writeFile(bytes); await handle.sync(); } finally { await handle.close(); }
+      try { await handle.writeFile(bytes); await handle.chmod(st.mode & 0o777); await handle.sync(); } finally { await handle.close(); }
       if ((await this.document(uri)).revision !== revision || await this.resolve(uri) !== target) throw new DesktopError("conflict", "File changed externally");
       await fs.rename(temp, target); temp = undefined;
       return { uri, revision: digest(bytes) };
@@ -109,7 +120,18 @@ export class Files {
     const target = await this.resolve(uri);
     const entries = await fs.readdir(target, { withFileTypes: true });
     const parts = parseWorkspaceUri(uri, this.workspace.scope.workspaceId);
-    return { entries: entries.filter(e => !e.isSymbolicLink()).slice(0, 2000).map(e => ({ uri: workspaceUri(this.workspace.scope.workspaceId, [...parts, e.name]), name: e.name, directory: e.isDirectory() })), partial: entries.length > 2000 };
+    let partial = entries.length > 2000;
+    const result: { uri: string; name: string; directory: boolean }[] = [];
+    for (const entry of entries) {
+      if (entry.isSymbolicLink()) continue;
+      if (result.length >= 2000) break;
+      try {
+        result.push({ uri: workspaceUri(this.workspace.scope.workspaceId, [...parts, entry.name]), name: entry.name, directory: entry.isDirectory() });
+      } catch {
+        partial = true;
+      }
+    }
+    return { entries: result, partial };
   }
   async find(query: string) {
     const entries: { uri: string; name: string; directory: boolean }[] = [];

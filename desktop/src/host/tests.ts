@@ -47,15 +47,19 @@ export class Tests {
   run(id: string) {
     const target = this.targets.get(id);
     if (!target) throw new DesktopError("denied", "Unknown test target");
+    const stream = this.streams.open(this.workspace.scope);
     const env = { ...process.env };
     delete env.NODE_TEST_CONTEXT;
-    const child = spawn(target.exe, target.args, { env, cwd: this.workspace.displayPath, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
-    const stream = this.streams.open(this.workspace.scope);
+    let child: ReturnType<typeof spawn>;
+    try { child = spawn(target.exe, target.args, { env, cwd: this.workspace.displayPath, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], windowsHide: true }); }
+    catch (e) { stream.end("failed"); throw e; }
+    const stdout = child.stdout, stderr = child.stderr;
+    if (!stdout || !stderr) { stream.end("failed"); throw new DesktopError("unavailable", "Test process streams unavailable"); }
     const stop = () => { if (child.pid) stopTree(child.pid, () => child.kill()); };
-    const pump = outputPump(stream, stop, () => { child.stdout.pause(); child.stderr.pause(); }, () => { child.stdout.resume(); child.stderr.resume(); });
+    const pump = outputPump(stream, stop, () => { stdout.pause(); stderr.pause(); }, () => { stdout.resume(); stderr.resume(); });
     let tail = "";
-    child.stdout.on("data", (b: Buffer) => { tail = (tail + b.toString("utf8")).slice(-4096); pump.data(b); });
-    child.stderr.on("data", (b: Buffer) => pump.data(b));
+    stdout.on("data", (b: Buffer) => { tail = (tail + b.toString("utf8")).slice(-4096); pump.data(b); });
+    stderr.on("data", (b: Buffer) => pump.data(b));
     child.on("error", () => pump.end(false));
     child.on("close", code => pump.end(code === 0 && !/# tests 0\b|running 0 tests/.test(tail)));
     return { stream: stream.id };

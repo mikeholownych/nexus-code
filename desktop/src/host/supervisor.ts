@@ -11,6 +11,7 @@ export class HostSupervisor {
   private heartbeat?: NodeJS.Timeout;
   private scope?: Scope;
   private stopped = false;
+  private stopPromise?: Promise<void>;
   private failure?: Error;
   constructor(launch: Launch) {
     if (process.platform === "win32" && !launch.windowsJobHelper) throw new DesktopError("unavailable", "Windows job helper required");
@@ -58,7 +59,11 @@ export class HostSupervisor {
       return { hello, ...opened };
     } catch (e) { await this.stop(); throw e; }
   }
-  async stop(): Promise<void> {
+  stop(): Promise<void> {
+    if (!this.stopPromise) this.stopPromise = this.stopHost();
+    return this.stopPromise;
+  }
+  private async stopHost(): Promise<void> {
     if (this.stopped) return;
     this.stopped = true; clearInterval(this.heartbeat);
     if (this.scope && !this.failure) {

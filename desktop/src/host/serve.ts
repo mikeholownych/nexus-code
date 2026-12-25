@@ -44,12 +44,13 @@ export function serve(): void {
       heartbeatMs: LIMITS.heartbeatMs, leaseMs: LIMITS.leaseMs,
       posture: { state: "blocked", reason: "Agent execution requires a qualified sandbox" },
     }; },
-    "workspace.open": async p => {
+    "workspace.open": async (p, signal) => {
       const { root, trusted } = p as { root: string; trusted: boolean };
       if (!negotiated || workspace || opening || closing) throw new DesktopError("denied", "Window already bound");
       opening = true;
       try {
         const opened = await Workspace.open(root, trusted);
+        if (signal.aborted || closing) throw new DesktopError("cancelled", "Workspace open cancelled");
         const landlock = path.join(__dirname, "landlock-helper");
         const policy: Policy = {
           workspace: opened.displayPath, scope: opened.scope, revision: "desktop-v1", network: false,
@@ -61,6 +62,7 @@ export function serve(): void {
           readOnly: [process.execPath],
         };
         const posture = await probe(policy, process.execPath);
+        if (signal.aborted || closing) throw new DesktopError("cancelled", "Workspace open cancelled");
         workspace = opened;
         files = new Files(opened); git = new Git(opened);
         const helper = path.join(__dirname, "NexusContainment.exe");
@@ -117,12 +119,15 @@ export function serve(): void {
       } catch { stream.end("failed"); throw new DesktopError("unavailable", "Watcher unavailable"); }
       return { stream: stream.id };
     },
-    "search.preview": async p => {
+    "search.preview": async (p, signal) => {
       const v = p as Scope & { root: string; query: string; includeIgnored?: boolean; operationId: string }; requireScope(v);
       if (searches.has(v.operationId) || searches.size >= 4) throw new DesktopError("denied", "Search unavailable");
       const abort = new AbortController(); searches.set(v.operationId, abort);
+      const cancel = () => abort.abort();
+      signal.addEventListener("abort", cancel, { once: true });
+      if (signal.aborted) abort.abort();
       try { return await files.search(v.root, v.query, v.includeIgnored, abort.signal); }
-      finally { searches.delete(v.operationId); }
+      finally { signal.removeEventListener("abort", cancel); searches.delete(v.operationId); }
     },
     "search.cancel": p => {
       const v = p as Scope & { operationId: string }; requireScope(v);
@@ -132,6 +137,10 @@ export function serve(): void {
       const v = p as Scope & { uri: string; revision: string; query: string; replacement: string }; requireScope(v);
       const doc = await files.document(v.uri);
       if (doc.revision !== v.revision) throw new DesktopError("conflict", "Search result changed");
+      let count = 0, offset = 0;
+      while ((offset = doc.text.indexOf(v.query, offset)) !== -1) { count++; offset += v.query.length; }
+      const projectedLength = doc.text.length + count * (v.replacement.length - v.query.length);
+      if (projectedLength > LIMITS.chunk * 10) throw new DesktopError("overflow", "Replacement output too large");
       return files.write(v.uri, v.revision, doc.text.split(v.query).join(v.replacement));
     },
     "git.inspect": p => { requireScope(p as Scope); return git.inspect(); },
@@ -161,9 +170,14 @@ export function serve(): void {
   const timer = setInterval(() => {
     if (Date.now() - lastHeartbeat > LIMITS.leaseMs) shutdown(1);
   }, LIMITS.heartbeatMs);
+  let shutdownStarted = false;
   function shutdown(code: number): void {
+    if (shutdownStarted) return;
+    shutdownStarted = true;
     clearInterval(timer); server.close(); for (const s of searches.values()) s.abort(); files?.close(); terminals?.close(); tools?.close(); void agent?.close(); closing = true;
-    process.stdin.destroy(); process.stdout.end(() => process.exit(code));
+    process.stdin.destroy();
+    const deadline = setTimeout(() => process.exit(code), 1000);
+    process.stdout.end(() => { clearTimeout(deadline); process.exit(code); });
   }
   process.stdin.on("data", (chunk: Buffer) => {
     try {

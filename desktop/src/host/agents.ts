@@ -113,7 +113,10 @@ export class Tools {
         catch { return; } // Ignore notifications referring to files outside this workspace.
         await stream.write(Buffer.from(JSON.stringify(mapped)));
       }).catch(() => stream.end("failed")).finally(() => { queued -= size; });
-    }, () => { this.tools.delete(stream.id); stream.end("complete"); }, kind === "debug");
+    }, () => {
+      this.tools.delete(stream.id);
+      void chain.then(() => stream.end("complete"), () => stream.end("failed"));
+    }, kind === "debug");
     this.tools.set(stream.id, { tool, stream, kind });
     stream.whenEnded(() => tool.close());
     return { tool, stream };

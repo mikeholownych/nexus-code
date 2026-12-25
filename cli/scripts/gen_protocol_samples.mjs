@@ -55,6 +55,8 @@ class Sampler {
     }
     switch (schema.type) {
       case "string":
+        if (where.endsWith(".turnId")) return "turn.1";
+        if (where.endsWith(".actionDigest")) return "a".repeat(64);
         return "s";
       case "number":
         return 1;

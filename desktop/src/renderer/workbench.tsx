@@ -2,7 +2,7 @@ import { Modal } from "./modal.js";
 import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import type { Output } from "../contracts/protocol.js";
 import { feature, listen, ack, cancel, newId, pathOf } from "./api.js";
-import { Editor, DiffEditor, restoreNewlines } from "./editor.js";
+import { Editor, DiffEditor, disposeEditorModel, restoreNewlines } from "./editor.js";
 import { GitPanel } from "./git-panel.js";
 import { TerminalPane } from "./terminal.js";
 import { LanguagePanel } from "./language-panel.js";
@@ -36,6 +36,8 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [palette, setPalette] = useState(false);
   const [quick, setQuick] = useState(false); const [quickText, setQuickText] = useState("");
+  const [nameDialog, setNameDialog] = useState<{ kind: "create"; directory: boolean } | { kind: "move"; uri: string }>();
+  const [nameValue, setNameValue] = useState("");
   const [includeIgnored, setIncludeIgnored] = useState(false);
   const [query, setQuery] = useState(""); const [replacement, setReplacement] = useState("");
   const [searchId, setSearchId] = useState("");
@@ -46,6 +48,9 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
   const [drawerTab, setDrawerTab] = useState<"terminal" | "language">("terminal");
   const [cursor, setCursor] = useState({ line: 0, column: 0 });
   const [model, setModel] = useState(0);
+  const modelRef = useRef(model); modelRef.current = model;
+  const pendingOpens = useRef(new Map<string, symbol>());
+  const refreshVersions = useRef(new Map<string, number>());
   const saveDraft = useCallback((current: Record<string, Doc>) => {
     if (!workspaceKey) return;
     try {
@@ -73,6 +78,8 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
     return () => { live = false; clearTimeout(timer); };
   }, [quick, quickText, connected, report]);
   useEffect(() => {
+    for (const [uri, doc] of Object.entries(docsRef.current)) disposeEditorModel(`${uri}:${doc.model}:${modelRef.current}`);
+    pendingOpens.current.clear(); refreshVersions.current.clear();
     setTree({}); setExpanded(new Set()); setActive(""); setSplit(""); setHits(undefined); setTerminals([]); setTerminal("");
     const next: Record<string, Doc> = {};
     if (workspaceKey && root) {
@@ -103,10 +110,12 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
       off = listen(stream, ({ data, terminal: end }) => {
         if (data) {
           ack(stream, data);
-          void loadTree(root).catch(e => report(String(e)));
+          for (const directory of new Set([root, ...expanded])) void loadTree(directory).catch(e => report(String(e)));
           for (const d of Object.values(docsRef.current)) {
+            const version = (refreshVersions.current.get(d.uri) ?? 0) + 1;
+            refreshVersions.current.set(d.uri, version);
             void feature("fs.document", { uri: d.uri }).then(remote => {
-              if (!live || remote.revision === d.revision) return;
+              if (!live || refreshVersions.current.get(d.uri) !== version || remote.revision === d.revision) return;
               update(old => {
                 const local = old[d.uri]; if (!local) return old;
                 return { ...old, [d.uri]: local.value !== local.text ? { ...local, conflict: remote } :
@@ -118,12 +127,20 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
       });
     }).catch(e => report(String(e)));
     return () => { live = false; off(); if (stream) cancel(stream); };
-  }, [connected, root, update, report]);
+  }, [connected, root, expanded, update, report]);
   async function open(uri: string, secondary = false) {
     if (!connected) return;
     if (!docsRef.current[uri]) {
-      const doc = await feature("fs.document", { uri });
-      update(d => ({ ...d, [uri]: { ...doc, value: doc.text, model: 0 } }));
+      const request = Symbol(uri); pendingOpens.current.set(uri, request);
+      try {
+        const doc = await feature("fs.document", { uri });
+        if (pendingOpens.current.get(uri) !== request) return;
+        pendingOpens.current.delete(uri);
+        update(d => d[uri] ? d : ({ ...d, [uri]: { ...doc, value: doc.text, model: 0 } }));
+      } catch (e) {
+        if (pendingOpens.current.get(uri) === request) pendingOpens.current.delete(uri);
+        throw e;
+      }
     }
     if (secondary) setSplit(uri); else setActive(uri);
   }
@@ -132,14 +149,18 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
   }
   async function save(uri: string) {
     const doc = docsRef.current[uri]; if (!doc || doc.value === doc.text || !connected) return;
+    const value = doc.value;
     try {
-      const result = await feature("fs.write", { uri, revision: doc.revision, text: doc.value, operationId: newId() });
-      update(d => ({ ...d, [uri]: { ...d[uri], revision: result.revision, text: doc.value, conflict: undefined } }));
+      const result = await feature("fs.write", { uri, revision: doc.revision, text: value, operationId: newId() });
+      update(d => {
+        const current = d[uri]; if (!current) return d;
+        return { ...d, [uri]: { ...current, revision: result.revision, text: value, conflict: undefined } };
+      });
       report("File saved");
     } catch (e) {
       try {
         const remote = await feature("fs.document", { uri });
-        if (remote.revision !== doc.revision) update(d => ({ ...d, [uri]: { ...d[uri], conflict: remote } }));
+        if (remote.revision !== doc.revision) update(d => d[uri] ? ({ ...d, [uri]: { ...d[uri], conflict: remote } }) : d);
       } catch { /* retain draft */ }
       report(String(e));
     }
@@ -147,6 +168,8 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
   function closeDoc(uri: string) {
     const doc = docsRef.current[uri];
     if (doc && doc.value !== doc.text && !confirm("Discard this unsaved buffer?")) return;
+    pendingOpens.current.delete(uri);
+    if (doc) disposeEditorModel(`${uri}:${doc.model}:${model}`);
     update(d => { const next = { ...d }; delete next[uri]; return next; });
     if (active === uri) setActive(Object.keys(docsRef.current)[0] ?? "");
     if (split === uri) setSplit("");
@@ -185,21 +208,27 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
     try { const result = await feature("search.preview", { root, query, replacement, includeIgnored, operationId }); setPreviewQuery(query); setPreviewReplacement(replacement); setHits(result); }
     finally { setSearchId(""); }
   }
-  async function create(directory: boolean) {
-    const name = prompt(directory ? "Folder name" : "File name");
-    if (!name) return;
-    const uri = root + name.split("/").map(encodeURIComponent).join("/");
-    await feature("fs.create", { uri, directory, operationId: newId() }); await loadTree(root);
-    if (!directory) await open(uri);
+  function create(directory: boolean) {
+    setNameValue(""); setNameDialog({ kind: "create", directory });
   }
-  async function move(uri: string) {
-    const doc = docsRef.current[uri] ?? await feature("fs.document", { uri });
-    if ("value" in doc && doc.value !== doc.text) { report("Save or discard the buffer before renaming."); return; }
-    const name = prompt("New workspace relative path", pathOf(uri)); if (!name) return;
+  function move(uri: string) {
+    setNameValue(pathOf(uri)); setNameDialog({ kind: "move", uri });
+  }
+  async function submitNameDialog() {
+    const dialog = nameDialog, name = nameValue.trim();
+    if (!dialog || !name) return;
     const destination = root + name.split("/").map(encodeURIComponent).join("/");
-    await feature("fs.move", { uri, destination, revision: doc.revision, operationId: newId() });
-    if (docsRef.current[uri]) closeDoc(uri);
-    await loadTree(root);
+    if (dialog.kind === "create") {
+      await feature("fs.create", { uri: destination, directory: dialog.directory, operationId: newId() });
+      setNameDialog(undefined); await loadTree(root);
+      if (!dialog.directory) await open(destination);
+      return;
+    }
+    const doc = docsRef.current[dialog.uri] ?? await feature("fs.document", { uri: dialog.uri });
+    if ("value" in doc && doc.value !== doc.text) { report("Save or discard the buffer before renaming."); return; }
+    await feature("fs.move", { uri: dialog.uri, destination, revision: doc.revision, operationId: newId() });
+    if (docsRef.current[dialog.uri]) closeDoc(dialog.uri);
+    setNameDialog(undefined); await loadTree(root);
   }
   async function remove(uri: string) {
     const doc = docsRef.current[uri] ?? await feature("fs.document", { uri });
@@ -214,7 +243,7 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
         <button className="treeItem" onClick={() => safe(async () => { if (e.directory) await toggle(e.uri); else await open(e.uri); })}>
           {e.directory ? expanded.has(e.uri) ? "▾ " : "▸ " : "· "}{e.name}
         </button>
-        {!e.directory && <span className="fileActions"><button onClick={() => safe(() => move(e.uri))}>Rename</button>
+        {!e.directory && <span className="fileActions"><button onClick={() => move(e.uri)}>Rename</button>
           <button onClick={() => safe(() => remove(e.uri))}>Delete</button></span>}
         {e.directory && expanded.has(e.uri) && renderTree(e.uri, depth + 1)}
       </div>);
@@ -234,8 +263,8 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
       {layout.explorer && <aside className="explorer" aria-label={activity}>
         {activity === "hosts" && hosts}
         {activity === "files" && <><h2>Files</h2>{connected ? <><button onClick={() => safe(() => loadTree(root))}>Refresh</button>
-          <button onClick={() => safe(() => create(false))}>New file</button>
-          <button onClick={() => safe(() => create(true))}>New folder</button>{renderTree(root, 0)}</> : <p>Connect a workspace.</p>}</>}
+          <button onClick={() => create(false)}>New file</button>
+          <button onClick={() => create(true)}>New folder</button>{renderTree(root, 0)}</> : <p>Connect a workspace.</p>}</>}
         {activity === "search" && <><h2>Search and replace</h2>
           <form onSubmit={e => { e.preventDefault(); safe(search); }}>
             <label>Find<input value={query} onChange={e => { setQuery(e.target.value); setHits(undefined); }} required /></label>
@@ -272,33 +301,38 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
           <button onClick={() => safe(async () => {
             if (!confirm("Replace the external version with this buffer?")) return;
             const remote = selected.conflict!;
-            const saved = await feature("fs.write", { uri: active, revision: remote.revision, text: selected.value, operationId: newId() });
-            update(d => ({ ...d, [active]: { ...selected, revision: saved.revision, text: selected.value, conflict: undefined } }));
+            const value = selected.value;
+            const saved = await feature("fs.write", { uri: active, revision: remote.revision, text: value, operationId: newId() });
+            update(d => {
+              const current = d[active]; if (!current) return d;
+              return { ...d, [active]: { ...current, revision: saved.revision, text: value, conflict: undefined } };
+            });
           })}>Keep buffer and save</button></div>}
         <div className="editorGrid">
           {selected ? <Editor uri={active + ":" + selected.model + ":" + model} value={selected.value} onChange={v => change(active, v)}
             onCursor={(line, column) => setCursor({ line: line - 1, column: column - 1 })} /> : <p className="empty">Open a file from the explorer.</p>}
           {split && docs[split] && <Editor uri={split + ":" + docs[split].model + ":" + model} value={docs[split].value} onChange={v => change(split, v)} />}
         </div>
-        {layout.bottom && <div className="drawer" style={{ height: layout.drawer }}>
+        <div className="drawer" hidden={!layout.bottom} style={{ height: layout.drawer }}>
           <div className="toolbar"><button onClick={() => setDrawerTab("terminal")}>Terminals & tasks</button>
             <button onClick={() => setDrawerTab("language")}>Language & debug</button>
             <Resize label="Output height" value={layout.drawer} min={120} max={600} change={v => resize("drawer", v)} /></div>
-          {drawerTab === "terminal" ? <>
+          <div hidden={drawerTab !== "terminal"}>
             <div className="toolbar"><button disabled={!connected} onClick={() => safe(() => startTerminal())}>New terminal</button>
               {(["typescript-test", "rust-test", "typescript-build", "rust-check"] as const).map(t => <button key={t} disabled={!connected} onClick={() => safe(() => startTerminal(t))}>{t}</button>)}</div>
             <div className="tabs">{terminals.map((t, i) => <span key={t}><button onClick={() => setTerminal(t)}>Terminal {i + 1}</button>
               <button aria-label="Close terminal" onClick={() => { cancel(t); setTerminals(v => v.filter(x => x !== t)); if (terminal === t) setTerminal(""); }}>×</button></span>)}</div>
             {terminals.map(t => <TerminalPane key={t} stream={t} visible={terminal === t} />)}
-          </> : <LanguagePanel connected={connected} root={root} doc={selected} cursor={{ line: cursor.line, character: cursor.column }} open={uri => safe(() => open(uri))}
+          </div>
+          <div hidden={drawerTab !== "language"}><LanguagePanel connected={connected} root={root} doc={selected} cursor={{ line: cursor.line, character: cursor.column }} open={uri => safe(() => open(uri))}
             apply={(uri, v) => { change(uri, v); setModel(m => m + 1); }} getDoc={async uri => {
               await open(uri); return docsRef.current[uri];
-            }} report={report} />}
-        </div>}
+            }} report={report} /></div>
+        </div>
       </section>
-      {layout.agent && <aside className="inspector" aria-label="Execution inspector">{policy}{<AgentPanel connected={connected} root={workspaceKey} host={hostLabel + (display ? " · " + display : "")} documents={docs} report={report} />}
+      <aside className="inspector" hidden={!layout.agent} aria-label="Execution inspector">{policy}{<AgentPanel connected={connected} root={workspaceKey} host={hostLabel + (display ? " · " + display : "")} documents={docs} report={report} />}
         <Resize label="Inspector width" value={layout.right} min={240} max={600} change={v => resize("right", v)} />
-      </aside>}
+      </aside>
     </div>
     {palette && <Modal label="Commands" close={closeDialog}>
         {(["files", "search", "git", "hosts"] as const).map(v => <button key={v} onClick={() => {
@@ -313,6 +347,13 @@ export function Workbench({ connected, root, workspaceKey, hostLabel, hosts, pol
         {quickEntries.map(e =>
           <button key={e.uri} onClick={() => { closeDialog(); safe(() => open(e.uri)); }}>{pathOf(e.uri)}</button>)}
         <button onClick={closeDialog}>Cancel</button>
+    </Modal>}
+    {nameDialog && <Modal label={nameDialog.kind === "create" ? (nameDialog.directory ? "New folder" : "New file") : "Rename file"} close={() => setNameDialog(undefined)}>
+      <label>Workspace relative path<input autoFocus value={nameValue} onChange={e => setNameValue(e.target.value)} onKeyDown={e => {
+        if (e.key === "Enter") { e.preventDefault(); safe(submitNameDialog); }
+      }} /></label>
+      <button disabled={!nameValue.trim()} onClick={() => safe(submitNameDialog)}>Save</button>
+      <button onClick={() => setNameDialog(undefined)}>Cancel</button>
     </Modal>}
   </div>;
 }

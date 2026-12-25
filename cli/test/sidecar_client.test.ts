@@ -501,3 +501,28 @@ test("scoped waiver wire decisions reserve the current approval and suppress ord
   assert.equal(fake.commands().filter((c: any) => c.type === "approve" || c.type === "deny").length, 0);
   await fake.say(turnResult("lib-1")); await turn;
 });
+
+test("a failed scoped denial falls back after the approval handler settles", async () => {
+  const fake = fakeChild(), client = new SidecarClient(fake.child);
+  const scope = { hostId: "host", workspaceId: "workspace", generation: "g1", turnId: "lib-1",
+    requestId: "approval-late", actionDigest: "a".repeat(64) };
+  let settle!: (decision: "deny") => void;
+  const turn = client.prompt("test", { onApproval: () => new Promise(resolve => { settle = resolve; }) });
+  await tick();
+  await fake.say({ ...approvalRequest("approval-late", "lib-1"), scoped_waiver: { scope, expiresAt: Date.now() + 60000 } });
+  const review = client.requestScopedWaiver(scope, "review");
+  await tick();
+  const request = fake.commands().at(-1)!;
+  await fake.say({ type: "waiver.result", id: request.id, reviewId: "review", expiresAt: Date.now() + 60000 });
+  await review;
+  const decision = client.decideScopedWaiver(scope, "review", "deny").catch(error => error);
+  await tick();
+  const command = fake.commands().at(-1)!;
+  settle("deny");
+  await tick();
+  await fake.say({ type: "error", id: command.id, code: "NOT_PERMITTED", message: "decision expired" });
+  assert.ok((await decision) instanceof SidecarClientError);
+  await tick();
+  assert.ok(fake.commands().some(item => item.type === "deny" && item.id === "approval-late"));
+  await fake.say(turnResult("lib-1")); await turn;
+});

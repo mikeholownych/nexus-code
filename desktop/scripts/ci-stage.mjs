@@ -39,12 +39,16 @@ if (process.argv.includes("--export-linux")) {
     const manifest = JSON.parse(bytes);
     const originalSig = await fs.readFile(src + ".sig");
     if (manifest.arch !== arch || !verify(null, bytes, createPublicKey(sig), originalSig)) throw new Error("Invalid CI runtime");
-    const listing = execFileSync("tar", ["-tf", src + ".tar"], { encoding: "utf8" }).trim().split("\n");
+    const listing = execFileSync("tar", ["-tf", src + ".tar"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).trimEnd().split("\n");
+    const verbose = execFileSync("tar", ["-tvf", src + ".tar"], { encoding: "utf8", maxBuffer: 32 * 1024 * 1024 }).trimEnd().split("\n");
     const expected = new Set(["manifest.json", "manifest.sig", ...manifest.files.map(f => f.path)]);
-    if (listing.length !== expected.size || listing.some(n => !expected.delete(n) || n.split("/").some(s => !s || s === "." || s === ".."))) throw new Error("Invalid CI archive");
+    if (listing.length !== expected.size || verbose.length !== listing.length || verbose.some(line => !line.startsWith("-")) ||
+      listing.some(n => !expected.delete(n) || n.split("/").some(s => !s || s === "." || s === ".."))) throw new Error("Invalid CI archive");
     const unpacked = path.join(dir, "remote-" + arch);
     await fs.mkdir(unpacked);
     execFileSync("tar", ["-xf", src + ".tar", "-C", unpacked]);
+    if (!(await fs.readFile(path.join(unpacked, "manifest.json"))).equals(bytes) ||
+      !(await fs.readFile(path.join(unpacked, "manifest.sig"))).equals(originalSig)) throw new Error("CI archive manifest mismatch");
     const { createHash } = await import("node:crypto");
     for (const f of manifest.files) {
       const file = path.join(unpacked, f.path), st = await fs.lstat(file);

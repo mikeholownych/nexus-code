@@ -5,31 +5,49 @@ import type { Send } from "./rpc.js";
 /** Credit is consumed before sending. Producers wait without buffering output. */
 export class StreamRegistry {
   private streams = new Map<string, Stream>();
+  private retired = new Map<string, Scope>();
   constructor(private readonly send: Send, private readonly deferred = false) {}
   open(scope: Scope): Stream {
     if (this.streams.size >= LIMITS.session / LIMITS.stream) throw new DesktopError("overflow", "Too many streams");
-    const stream = new Stream(scope, this.send, () => this.streams.delete(stream.id));
+    const stream = new Stream(scope, this.send, () => {
+      this.streams.delete(stream.id);
+      if (this.retired.size >= 256) this.retired.delete(this.retired.keys().next().value!);
+      this.retired.set(stream.id, scope);
+    });
     this.streams.set(stream.id, stream); if (!this.deferred) stream.activate(); return stream;
   }
   activate(id: string): void { this.streams.get(id)?.activate(); }
   credit(scope: Scope, id: string, bytes: number): void {
     const stream = this.streams.get(id);
-    if (!stream || !sameScope(scope, stream.scope)) throw new DesktopError("denied", "Foreign stream");
+    if (!stream) {
+      const retiredScope = this.retired.get(id);
+      if (retiredScope && sameScope(scope, retiredScope)) return;
+      throw new DesktopError("denied", "Foreign stream");
+    }
+    if (!sameScope(scope, stream.scope)) throw new DesktopError("denied", "Foreign stream");
     stream.credit(bytes);
   }
   cancel(scope: Scope, id: string): void {
     const stream = this.streams.get(id);
-    if (!stream || !sameScope(scope, stream.scope)) throw new DesktopError("denied", "Foreign stream");
+    if (!stream) {
+      const retiredScope = this.retired.get(id);
+      if (retiredScope && sameScope(scope, retiredScope)) return;
+      throw new DesktopError("denied", "Foreign stream");
+    }
+    if (!sameScope(scope, stream.scope)) throw new DesktopError("denied", "Foreign stream");
     stream.end("cancelled");
   }
-  close(): void { for (const s of [...this.streams.values()]) s.end("cancelled"); }
+  close(): void {
+    for (const s of [...this.streams.values()]) s.end("cancelled");
+    this.streams.clear(); this.retired.clear();
+  }
 }
 export class Stream {
   readonly id = randomUUID();
   private seq = 0;
   private active = false;
   private queued: unknown[] = [];
-  private expiry = setTimeout(() => { if (!this.active) { this.queued = []; this.remove(); } }, LIMITS.leaseMs);
+  private expiry = setTimeout(() => { if (!this.active) { this.end("failed"); this.remove(); } }, LIMITS.leaseMs);
   private emit(message: unknown) { if (this.active) this.send(message); else this.queued.push(message); }
   activate() {
     if (this.active) return;
@@ -63,10 +81,11 @@ export class Stream {
   credit(bytes: number): void {
     if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > this.outstanding) throw new DesktopError("invalid", "Invalid credit");
     this.outstanding -= bytes; this.wake?.();
+    if (this.ended && this.outstanding === 0) this.remove();
   }
   end(terminal: "complete" | "cancelled" | "failed"): void {
     if (this.ended) return;
-    this.ended = true; this.wake?.(); if (this.active) this.remove(); this.onEnd?.();
+    this.ended = true; this.wake?.(); if (this.active && this.outstanding === 0) this.remove(); this.onEnd?.();
     this.emit({ jsonrpc: "2.0", method: "stream.event", params: { ...this.scope, stream: this.id, seq: this.seq++, terminal } });
   }
 }

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Output } from "../contracts/protocol.js";
 import { feature } from "./api.js";
 import { DiffEditor } from "./editor.js";
@@ -15,10 +15,25 @@ export function GitPanel({ report, open, switchWorktree, root }: { report(s: str
   const [inline, setInline] = useState(false);
   const [message, setMessage] = useState("");
   const [fileReview, setFileReview] = useState<Output<"fs.document">>();
+  const reviewGeneration = useRef(0);
   const run = async (fn: () => Promise<void>) => { try { await fn(); } catch (e) { report(String(e)); } };
-  const refresh = async () => { setInfo(await feature("git.inspect", {})); setPatch(undefined); setSelection({}); };
+  const refresh = async () => {
+    const generation = ++reviewGeneration.current;
+    setPatch(undefined); setSelection({});
+    const next = await feature("git.inspect", {});
+    if (reviewGeneration.current === generation) setInfo(next);
+  };
+  useEffect(() => {
+    reviewGeneration.current++;
+    setInfo(undefined); setPatch(undefined); setName(""); setFileReview(undefined); setSelection({});
+    void refresh().catch(e => report(String(e)));
+    return () => { reviewGeneration.current++; };
+  }, [root]);
   const review = async (file: string, index: boolean) => {
-    setName(file); setStaged(index); setPatch(await feature("git.patch", { path: file, staged: index })); setSelection({});
+    const generation = ++reviewGeneration.current;
+    setPatch(undefined); setSelection({});
+    const next = await feature("git.patch", { path: file, staged: index });
+    if (reviewGeneration.current === generation) { setName(file); setStaged(index); setPatch(next); }
   };
   const parsed = hunks(patch?.patch ?? "");
   const current = parsed.hunks.flatMap(h => h.lines);

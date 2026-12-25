@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 const testPackage = process.env.GITHUB_ACTIONS === "true" && process.env.NEXUS_DESKTOP_TEST_PACKAGE === "1";
 if (!testPackage && process.platform === "darwin" && !process.env.NEXUS_SIGN_IDENTITY)
   throw new Error("Protected macOS signing identity required");
-if (!testPackage && process.platform === "win32" && !process.env.WIN_CSC_LINK && !process.env.CSC_LINK && !process.env.CSC_NAME)
+if (!testPackage && process.platform === "win32" && !process.env.WIN_CSC_LINK && !process.env.CSC_LINK)
   throw new Error("Protected Windows signing identity required");
 const root = path.resolve("packaging/staged");
 const trust = await fs.readFile(path.join(root, "trust.pem"));

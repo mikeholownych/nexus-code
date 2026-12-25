@@ -9,3 +9,4 @@ xcrun notarytool submit "$2" --keychain-profile "$NEXUS_NOTARY_PROFILE" --wait
 xcrun stapler staple "$2"
 xcrun stapler validate "$2"
 spctl --assess --type open --context context:primary-signature --verbose=2 "$2"
+node scripts/installer-evidence.mjs

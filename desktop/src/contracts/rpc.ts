@@ -9,10 +9,10 @@ export class RpcClient {
   private streams = new Map<string, { scope: Scope; seq: number; bytes: number; receive: (data: Buffer | null, terminal?: string) => void }>();
   private closed = false;
   private early = new Map<string, { data: Buffer | null; terminal?: string }[]>();
-  private retired = new Set<string>();
-  private retire(id: string): void {
-    if (this.retired.size >= 256) this.retired.delete(this.retired.values().next().value!);
-    this.retired.add(id);
+  private retired = new Map<string, { scope?: Scope }>();
+  private retire(id: string, scope?: Scope): void {
+    if (this.retired.size >= 256) this.retired.delete(this.retired.keys().next().value!);
+    this.retired.set(id, { scope });
   }
   constructor(private readonly send: Send) {}
   request<M extends Method>(method: M, params: Input<M>, signal?: AbortSignal): Promise<Output<M>> {
@@ -23,14 +23,18 @@ export class RpcClient {
     const id = randomUUID();
     return new Promise((resolve, reject) => {
       const abort = () => {
-        if (!this.pending.delete(id)) return;
-        this.retire(id);
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        this.pending.delete(id);
+        this.retire(id, pending.scope);
         try { this.send({ jsonrpc: "2.0", method: "request.cancel", params: { id } }); } catch { /* disconnected */ }
         cleanup(); reject(new DesktopError("cancelled", "Cancelled"));
       };
       const timer = setTimeout(() => {
-        if (!this.pending.delete(id)) return;
-        this.retire(id);
+        const pending = this.pending.get(id);
+        if (!pending) return;
+        this.pending.delete(id);
+        this.retire(id, pending.scope);
         try { this.send({ jsonrpc: "2.0", method: "request.cancel", params: { id } }); } catch { /* disconnected */ }
         cleanup(); reject(new DesktopError("timeout", "Request timed out"));
       }, LIMITS.leaseMs);
@@ -72,8 +76,24 @@ export class RpcClient {
     const response = responseSchema.safeParse(message);
     if (!response.success) throw new DesktopError("invalid", "Invalid response");
     const r = response.data, pending = this.pending.get(r.id);
-    if (!pending && this.retired.delete(r.id)) return;
-    if (!pending) throw new DesktopError("denied", "Unexpected response");
+    if (!pending) {
+      const retired = this.retired.get(r.id);
+      if (!retired) throw new DesktopError("denied", "Unexpected response");
+      this.retired.delete(r.id);
+      const stream = "result" in r && r.result && typeof r.result === "object" ? (r.result as { stream?: unknown }).stream : undefined;
+      if (typeof stream === "string" && retired.scope?.workspaceId && retired.scope.generation) {
+        if (!this.streams.has(stream) && this.streams.size < 256) {
+          const scope = retired.scope;
+          this.streams.set(stream, { scope, seq: 0, bytes: 0, receive: data => {
+            if (data) {
+              try { this.acknowledge(stream, data.length); } catch { this.streams.delete(stream); }
+            } else this.streams.delete(stream);
+          } });
+        }
+        try { this.send({ jsonrpc: "2.0", method: "stream.cancel", params: { ...retired.scope, stream } }); } catch { /* disconnected */ }
+      }
+      return;
+    }
     this.pending.delete(r.id); pending.cleanup();
     if ("error" in r) pending.reject(new DesktopError(r.error.reason, r.error.message));
     else {

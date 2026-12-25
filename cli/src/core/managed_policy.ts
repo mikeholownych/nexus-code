@@ -662,9 +662,12 @@ export function mergePolicies(system?: PolicyTier, user?: PolicyTier, project?: 
         const operator = tiers.filter(t => t.name !== "project");
         const denied = operator.find(t => own(t, "approval", "scoped_waivers") === false);
         const allowed = operator.find(t => own(t, "approval", "scoped_waivers") === true);
-        return { value: !!allowed && !denied && !decideBool(tiers, "approval", "strict").value &&
-          decideUnion(tiers, "approval", "require_human").values.length === 0,
-          source: denied ? sourceOf(denied, "approval.scoped_waivers") : allowed ? sourceOf(allowed, "approval.scoped_waivers") : defaultSource("approval.scoped_waivers") };
+        const strict = decideBool(tiers, "approval", "strict");
+        const requireHuman = decideUnion(tiers, "approval", "require_human");
+        const value = !!allowed && !denied && !strict.value && requireHuman.values.length === 0;
+        const veto = strict.value ? strict.source : requireHuman.items[0]?.source;
+        return { value,
+          source: denied ? sourceOf(denied, "approval.scoped_waivers") : !value && veto ? veto : allowed ? sourceOf(allowed, "approval.scoped_waivers") : defaultSource("approval.scoped_waivers") };
       })(),
     },
     verification: {

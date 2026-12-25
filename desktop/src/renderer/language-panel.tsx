@@ -32,8 +32,18 @@ export function LanguagePanel({ connected, root, doc, cursor, open, apply, getDo
   const [program, setProgram] = useState(""); const [line, setLine] = useState(1);
   const [thread, setThread] = useState(1); const [frameId, setFrameId] = useState(0); const [reference, setReference] = useState(0);
   const [diagnostics, setDiagnostics] = useState<{ uri: string; message: string; line: number }[]>([]);
-  const version = useRef(0), last = useRef("");
+  const version = useRef(0), opened = useRef(new Map<string, Set<string>>()), mounted = useRef(true), requestGeneration = useRef(0);
   const run = (fn: () => Promise<void>) => { void fn().catch(e => report(String(e))); };
+  async function syncDocument(current: Doc) {
+    const documents = opened.current.get(server) ?? new Set<string>();
+    opened.current.set(server, documents);
+    const opening = !documents.has(current.uri);
+    documents.add(current.uri);
+    const documentVersion = ++version.current;
+    await feature("language.call", { stream: server, method: opening ? "textDocument/didOpen" : "textDocument/didChange",
+      params: { uri: current.uri, text: current.value, version: documentVersion } });
+  }
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
   useEffect(() => {
     if (!server) return;
     return listen(server, ({ data, terminal }) => {
@@ -44,18 +54,14 @@ export function LanguagePanel({ connected, root, doc, cursor, open, apply, getDo
           if (msg.method === "textDocument/publishDiagnostics" && p && (p.version === undefined || p.version >= version.current))
             setDiagnostics(old => [...old.filter(d => d.uri !== p.uri), ...p.diagnostics.slice(0, 200).map(d => ({ uri: p.uri, message: d.message, line: d.range.start.line }))]);
         } finally { ack(server, data); }
-      } else { setServer(""); report("Language server " + terminal); }
+      } else { opened.current.delete(server); setServer(""); report("Language server " + terminal); }
     });
   }, [server, report]);
   useEffect(() => {
     if (!server || !doc) return;
     setDiagnostics([]);
-    const key = server + doc.uri;
     const timer = setTimeout(() => {
-      const opening = last.current !== key;
-      last.current = key; version.current++;
-      void feature("language.call", { stream: server, method: opening ? "textDocument/didOpen" : "textDocument/didChange",
-        params: { uri: doc.uri, text: doc.value, version: version.current } }).catch(e => report(String(e)));
+      void syncDocument(doc).catch(e => report(String(e)));
     }, 200);
     return () => clearTimeout(timer);
   }, [server, doc?.uri, doc?.value, report]);
@@ -78,12 +84,16 @@ export function LanguagePanel({ connected, root, doc, cursor, open, apply, getDo
       else { setOutput(t => t + decoder.decode() + "\n[" + terminal + "]"); setTestStream(""); }
     });
   }, [testStream]);
-  useEffect(() => () => { if (server) cancel(server); }, [server]);
+  useEffect(() => () => { if (server) { opened.current.delete(server); cancel(server); } }, [server]);
   useEffect(() => () => { if (debug) cancel(debug); }, [debug]);
   useEffect(() => () => { if (testStream) cancel(testStream); }, [testStream]);
   async function query(method: "textDocument/definition" | "textDocument/hover" | "textDocument/rename") {
     if (!doc) return;
-    const r = await feature("language.call", { stream: server, method, params: { uri: doc.uri, position: cursor, ...(method.endsWith("rename") ? { newName: rename } : {}) } });
+    const generation = ++requestGeneration.current;
+    const currentServer = server;
+    await syncDocument(doc);
+    const r = await feature("language.call", { stream: currentServer, method, params: { uri: doc.uri, position: cursor, ...(method.endsWith("rename") ? { newName: rename } : {}) } });
+    if (!mounted.current || generation !== requestGeneration.current || currentServer !== server) return;
     setResult(JSON.stringify(r.result, null, 2));
     if (method.endsWith("definition")) {
       const locations = (Array.isArray(r.result) ? r.result : [r.result]) as { uri?: string; targetUri?: string }[];
@@ -97,6 +107,7 @@ export function LanguagePanel({ connected, root, doc, cursor, open, apply, getDo
       for (const [uri, edits] of Object.entries(changes)) {
         if (!uri.startsWith(root)) throw new Error("Foreign workspace edit");
         const d = await getDoc(uri); if (!d) throw new Error("File unavailable");
+        if (!mounted.current || generation !== requestGeneration.current || currentServer !== server) return;
         items.push({ uri, before: d.value, after: applyEdits(d.value, edits) });
       }
       setPreview(items);
@@ -115,16 +126,25 @@ export function LanguagePanel({ connected, root, doc, cursor, open, apply, getDo
   const uri = root + program.split("/").map(encodeURIComponent).join("/");
   return <div className="languagePanel">
     <label>Language<select value={language} onChange={e => setLanguage(e.target.value as typeof language)}><option value="typescript">TypeScript</option><option value="rust">Rust</option></select></label>
-    <button disabled={!connected || !!server} onClick={() => run(async () => setServer((await feature("language.start", { language })).stream))}>Start language server</button>
-    <button disabled={!server} onClick={() => { cancel(server); setServer(""); last.current = ""; }}>Stop server</button>
+    <button disabled={!connected || !!server} onClick={() => run(async () => {
+      const started = await feature("language.start", { language });
+      if (!mounted.current) cancel(started.stream); else setServer(started.stream);
+    })}>Start language server</button>
+    <button disabled={!server} onClick={() => { requestGeneration.current++; opened.current.delete(server); cancel(server); setServer(""); }}>Stop server</button>
     <button disabled={!server || !doc} onClick={() => run(() => query("textDocument/definition"))}>Definition</button>
     <button disabled={!server || !doc} onClick={() => run(() => query("textDocument/hover"))}>Hover</button>
     <label>New name<input value={rename} onChange={e => setRename(e.target.value)} /></label>
     <button disabled={!server || !doc || !rename} onClick={() => run(() => query("textDocument/rename"))}>Preview rename</button>
     {preview.map(p => <details key={p.uri} open><summary>{pathOf(p.uri)}</summary><pre>{p.after}</pre></details>)}
     {!!preview.length && <><button onClick={() => {
-      if (preview.some(p => p.uri === doc?.uri && p.before !== doc.value)) { report("Buffer changed; preview again."); return; }
-      for (const p of preview) apply(p.uri, p.after); setPreview([]);
+      void (async () => {
+        for (const p of preview) {
+          const current = await getDoc(p.uri);
+          if (!current || current.value !== p.before) { report("A rename target changed; preview again."); return; }
+        }
+        for (const p of preview) apply(p.uri, p.after);
+        setPreview([]);
+      })().catch(e => report(String(e)));
     }}>Apply to buffers</button><button onClick={() => setPreview([])}>Discard</button></>}
     <details><summary>Diagnostics ({diagnostics.length})</summary>
       {!diagnostics.length && <p>No diagnostics received.</p>}
@@ -133,12 +153,17 @@ export function LanguagePanel({ connected, root, doc, cursor, open, apply, getDo
     <button disabled={!connected} onClick={() => run(async () => setTargets(await feature("tests.discover", { language })))}>Discover tests</button>
     {targets?.partial && <p>Test discovery is partial.</p>}
     {targets?.targets.map(t => <button key={t.id} onClick={() => run(async () => {
-      if (testStream) cancel(testStream); setOutput(""); setTestStream((await feature("tests.run", { targetId: t.id })).stream);
+      if (testStream) cancel(testStream); setOutput("");
+      const started = await feature("tests.run", { targetId: t.id });
+      if (!mounted.current) cancel(started.stream); else setTestStream(started.stream);
     })}>{t.label}</button>)}
     {testStream && <button onClick={() => cancel(testStream)}>Cancel test</button>}<pre>{output}</pre>
     <label>Debug program (workspace relative)<input value={program} onChange={e => setProgram(e.target.value)} /></label>
     <label>Breakpoint line<input type="number" min={1} value={line} onChange={e => setLine(Number(e.target.value))} /></label>
-    <button disabled={!connected || !program || !!debug} onClick={() => run(async () => setDebug((await feature("debug.start", { language, program: uri, line })).stream))}>Start debug</button>
+    <button disabled={!connected || !program || !!debug} onClick={() => run(async () => {
+      const started = await feature("debug.start", { language, program: uri, line });
+      if (!mounted.current) cancel(started.stream); else setDebug(started.stream);
+    })}>Start debug</button>
     {(["continue", "next", "stackTrace", "scopes", "variables", "disconnect"] as const).map(c =>
       <button key={c} disabled={!debug} onClick={() => run(() => debugCommand(c))}>{c}</button>)}
     <pre>{result}</pre>

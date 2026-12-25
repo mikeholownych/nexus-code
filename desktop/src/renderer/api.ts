@@ -21,6 +21,7 @@ window.nexusDesktop.onStream(event => {
   else {
     const q = pending.get(event.stream) ?? [];
     if (pending.size < 32 && q.length < 1024) { q.push(value); pending.set(event.stream, q); }
+    else { pending.delete(event.stream); cancel(event.stream); }
   }
 });
 export function listen(stream: string, fn: (event: Event) => void) {

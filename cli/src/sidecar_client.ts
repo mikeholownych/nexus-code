@@ -322,7 +322,8 @@ export class SidecarClient {
   }
 
   async decideScopedWaiver(scope: WaiverScope, reviewId: string, decision: "grant" | "deny"): Promise<EventOf<"waiver.disposition">> {
-    const pending = this.activePrompt?.pendingApproval;
+    const prompt = this.activePrompt;
+    const pending = prompt?.pendingApproval;
     if (!validWaiverScope(scope) || !pending?.scope || !["hostId", "workspaceId", "generation", "turnId", "requestId", "actionDigest"].every(k => pending.scope![k as keyof WaiverScope] === scope[k as keyof WaiverScope]) || pending.settled)
       throw new SidecarClientError("NO_PENDING_APPROVAL", "No matching pending action");
     // Reserve the decision before awaiting, so concurrent answers cannot race.
@@ -330,7 +331,9 @@ export class SidecarClient {
     const id = this.nextId();
     try { return await this.request({ type: "waiver.decide", id, scope, reviewId, decision }, id, "waiver.disposition"); }
     catch (e) {
-      if (this.activePrompt?.pendingApproval === pending) this.write({ type: "deny", id: pending.id });
+      if (this.activePrompt === prompt && !prompt.turnEnd.signal.aborted && !prompt.signal?.aborted && !this.exited && !this.shutdownPromise) {
+        this.write({ type: "deny", id: pending.id });
+      }
       throw e;
     }
   }

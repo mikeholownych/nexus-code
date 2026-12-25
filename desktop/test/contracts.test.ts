@@ -51,6 +51,20 @@ test("RPC rejects invalid dispatch and cancels pending operations", async () => 
   client.close(); server.close();
 });
 
+test("a stream returned after its request was cancelled is cancelled and drained", async () => {
+  const sent: unknown[] = [], client = new RpcClient(message => sent.push(message)), abort = new AbortController();
+  const request = client.request("pty.start", { workspaceId: "w", generation: "g", rows: 24, cols: 80 }, abort.signal);
+  const id = (sent[0] as { id: string }).id;
+  abort.abort();
+  await assert.rejects(request, /Cancelled/);
+  client.receive({ jsonrpc: "2.0", id, result: { stream: "late-stream" } });
+  assert.ok(sent.some(message => (message as { method?: string }).method === "stream.cancel" &&
+    (message as { params?: { stream?: string } }).params?.stream === "late-stream"));
+  client.receive({ jsonrpc: "2.0", method: "stream.event", params: { workspaceId: "w", generation: "g", stream: "late-stream", seq: 0, data: "YQ==" } });
+  client.receive({ jsonrpc: "2.0", method: "stream.event", params: { workspaceId: "w", generation: "g", stream: "late-stream", seq: 1, terminal: "cancelled" } });
+  client.close();
+});
+
 test("stream ownership, sequence, credit, cancellation and bounded queues", async () => {
   const scope = { workspaceId: "w", generation: "g" };
   const client = new RpcClient(() => {});
@@ -65,6 +79,14 @@ test("stream ownership, sequence, credit, cancellation and bounded queues", asyn
   registry.cancel(scope, stream.id);
   await assert.rejects(blocked, /cancelled/);
   assert.equal(received.at(-1), null);
-  assert.throws(() => registry.credit(scope, stream.id, 1));
+  assert.doesNotThrow(() => registry.credit(scope, stream.id, 1));
+  const finishing = registry.open(scope);
+  const finishingId = finishing.id;
+  client.registerStream(finishingId, scope, () => {});
+  await finishing.write(Buffer.from("final"));
+  finishing.end("complete");
+  assert.doesNotThrow(() => registry.credit(scope, finishingId, Buffer.byteLength("final")));
+  const ended = registry.open(scope); const endedId = ended.id; client.registerStream(endedId, scope, () => {}); ended.end("complete");
+  assert.doesNotThrow(() => registry.cancel(scope, endedId));
   registry.close(); client.close();
 });

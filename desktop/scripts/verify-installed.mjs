@@ -17,7 +17,7 @@ if (process.env.GITHUB_ACTIONS !== "true" || process.env.NEXUS_DESKTOP_TEST_PACK
 const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-installed-"));
 const project = path.join(tmp, "project");
 await fs.mkdir(project); await fs.writeFile(path.join(project, "keep.txt"), "preserve\n");
-let mount, uninstall;
+let mount, uninstall, failure;
 try {
   let executable;
   if (process.platform === "linux") {
@@ -44,12 +44,20 @@ try {
   }
   await fs.access(executable);
   execFileSync(process.execPath, [path.resolve("scripts/smoke.mjs")], { stdio: "inherit",
-    env: { ...process.env, NEXUS_DESKTOP_SMOKE_APP: executable } });
-  if (uninstall) { execFileSync(uninstall, ["/S"], { windowsHide: true }); uninstall = undefined; }
+    env: { ...process.env, NEXUS_DESKTOP_SMOKE_APP: executable, NEXUS_DESKTOP_SMOKE_ROOT: project } });
+  if (uninstall) { execFileSync(uninstall, ["/S", "_?=" + path.dirname(uninstall)], { windowsHide: true }); uninstall = undefined; }
   if (await fs.readFile(path.join(project, "keep.txt"), "utf8") !== "preserve\n") throw new Error("Project changed");
-  console.log("Installed candidate launch and removal control passed", evidence.sha256);
-} finally {
-  if (uninstall) { try { execFileSync(uninstall, ["/S"], { windowsHide: true }); } catch { /* report original failure */ } }
-  if (mount) { try { execFileSync("hdiutil", ["detach", mount]); } catch { /* preserve failure */ } }
-  await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5 });
+} catch (e) { failure = e; }
+const cleanupFailures = [];
+if (uninstall) {
+  try { execFileSync(uninstall, ["/S", "_?=" + path.dirname(uninstall)], { windowsHide: true }); }
+  catch (e) { cleanupFailures.push(e); }
 }
+if (mount) {
+  try { execFileSync("hdiutil", ["detach", mount]); }
+  catch (e) { cleanupFailures.push(e); }
+}
+try { await fs.rm(tmp, { recursive: true, force: true, maxRetries: 5 }); }
+catch (e) { cleanupFailures.push(e); }
+if (failure || cleanupFailures.length) throw new AggregateError([...(failure ? [failure] : []), ...cleanupFailures], "Installed qualification or cleanup failed");
+console.log("Installed candidate launch and removal control passed", evidence.sha256);

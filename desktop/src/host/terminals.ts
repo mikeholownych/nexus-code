@@ -70,10 +70,10 @@ export class Terminals {
       args = ["--parent", String(process.pid), "--", executable, ...args];
       executable = guard;
     }
+    const stream = this.streams.open(this.workspace.scope);
     let proc: pty.IPty;
     try { proc = pty.spawn(executable, args, { name: "xterm-256color", cols, rows, cwd: this.workspace.displayPath, env: { ...process.env }, useConpty: true }); }
-    catch { throw new DesktopError("unavailable", "Terminal or task executable unavailable"); }
-    const stream = this.streams.open(this.workspace.scope);
+    catch { stream.end("failed"); throw new DesktopError("unavailable", "Terminal or task executable unavailable"); }
     this.sessions.set(stream.id, { proc, stream });
     const stop = () => {
       if (!this.sessions.delete(stream.id)) return;
