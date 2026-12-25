@@ -91,6 +91,16 @@ export function acquireFileGuard(guardPath: string, options: FileGuardOptions = 
 
 export function releaseFileGuard(guard: FileGuard | null): void {
   if (!guard || released.has(guard)) return;
-  fs.closeSync(guard.fd);
+  // A failed close may already have released the descriptor. Never close it twice.
   released.add(guard);
+  fs.closeSync(guard.fd);
+}
+
+export function releaseFileGuards(guards: Iterable<FileGuard | null>): void {
+  const errors: unknown[] = [];
+  for (const guard of guards) {
+    try { releaseFileGuard(guard); } catch (error) { errors.push(error); }
+  }
+  if (errors.length === 1) throw errors[0];
+  if (errors.length > 1) throw new AggregateError(errors, "Could not release all file guards");
 }

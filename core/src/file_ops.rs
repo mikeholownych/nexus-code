@@ -2102,10 +2102,9 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
     let mut line_count = None;
     let mut is_bin = false;
 
-    if is_file
-        && let Ok(file) = File::open(&target)
-        && verify_descriptor_confinement(&file, &base_canon).is_ok()
-    {
+    if is_file {
+        let file = File::open(&target).map_err(|error| format!("Failed to open file: {error}"))?;
+        verify_descriptor_confinement(&file, &base_canon)?;
         // The binary probe reads only 1 KB and applies at every size; only line counting walks the file.
         is_bin = is_binary_file_descriptor(&file).unwrap_or(false);
         // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path

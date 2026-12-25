@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir, writeFileDurably } from "./durable_file.js";
-import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard.js";
+import { acquireFileGuard, releaseFileGuard, releaseFileGuards, type FileGuard } from "./file_guard.js";
 import type { ResourceDescriptor } from "./resources.js";
 import { MAX_CONCURRENT_UNITS } from "./operation_schema.js";
 
@@ -337,8 +337,7 @@ export class SharedResourceAdmission {
         },
       };
     } finally {
-      if (held) releaseFileGuard(held);
-      releaseFileGuard(mutex);
+      releaseFileGuards([held, mutex]);
     }
   }
 
@@ -389,8 +388,7 @@ export class SharedResourceAdmission {
         release: () => releaseFileGuard(held),
       };
     } finally {
-      if (slot) releaseFileGuard(slot);
-      releaseFileGuard(mutex);
+      releaseFileGuards([slot, mutex]);
     }
   }
 

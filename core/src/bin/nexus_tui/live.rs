@@ -204,6 +204,7 @@ pub struct LiveApp {
     spec: SidecarSpec,
     sidecar: Option<Sidecar>,
     messages: mpsc::Receiver<SidecarMsg>,
+    pending_failure: Option<String>,
 }
 
 impl LiveApp {
@@ -215,12 +216,14 @@ impl LiveApp {
             spec,
             sidecar: None,
             messages,
+            pending_failure: None,
         };
         app.spawn();
         app
     }
 
     fn spawn(&mut self) {
+        self.pending_failure = None;
         let (sender, messages) = mpsc::sync_channel(crate::sidecar::EVENT_QUEUE_CAPACITY);
         self.messages = messages;
         match Sidecar::spawn(&self.spec, sender) {
@@ -239,18 +242,22 @@ impl LiveApp {
     /// Apply a bounded batch so input and cancellation are serviced between bursts.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        if self.sidecar.as_ref().is_some_and(Sidecar::io_failed) {
-            self.stop(
-                "The agent sidecar exceeded its event queue or its input pipe failed.",
-                Duration::ZERO,
-            );
-            return true;
+        if let Some(sidecar) = &self.sidecar
+            && sidecar.io_failed()
+        {
+            sidecar.stop_reading();
+            self.pending_failure
+                .get_or_insert_with(|| "The agent sidecar input pipe failed.".into());
         }
         for _ in 0..64 {
             if self.sidecar.is_none() {
                 break;
             }
             let Ok(message) = self.messages.try_recv() else {
+                if let Some(reason) = self.pending_failure.take() {
+                    self.stop(&reason, Duration::ZERO);
+                    return true;
+                }
                 break;
             };
             changed = true;
@@ -323,15 +330,19 @@ impl LiveApp {
     pub fn handle(&mut self, action: Action) -> bool {
         match action {
             Action::Send(command) => {
+                if self.pending_failure.is_some() {
+                    return true;
+                }
                 if let Some(sidecar) = self.sidecar.as_mut() {
                     if matches!(command, Command::PromptSubmit { .. }) {
                         sidecar.forget_stderr();
                     }
                     if let Err(err) = sidecar.send(&command) {
-                        self.stop(
-                            &format!("Could not send a command to the agent sidecar: {err}"),
-                            Duration::ZERO,
-                        );
+                        // Drain already received outcomes before ending the session.
+                        sidecar.stop_reading();
+                        self.pending_failure = Some(format!(
+                            "Could not send a command to the agent sidecar: {err}"
+                        ));
                     }
                 }
                 true

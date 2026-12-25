@@ -232,6 +232,27 @@ const RPC_IN_FLIGHT: usize = 64;
 const RPC_CONTROL_IN_FLIGHT: usize = 4;
 const RPC_RESPONSE_QUEUE: usize = 64;
 
+fn admit_rpc(
+    method: &str,
+    ordinary: &std::sync::Arc<tokio::sync::Semaphore>,
+    control: &std::sync::Arc<tokio::sync::Semaphore>,
+) -> Result<tokio::sync::OwnedSemaphorePermit, tokio::sync::TryAcquireError> {
+    let permits = if matches!(method, "cancel" | "end_background") {
+        control
+    } else {
+        ordinary
+    };
+    std::sync::Arc::clone(permits).try_acquire_owned()
+}
+
+fn busy_response(id: Option<Value>) -> RpcResponse {
+    RpcResponse {
+        id,
+        result: None,
+        error: Some("RPC server busy; retry request".into()),
+    }
+}
+
 async fn read_rpc_line(
     reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
     line: &mut Vec<u8>,
@@ -261,9 +282,17 @@ async fn run_rpc_async(workspace: &Path) {
     let ordinary = Arc::new(Semaphore::new(RPC_IN_FLIGHT));
     let control = Arc::new(Semaphore::new(RPC_CONTROL_IN_FLIGHT));
     let (responses, mut output) = mpsc::channel::<RpcResponse>(RPC_RESPONSE_QUEUE);
+    // Rejections have their own bounded lane so a full ordinary response queue
+    // cannot terminate the daemon or prevent cancellation from being read.
+    let (rejections, mut rejected) = mpsc::channel::<RpcResponse>(RPC_RESPONSE_QUEUE);
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
-        while let Some(response) = output.recv().await {
+        loop {
+            let response = tokio::select! {
+                response = output.recv() => response,
+                response = rejected.recv() => response,
+            };
+            let Some(response) = response else { break };
             let Ok(mut json) = serde_json::to_vec(&response) else {
                 shutdown_and_exit(1).await;
             };
@@ -310,27 +339,18 @@ async fn run_rpc_async(workspace: &Path) {
                     result: None,
                     error: Some(format!("Invalid JSON-RPC request: {err}")),
                 };
-                if responses.try_send(response).is_err() {
+                if rejections.send(response).await.is_err() {
                     shutdown_and_exit(1).await;
                 }
                 continue;
             }
         };
         // Cancellation has reserved capacity and never waits behind ordinary tool work.
-        let permits = if matches!(req.method.as_str(), "cancel" | "end_background") {
-            &control
-        } else {
-            &ordinary
-        };
-        let permit = match Arc::clone(permits).try_acquire_owned() {
+        let permit = match admit_rpc(&req.method, &ordinary, &control) {
             Ok(permit) => permit,
             Err(_) => {
-                let response = RpcResponse {
-                    id: req.id,
-                    result: None,
-                    error: Some("RPC server busy; retry request".into()),
-                };
-                if responses.try_send(response).is_err() {
+                let response = busy_response(req.id);
+                if rejections.send(response).await.is_err() {
                     shutdown_and_exit(1).await;
                 }
                 continue;
@@ -439,6 +459,38 @@ async fn main() {
 #[cfg(test)]
 mod rpc_limit_tests {
     use super::*;
+
+    #[test]
+    fn cancellation_keeps_reserved_capacity_when_ordinary_work_is_full() {
+        let ordinary = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let control = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+        let permit = admit_rpc("run_command", &ordinary, &control).unwrap();
+        assert!(admit_rpc("read_file", &ordinary, &control).is_err());
+        let cancel = admit_rpc("cancel", &ordinary, &control).unwrap();
+        let end = admit_rpc("end_background", &ordinary, &control).unwrap();
+        assert!(admit_rpc("cancel", &ordinary, &control).is_err());
+        drop((permit, cancel, end));
+        assert!(admit_rpc("read_file", &ordinary, &control).is_ok());
+        let response = busy_response(Some(serde_json::json!(42)));
+        assert_eq!(response.id, Some(serde_json::json!(42)));
+        assert!(response.error.unwrap().contains("busy"));
+    }
+
+    #[tokio::test]
+    async fn a_full_response_lane_does_not_drop_the_busy_reply() {
+        let (ordinary, _receiver) = tokio::sync::mpsc::channel::<RpcResponse>(1);
+        ordinary.send(busy_response(None)).await.unwrap();
+        let (rejections, mut rejected) = tokio::sync::mpsc::channel::<RpcResponse>(1);
+        rejections
+            .send(busy_response(Some(serde_json::json!(7))))
+            .await
+            .unwrap();
+        assert!(ordinary.try_send(busy_response(None)).is_err());
+        assert_eq!(
+            rejected.recv().await.unwrap().id,
+            Some(serde_json::json!(7))
+        );
+    }
 
     #[tokio::test]
     async fn rejects_oversized_rpc_lines_without_reading_the_remainder() {

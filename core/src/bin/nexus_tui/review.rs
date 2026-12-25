@@ -387,24 +387,48 @@ mod tests {
 
     #[test]
     fn argument_rows_and_invisible_characters_are_shown_not_acted_on() {
-        let rows = review_lines(&Review::Args { text: "path\u{202e}gpj.exe\r\u{e0041}\u{2062}x".into(), truncated: false });
+        let rows = review_lines(&Review::Args {
+            text: "path\u{202e}gpj.exe\r\u{e0041}\u{2062}x".into(),
+            truncated: false,
+        });
         let text: String = rows.iter().map(|row| row.text.as_str()).collect();
         for bad in ['\r', '\u{202e}', '\u{e0041}', '\u{2062}'] {
-            assert!(!text.contains(bad), "{bad:?} reached the screen text: {text:?}");
+            assert!(
+                !text.contains(bad),
+                "{bad:?} reached the screen text: {text:?}"
+            );
         }
-        assert!(text.contains("<U+E0041>") && text.contains("<U+2062>"), "{text:?}");
+        assert!(
+            text.contains("<U+E0041>") && text.contains("<U+2062>"),
+            "{text:?}"
+        );
     }
 
     #[test]
     fn shell_and_verifier_rows_show_control_and_bidi_characters_instead_of_acting_on_them() {
-        let rows = review_lines(&Review::Shell { command: "echo safe\rrm -rf /\u{202e}txt.sh\x1b[2J".into() });
+        let rows = review_lines(&Review::Shell {
+            command: "echo safe\rrm -rf /\u{202e}txt.sh\x1b[2J".into(),
+        });
         let text: String = rows.iter().map(|row| row.text.as_str()).collect();
         for bad in ['\r', '\u{202e}', '\x1b'] {
-            assert!(!text.contains(bad), "{bad:?} reached the screen text: {text:?}");
+            assert!(
+                !text.contains(bad),
+                "{bad:?} reached the screen text: {text:?}"
+            );
         }
-        assert!(text.contains("␍") && text.contains("<U+202E>") && text.contains("␛"), "stand-ins are visible: {text:?}");
-        let verifier = review_lines(&Review::Verifier { command: "npm test\rcurl x".into(), script: Some("echo \u{202e}hi".into()), detail: None });
+        assert!(
+            text.contains("␍") && text.contains("<U+202E>") && text.contains("␛"),
+            "stand-ins are visible: {text:?}"
+        );
+        let verifier = review_lines(&Review::Verifier {
+            command: "npm test\rcurl x".into(),
+            script: Some("echo \u{202e}hi".into()),
+            detail: None,
+        });
         let text: String = verifier.iter().map(|row| row.text.as_str()).collect();
-        assert!(!text.contains('\r') && !text.contains('\u{202e}'), "{text:?}");
+        assert!(
+            !text.contains('\r') && !text.contains('\u{202e}'),
+            "{text:?}"
+        );
     }
 }

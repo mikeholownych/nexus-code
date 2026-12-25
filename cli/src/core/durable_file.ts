@@ -174,16 +174,20 @@ export function writePrivateFileUsingTemp(
       : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     writeFully(fd, bytes, "Could not write the complete private file before rename.");
     if (sync) fs.fsyncSync(fd);
-    fs.closeSync(fd);
+    const closing = fd;
     fd = undefined;
+    fs.closeSync(closing);
     fs.renameSync(temp, target);
     published = true;
     if (sync) fsyncDirectory(dir);
   } finally {
-    if (fd !== undefined) fs.closeSync(fd);
-    if (identity && !published) {
-      const current = fs.lstatSync(temp, { throwIfNoEntry: false });
-      if (current && current.dev === identity.dev && current.ino === identity.ino) fs.unlinkSync(temp);
+    try {
+      if (fd !== undefined) fs.closeSync(fd);
+    } finally {
+      if (identity && !published) {
+        const current = fs.lstatSync(temp, { throwIfNoEntry: false });
+        if (current && current.dev === identity.dev && current.ino === identity.ino) fs.unlinkSync(temp);
+      }
     }
   }
 }

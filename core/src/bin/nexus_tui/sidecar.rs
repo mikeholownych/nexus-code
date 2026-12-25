@@ -15,7 +15,7 @@ use crate::protocol::{Command, Event, encode_command, parse_event};
 use crate::redact::StderrRedactor;
 
 pub const STDERR_TAIL_LINES: usize = 40;
-/// A full event queue fails the session instead of dropping protocol events.
+/// Bound queued protocol events; the reader waits for capacity without blocking the UI.
 pub const EVENT_QUEUE_CAPACITY: usize = 128;
 const COMMAND_QUEUE_CAPACITY: usize = 32;
 /// A longer stdout line is not a protocol event.
@@ -47,8 +47,31 @@ pub struct Sidecar {
     status: Option<ExitStatus>,
     commands: Option<mpsc::SyncSender<String>>,
     io_failed: Arc<AtomicBool>,
+    reader_stop: Arc<AtomicBool>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     stderr_done: mpsc::Receiver<()>,
+}
+
+// A blocking send could strand the reader after shutdown while the UI retains
+// its receiver. Retry with a stop flag so the child can always be reaped.
+fn send_event(
+    events: &mpsc::SyncSender<SidecarMsg>,
+    mut message: SidecarMsg,
+    stop: &AtomicBool,
+) -> bool {
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return false;
+        }
+        match events.try_send(message) {
+            Ok(()) => return true,
+            Err(mpsc::TrySendError::Full(returned)) => {
+                message = returned;
+                thread::sleep(Duration::from_millis(2));
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => return false,
+        }
+    }
 }
 
 impl Sidecar {
@@ -103,7 +126,8 @@ impl Sidecar {
             let _ = done.send(());
         });
 
-        let reader_failed = Arc::clone(&io_failed);
+        let reader_stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::clone(&reader_stop);
         thread::spawn(move || {
             let open = for_each_line(stdout, STDOUT_LINE_CAP, |line, cut| {
                 if line.trim().is_empty() {
@@ -116,17 +140,10 @@ impl Sidecar {
                         SidecarMsg::Event(Box::new(event))
                     })
                 };
-                match events.try_send(message) {
-                    Ok(()) => true,
-                    Err(mpsc::TrySendError::Full(_)) => {
-                        reader_failed.store(true, Ordering::Release);
-                        false
-                    }
-                    Err(mpsc::TrySendError::Disconnected(_)) => false,
-                }
+                send_event(&events, message, &stop)
             });
-            if open && let Err(mpsc::TrySendError::Full(_)) = events.try_send(SidecarMsg::Closed) {
-                reader_failed.store(true, Ordering::Release);
+            if open {
+                let _ = send_event(&events, SidecarMsg::Closed, &stop);
             }
         });
 
@@ -136,6 +153,7 @@ impl Sidecar {
             status: None,
             commands: Some(commands),
             io_failed,
+            reader_stop,
             stderr_tail,
             stderr_done,
         })
@@ -163,9 +181,14 @@ impl Sidecar {
         self.io_failed.load(Ordering::Acquire)
     }
 
+    pub fn stop_reading(&self) {
+        self.reader_stop.store(true, Ordering::Release);
+    }
+
     /// Waits up to `grace` for the child to exit, then ends its process group and reaps it. Returns the exit
     /// code, or `None` when it was ended by a signal.
     pub fn reap(&mut self, grace: Duration) -> Option<i32> {
+        self.reader_stop.store(true, Ordering::Release);
         if !self.reaped {
             let deadline = Instant::now() + grace;
             while !self.exited() && Instant::now() < deadline {
@@ -335,15 +358,25 @@ mod tests {
     }
 
     #[test]
-    fn slow_consumer_overflow_is_bounded_and_shutdown_remains_responsive() {
+    fn slow_consumer_preserves_burst_and_shutdown_remains_responsive() {
         let (tx, rx) = mpsc::sync_channel(2);
-        let sidecar = Sidecar::spawn(&sh("while :; do echo malformed; done"), tx).unwrap();
-        let deadline = Instant::now() + WAIT;
-        while !sidecar.io_failed() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(5));
+        let mut sidecar = Sidecar::spawn(
+            &sh("i=0; while [ $i -lt 150 ]; do echo malformed; i=$((i+1)); done"),
+            tx,
+        )
+        .unwrap();
+        for _ in 0..150 {
+            assert!(matches!(
+                rx.recv_timeout(WAIT).unwrap(),
+                SidecarMsg::Malformed
+            ));
         }
-        assert!(sidecar.io_failed());
-        assert_eq!(rx.try_iter().count(), 2);
+        assert!(matches!(rx.recv_timeout(WAIT).unwrap(), SidecarMsg::Closed));
+        assert!(!sidecar.io_failed());
+        assert_eq!(sidecar.reap(WAIT), Some(0));
+
+        let (tx, _rx) = mpsc::sync_channel(2);
+        let sidecar = Sidecar::spawn(&sh("while :; do echo malformed; done"), tx).unwrap();
         let start = Instant::now();
         sidecar.shutdown(Duration::ZERO);
         assert!(start.elapsed() < WAIT);
