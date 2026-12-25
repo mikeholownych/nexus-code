@@ -57,6 +57,8 @@ export interface SubagentResult {
 }
 
 export interface AgentObserver {
+  /** Display only, bound to the parent's unique dispatch number. */
+  onChildDetail?(event: { dispatch: number; kind: import("../protocol.js").ChildKind; text: string }): void;
   onAssistantDelta?(text: string): void;
   /** `dispatch` is unique per call within this agent; model call ids can repeat, even within one step. */
   onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string }): void;
