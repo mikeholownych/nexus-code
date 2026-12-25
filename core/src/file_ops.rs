@@ -404,9 +404,32 @@ fn open_file_for_confinement(path: &Path) -> io::Result<File> {
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        File::open(path)
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let file = File::open(path)?;
+        if !file.metadata()?.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "not a regular file",
+            ));
+        }
+        Ok(file)
     }
 }
 
@@ -532,10 +555,11 @@ pub fn write_file_atomically_checked(
                 )?;
                 let mut file = std::fs::OpenOptions::new()
                     .write(true)
-                    .truncate(true)
                     .open(&effective_target)
                     .map_err(|e| format!("Failed to open file: {e}"))?;
                 verify_descriptor_confinement(&file, base_canon)?;
+                file.set_len(0)
+                    .map_err(|e| format!("Failed to truncate file: {e}"))?;
                 file.write_all(content)
                     .map_err(|e| format!("Failed to write file: {e}"))?;
                 file.sync_all()
@@ -2060,17 +2084,16 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
     let mut is_bin = false;
 
     if is_file {
-        if let Ok(file) = open_file_for_confinement(&target) {
-            if verify_descriptor_confinement(&file, &base_canon).is_ok() {
-                // The binary probe reads only 1 KB and applies at every size; only line counting walks the file.
-                is_bin = is_binary_file_descriptor(&file).unwrap_or(false);
-                // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
-                // metadata read earlier: the file may have grown or been replaced since.
-                let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
-                if !is_bin {
-                    line_count = bounded_line_count(&file, opened_size)?;
-                }
-            }
+        let file = open_file_for_confinement(&target)
+            .map_err(|e| format!("Failed to open file for inspection: {e}"))?;
+        verify_descriptor_confinement(&file, &base_canon)?;
+        // The binary probe reads only 1 KB and applies at every size; only line counting walks the file.
+        is_bin = is_binary_file_descriptor(&file).unwrap_or(false);
+        // Count lines only within the read tool's limit. Use the opened descriptor's size, not the path
+        // metadata read earlier: the file may have grown or been replaced since.
+        let opened_size = file.metadata().map(|m| m.len()).unwrap_or(u64::MAX);
+        if !is_bin {
+            line_count = bounded_line_count(&file, opened_size)?;
         }
     }
 
@@ -3848,8 +3871,20 @@ mod tests {
         // File symlinks require Developer Mode or the symlink privilege.
         match symlink_file(workspace.join("inside"), workspace.join("link")) {
             Ok(()) => {
-                let link = open_file_for_confinement(&workspace.join("link")).unwrap();
+                let link_path = workspace.join("link");
+                let link = open_file_for_confinement(&link_path).unwrap();
                 assert!(verify_descriptor_confinement(&link, &base).is_err());
+                let info = file_info(
+                    FileInfoArgs {
+                        path: "link".into(),
+                    },
+                    &workspace,
+                );
+                assert!(
+                    info.as_ref()
+                        .is_err_and(|error| error.contains("Security Violation")),
+                    "file_info must propagate rejected reparse-point handles: {info:?}"
+                );
             }
             Err(e) if e.raw_os_error() == Some(1314) => {
                 eprintln!("File symlink test requires Windows symlink privilege");
@@ -3874,6 +3909,60 @@ mod tests {
         assert!(verify_descriptor_confinement(&escaped, &base).is_err());
         drop(escaped);
         fs::remove_dir(junction).unwrap();
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    fn unsupported_descriptor_confinement_preserves_hardlinks_on_write_refusal() {
+        let root = std::env::temp_dir().join(format!(
+            "nexus-hardlink-refusal-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let target = root.join("target.txt");
+        let alias = root.join("alias.txt");
+        fs::write(&target, "original contents").unwrap();
+        fs::hard_link(&target, &alias).unwrap();
+
+        let result = write_file(
+            WriteFileArgs {
+                path: "target.txt".into(),
+                content: "replacement contents".into(),
+                overwrite: true,
+                ..Default::default()
+            },
+            &root,
+        );
+        assert!(
+            result.is_err(),
+            "unsupported confinement must refuse the write"
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "original contents");
+        assert_eq!(fs::read_to_string(&alias).unwrap(), "original contents");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn confinement_open_rejects_fifo_without_waiting_for_a_writer() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "nexus-fifo-open-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        fs::create_dir_all(&root).unwrap();
+        let fifo = root.join("pipe");
+        let path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        // SAFETY: path is a NUL-terminated pathname and mkfifo does not retain the pointer.
+        assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+
+        let result = open_file_for_confinement(&fifo);
+        assert!(result.is_err());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
         fs::remove_dir_all(root).unwrap();
     }
 
