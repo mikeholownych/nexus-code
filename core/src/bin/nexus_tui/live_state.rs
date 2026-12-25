@@ -1053,7 +1053,7 @@ impl LiveState {
             }
             PickerIntent::Select { provider, model } => {
                 self.overlay = None;
-                let id = self.next_id('x');
+                let id = local_setup_id.unwrap_or_else(|| self.next_id('x'));
                 self.transcript
                     .push(Entry::Command(format!("/model {provider} {model}")));
                 Some(Action::Send(Command::ModelSelect {
@@ -1063,6 +1063,10 @@ impl LiveState {
                 }))
             }
             PickerIntent::Connect(at) => {
+                if let Some(id) = local_setup_id {
+                    self.outbox
+                        .push(Action::Send(Command::ProviderLocalCancel { id }));
+                }
                 let (flow, intent) = Connect::new(providers, at.as_deref());
                 self.overlay = Some(Overlay::Connect(flow));
                 intent.and_then(|intent| self.connect_intent(intent))
@@ -7715,6 +7719,70 @@ mod tests {
         assert_eq!(
             state.on_key(key(KeyCode::Esc)),
             Some(Action::Send(Command::ProviderLocalCancel { id: request }))
+        );
+    }
+
+    #[test]
+    fn connecting_from_local_picker_cancels_its_setup() {
+        let mut state = ready();
+        type_text(&mut state, "/connect");
+        let Some(Action::Send(Command::ModelsList { id })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!()
+        };
+        state.apply(catalog(&id));
+        state.on_key(key(KeyCode::Enter)); // local appliance option
+        state.on_paste("http://127.0.0.1:1234/v1");
+        state.on_key(key(KeyCode::Enter));
+        state.on_paste("pending-secret");
+        let Some(Action::Send(Command::ProviderConnect { id: request, .. })) =
+            state.on_key(key(KeyCode::Enter))
+        else {
+            panic!()
+        };
+        state.apply(ev(&format!(r#"{{"v":1,"type":"provider.result","id":"{request}","provider":"appliance","success":true,"message":"verified"}}"#)));
+        let outbox = state.take_outbox();
+        let [
+            Action::Send(Command::ModelsList {
+                id: catalog_request,
+            }),
+        ] = outbox.as_slice()
+        else {
+            panic!("expected model discovery after verification")
+        };
+        let catalog_request = catalog_request.clone();
+        state.apply(catalog(&catalog_request));
+        assert!(
+            matches!(&state.overlay, Some(Overlay::Models(picker)) if picker.local_endpoint_setup_id.as_deref() == Some(request.as_str()))
+        );
+        state.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ProviderLocalCancel { id: request })]
+        );
+        assert!(matches!(state.overlay, Some(Overlay::Connect(_))));
+    }
+
+    #[test]
+    fn selecting_from_local_picker_uses_the_setup_request() {
+        let mut state = ready();
+        let Some(Action::Send(Command::ModelsList { id })) =
+            state.open_models(false, Some("appliance".into()))
+        else {
+            panic!("expected models.list")
+        };
+        state.apply(catalog(&id));
+        let Some(Overlay::Models(picker)) = &mut state.overlay else {
+            panic!()
+        };
+        picker.local_endpoint_setup_id = Some("local-setup-identity".into());
+        assert_eq!(
+            state.on_key(key(KeyCode::Enter)),
+            Some(Action::Send(Command::ModelSelect {
+                id: "local-setup-identity".into(),
+                provider: "appliance".into(),
+                model: "engineering/b0".into(),
+            }))
         );
     }
 

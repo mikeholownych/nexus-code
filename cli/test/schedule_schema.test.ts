@@ -1,5 +1,5 @@
 /**
- * BG-2: the published schema of the schedule files (docs/protocol/schedule-v2.schema.json), its version ledger, and
+ * BG-2: the published schema of the schedule files (docs/protocol/schedule-v3.schema.json), its version ledger, and
  * the documents the runner and the CLI really write, validated against it where they are produced.
  */
 import "./helpers/leak_guard.js";
@@ -41,7 +41,7 @@ test("the checked-in schedule schema equals a fresh generation, and its ledger r
   assert.equal(ledger[ledger.length - 1].schemaSha256, sha256(checkedIn));
   assert.match(scheduleLedgerProblem(checkedIn, [], SCHEDULE_FILE_VERSION) ?? "", /no entries/);
   assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger.at(-1), schemaSha256: "0".repeat(64) }], SCHEDULE_FILE_VERSION) ?? "", /records schema/);
-  assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger.at(-1), schema_version: 3 }], SCHEDULE_FILE_VERSION) ?? "", /newest ledger entry is for schema_version 3/);
+  assert.match(scheduleLedgerProblem(checkedIn, [{ ...ledger.at(-1), schema_version: 4 }], SCHEDULE_FILE_VERSION) ?? "", /newest ledger entry is for schema_version 4/);
 });
 
 test("every file a schedule produces validates against the schema and against its own reader", async () => {

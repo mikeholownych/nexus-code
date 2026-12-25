@@ -400,7 +400,7 @@ process.on("SIGTERM", () => {});
   }
 });
 
-test("a timed-out blocked filesystem RPC exits the Rust worker and permits a clean restart", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
+test("a FIFO filesystem RPC is refused without retiring its Rust worker", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
   const fifo = path.join(workspace, "blocked.fifo");
   const created = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
   assert.equal(created.status, 0, `mkfifo failed: ${created.stderr}`);
@@ -411,18 +411,17 @@ test("a timed-out blocked filesystem RPC exits the Rust worker and permits a cle
     const channel = (bridge as any).channels.primary;
     const result = await (bridge as any).executeViaRpc("read_file", { path: "blocked.fifo", timeout_secs: 1 });
     assert.equal(result.success, false);
-    assert.equal(result.timedOut, true);
-    assert.equal(result.outcomeUnknown, true);
-    const worker = channel.retiring;
-    assert.ok(worker, "the blocked Rust worker enters retirement on the bridge deadline");
-    const exited = once(worker, "exit");
-    await exited;
-    assert.equal(channel.process, null);
+    assert.match(result.error, /regular file/);
+    assert.notEqual(result.timedOut, true, "a FIFO is refused before the RPC deadline");
+    assert.notEqual(result.outcomeUnknown, true);
+    const worker = channel.process;
+    assert.ok(worker, "the worker remains running after refusing the FIFO");
+    assert.equal(channel.retiring, null);
     assert.equal(channel.pending.size, 0);
 
     const recovered = await (bridge as any).executeViaRpc("read_file", { path: "after.txt" });
     assert.equal(recovered.success, true, recovered.error);
-    assert.notEqual(channel.process, worker);
+    assert.equal(channel.process, worker, "the existing worker remains usable after FIFO refusal");
     assert.equal(JSON.parse(recovered.output).content, "    1 | ready\n");
   } finally {
     bridge.shutdown();

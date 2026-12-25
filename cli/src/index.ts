@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { firstChatModel } from "./model_catalog.js";
 import { parseOperatorAnswers } from "./core/needs_input.js";
 import { forkStartError, forkStartNotice, startFork } from "./core/fork_start.js";
 import type { StartupSessionOptions } from "./core/startup_gc.js";
@@ -295,12 +296,13 @@ async function startRepl(options: any): Promise<void> {
   }
   await runStartupGc(options);
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
-  if (config.model === "local-model" && !options.resume && options.forkSession === undefined) {
+  if (!config.provider && config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
       const client = new LocalLlmClient(config);
       const models = await client.listModels();
-      if (models.length > 0) {
-        config.model = models[0];
+      const model = firstChatModel(models);
+      if (model) {
+        config.model = model;
       }
     } catch {
       // Fallback
@@ -635,12 +637,13 @@ program
 
     // Auto-detect loaded model if model is 'local-model' (not on a resume: the task record supplies it, or the first
     // step detects it after the resumed provider wait)
-    if (config.model === "local-model" && (options.resume === undefined || options.resume === false) && options.forkSession === undefined) {
+    if (!config.provider && config.model === "local-model" && (options.resume === undefined || options.resume === false) && options.forkSession === undefined) {
       try {
         const client = new LocalLlmClient(config);
         const models = await client.listModels();
-        if (models.length > 0) {
-          config.model = models[0];
+        const model = firstChatModel(models);
+        if (model) {
+          config.model = model;
           if (!isJson) {
             console.log(pc.dim(`🔍 Auto-detected active model: ${pc.bold(config.model)}`));
           }
@@ -949,11 +952,24 @@ async function doctorCommand(_options: any, cmd?: Command): Promise<void> {
           }
           process.stderr.write(`Proposed repairs:\n${proposals.map((p) => `  - ${p.description}`).join("\n")}\nApply them? [y/N] `);
           const answer = await new Promise<string>((resolve) => {
-            process.stdin.resume();
-            process.stdin.once("data", (d) => {
-              process.stdin.pause();
-              resolve(String(d).trim().toLowerCase());
-            });
+            const input = process.stdin;
+            const wasPaused = input.isPaused();
+            const finish = (answer: string) => {
+              input.removeListener("data", onData);
+              input.removeListener("end", onEnd);
+              input.removeListener("error", onEnd);
+              controller.signal.removeEventListener("abort", onEnd);
+              if (wasPaused) input.pause();
+              resolve(answer);
+            };
+            const onData = (data: Buffer) => finish(String(data).trim().toLowerCase());
+            const onEnd = () => finish("");
+            if (controller.signal.aborted || input.readableEnded || input.destroyed) { finish(""); return; }
+            input.once("data", onData);
+            input.once("end", onEnd);
+            input.once("error", onEnd);
+            controller.signal.addEventListener("abort", onEnd, { once: true });
+            input.resume();
           });
           return answer === "y" || answer === "yes";
         },

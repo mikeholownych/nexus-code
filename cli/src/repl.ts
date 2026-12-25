@@ -127,6 +127,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
   if (name === "rules") return true;
+  if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
 }
@@ -456,6 +457,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/worktree [status|discard|list|path|switch|remove|copy-ignored|prune|merge [<target>]]"))} Manage isolated ephemeral and named git worktrees (a bare merge is the speculative one)`);
     console.log(`  ${pc.bold(pc.yellow("/tdd <issue>"))}         [experimental] Execute strict RED-GREEN-REFACTOR TDD cycle`);
     console.log(`  ${pc.bold(pc.yellow("/knowledge [set|delete|suggest|suggestions]"))} Manage persistent project knowledge graph`);
+    console.log(`  ${pc.bold(pc.yellow("/memory [list|show|add|pin|unpin|delete|prune]"))} Inspect and control bounded durable memory`);
     console.log(`  ${pc.bold(pc.yellow("/browse <url>"))}        Verify URL in headless browser driver`);
     console.log(`  ${pc.bold(pc.yellow("/git"))}                Show current git status and modified files`);
     console.log(`  ${pc.bold(pc.yellow("/sessions"))}           List past saved sessions`);
@@ -1006,8 +1008,8 @@ export class InteractiveRepl {
               console.error(pc.red(formatReplStepError(err)));
             }
             continue;
-          } else if (cmd === "context" || cmd === "review" || cmd === "rules") {
-            const host = { app: this.app, sessionId: () => this.currentSessionId } as unknown as SlashHost;
+          } else if (cmd === "context" || cmd === "review" || cmd === "rules" || cmd === "memory") {
+            const host = { app: this.app, sessionId: () => this.currentSessionId, mode: () => this.agent.getApprovalMode() } as unknown as SlashHost;
             const outcome = await routeSlash(host, cmd, arg, new AbortController().signal);
             if (outcome.kind === "reply") console.log(`${outcome.success ? "" : pc.yellow("✖ ")}${outcome.output}\n`);
             continue;

@@ -1287,6 +1287,9 @@ fn run_with_startup_wait(
             });
         }
 
+        // Non-Unix platforms have a process ID but no Unix process group.
+        #[cfg(not(unix))]
+        let pid = child.id();
         // Dropping Child does not reap it. Wait independently of the pipe
         // readers because a service can close its streams long before it exits.
         std::thread::spawn(move || {
@@ -1298,7 +1301,14 @@ fn run_with_startup_wait(
         let mut out = if was_cancelled {
             format!("Background service '{sname}' cancelled during startup\n")
         } else {
-            format!("Background service '{sname}' started (pgid {pgid})\n")
+            #[cfg(unix)]
+            {
+                format!("Background service '{sname}' started (pgid {pgid})\n")
+            }
+            #[cfg(not(unix))]
+            {
+                format!("Background service '{sname}' started (pid {pid})\n")
+            }
         };
         if let Some(ref notice) = clamp_notice {
             out = format!("{notice}{out}");

@@ -178,3 +178,13 @@ test("a runner with no approved triggers opens no listener and writes no trigger
     assert.deepEqual(listening, [], "no listening TCP socket");
   } finally { await world.cleanup(); }
 });
+
+
+test("file-change payloads sort, deduplicate and count overflow before rendering", async () => {
+  const { changedPathPayload, EVENT_MAX_PATHS } = await import("../src/core/trigger_run.js");
+  const paths = Array.from({ length: EVENT_MAX_PATHS + 2 }, (_, i) => `src/${String(i).padStart(3, "0")}.ts`).reverse();
+  const result = changedPathPayload([...paths, paths[0]!, paths[1]!], 3);
+  assert.equal(result.paths.length, EVENT_MAX_PATHS);
+  assert.equal(result.morePaths, 5);
+  assert.deepEqual(result.paths, [...result.paths].sort());
+});

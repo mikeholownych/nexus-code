@@ -752,6 +752,8 @@ This table inventories `SidecarClient`. NexusClient surface rows follow in SDK-1
 | `steer` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `tool.detail` | command | not-exposed | SidecarClient does not send this command. Adding it is a separate decision. |
 | `activity` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `child.detail` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
+| `child.snapshot` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `approval.request` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `assistant.delta` | event | observable | SidecarClient emits every parsed schema event on `event`, including this one. |
 | `checkpoint.choice.request` | event | observable | SidecarClient emits this event and cancels the turn. An embedder cannot answer it (Q20, decided 2026-12-09). |

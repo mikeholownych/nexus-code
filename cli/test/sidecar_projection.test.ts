@@ -213,6 +213,8 @@ const FREE_TEXT: Record<string, readonly string[] | string> = {
   "tool.end": ["tool", "summary", "preview"],
   "approval.request": ["tool", "subject", "preview"],
   "checkpoint.choice.request": ["message"],
+  "child.detail": "structured: child event text is UTF-8 bounded by ChildDetailStream",
+  "child.snapshot": "structured: snapshot events reuse bounded ChildDetailStream records",
   "turn.result": ["heading", "line"],
   "slash.result": ["output", "prompt", "composer", "clipboard"],
   notice: ["text", "detail"],

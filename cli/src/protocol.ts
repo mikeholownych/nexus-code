@@ -349,6 +349,7 @@ export type SidecarCommand =
   | { type: "tool.detail"; id: string; evidence: string }
   | { type: "receipt"; id: string }
   | { type: "models.list"; id: string }
+  /** For a provisional local endpoint, id is the originating provider.connect request ID. */
   | { type: "model.select"; id: string; provider: string; model: string }
   /** `key` only for method "api-key"; it is never echoed back or logged. */
   | { type: "provider.connect"; id: string; provider: string; method: string; key?: string; endpoint?: string }

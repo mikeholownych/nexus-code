@@ -49,6 +49,8 @@ export interface CatalogModel {
 export interface ModelRef {
   provider: string;
   model: string;
+  /** Opaque destination identity for recent selections. */
+  destination?: string;
 }
 
 export interface Catalog {
@@ -81,7 +83,8 @@ export function readRecent(): ModelRef[] {
   }
 }
 
-export function recordRecent(ref: ModelRef): void {
+export function recordRecent(ref: ModelRef, endpoint?: string): void {
+  if (endpoint) ref = { ...ref, destination: cacheId(ref.provider, endpoint) };
   const list = [ref, ...readRecent().filter((r) => r.provider !== ref.provider || r.model !== ref.model)].slice(0, MAX_RECENT);
   try {
     fs.mkdirSync(path.dirname(stateFile()), { recursive: true });
@@ -90,6 +93,10 @@ export function recordRecent(ref: ModelRef): void {
 }
 
 /** Chat-capable entries of a provider's list (OpenAI and Copilot lists also carry embedding/audio/image models). */
+export function firstChatModel(ids: string[]): string | undefined {
+  return ids.find((id) => typeof id === "string" && id.trim() === id && id.length > 0 && chatModel(APPLIANCE, id));
+}
+
 export function chatModel(providerId: string, id: string): boolean {
   if (/(embedding|rerank|tts|whisper|dall-e|gpt-image|audio|realtime|transcribe|moderation|davinci|babbage)/i.test(id)) return false;
   if (providerId === "openai") return /^(gpt-|o\d|chatgpt-|codex)/i.test(id);
@@ -146,6 +153,17 @@ function listedIds(ids: unknown[]): string[] {
   return out;
 }
 
+function eligibleIds(ids: unknown[], provider: string): string[] {
+  const seen = new Set<string>();
+  for (const raw of ids) {
+    if (typeof raw !== "string" || !raw.trim() || raw !== raw.trim() || raw.length > MAX_MODEL_ID ||
+      /[\p{Cc}\p{Cf}\u2028\u2029]/u.test(raw) || !chatModel(provider, raw)) continue;
+    seen.add(raw);
+    if (seen.size >= MAX_LISTED_MODELS) break;
+  }
+  return [...seen];
+}
+
 function sameEndpoint(a: string, b: string): boolean {
   return comparableEndpoint(a) === comparableEndpoint(b);
 }
@@ -168,27 +186,34 @@ export function applianceConfig(base: HarnessConfig): HarnessConfig {
 
 /** A connection config for `providerId` with its own key (sign-in providers resolve theirs per request). */
 export function providerConfig(base: HarnessConfig, providerId: string, model = ""): HarnessConfig {
-  const endpoint = providerBaseUrl(providerId);
+  const endpoint = base.provider === providerId ? base.endpoint : providerBaseUrl(providerId);
   const origin = originOf(endpoint)!;
   return {
     ...base,
     provider: providerId,
     endpoint,
     model,
-    apiKey: providerKey(providerId),
-    credentialOrigin: origin,
+    apiKey: base.provider === providerId ? base.apiKey : providerKey(providerId),
+    credentialOrigin: base.provider === providerId ? base.credentialOrigin : origin,
     fallbackEndpoints: undefined,
     pinEndpoint: true,
     authorizedDisclosureOrigins: [...new Set([...(base.authorizedDisclosureOrigins ?? []), origin])],
   };
 }
 
-export function connectionOf(providerId: string): { connected: boolean; source?: string; external?: boolean } {
+export function connectionOf(providerId: string, active?: HarnessConfig): { connected: boolean; source?: string; external?: boolean } {
   const def = providerDefinition(providerId);
   if (!def) return { connected: false };
+  const activeEndpoint = active?.provider === providerId ? active.endpoint : undefined;
   if (providerId === "compatible") {
-    try { providerBaseUrl("compatible"); } catch { return { connected: false }; }
+    try { providerBaseUrl("compatible", activeEndpoint); } catch { return { connected: false }; }
   }
+  if (def.auth === "none") {
+    try { providerBaseUrl(providerId, activeEndpoint); return { connected: true, source: "declared keyless endpoint" }; }
+    catch { return { connected: false }; }
+  }
+  if (activeEndpoint && active?.apiKey && active.apiKey !== "local" &&
+      (!active.credentialOrigin || originOf(active.credentialOrigin) === originOf(activeEndpoint))) return { connected: true, source: "session credential" };
   const found = resolveCredential(providerId, def.credentialEnv);
   if (found) return { connected: true, source: found.source, external: found.kind === "external" };
   // A key-less compatible server (plain vLLM, llama.cpp) the operator declared with NEXUS_COMPATIBLE_AUTH=none (PRV-14).
@@ -202,13 +227,18 @@ export async function buildCatalog(config: HarnessConfig, opts: { timeoutMs?: nu
   const applianceClient = new LocalLlmClient(appliance);
   const providers: CatalogProvider[] = [];
   const models: CatalogModel[] = [];
+  const destinations = new Map<string, string>();
 
   const load = async (entry: CatalogProvider, create: () => { endpoint: string; list: (signal?: AbortSignal) => Promise<string[]> }) => {
     let endpoint: string | undefined;
     try {
       const source = create();
       endpoint = source.endpoint;
-      const ids = listedIds(await withTimeout(source.list(opts.signal), timeoutMs, opts.signal)).filter((id) => chatModel(entry.id, id));
+      destinations.set(entry.id, cacheId(entry.id, endpoint));
+      const deadline = AbortSignal.timeout(timeoutMs);
+      const signal = opts.signal ? AbortSignal.any([opts.signal, deadline]) : deadline;
+      signal.throwIfAborted();
+      const ids = eligibleIds(await withTimeout(source.list(signal), timeoutMs, signal), entry.id);
       cache(cacheId(entry.id, endpoint), ids);
       models.push(...ids.map((id) => ({ provider: entry.id, id })));
     } catch (err: any) {
@@ -216,7 +246,7 @@ export async function buildCatalog(config: HarnessConfig, opts: { timeoutMs?: nu
       entry.status = old ? "cached" : "error";
       // Provider error text can quote the URL it called (with its userinfo or query) or echo a credential.
       entry.error = redactSecrets(scrubUrls(String(err?.message ?? err))).slice(0, 200);
-      if (old) models.push(...old.map((id) => ({ provider: entry.id, id })));
+      if (old) models.push(...eligibleIds(old, entry.id).map((id) => ({ provider: entry.id, id })));
     }
   };
 
@@ -250,7 +280,7 @@ export async function buildCatalog(config: HarnessConfig, opts: { timeoutMs?: nu
   }
 
   for (const def of allProviders()) {
-    const c = connectionOf(def.id);
+    const c = connectionOf(def.id, config);
     if (def.id === "compatible" && !c.connected) continue; // needs a base URL before it is meaningful
     const entry: CatalogProvider = {
       id: def.id,
@@ -276,6 +306,7 @@ export async function buildCatalog(config: HarnessConfig, opts: { timeoutMs?: nu
     providers,
     models,
     current: { provider: config.provider ?? (onSessionEndpoint ? SESSION_ENDPOINT : APPLIANCE), model: config.model },
-    recent: readRecent(),
+    recent: readRecent().filter((r) => models.some((m) => m.provider === r.provider && m.id === r.model) &&
+      r.destination !== undefined && destinations.get(r.provider) === r.destination),
   };
 }

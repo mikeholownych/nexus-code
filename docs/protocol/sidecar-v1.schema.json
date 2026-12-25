@@ -915,6 +915,10 @@
     "ModelRef": {
       "type": "object",
       "properties": {
+        "destination": {
+          "description": "Opaque destination identity for recent selections.",
+          "type": "string"
+        },
         "model": {
           "type": "string"
         },
