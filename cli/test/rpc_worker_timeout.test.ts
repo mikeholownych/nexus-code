@@ -73,7 +73,8 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
 
 test("overlapping background cleanup requests run a subsequent sweep", async () => {
   const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
-  Object.defineProperty(bridge, "rpcProcess", { get: () => ({}) });
+  const worker = {};
+  Object.defineProperty(bridge, "rpcProcess", { get: () => worker });
   const completions: Array<(value: unknown) => void> = [];
   Object.defineProperty(bridge, "executeViaRpc", {
     value: (method: string) => {
@@ -505,5 +506,27 @@ test("client admission bounds outstanding requests before sending more", { timeo
   } finally {
     bridge.shutdown();
     await Promise.allSettled(pending);
+  }
+});
+
+test("shutdown does not restart a worker for a queued background sweep", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  try {
+    const channel = (bridge as any).channels.primary;
+    await bridge.ensureHandshake(channel);
+    const worker = channel.process;
+    const exited = once(worker, "exit");
+    const startsBefore = fs.readFileSync(starts, "utf8");
+    const first = bridge.endBackground();
+    const second = bridge.endBackground();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(channel.pending.size, 1);
+    await bridge.shutdown();
+    assert.deepEqual(await Promise.all([first, second]), [0, 0]);
+    await exited;
+    assert.equal(channel.process, null);
+    assert.equal(fs.readFileSync(starts, "utf8"), startsBefore);
+  } finally {
+    await bridge.shutdown();
   }
 });

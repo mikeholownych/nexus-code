@@ -916,8 +916,7 @@ export class RustCoreBridge {
   private channels: { primary: WorkerChannel; files: WorkerChannel } = { primary: newWorkerChannel(), files: newWorkerChannel() };
   private fallbackWorkers = new Set<FallbackWorker>();
   private nextRequestId: number = 1;
-  private backgroundSweep?: Promise<number>;
-  private backgroundSweepRequested = false;
+  private backgroundSweep?: { worker: ChildProcess; requested: boolean; promise: Promise<number> };
   private dryRun: boolean = false;
   private readOnly: boolean = false;
   private sandbox: boolean | string = false;
@@ -1450,15 +1449,20 @@ export class RustCoreBridge {
    * process groups were ended, or 0 when the runner is not running.
    */
   public endBackground(): Promise<number> {
-    if (!this.rpcProcess) return Promise.resolve(0);
-    this.backgroundSweepRequested = true;
-    if (this.backgroundSweep) return this.backgroundSweep;
+    const worker = this.rpcProcess;
+    if (!worker) return Promise.resolve(0);
+    if (this.backgroundSweep?.worker === worker) {
+      this.backgroundSweep.requested = true;
+      return this.backgroundSweep.promise;
+    }
     // A later cancellation may leave new groups after the first sweep's snapshot.
-    this.backgroundSweep = (async () => {
+    const sweep = { worker, requested: false, promise: Promise.resolve(0) };
+    this.backgroundSweep = sweep;
+    sweep.promise = (async () => {
       let ended = 0;
       try {
         do {
-          this.backgroundSweepRequested = false;
+          sweep.requested = false;
           const result = await this.executeViaRpc("end_background", {}, { ignoreTurnSignal: true });
           if (result?.success) {
             try {
@@ -1468,13 +1472,13 @@ export class RustCoreBridge {
               if (!(error instanceof SyntaxError)) throw error;
             }
           }
-        } while (this.backgroundSweepRequested);
+        } while (sweep.requested && this.rpcProcess === worker);
         return ended;
       } finally {
-        this.backgroundSweep = undefined;
+        if (this.backgroundSweep === sweep) this.backgroundSweep = undefined;
       }
     })();
-    return this.backgroundSweep;
+    return sweep.promise;
   }
 
   private async executeViaRpc(toolName: string, args: Record<string, any>, options: { ignoreTurnSignal?: boolean; channel?: WorkerChannel } = {}): Promise<ExecutionResult | null> {
