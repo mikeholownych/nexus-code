@@ -260,7 +260,6 @@ describe("a provider's Retry-After survives suspend, restart and resume outside 
 describe("start-up model detection outside a provider window", () => {
   for (const [name, args] of [
     ["a fresh start", [] as string[]],
-    ["a resume that finds no saved session", ["--resume", "no-such-session"]],
   ] as const) {
     test(`${name} detects the model once at start-up and sends it with the first request`, { timeout: 90_000 }, async () => {
       const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-pw-detect-"));
@@ -285,6 +284,26 @@ describe("start-up model detection outside a provider window", () => {
         fs.rmSync(home, { recursive: true, force: true });
       }
     });
+  }
+});
+
+test("a missing resumed session blocks prompts rather than starting a new conversation", async () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-pw-missing-resume-"));
+  const ws = makeWorkspace(home);
+  const gw = await startFixtureGateway(() => ({ kind: "text", content: "unexpected" }), { models: () => [{ id: "served-model" }] });
+  try {
+    const side = sidecar(["--resume", "no-such-session", "-w", ws, "-e", gw.url, "-s", "4", "--yes"], { cwd: ws, home });
+    await until(() => side.events.some((x) => x.e.type === "session.state"), "initial session state");
+    side.send({ type: "prompt.submit", id: "t1", text: "continue" });
+    await until(() => side.events.some((x) => x.e.type === "error" && x.e.id === "t1"), "the refused prompt");
+    const error = side.events.find((x) => x.e.type === "error" && x.e.id === "t1")?.e;
+    assert.match(error.message, /restoration was incomplete/);
+    assert.equal(gw.requests.length, 0, "no inference runs after a failed resume");
+    await side.shutdown();
+  } finally {
+    killChildren();
+    await gw.close();
+    fs.rmSync(home, { recursive: true, force: true });
   }
 });
 
