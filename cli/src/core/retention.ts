@@ -36,6 +36,7 @@ export interface RetentionItem {
   sizeBytes: number;
   mtimeMs: number;
   pinned?: boolean;
+  protectionUnknown?: boolean;
   current?: boolean;
   testPollution?: boolean;
   reason?: "expired_age" | "size_cap_exceeded" | "test_pollution";
@@ -68,6 +69,7 @@ export function resolveStateRoot(options: { home?: string; stateDir?: string }):
 
 export interface RetentionPlan {
   reclaimableItems: RetentionItem[];
+  protectionUnknownItems: RetentionItem[];
   reclaimableBytes: number;
   reclaimableCount: number;
   totalScannedBytes: number;
@@ -207,12 +209,12 @@ function recordCompanions(directory: string, names: string[], deadline?: number)
 /** Retain/account for failed first publications and interrupted cleanup without inventing an age grace. */
 function orphanCompanions(
   directory: string, names: string[], records: Map<string, { files: string[]; bytes: number; mtimeMs: number }>,
-  kind: "task" | "session", currentSessionId?: string, deadline?: number,
+  kind: "task" | "session", currentSessionId?: string, deadline?: number, liveIds: ReadonlySet<string> = new Set(),
 ): { items: RetentionItem[]; timedOut: boolean } {
   const present = new Set(names), items: RetentionItem[] = [];
   for (const [id, record] of records) {
     if (deadline && Date.now() >= deadline) return { items, timedOut: true };
-    if (present.has(`${id}.json`) || !/^[A-Za-z0-9._-]{1,160}$/.test(id) || id === "." || id === "..") continue;
+    if (present.has(`${id}.json`) || liveIds.has(id) || !/^[A-Za-z0-9._-]{1,160}$/.test(id) || id === "." || id === "..") continue;
     const primaryFile = record.files[0];
     items.push({ kind, id, primaryFile, primaryIdentity: fileIdentity(primaryFile) ?? undefined,
       recordFile: path.join(directory, `${id}.json`), orphan: true,
@@ -225,6 +227,7 @@ function orphanCompanions(
 interface EnvelopeMetadata {
   workspace?: string;
   pinned: boolean;
+  protectionKnown: boolean;
   sessionId?: string;
   taskId?: string;
   id?: string;
@@ -241,14 +244,14 @@ function readEnvelopeMetadata(
   deadline?: number
 ): { metadata: EnvelopeMetadata; timedOut: boolean } {
   if (deadline && Date.now() >= deadline) {
-    return { metadata: { pinned: false }, timedOut: true };
+    return { metadata: { pinned: true, protectionKnown: false }, timedOut: true };
   }
 
   // Bounded streaming scanner for large legacy/unmigrated files.
   // Avoids buffering multi-megabyte inline messages or allocating memory proportional to file size.
   let fd: number | undefined;
   let timedOut = false;
-  const result: EnvelopeMetadata = { pinned: false };
+  const result: EnvelopeMetadata = { pinned: false, protectionKnown: false };
   const buf = Buffer.alloc(MAX_SCAN_CHUNK_BYTES);
   let unknownMetadata = false;
 
@@ -268,9 +271,11 @@ function readEnvelopeMetadata(
       }
       if (size <= MAX_DIRECT_ENVELOPE_READ_BYTES) {
         const parsed = JSON.parse(small.subarray(0, size).toString("utf8"));
+        const pinKnown = true;
         return { metadata: {
           workspace: typeof parsed.workspacePath === "string" ? parsed.workspacePath : (typeof parsed.workspace === "string" ? parsed.workspace : undefined),
           pinned: Boolean(parsed.pinned),
+          protectionKnown: pinKnown,
           sessionId: typeof parsed.sessionId === "string" ? parsed.sessionId : undefined,
           taskId: typeof parsed.taskId === "string" ? parsed.taskId : undefined,
           id: typeof parsed.id === "string" ? parsed.id : undefined,
@@ -279,6 +284,7 @@ function readEnvelopeMetadata(
       // Positional reads leave fd at offset zero for the streaming fallback.
     }
     let depth = 0;
+    let rootClosed = false;
     let inString = false;
     let escaped = false;
     let key = "";
@@ -301,8 +307,10 @@ function readEnvelopeMetadata(
     };
     const finishPinnedScalar = () => {
       if (!scalar) return;
-      try { result.pinned = Boolean(JSON.parse(scalar)); }
-      catch { unknownMetadata = true; }
+      try {
+        const value = JSON.parse(scalar);
+        result.pinned = Boolean(value);
+      } catch { unknownMetadata = true; result.pinned = true; }
       scalar = ""; key = ""; afterColon = false;
     };
 
@@ -365,6 +373,9 @@ function readEnvelopeMetadata(
 
         if (byte === 123 || byte === 91) { // { or [
           if (depth === 1 && afterColon && key === "pinned") {
+            // Valid JSON arrays and objects are truthy under the established
+            // persisted semantics. The outer JSON parser is intentionally
+            // avoided for large envelopes, so conservatively preserve them.
             result.pinned = true; key = ""; afterColon = false;
           }
           depth++;
@@ -373,7 +384,7 @@ function readEnvelopeMetadata(
         if (byte === 125 || byte === 93) { // } or ]
           if (depth === 1) finishPinnedScalar();
           depth--;
-          if (depth === 0) break;
+          if (depth === 0) { rootClosed = true; break; }
           continue;
         }
 
@@ -393,15 +404,20 @@ function readEnvelopeMetadata(
       }
       if (depth === 0) break;
     }
+    if (!rootClosed || unknownMetadata) result.pinned = true;
+    if (rootClosed && !unknownMetadata) result.protectionKnown = true;
   } catch {
-    // Read errors retain existing defaults
+    // Unknown protection metadata always fails closed. Collection must never
+    // infer an unpinned record from a failed or malformed read.
+    result.pinned = true;
+    result.protectionKnown = false;
   } finally {
     if (fd !== undefined) {
       try { fs.closeSync(fd); } catch {}
     }
   }
 
-  return { metadata: unknownMetadata ? { ...result, pinned: true } : result, timedOut };
+  return { metadata: unknownMetadata ? { ...result, pinned: true, protectionKnown: false } : result, timedOut };
 }
 
 export function scanTasks(tasksDir: string, checkTestPollution: boolean = false, deadline?: number, currentSessionId?: string): { items: RetentionItem[]; timedOut: boolean } {
@@ -418,7 +434,7 @@ export function scanTasks(tasksDir: string, checkTestPollution: boolean = false,
         timedOut = true;
         break;
       }
-      if (!name.endsWith(".json") || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
+      if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
 
       const fullPath = path.join(tasksDir, name);
       const stat = safeStat(fullPath);
@@ -449,7 +465,7 @@ export function scanTasks(tasksDir: string, checkTestPollution: boolean = false,
         primaryIdentity: statIdentity(stat),
         associatedFiles,
         workspace: ws,
-        pinned, current,
+        pinned, protectionUnknown: !metadata.protectionKnown, current,
         sizeBytes: totalSize,
         mtimeMs: stat.mtimeMs,
         testPollution: isPollution,
@@ -472,112 +488,46 @@ export function scanSessions(
   let timedOut = false;
   if (!fs.existsSync(sessionsDir)) return { items, timedOut };
   let entries: string[];
-  try { entries = fs.readdirSync(sessionsDir); }
-  catch { return { items, timedOut }; }
+  try { entries = fs.readdirSync(sessionsDir); } catch { return { items, timedOut }; }
   const companions = recordCompanions(sessionsDir, entries, deadline);
   if (companions.timedOut) return { items: [], timedOut: true };
-  const presentNames = new Set(entries);
-
-  // Fast path: try index.json if present
-  const indexPath = path.join(sessionsDir, "index.json");
-  const knownFromIndex = new Set<string>();
-
-  if (fs.existsSync(indexPath)) {
-    try {
-      const raw = JSON.parse(fs.readFileSync(indexPath, "utf8"));
-      if (raw && raw.version === 1 && typeof raw.sessions === "object") {
-        for (const [cleanId, entry] of Object.entries(raw.sessions as Record<string, any>)) {
-          if (deadline && Date.now() >= deadline) {
-            timedOut = true;
-            break;
-          }
-          if (isCompanionJsonName(`${cleanId}.json`) || !presentNames.has(`${cleanId}.json`)) continue;
-          const primaryFile = path.join(sessionsDir, `${cleanId}.json`);
-          const stat = safeStat(primaryFile);
-          if (!stat) continue;
-
-          // Cached pin/workspace/identity fields are advisory: expiry must use
-          // the current envelope even if an index timestamp appears newer.
-          const { metadata, timedOut: readTimedOut } = readEnvelopeMetadata(primaryFile, stat, deadline);
-          if (readTimedOut) {
-            timedOut = true;
-            break;
-          }
-          const actualId = metadata.sessionId || metadata.taskId || metadata.id || cleanId;
-          const workspace = metadata.workspace;
-          knownFromIndex.add(cleanId);
-          const companion = companions.records.get(cleanId);
-          const associatedFiles = companion?.files ?? [];
-
-          const isCurrent = Boolean(currentSessionId && (currentSessionId === cleanId || currentSessionId === actualId));
-          const isPollution = checkTestPollution ? isTestPollutionPath(workspace) : false;
-
-          items.push({
-            kind: "session",
-            id: actualId,
-            primaryFile,
-            primaryIdentity: statIdentity(stat),
-            associatedFiles,
-            workspace,
-            sizeBytes: stat.size + (companion?.bytes ?? 0),
-            mtimeMs: stat.mtimeMs,
-            pinned: metadata.pinned,
-            current: isCurrent,
-            testPollution: isPollution,
-          });
-        }
-      }
-    } catch {}
+  const liveIds = new Set<string>();
+  for (const name of entries) {
+    if (deadline && Date.now() >= deadline) { timedOut = true; break; }
+    if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
+    const primaryFile = path.join(sessionsDir, name);
+    let stat: fs.Stats;
+    try { stat = fs.lstatSync(primaryFile); } catch { continue; }
+    if (!stat.isFile()) continue;
+    const physicalId = name.slice(0, -".json".length);
+    const { metadata, timedOut: readTimedOut } = readEnvelopeMetadata(primaryFile, stat, deadline);
+    if (readTimedOut) { timedOut = true; break; }
+    const aliases = new Set([physicalId, metadata.taskId, metadata.sessionId, metadata.id]
+      .filter((value): value is string => typeof value === "string" && value.length > 0));
+    for (const alias of aliases) liveIds.add(alias);
+    const associated = new Set<string>();
+    for (const alias of aliases) for (const file of companions.records.get(alias)?.files ?? []) associated.add(file);
+    const associatedFiles = [...associated];
+    const companionBytes = associatedFiles.reduce((total, file) => {
+      try {
+        const companionStat = fs.lstatSync(file);
+        return total + (companionStat.isDirectory() ? computeDirSize(file, deadline) : companionStat.size);
+      } catch { return total; }
+    }, 0);
+    const realId = metadata.sessionId || metadata.taskId || metadata.id || physicalId;
+    const workspace = metadata.workspace;
+    items.push({
+      kind: "session", id: realId, primaryFile, primaryIdentity: statIdentity(stat), associatedFiles,
+      workspace, sizeBytes: stat.size + companionBytes,
+      mtimeMs: Math.max(stat.mtimeMs, ...associatedFiles.map(file => safeStat(file)?.mtimeMs ?? 0)),
+      pinned: metadata.pinned, protectionUnknown: !metadata.protectionKnown,
+      current: Boolean(currentSessionId && aliases.has(currentSessionId)),
+      testPollution: checkTestPollution ? isTestPollutionPath(workspace) : false,
+    });
   }
-
-  // Scan any session files not found in the index
-  try {
-    for (const name of entries) {
-      if (deadline && Date.now() >= deadline) {
-        timedOut = true;
-        break;
-      }
-      if (!name.endsWith(".json") || name === "index.json" || name.startsWith(".corrupt-") || isCompanionJsonName(name)) continue;
-      const cleanId = name.replace(/\.json$/, "");
-      if (knownFromIndex.has(cleanId)) continue;
-
-      const fullPath = path.join(sessionsDir, name);
-      const stat = safeStat(fullPath);
-      if (!stat || !stat.isFile()) continue;
-
-      const companion = companions.records.get(cleanId);
-      const associatedFiles = companion?.files ?? [];
-
-      const { metadata, timedOut: readTimedOut } = readEnvelopeMetadata(fullPath, stat, deadline);
-      if (readTimedOut) {
-        timedOut = true;
-        break;
-      }
-      const realId = metadata.sessionId || metadata.taskId || metadata.id || cleanId;
-      const ws = metadata.workspace;
-      const pinned = metadata.pinned;
-
-      const isCurrent = Boolean(currentSessionId && (currentSessionId === cleanId || currentSessionId === realId));
-      const isPollution = checkTestPollution ? isTestPollutionPath(ws) : false;
-
-      items.push({
-        kind: "session",
-        id: realId,
-        primaryFile: fullPath,
-        primaryIdentity: statIdentity(stat),
-        associatedFiles,
-        workspace: ws,
-        sizeBytes: stat.size + (companion?.bytes ?? 0),
-        mtimeMs: stat.mtimeMs,
-        pinned,
-        current: isCurrent,
-        testPollution: isPollution,
-      });
-    }
-  } catch {}
-
-  const orphans = orphanCompanions(sessionsDir, entries, companions.records, "session", currentSessionId, deadline);
-  items.push(...orphans.items); timedOut ||= orphans.timedOut;
+  const orphans = orphanCompanions(sessionsDir, entries, companions.records, "session", currentSessionId, deadline, liveIds);
+  items.push(...orphans.items);
+  timedOut ||= orphans.timedOut;
   return { items, timedOut };
 }
 
@@ -716,31 +666,42 @@ export function scanFlights(flightsDir: string, deadline?: number): { items: Ret
   const items: RetentionItem[] = [];
   let timedOut = false;
   if (!fs.existsSync(flightsDir)) return { items, timedOut };
-
   try {
-    const files = fs.readdirSync(flightsDir);
-    for (const file of files) {
-      if (deadline && Date.now() >= deadline) {
-        timedOut = true;
-        break;
-      }
+    for (const file of fs.readdirSync(flightsDir)) {
+      if (deadline && Date.now() >= deadline) { timedOut = true; break; }
       if (!file.endsWith(".flightlog")) continue;
       const fullPath = path.join(flightsDir, file);
-      const stat = safeStat(fullPath);
-      if (!stat || !stat.isFile()) continue;
-
-      const flightId = file.replace(/\.flightlog$/, "");
+      let stat: fs.Stats;
+      try { stat = fs.lstatSync(fullPath); } catch { continue; }
+      if (!stat.isFile()) continue;
+      let closed = false;
+      try {
+        // Inspect a bounded tail only. A terminal event is the last non-empty
+        // record, regardless of how many resumed session_start events precede it.
+        const fd = fs.openSync(fullPath, "r");
+        try {
+          const length = Math.min(stat.size, 64 * 1024);
+          const buffer = Buffer.alloc(length);
+          fs.readSync(fd, buffer, 0, length, Math.max(0, stat.size - length));
+          const lines = buffer.toString("utf8").split("\n").filter(line => line.trim());
+          const last = lines.at(-1);
+          if (last) {
+            try {
+              const event = JSON.parse(last);
+              closed = event?.type === "session_end";
+            } catch {}
+          }
+        } finally { fs.closeSync(fd); }
+      } catch {}
       items.push({
-        kind: "flight",
-        id: flightId,
-        primaryFile: fullPath,
-        associatedFiles: [],
-        sizeBytes: stat.size,
-        mtimeMs: stat.mtimeMs,
+        kind: "flight", id: file.slice(0, -".flightlog".length), primaryFile: fullPath,
+        primaryIdentity: statIdentity(stat), associatedFiles: [], sizeBytes: stat.size, mtimeMs: stat.mtimeMs,
+        // A recent unterminated log may have an active writer. Old abandoned
+        // logs remain eligible by age even when they lack a terminal event.
+        current: !closed && Date.now() - stat.mtimeMs < 60 * 60 * 1000,
       });
     }
   } catch {}
-
   return { items, timedOut };
 }
 
@@ -756,6 +717,11 @@ function fileIdentity(file: string): string | null {
 }
 
 function captureRecordIdentities(item: RetentionItem): void {
+  if (item.kind === "flight") {
+    item.fileIdentities = { [item.primaryFile]: fileIdentity(item.primaryFile) };
+    if (item.primaryIdentity !== item.fileIdentities[item.primaryFile]) item.fileIdentities[item.primaryFile] = "changed-during-scan";
+    return;
+  }
   if (item.kind !== "task" && item.kind !== "session") return;
   const recordFile = item.recordFile ?? item.primaryFile;
   const stem = recordFile.replace(/\.json$/, "");
@@ -904,7 +870,7 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
           timedOut = true;
           break;
         }
-        if (survivingBytes <= maxSizeBytes) break;
+        if (survivingBytes <= maxSizeBytes && !(maxSizeBytes === 0 && item.sizeBytes === 0)) break;
         item.reason = "size_cap_exceeded";
         reclaimable.push(item);
         reclaimableSet.add(item.primaryFile);
@@ -933,6 +899,7 @@ export function planRetention(options: RetentionPolicyOptions = {}): RetentionPl
 
   return {
     reclaimableItems: reclaimable,
+    protectionUnknownItems: allItems.filter(item => item.protectionUnknown),
     reclaimableBytes,
     reclaimableCount: reclaimable.length,
     totalScannedBytes,
@@ -1232,7 +1199,10 @@ function executeRetentionLocked(plan: RetentionPlan, options: { dryRun?: boolean
   let deletedCount = 0;
   let deletedBytes = 0;
   const deletedItems: RetentionItem[] = [];
-  const errors: Array<{ path: string; error: string }> = [];
+  const errors: Array<{ path: string; error: string }> = (plan.protectionUnknownItems ?? []).map(item => ({
+    path: item.primaryFile,
+    error: "Protection metadata could not be read; record was preserved",
+  }));
   let timedOut = Boolean(plan.timedOut);
 
   const byKind: Record<RetentionItemKind, { count: number; bytes: number }> = {
@@ -1259,7 +1229,7 @@ function executeRetentionLocked(plan: RetentionPlan, options: { dryRun?: boolean
       continue;
     }
 
-    if (item.kind === "task" || item.kind === "session") {
+    if (item.kind === "task" || item.kind === "session" || item.kind === "flight") {
       const identities = item.fileIdentities;
       if (!identities || Object.entries(identities).some(([file, identity]) => fileIdentity(file) !== identity)) {
         errors.push({ path: item.primaryFile, error: "Record changed since planning; collection skipped" });
@@ -1388,7 +1358,7 @@ function executeRetentionLocked(plan: RetentionPlan, options: { dryRun?: boolean
 
     if (success) {
       if (item.kind === "session") {
-        sessionsRemoved.push(item.id);
+        sessionsRemoved.push(path.basename(item.primaryFile).replace(/\.json$/, ""));
       }
 
       deletedCount++;

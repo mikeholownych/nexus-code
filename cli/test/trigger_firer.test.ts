@@ -48,7 +48,7 @@ const setup = (specs: unknown[], options: { approve?: string[]; maxPending?: num
   const w = fakeWatch();
   world.writeSpecs(specs);
   for (const id of options.approve ?? ["lint"]) world.approve(id);
-  const firer = world.firer({ watch: { watch: w.factory, debounceMs: 100, maxPending: options.maxPending } });
+  const firer = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w.factory, debounceMs: 100, maxPending: options.maxPending } });
   return { world, w, firer };
 };
 
@@ -244,7 +244,7 @@ test("a persisted job outcome is not counted again after the firer restarts", ()
     assert.equal(oldFailures, 1);
 
     firer.closeNow();
-    const restarted = world.firer({ watch: { watch: w.factory, debounceMs: 100 } });
+    const restarted = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w.factory, debounceMs: 100 } });
     world.tick(restarted);
     const after = readTriggerState(pathState);
     assert.equal((after?.limiter as any)?.perTrigger?.[0]?.[1]?.consecutiveFailures, 1, "the same failed job is not replayed into the streak");
@@ -257,7 +257,7 @@ test("a state write failure prevents job submission and a later successful write
   world.writeSpecs([fileSpec("lint", ["src/**/*.ts"])]);
   world.approve("lint");
   let failWrites = false;
-  const firer = world.firer({
+  const firer = world.firer({ elapsedNow: () => world.clock.ms,
     watch: { watch: w.factory, debounceMs: 100 },
     writeState: () => { if (failWrites) throw new Error("injected state write failure"); },
   });
@@ -280,7 +280,7 @@ test("DR214 oversized accounting refuses dispatch and preserves the last saved b
   world.approve("lint");
   const paths = triggerStatePaths(world.paths);
   let oversized = false;
-  const firer = world.firer({
+  const firer = world.firer({ elapsedNow: () => world.clock.ms,
     watch: { watch: w.factory, debounceMs: 100 },
     writeState: doc => writeTriggerState(paths, oversized ? { ...doc, limiter: "x".repeat(16 * 1024 * 1024) } : doc),
   });
@@ -435,7 +435,7 @@ test("the limiter state is private (0600 in a 0700 directory), restored on resta
     firer.closeNow();
     finishJobs(world);
     const w2 = fakeWatch();
-    const second = world.firer({ watch: { watch: w2.factory, debounceMs: 100 } });
+    const second = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w2.factory, debounceMs: 100 } });
     world.tick(second);
     w2.emit(path.join(world.repo, "src"), "again.ts");
     world.tick(second, 500);
@@ -458,13 +458,13 @@ test("a state file that is corrupt, loose or tampered locks every firing until t
       finishJobs(world);
       tamper(path.join(triggerStatePaths(world.paths).dir, "state.json"));
       const w2 = fakeWatch();
-      const second = world.firer({ watch: { watch: w2.factory, debounceMs: 100 } });
+      const second = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w2.factory, debounceMs: 100 } });
       world.tick(second);
       w2.emit(path.join(world.repo, "src"), "again.ts");
       world.tick(second, 500);
       world.tick(second);
       assert.equal(world.jobs.length, 1, "nothing fires on state that cannot be trusted");
-      assert.match(rt(second).lastRefusal?.reason ?? "", /limiter state invalid|restored limiter state was invalid/);
+      assert.match(rt(second).lastRefusal?.reason ?? "", /stored trigger state cannot be used|limiter state invalid|restored limiter state was invalid/);
       queueRelease(triggerStatePaths(world.paths), { workspace: world.repo, id: "lint", limiter: true }, new Date(world.clock.ms));
       world.tick(second, 1_500);
       w2.emit(path.join(world.repo, "src"), "later.ts");
@@ -512,7 +512,7 @@ async function webhookSetup(spec = webhookSpec("hook", "NEXUS_TRIGGER_TEST_HOOK"
   world.env = { NEXUS_TRIGGER_TEST_HOOK: SECRET, ...(options.env ?? {}) };
   world.writeSpecs([spec]);
   world.approve(spec.id);
-  const firer = world.firer({ ...(options.webhook === false ? {} : { webhook: { port: 0, requestTimeoutMs: 1_500 } }), env: world.env });
+  const firer = world.firer({ elapsedNow: () => world.clock.ms, ...(options.webhook === false ? {} : { webhook: { port: 0, requestTimeoutMs: 1_500 } }), env: world.env });
   firer.tick();
   await firer.whenListening();
   return { world, firer, port: firer.webhookAddress()?.port ?? 0, url: hookPath(world.repo, spec.id) };
@@ -610,7 +610,7 @@ test("a non-loopback bind is refused without the flag, and with it unless a secr
     world.env = { ...env };
     world.writeSpecs([webhookSpec("hook", "NEXUS_TRIGGER_TEST_HOOK")]);
     world.approve("hook");
-    const firer = world.firer({ webhook: { port: 0, host: "0.0.0.0", allowNonLoopback: allow } });
+    const firer = world.firer({ elapsedNow: () => world.clock.ms, webhook: { port: 0, host: "0.0.0.0", allowNonLoopback: allow } });
     try {
       firer.tick();
       await firer.whenListening();
@@ -628,7 +628,7 @@ test("a replay of a delivery after a restart is refused: nothing signed before t
   try {
     await firer.close();
     world.clock.ms += 10_000;
-    const second = world.firer({ webhook: { port: 0 }, env: world.env });
+    const second = world.firer({ elapsedNow: () => world.clock.ms, webhook: { port: 0 }, env: world.env });
     second.tick();
     await second.whenListening();
     assert.equal((await post(second.webhookAddress()!.port, url, body, old) as any).status, 401);
@@ -694,7 +694,7 @@ test("DR215 evicts withdrawn history before a live cursor across repeated scans 
     writeTriggerState(paths, doc);
     world.approve("next");
     for (let restart = 0; restart < 2; restart++) {
-      const current = world.firer({ watch: { watch: w.factory } });
+      const current = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w.factory } });
       for (let scan = 0; scan < 2; scan++) {
         world.tick(current);
         assert.equal(current.snapshot().length, 256);
@@ -718,7 +718,7 @@ test("DR215 full live capacity defers new approvals until a slot is released", (
     const save = () => fs.writeFileSync(triggerTrustStorePath(), JSON.stringify({ version: 1, entries }), { mode: 0o600 });
     save();
     const w = fakeWatch();
-    const current = world.firer({ watch: { watch: w.factory, maxTotalDirs: 1024 } });
+    const current = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w.factory, maxTotalDirs: 1024 } });
     world.tick(current);
     assert.equal(current.snapshot().length, 256);
     assert.equal(rt(current, "t-0")?.armed, true);
@@ -731,7 +731,7 @@ test("DR215 full live capacity defers new approvals until a slot is released", (
     assert.equal(w.created(), created);
     assert.equal(rt(current, "t-256"), undefined);
     current.closeNow();
-    const restarted = world.firer({ watch: { watch: w.factory, maxTotalDirs: 1024 } });
+    const restarted = world.firer({ elapsedNow: () => world.clock.ms, watch: { watch: w.factory, maxTotalDirs: 1024 } });
     world.tick(restarted);
     assert.equal(rt(restarted, "t-0")?.armed, true);
     assert.equal(rt(restarted, "t-256"), undefined);
@@ -741,4 +741,23 @@ test("DR215 full live capacity defers new approvals until a slot is released", (
     assert.equal(rt(restarted, "t-1"), undefined);
     assert.equal(readTriggerState(triggerStatePaths(world.paths))!.triggers.length, 256);
   } finally { world.cleanup(); }
+});
+
+
+test("a resumed trigger attempt breaks its prior failure streak before the next admission", () => {
+  const { world, w, firer } = setup([fileSpec("lint", ["src/**/*.ts"])]);
+  try {
+    world.tick(firer);
+    for (let i = 0; i < 2; i++) {
+      change(world, firer, w, `a${i}.ts`);
+      const j = world.jobs.at(-1)!;
+      world.jobs[world.jobs.length - 1] = { ...j, state: "BLOCKED" };
+      world.tick(firer);
+      world.jobs[world.jobs.length - 1] = { ...j, state: "COMPLETE", attempts: [...j.attempts, { n: 1 } as any, { n: 2 } as any] };
+      world.tick(firer);
+    }
+    change(world, firer, w, "last.ts");
+    assert.equal(world.jobs.length, 3);
+    assert.equal(rt(firer).dropped.quarantined, 0);
+  } finally { firer.closeNow(); world.cleanup(); }
 });

@@ -278,7 +278,7 @@ Stay in complete control of changes:
 ### Prerequisites
 - **Linux x86-64** with glibc 2.35+
 - **Node.js** 22.0.0 or higher & `npm`
-- **Rust** 2024 edition (MSRV 1.85.0+, pinned toolchain 1.95.0 in `rust-toolchain.toml`) & `cargo`
+- **Rust** 2024 edition (MSRV 1.88.0+, pinned toolchain 1.95.0 in `rust-toolchain.toml`) & `cargo`
 - **C compiler & linker** (`gcc` or `clang`), `make`, `pkg-config`
 
 ### Build Steps

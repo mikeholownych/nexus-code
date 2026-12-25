@@ -19,6 +19,7 @@ import {
   stateDigest,
   textOf,
   wireToolId,
+  withSystemNotice,
   type NativeFinish,
   type NativeRequest,
   type NativeRequestInput,
@@ -72,7 +73,7 @@ export function buildBedrockRequest(input: NativeRequestInput): NativeRequest {
     if (m.role === "system") {
       const t = textOf(m.content);
       if (!seenNonSystem) { if (t) system.push({ text: t }); }
-      else if (t) push("user", [{ text: `[System notice]\n${t}` }]);
+      else if (t) push("user", [{ text: withSystemNotice(t) }]);
       continue;
     }
     seenNonSystem = true;
@@ -120,6 +121,10 @@ function finishOf(stop: string | undefined, hasTools: boolean): NativeFinish {
   if (stop === "guardrail_intervened" || stop === "content_filtered") return "refusal";
   if (stop === "tool_use" || hasTools) return "tool_calls";
   return "stop";
+}
+
+export function bedrockRefusal(name: string | undefined, ev: any): boolean {
+  return name === "messageStop" && finishOf(ev?.stopReason, false) === "refusal";
 }
 
 function usageOf(u: any): UsageReport | undefined {
@@ -225,7 +230,7 @@ export function bedrockStreamParser(owner: string, onToken?: (t: string) => void
       }
     },
     result() {
-      if (!stopped || open.size > 0) {
+      if (finishOf(stop, false) !== "refusal" && (!stopped || open.size > 0)) {
         return { message: { role: "assistant", content: text || null }, finish: "incomplete", usage, text };
       }
       for (const b of blocks) {

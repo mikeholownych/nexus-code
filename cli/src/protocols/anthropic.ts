@@ -15,6 +15,7 @@ import {
   stateDigest,
   textOf,
   wireToolId,
+  withSystemNotice,
   type NativeFinish,
   type NativeRequest,
   type NativeRequestInput,
@@ -69,7 +70,7 @@ export function buildAnthropicRequest(input: NativeRequestInput): NativeRequest 
     if (m.role === "system") {
       const t = textOf(m.content);
       if (!seenNonSystem) systemParts.push(t);
-      else if (t) push("user", [{ type: "text", text: `[System notice]\n${t}` }]);
+      else if (t) push("user", [{ type: "text", text: withSystemNotice(t) }]);
       continue;
     }
     seenNonSystem = true;
@@ -166,6 +167,10 @@ export function parseAnthropicResponse(data: any, owner: string): NativeResult {
   return assemble(data.content, data.stop_reason, owner, usageOf(data.usage), data.id, data.model);
 }
 
+export function anthropicRefusal(_name: string | undefined, ev: any): boolean {
+  return ev?.type === "message_delta" && ev.delta?.stop_reason === "refusal";
+}
+
 export function anthropicStreamParser(owner: string, onToken?: (t: string) => void): StreamParser {
   const blocks: Block[] = [];
   const open = new Set<number>();
@@ -224,7 +229,7 @@ export function anthropicStreamParser(owner: string, onToken?: (t: string) => vo
       }
     },
     result() {
-      if (!stopped || open.size > 0) {
+      if (stop !== "refusal" && (!stopped || open.size > 0)) {
         return { message: { role: "assistant", content: text || null }, finish: "incomplete", usage, providerRequestId: id, effectiveModel: model, text };
       }
       for (const b of blocks) {

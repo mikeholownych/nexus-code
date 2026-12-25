@@ -119,7 +119,9 @@ export class ConvergenceScheduler {
     for (const u of this.state.units) {
       if (TERMINAL.includes(u.status) || u.status === "RUNNING") continue;
       const deps = u.dependsOn.map((d) => this.unit(d));
-      if (deps.some((d) => !dependencySatisfied(u, d, isolated))) {
+      const independentSources = (u.requires.independentOf ?? []).map((id) => this.unit(id));
+      if (deps.some((d) => !dependencySatisfied(u, d, isolated))
+          || independentSources.some((source) => source.status !== "COMPLETE" && !source.dropped)) {
         u.status = "WAITING_ON_DEPENDENCY";
         delete u.parked;
         continue;
@@ -222,7 +224,9 @@ export class ConvergenceScheduler {
         for (const u of parked) this.block(u, this.waitBound(u, now - waitSince));
         return this.decide();
       }
-      const wakeAt = Math.max(now + this.state.policy.minWaitMs, Math.min(...parked.map((u) => Date.parse(u.parked!.wakeAt!))));
+      const providerWakeAt = Math.min(...parked.map((u) => Date.parse(u.parked!.wakeAt!)));
+      const operatorDeadline = this.state.policy.maxWaitMs === undefined ? Infinity : waitSince + this.state.policy.maxWaitMs;
+      const wakeAt = Math.min(Math.max(now + this.state.policy.minWaitMs, providerWakeAt), operatorDeadline);
       return {
         kind: "wait",
         wakeAt,
@@ -335,6 +339,9 @@ export class ConvergenceScheduler {
   private overrideSelection(u: WorkUnit, now: number): ReturnType<ResourceRegistry["select"]> {
     const r = this.registry.get(u.override!.resourceId);
     if (!r) return { qualified: [], rejected: [{ resourceId: u.override!.resourceId, reasons: ["no longer configured"] }] };
+    if (this.excludedModels(u).has(r.model)) {
+      return { qualified: [], rejected: [{ resourceId: r.id, reasons: [`model ${r.model} is not independent of the work it reviews`] }] };
+    }
     if (this.state.git?.acceptedPlanDigest) {
       const reasons = this.registry.qualifies(r, u.requires, this.excludedModels(u));
       if (reasons.length) return { qualified: [], rejected: [{ resourceId: r.id, reasons }] };
@@ -353,6 +360,7 @@ export class ConvergenceScheduler {
     const out: OptionSpec[] = [];
     for (const r of this.registry.list()) {
       if (exclude.includes(r.id)) continue;
+      if (excluded.has(r.model)) continue;
       if (u.requires.minTrust && this.registry.qualifies(r, { minTrust: u.requires.minTrust }, new Set()).length) continue;
       const overriding = this.registry.qualifies(r, u.requires, excluded);
       if (this.state.git?.acceptedPlanDigest && overriding.length) continue;
@@ -438,7 +446,7 @@ export class ConvergenceScheduler {
     }
     const u = this.state.units.find((x) => x.status === "BLOCKED" && x.blocked?.decision.id === decisionId);
     if (!u) {
-      const opDecision = this.state.blocked?.decisions?.find((d) => d.id === decisionId);
+      const opDecision = this.state.blocked?.decisions?.find((d) => d.id === decisionId && d.unitId === "*");
       if (opDecision) {
         const option = opDecision.options.find((o) => o.id === optionId);
         if (!option) {
@@ -502,6 +510,9 @@ export class ConvergenceScheduler {
     if (action.kind === "assign") {
       const r = this.registry.get(action.resourceId);
       if (!r) throw new DecisionRejected(`Resource ${action.resourceId} is not configured for this operation.`);
+      if (this.excludedModels(u).has(r.model)) {
+        throw new DecisionRejected(`${action.resourceId} uses a model already used by a unit this work must review.`);
+      }
       if (u.requires.minTrust && this.registry.qualifies(r, { minTrust: u.requires.minTrust }, new Set()).length) {
         throw new DecisionRejected(`${action.resourceId} is outside ${u.title}'s trust boundary; that cannot be overridden by a decision.`);
       }
@@ -563,6 +574,7 @@ export class ConvergenceScheduler {
         break;
       case "drop":
         u.dropped = true;
+        u.status = "COMPLETE";
         break;
       case "accept_no_change":
         u.status = "COMPLETE";
@@ -596,6 +608,10 @@ export class ConvergenceScheduler {
         this.state.status = "RUNNING";
         delete this.state.blocked;
       }
+    }
+    if (this.state.blocked?.decisions) {
+      this.state.blocked.decisions = this.state.blocked.decisions.filter((candidate) => candidate.id !== decisionId);
+      if (this.state.blocked.decisions.length === 0) delete this.state.blocked;
     }
     return applied;
   }
@@ -702,7 +718,7 @@ export class ConvergenceScheduler {
         const cur = prev[fp]?.count ?? 0;
         const next = cur + 1;
         u.failureStalls = { [fp]: { count: next, lastAt: at, reason: result.reason.slice(0, 300) } };
-        const limit = this.state.policy.maxStallsPerFingerprint ?? 3;
+        const limit = this.state.policy.maxStallsPerFingerprint ?? 2;
         if (next >= limit) {
           this.block(u, {
             cause: "NOT_CONVERGING",

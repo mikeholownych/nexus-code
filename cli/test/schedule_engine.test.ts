@@ -443,3 +443,42 @@ test("a runner without schedules serves jobs only", async () => {
     assert.equal(listJobs(b.paths).jobs.length, 0);
   } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
 });
+
+
+test("a truncated backlog still dispatches the on-time slot once under both policies", async () => {
+  for (const onMissed of ["report", "run-once"] as const) {
+    for (const trigger of [{ kind: "every", seconds: 300 } as const, { kind: "cron", expr: "*/5 * * * *" } as const]) {
+      const w = world();
+      try {
+        w.put({ trigger, onMissed, state: newScheduleState(iso(T0 + 300_000)) });
+        w.clock.ms = T0 + 21000 * 300_000;
+        w.runner.tick(); w.runner.tick();
+        assert.equal(w.jobs().length, 1);
+        assert.equal(w.jobs()[0]!.origin.kind, "schedule");
+        const origin = w.jobs()[0]!.origin;
+        assert.equal(origin.kind === "schedule" && origin.dueAt, iso(w.clock.ms));
+        assert.equal(w.schedule().state.nextDueAt, iso(w.clock.ms + 300_000));
+      } finally { await w.cleanup(); }
+    }
+  }
+});
+
+test("a resumed blocked job refreshes its delivered attempt without overwriting a later gap", async () => {
+  const { submitRequest } = await import("../src/core/job_runner.js");
+  const w = world();
+  try {
+    w.put(); w.clock.ms = T0 + HOUR; w.runner.tick();
+    await settle(w, ended(w)); w.runner.tick();
+    const job = w.jobs()[0]!;
+    assert.equal(w.schedule().state.lastOutcome, "BLOCKED");
+    submitRequest(w.b.paths, { kind: "resume", jobId: job.id });
+    w.runner.tick(); await settle(w, ended(w)); w.runner.tick();
+    const pointer = readSchedulePointer(w.paths, "hourly")!;
+    assert.equal(pointer.jobId, job.id);
+    assert.equal(pointer.attempts, 2);
+    assert.equal(pointer.outcome, "BLOCKED");
+    w.clock.ms = T0 + 4 * HOUR + 60_000;
+    w.runner.tick();
+    assert.equal(w.jobs().length, 2, "catch-up creates the later job");
+  } finally { await w.cleanup(); }
+});

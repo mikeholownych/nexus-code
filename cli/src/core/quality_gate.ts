@@ -162,17 +162,12 @@ export interface QualityGateResult {
 const REQUIRED_ROLES: readonly QualityReviewerRole[] = ["ai_slop", "security", "code"];
 
 function newest<T extends { startedAt?: string }>(values: readonly T[]): T | undefined {
-  return values.reduce<T | undefined>((best, value) => {
-    if (!best) return value;
-    return Date.parse(value.startedAt ?? "") >= Date.parse(best.startedAt ?? "") ? value : best;
-  }, undefined);
+  // Arrays are append-only durable histories. Wall-clock timestamps can move backwards and are display metadata.
+  return values.at(-1);
 }
 
 function newestDisposition(values: readonly QualityFindingDisposition[]): QualityFindingDisposition | undefined {
-  return values.reduce<QualityFindingDisposition | undefined>((best, value) => {
-    if (!best || Date.parse(value.at) >= Date.parse(best.at)) return value;
-    return best;
-  }, undefined);
+  return values.at(-1);
 }
 
 function submittedReviewsFor(record: QualityChangeRecord, role: QualityReviewerRole): QualityReviewRun[] {

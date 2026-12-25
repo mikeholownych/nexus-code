@@ -74,6 +74,7 @@ export interface WatchBatch {
   droppedPending: number;
   /** Paths that resolved outside the workspace in this window. */
   droppedEscape: number;
+  droppedOverlap?: number;
 }
 
 export interface FileWatcherOptions {
@@ -87,6 +88,9 @@ export interface FileWatcherOptions {
   watch?: WatchFactory;
   /** The clock `drain` is called with (epoch ms). */
   now?: () => number;
+  /** Monotonic elapsed clock, independent of wall-clock adjustments. */
+  elapsedNow?: () => number;
+  isBusy?: () => boolean;
 }
 
 const defaultWatch: WatchFactory = (dir, listener) => fs.watch(dir, { persistent: false }, listener);
@@ -95,6 +99,10 @@ export class FileTriggerWatcher {
   private readonly matchers: RegExp[];
   private readonly watchers = new Map<string, fs.FSWatcher>();
   private readonly pending = new Set<string>();
+  private readonly busy = new Set<string>();
+  private readonly identities = new Map<string, string>();
+  private failures = 0;
+  private retryAt = 0;
   private firstAt: number | undefined;
   private droppedPending = 0;
   private droppedEscape = 0;
@@ -118,7 +126,13 @@ export class FileTriggerWatcher {
 
   /** Watches every directory the globs need that is not watched yet. Called by the runner's tick, cheap when nothing changed. */
   reconcile(): void {
-    if (this.closed || !this.rescan) return;
+    if (this.closed) return;
+    const clock = this.options.elapsedNow?.() ?? Date.now();
+    for (const [dir, identity] of this.identities) {
+      if (this.directoryIdentity(dir) !== identity) { this.detach(dir); this.rescan = true; }
+    }
+    if (!this.rescan && !this.truncated && !this.failures) return;
+    if (clock < this.retryAt) return;
     this.rescan = false;
     const maxDirs = this.options.maxDirs ?? DEFAULT_MAX_DIRS;
     const roots = new Map<string, number>();
@@ -127,75 +141,67 @@ export class FileTriggerWatcher {
       const root = path.join(this.options.workspace, ...prefix);
       roots.set(root, Math.max(roots.get(root) ?? 0, depth));
     }
+    const desired = new Set<string>();
     const walk: Array<[string, number]> = [...roots.entries()];
+    const visited = new Map<string, number>();
+    const currentErrors: string[] = [];
+    const note = (message: string) => { if (currentErrors.length < MAX_ERRORS && !currentErrors.includes(message)) currentErrors.push(message); };
     for (let i = 0; i < walk.length; i++) {
       const [dir, depth] = walk[i]!;
-      if (hasSymlinkComponent(this.options.workspace, dir)) {
-        this.note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: symbolic link in path`);
-        continue;
+      if (visited.has(dir) && visited.get(dir)! >= depth) continue;
+      visited.set(dir, depth);
+      if (hasSymlinkComponent(this.options.workspace, dir)) { note(`cannot watch ${path.relative(this.options.workspace, dir)}: symbolic link in path`); continue; }
+      let target = dir;
+      while (isInside(target, this.options.workspace) && !safeWatchDirectory(this.options.workspace, target)) {
+        if (target === this.options.workspace) break;
+        target = path.dirname(target);
       }
-      let watchDir = dir;
-      let rootMissing = false;
-      try {
-        if (!fs.statSync(dir).isDirectory()) {
-          this.note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: not a directory`);
-          continue;
-        }
-      } catch (error) {
-        const code = (error as NodeJS.ErrnoException).code;
-        if (code !== "ENOENT" && code !== "ENOTDIR") {
-          this.note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: ${code ?? "error"}`);
-          continue;
-        }
-        rootMissing = true;
-        watchDir = path.dirname(dir);
-        while (isInside(watchDir, this.options.workspace)) {
-          try {
-            if (fs.statSync(watchDir).isDirectory()) break;
-          } catch { /* walk up to the nearest directory that exists */ }
-          const parent = path.dirname(watchDir);
-          if (parent === watchDir) break;
-          watchDir = parent;
-        }
-        if (!isInside(watchDir, this.options.workspace)) {
-          this.note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: no existing parent inside the workspace`);
-          continue;
-        }
-      }
-      const safeWatchDir = safeWatchDirectory(this.options.workspace, watchDir);
-      if (!safeWatchDir) {
-        this.note(`cannot watch ${path.relative(this.options.workspace, watchDir) || "."}: path is not a real directory inside the workspace`);
-        continue;
-      }
-      watchDir = safeWatchDir;
-      if (!this.watchers.has(watchDir)) {
-        if (this.watchers.size >= maxDirs || !this.options.budget.take()) {
-          this.truncated = true;
-          this.note(`watching stopped at ${this.watchers.size} directories (limit ${maxDirs}, shared limit ${this.options.budget.max}); changes in the others are not seen`);
-          continue;
-        }
-        if (!this.attach(watchDir)) {
-          this.options.budget.give(1);
-          continue;
-        }
-      }
-      // Watch the nearest existing parent only to notice a missing literal prefix appearing. The next rename event
-      // requests a rescan, which will attach the exact glob root and walk its descendants.
-      if (rootMissing) continue;
+      const safe = safeWatchDirectory(this.options.workspace, target);
+      if (!safe) { note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: not a safe directory`); continue; }
+      desired.add(safe);
+      // Bound the walk as well as the handles.
+      if (desired.size > maxDirs) break;
+      // Revisit fallback roots even if a rename notification was missed.
+      if (target !== dir) { this.rescan = true; continue; }
       if (depth <= 0) continue;
-      let entries: fs.Dirent[];
       try {
-        entries = fs.readdirSync(watchDir, { withFileTypes: true });
-      } catch (error) {
-        this.note(`cannot read ${path.relative(this.options.workspace, dir) || "."}: ${(error as NodeJS.ErrnoException).code ?? "error"}`);
-        continue;
-      }
-      for (const entry of entries) {
-        // A symbolic link is never followed: what it points at is not the workspace's own tree.
-        if (!entry.isDirectory() || entry.isSymbolicLink() || EXCLUDED_SEGMENTS.includes(entry.name)) continue;
-        walk.push([path.join(dir, entry.name), depth - 1]);
-      }
+        for (const entry of fs.readdirSync(safe, { withFileTypes: true })) {
+          if (entry.isDirectory() && !entry.isSymbolicLink() && !EXCLUDED_SEGMENTS.includes(entry.name))
+            walk.push([path.join(dir, entry.name), depth - 1]);
+        }
+      } catch (error) { note(`cannot read ${dir}: ${(error as NodeJS.ErrnoException).code ?? "error"}`); }
     }
+    // Release obsolete fallback watches before acquiring their replacement slots.
+    for (const dir of this.watchers.keys()) if (!desired.has(dir)) this.detach(dir);
+    this.truncated = false;
+    let failed = false;
+    for (const dir of desired) {
+      if (this.watchers.has(dir)) continue;
+      if (this.watchers.size >= maxDirs || !this.options.budget.take()) { this.truncated = true; continue; }
+      if (!this.attach(dir)) { this.options.budget.give(1); failed = true; }
+    }
+    if (this.truncated) note(`watching stopped at ${this.watchers.size} directories (limit ${maxDirs}, shared limit ${this.options.budget.max}); changes in the others are not seen`);
+    if (failed) for (const error of this.errors) note(error);
+    this.errors.splice(0, this.errors.length, ...currentErrors);
+    this.failures = failed ? this.failures + 1 : 0;
+    this.retryAt = failed ? clock + Math.min(30_000, 250 * 2 ** Math.min(this.failures - 1, 7)) : 0;
+  }
+
+  private directoryIdentity(dir: string): string | undefined {
+    try {
+      if (safeWatchDirectory(this.options.workspace, dir) !== dir) return undefined;
+      const stat = fs.statSync(dir);
+      return `${stat.dev}:${stat.ino}`;
+    } catch { return undefined; }
+  }
+
+  private detach(dir: string): void {
+    const watcher = this.watchers.get(dir);
+    if (!watcher) return;
+    this.watchers.delete(dir);
+    this.identities.delete(dir);
+    try { watcher.close(); } catch { /* already closed */ }
+    this.options.budget.give(1);
   }
 
   private attach(dir: string): boolean {
@@ -206,20 +212,27 @@ export class FileTriggerWatcher {
         this.note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: path is not a real directory inside the workspace`);
         return false;
       }
-      const watcher = watch(safeDir, (event, name) => this.onEvent(safeDir, event, name));
+      const identity = this.directoryIdentity(safeDir);
+      if (!identity) return false;
+      const watcher = watch(safeDir, (event, name) => {
+        if (this.watchers.get(safeDir) === watcher) this.onEvent(safeDir, event, name);
+      });
       // Recheck after attachment so a path replaced during the filesystem call is closed immediately.
-      if (safeWatchDirectory(this.options.workspace, safeDir) !== safeDir) {
+      if (this.directoryIdentity(safeDir) !== identity) {
         watcher.close();
         this.note(`cannot watch ${path.relative(this.options.workspace, safeDir) || "."}: path changed while attaching`);
         return false;
       }
       watcher.on("error", (error: NodeJS.ErrnoException) => {
         this.note(`watching ${path.relative(this.options.workspace, safeDir) || "."} failed: ${error.code ?? error.message}`);
-        watcher.close();
-        this.watchers.delete(safeDir);
-        this.options.budget.give(1);
+        if (this.watchers.get(safeDir) !== watcher) return;
+        this.detach(safeDir);
+        this.rescan = true;
+        this.failures++;
+        this.retryAt = (this.options.elapsedNow?.() ?? Date.now()) + Math.min(30_000, 250 * 2 ** Math.min(this.failures - 1, 7));
       });
       this.watchers.set(safeDir, watcher);
+      this.identities.set(safeDir, identity);
       return true;
     } catch (error) {
       this.note(`cannot watch ${path.relative(this.options.workspace, dir) || "."}: ${(error as NodeJS.ErrnoException).code ?? (error as Error).message}`);
@@ -239,21 +252,28 @@ export class FileTriggerWatcher {
       this.droppedEscape++;
       return;
     }
+    if (this.options.isBusy?.()) {
+      if (this.busy.size < (this.options.maxPending ?? DEFAULT_MAX_PENDING)) this.busy.add(relative);
+      else this.droppedPending++;
+      this.firstAt ??= this.options.elapsedNow?.() ?? this.options.now?.() ?? Date.now();
+      return;
+    }
     if (this.pending.has(relative)) return;
     if (this.pending.size >= (this.options.maxPending ?? DEFAULT_MAX_PENDING)) {
       this.droppedPending++;
       return;
     }
     this.pending.add(relative);
-    this.firstAt ??= this.options.now?.() ?? Date.now();
+    this.firstAt ??= this.options.elapsedNow?.() ?? this.options.now?.() ?? Date.now();
   }
 
   /** The batch of the window that has ended (its first event is `debounceMs` old), or undefined. Resets the window. */
   drain(nowMs: number): WatchBatch | undefined {
     if (this.closed) return undefined;
     const drops = this.droppedPending > 0 || this.droppedEscape > 0;
-    if (this.firstAt === undefined ? !drops : nowMs - this.firstAt < (this.options.debounceMs ?? DEFAULT_DEBOUNCE_MS)) return undefined;
-    const batch: WatchBatch = { paths: [...this.pending].sort(), droppedPending: this.droppedPending, droppedEscape: this.droppedEscape };
+    if (this.firstAt === undefined ? !drops : (this.options.elapsedNow?.() ?? nowMs) - this.firstAt < (this.options.debounceMs ?? DEFAULT_DEBOUNCE_MS)) return undefined;
+    const batch: WatchBatch = { paths: [...this.pending].sort(), droppedPending: this.droppedPending, droppedEscape: this.droppedEscape, ...(this.busy.size ? { droppedOverlap: this.busy.size } : {}) };
+    this.busy.clear();
     this.pending.clear();
     this.firstAt = undefined;
     this.droppedPending = 0;
@@ -273,6 +293,8 @@ export class FileTriggerWatcher {
       try { watcher.close(); } catch { /* already closed */ }
     }
     this.options.budget.give(this.watchers.size);
+    this.identities.clear();
+    this.busy.clear();
     this.watchers.clear();
     this.pending.clear();
   }
