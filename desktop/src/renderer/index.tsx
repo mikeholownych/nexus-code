@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { Modal } from "./modal.js";
 import { Workbench } from "./workbench.js";
 import { createRoot } from "react-dom/client";
 import type { DesktopBridge } from "../preload/index.js";
@@ -8,6 +9,12 @@ import type { Profile } from "../ssh/profiles.js";
 declare global { interface Window { nexusDesktop: DesktopBridge } }
 const api = window.nexusDesktop;
 type Reply<T> = { ok: true; value: T } | { ok: false; error: string };
+type EndpointIdentity = ["local"] | ["ssh", string, string, number, string?];
+function workspaceKeyFor(endpoint: EndpointIdentity, root: string): string { return JSON.stringify([endpoint, root]); }
+function workspaceKeyForWorktree(key: string, root: string): string {
+  try { const parsed = JSON.parse(key) as [EndpointIdentity, string]; return workspaceKeyFor(parsed[0], root); }
+  catch { return workspaceKeyFor(["local"], root); }
+}
 async function call<T>(request: Promise<unknown>): Promise<T> {
   const result = await request as Reply<T>;
   if (!result.ok) throw new Error(result.error);
@@ -47,7 +54,7 @@ function App() {
         <h2>Workspace</h2>
         <button disabled={busy || !!root} onClick={() => void run(async () => {
           const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.openLocal());
-          setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("local:" + result.display); setPosture(result.posture); setStatus("Local workspace connected");
+          setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey(workspaceKeyFor(["local"], result.display)); setPosture(result.posture); setStatus("Local workspace connected");
         })}>Open local folder</button>
         {root && <><p className="path">{root}</p><button disabled={busy} onClick={() => void run(async () => {
           await call(api.close()); setRoot(""); setRemote(false); setHostLabel("Local"); setPosture(null); setStatus("Disconnected");
@@ -68,7 +75,7 @@ function App() {
               setConnecting(true); setStatus("Connecting");
               try {
                 const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.connectProfile(p.id));
-                setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey("ssh:" + p.id + ":" + result.display); setRemote(true); setHostLabel(p.name + " (" + p.host + ")"); setPosture(result.posture); setStatus("SSH workspace connected");
+                setWorkspaceUri(result.root); setRoot(result.display); setWorkspaceKey(workspaceKeyFor(["ssh", p.user, p.host, p.port, p.key], result.display)); setRemote(true); setHostLabel(p.name + " (" + p.host + ")"); setPosture(result.posture); setStatus("SSH workspace connected");
               } finally { setConnecting(false); }
             })}>Connect</button>
             <button disabled={busy} onClick={() => setEditing(p)}>Edit</button>
@@ -96,11 +103,11 @@ function App() {
     <Workbench connected={!!root} hostLabel={hostLabel} display={root} root={workspaceUri} workspaceKey={workspaceKey} switchWorktree={async path => {
       try {
         const result = await call<{ display: string; root: string; posture: Output<"workspace.open">["posture"] }>(api.switchWorktree(path));
-        setWorkspaceKey(k => k.slice(0, k.length - root.length) + result.display);
+        setWorkspaceKey(k => workspaceKeyForWorktree(k, result.display));
         setRoot(result.display); setWorkspaceUri(result.root); setPosture(result.posture); setStatus("Worktree connected");
       } catch (e) { setStatus(String(e)); }
     }} hosts={hosts} policy={policy} report={setStatus} />
-    {editing && <div className="overlay"><form className="dialog" role="dialog" aria-modal="true" aria-label="SSH profile"
+    {editing && <Modal label="SSH profile" close={() => setEditing(null)}><form
       onSubmit={e => { e.preventDefault(); void run(saveProfile); }}>
       <h2>SSH profile</h2>
       {(["name", "host", "user", "directory", "identity"] as const).map(k => <label key={k}>{k}
@@ -111,7 +118,7 @@ function App() {
         <option value="">None</option>{profiles.filter(p => p.id !== editing.id && !p.jumpId).map(p => <option key={p.id} value={p.id}>{p.name}</option>)}
       </select></label>
       <div className="actions"><button disabled={busy}>Save</button><button type="button" onClick={() => setEditing(null)}>Cancel</button></div>
-    </form></div>}
+    </form></Modal>}
   </main>;
 }
 createRoot(document.getElementById("root")!).render(<App />);

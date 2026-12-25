@@ -38,10 +38,22 @@ export class Tests {
       partial ||= queue.length > 0;
     } else {
       try {
-        const { stdout } = await exec("cargo", ["test", "--", "--list"], { cwd: this.workspace.displayPath, timeout: 30000, maxBuffer: 750000 });
-        for (const line of stdout.split("\n")) {
-          const match = /^(.+): test$/.exec(line);
-          if (match) add(match[1], "cargo", ["test", match[1], "--", "--exact"]);
+        const metadata = JSON.parse((await exec("cargo", ["metadata", "--no-deps", "--format-version", "1"],
+          { cwd: this.workspace.displayPath, timeout: 30000, maxBuffer: 750000 })).stdout) as {
+            packages: { name: string; targets: { name: string; kind: string[]; test: boolean }[] }[] };
+        for (const pkg of metadata.packages) for (const target of pkg.targets) {
+          if (!target.test) continue;
+          const kind = target.kind.includes("bin") ? "--bin" : target.kind.includes("lib") ? "--lib" :
+            target.kind.includes("test") ? "--test" : target.kind.includes("example") ? "--example" : target.kind.includes("bench") ? "--bench" : undefined;
+          if (!kind) continue;
+          const selector = kind === "--lib" ? [kind] : [kind, target.name];
+          const { stdout } = await exec("cargo", ["test", "--package", pkg.name, ...selector, "--", "--list"],
+            { cwd: this.workspace.displayPath, timeout: 30000, maxBuffer: 750000 });
+          for (const line of stdout.split("\n")) {
+            const match = /^(.+): test$/.exec(line);
+            if (match) add(`${pkg.name}:${target.name}:${match[1]}`, "cargo",
+              ["test", "--package", pkg.name, ...selector, match[1], "--", "--exact"]);
+          }
         }
       } catch { throw new DesktopError("unavailable", "Cargo test discovery unavailable"); }
     }

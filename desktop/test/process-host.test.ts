@@ -63,7 +63,7 @@ test("TypeScript and Rust discovery run passing and failing fixtures", { timeout
     await fs.writeFile(path.join(dir, "src/lib.rs"), '#[test] fn pass() {}\n#[test] fn fail() { panic!("expected"); }\n');
     const rust = await tests.discover("rust");
     for (const [label, expected] of [["pass", "complete"], ["fail", "failed"]]) {
-      const target = rust.targets.find(t => t.label === label); assert.ok(target);
+      const target = rust.targets.find(t => t.label.endsWith(`:${label}`)); assert.ok(target);
       assert.equal((await wait(tests.run(target.id).stream)).status, expected);
     }
   } finally { streams.close(); await fs.rm(dir, { recursive: true, force: true }); }

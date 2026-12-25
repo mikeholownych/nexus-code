@@ -13,7 +13,7 @@ try:
     if os.path.realpath(base) != base: fail("invalid")
     lock = open(os.path.join(base, ".install-lock"), "a")
     fcntl.flock(lock, fcntl.LOCK_EX)
-    def verify(directory):
+    def verify(directory, check_modes=True):
         mp = os.path.join(directory, "manifest.json")
         sp = os.path.join(directory, "manifest.sig")
         for p in (directory, mp, sp):
@@ -34,7 +34,7 @@ try:
             if not re.fullmatch("[a-zA-Z0-9_@./-]+", name) or any(x in ("",".","..") for x in name.split("/")) or name in seen: raise ValueError("path")
             seen.add(name)
             p = os.path.join(directory, name)
-            if os.path.realpath(p) != p or not os.path.isfile(p) or os.path.getsize(p) != f["size"]: raise ValueError("file")
+            if os.path.realpath(p) != p or not os.path.isfile(p) or os.path.getsize(p) != f["size"] or (check_modes and bool(os.stat(p).st_mode & 0o111) != bool(f.get("executable"))): raise ValueError("file")
             h = hashlib.sha256()
             with open(p,"rb") as src:
                 for b in iter(lambda:src.read(1024*1024), b""): h.update(b)
@@ -91,7 +91,7 @@ try:
                     p = os.path.join(stage,n)
                     os.makedirs(os.path.dirname(p), mode=0o700, exist_ok=True)
                     with open(p,"xb") as out: shutil.copyfileobj(archive.extractfile(member),out)
-            m = verify(stage)
+            m = verify(stage, False)
             allowed = {"manifest.json","manifest.sig"} | {f["path"] for f in m["files"]}
             if seen != allowed: raise ValueError("inventory")
             for f in m["files"]: os.chmod(os.path.join(stage,f["path"]), 0o700 if f["executable"] else 0o600)
