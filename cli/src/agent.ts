@@ -1,3 +1,4 @@
+import { firstChatModel } from "./model_catalog.js";
 import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -6403,7 +6404,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.pendingModelDetection = (async () => {
       try {
         const models = await this.client.listModels();
-        if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+        const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
       } catch {
         // Keep the placeholder; the request will surface the connection problem.
       }
@@ -6417,7 +6419,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.modelDetectionDeferred = false;
     try {
       const models = await this.client.listModels();
-      if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+      const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
     } catch {
       // Keep the placeholder; the request will surface the connection problem.
     }

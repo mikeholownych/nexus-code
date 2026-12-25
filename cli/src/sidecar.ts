@@ -136,7 +136,7 @@ import { SlashHost, SlashOutcome, SlashSpec, errorText, findSlash, secondaryWork
 import { routeSlash } from "./slash/router.js";
 import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
-import { cancelLocalEndpointSetup, clearLocalEndpointSetup, clearLocalEndpointSetupAfterSelectionFailure, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
+import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
@@ -533,8 +533,8 @@ export class SidecarServer {
   /** Switching models between turns is the operator's choice; during a turn it is refused like any command. */
   private modelSelect(id: string, provider: string, model: string): void {
     if (this.rejectBusy(id)) return;
-    const r = selectModel(this.app.getAgent(), this.app.getConfig(), { provider, model });
-    if (!r.ok && provider === "appliance") clearLocalEndpointSetupAfterSelectionFailure();
+    const r = selectModel(this.app.getAgent(), this.app.getConfig(), { provider, model }, id);
+    if (!r.ok && provider === "appliance") clearLocalEndpointSetup(id);
     this.emit({ type: "model.result", id, success: r.ok, message: r.message });
     if (r.ok) this.emitSessionState();
   }
