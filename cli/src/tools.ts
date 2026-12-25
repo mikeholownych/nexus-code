@@ -886,6 +886,9 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
 
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
+// Keep client outstanding requests below the worker's bounded response lanes.
+const RPC_CLIENT_ORDINARY_LIMIT = 32;
+const RPC_CLIENT_CONTROL_LIMIT = 2;
 
 let unsandboxedCommandWarningEmitted = false;
 
@@ -1434,7 +1437,7 @@ export class RustCoreBridge {
     const daemon = channel.process;
     if (!daemon?.stdin || daemon.stdin.destroyed) return;
     try {
-      daemon.stdin.write(JSON.stringify({ id: this.nextRequestId++, method: "cancel", params: { request_id: requestId } }) + "\n");
+      daemon.stdin.write(JSON.stringify({ method: "cancel", params: { request_id: requestId } }) + "\n");
     } catch {}
   }
 
@@ -1478,6 +1481,13 @@ export class RustCoreBridge {
       }
     }
 
+    const control = toolName === "cancel" || toolName === "end_background";
+    const outstanding = [...channel.pending.values()].filter((request) =>
+      (request.toolName === "cancel" || request.toolName === "end_background") === control
+    ).length;
+    if (outstanding >= (control ? RPC_CLIENT_CONTROL_LIMIT : RPC_CLIENT_ORDINARY_LIMIT)) {
+      return { success: false, output: "", error: "RPC client busy; request was not started, retry later" };
+    }
     const id = this.nextRequestId++;
     const deadlines = rpcDeadlines(toolName, args);
     // The runner's deadline is stated explicitly (never left to the Rust default) so the two timers cannot disagree.

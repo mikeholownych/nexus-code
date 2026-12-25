@@ -427,3 +427,26 @@ test("a FIFO filesystem RPC is refused without retiring its Rust worker", { skip
     bridge.shutdown();
   }
 });
+
+test("client admission bounds outstanding requests before sending more", { timeout: 15_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const pending: Promise<unknown>[] = [];
+  try {
+    for (let i = 0; i < 32; i++) {
+      pending.push((bridge as any).executeViaRpc("read_file", { path: "example" }, { ignoreTurnSignal: true }));
+    }
+    const channel = (bridge as any).channels.primary;
+    const deadline = Date.now() + 5000;
+    while (channel.pending.size < 32 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(channel.pending.size, 32);
+    const refused = await (bridge as any).executeViaRpc("read_file", { path: "example" }, { ignoreTurnSignal: true });
+    assert.equal(refused.success, false);
+    assert.match(refused.error, /not started|client busy/);
+    assert.equal(channel.pending.size, 32);
+  } finally {
+    bridge.shutdown();
+    await Promise.allSettled(pending);
+  }
+});

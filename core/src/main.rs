@@ -229,7 +229,8 @@ fn execute_request(
 // Bound both input allocation and the number of requests awaiting execution or output.
 const RPC_LINE_CAP: usize = 16 * 1024 * 1024;
 const RPC_IN_FLIGHT: usize = 64;
-const RPC_CONTROL_IN_FLIGHT: usize = 4;
+// Covers cancellation notifications for the bounded CLI ordinary requests.
+const RPC_CONTROL_IN_FLIGHT: usize = 64;
 const RPC_RESPONSE_QUEUE: usize = 64;
 
 fn admit_rpc(
@@ -273,11 +274,27 @@ async fn read_rpc_line(
 ) -> std::io::Result<usize> {
     use tokio::io::{AsyncBufReadExt, AsyncReadExt};
     line.clear();
-    let size = reader
+    let size = (&mut *reader)
         .take(RPC_LINE_CAP as u64 + 1)
         .read_until(b'\n', line)
         .await?;
     if size > RPC_LINE_CAP {
+        // Consume the rest of this frame without allocating it. The next
+        // request can still be processed after an oversized frame.
+        if !line.ends_with(b"\n") {
+            loop {
+                let available = reader.fill_buf().await?;
+                if available.is_empty() {
+                    break;
+                }
+                let end = available.iter().position(|byte| *byte == b'\n');
+                let consumed = end.map_or(available.len(), |index| index + 1);
+                reader.consume(consumed);
+                if end.is_some() {
+                    break;
+                }
+            }
+        }
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,
             "RPC line exceeds byte limit",
@@ -299,12 +316,14 @@ async fn run_rpc_async(workspace: &Path) {
     // Rejections have their own bounded lane so a full ordinary response queue
     // cannot terminate the daemon or prevent cancellation from being read.
     let (rejections, mut rejected) = mpsc::channel::<RpcResponse>(RPC_RESPONSE_QUEUE);
+    let (control_responses, mut control_output) = mpsc::channel::<RpcResponse>(RPC_RESPONSE_QUEUE);
     tokio::spawn(async move {
         let mut stdout = tokio::io::stdout();
         loop {
             let response = tokio::select! {
                 response = output.recv() => response,
                 response = rejected.recv() => response,
+                response = control_output.recv() => response,
             };
             let Some(response) = response else { break };
             let Ok(mut json) = serde_json::to_vec(&response) else {
@@ -340,6 +359,17 @@ async fn run_rpc_async(workspace: &Path) {
         match read_rpc_line(&mut reader, &mut line).await {
             Ok(0) => break,
             Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::InvalidData => {
+                let response = RpcResponse {
+                    id: None,
+                    result: None,
+                    error: Some(err.to_string()),
+                };
+                if !queue_rejection(&rejections, response) {
+                    shutdown_and_exit(1).await;
+                }
+                continue;
+            }
             Err(_) => shutdown_and_exit(1).await,
         }
         if line.iter().all(u8::is_ascii_whitespace) {
@@ -371,14 +401,22 @@ async fn run_rpc_async(workspace: &Path) {
             }
         };
         let ws = Arc::clone(&ws);
-        let responses = responses.clone();
+        let responses = if matches!(req.method.as_str(), "cancel" | "end_background") {
+            control_responses.clone()
+        } else {
+            responses.clone()
+        };
         tokio::spawn(async move {
             let _permit = permit;
             let RpcRequest { id, method, params } = req;
+            let notification = method == "cancel" && id.is_none();
             let key = id.as_ref().map(|v| v.to_string());
             let result =
                 tokio::task::spawn_blocking(move || execute_request(&method, params, &ws, key))
                     .await;
+            if notification {
+                return;
+            }
             let response = match result {
                 Ok(Ok(result)) => RpcResponse {
                     id,
@@ -521,6 +559,23 @@ mod rpc_limit_tests {
         let err = read_rpc_line(&mut reader, &mut line).await.unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         assert_eq!(line.len(), RPC_LINE_CAP + 1);
+    }
+
+    #[tokio::test]
+    async fn oversized_frame_does_not_consume_the_next_request() {
+        let mut data = vec![b'x'; RPC_LINE_CAP + 100];
+        data.extend_from_slice(b"\n{\"id\":1}\n");
+        let mut reader = tokio::io::BufReader::new(data.as_slice());
+        let mut line = Vec::new();
+        assert_eq!(
+            read_rpc_line(&mut reader, &mut line)
+                .await
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::InvalidData
+        );
+        read_rpc_line(&mut reader, &mut line).await.unwrap();
+        assert_eq!(line, b"{\"id\":1}\n");
     }
 
     #[tokio::test]
