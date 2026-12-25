@@ -1,3 +1,4 @@
+import { withHunkSealGuard } from "./core/hunk_feedback.js";
 import type { SessionDiffTracker } from "./core/session_diff.js";
 import { execFileSync, execSync, spawnSync } from "node:child_process";
 import * as path from "node:path";
@@ -289,7 +290,7 @@ export function commitChanges(
   options: CommitOptions = {},
 ): { success: boolean; hash?: string; code?: string; committedPaths?: string[]; error?: string } {
   try {
-    return withGitMutationGuard(workspace, () => {
+    return withHunkSealGuard(workspace, () => withGitMutationGuard(workspace, () => {
       const pin = trustedGitArgs(workspace);
       const gitEnv = pathspecEnv();
 
@@ -432,7 +433,7 @@ export function commitChanges(
         stdio: ["pipe", "pipe", "ignore"],
       }).trim();
       return { success: true, hash };
-    }, { locksDir: options.locksDir });
+    }, { locksDir: options.locksDir }));
   } catch (err: any) {
     return {
       success: false,
