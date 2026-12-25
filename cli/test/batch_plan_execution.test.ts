@@ -102,6 +102,9 @@ test("operator-approved checks run through the durable batch runner only once", 
   const repeat = await batch.runAcceptedPlan(plans, draft.id, draft.digest);
   assert.equal(repeat.id, first.id);
   assert.equal(attempts, 1);
+  options.store!.manager.deleteTaskState(first.id);
+  await assert.rejects(batch.runAcceptedPlan(plans, draft.id, draft.digest), /already admitted.*operation is missing/);
+  assert.equal(attempts, 1, "a missing admitted operation must never dispatch a second execution");
 });
 
 test("changed-path conditions survive plan normalization and operation mapping", () => {

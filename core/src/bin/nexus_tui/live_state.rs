@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use crate::models::{AuthInfo, Connect, ConnectIntent, Fetch, Picker, PickerIntent, Step};
+use crate::protocol::child_detail::{ChildDetail, ChildKey};
 use crate::protocol::{
     Catalog, Command, Event, ReceiptSection, Review, Secret, SlashSpec, hello_mismatch,
 };
@@ -263,6 +264,7 @@ pub struct Session {
     pub context_tokens: Option<u64>,
     pub context_limit: Option<u64>,
     pub endpoint_kind: Option<String>,
+    pub role_routes: Vec<crate::protocol::RoleRouteInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -438,6 +440,28 @@ pub enum ReviewFocus {
 pub enum ReviewMutation {
     ToggleReviewed(String),
     RevertFile(String),
+    Hunk(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Default, serde::Deserialize)]
+pub struct HunkReview {
+    #[serde(default)]
+    pub(super) anchors: Vec<HunkAnchor>,
+    #[serde(default)]
+    pub(super) feedback: Vec<serde_json::Value>,
+    #[serde(default)]
+    pub(super) edits: Vec<serde_json::Value>,
+    #[serde(skip)]
+    pub(super) comment: Option<(String, String)>,
+    #[serde(skip)]
+    pub(super) confirmation: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, serde::Deserialize)]
+pub(super) struct HunkAnchor {
+    id: String,
+    path: String,
+    index: usize,
 }
 
 /// Multi-file session diff review state (file tree, ownership, validation linkage, safe revert).
@@ -452,6 +476,7 @@ pub struct SessionReviewData {
     pub show_sidebar: bool,
     pub stale: bool,
     pub pending_revert: Option<String>,
+    pub hunk: HunkReview,
     pub action_request: Option<(String, ReviewMutation)>,
     pub banner: Option<(Tone, String)>,
 }
@@ -765,6 +790,8 @@ impl Gate {
 }
 
 pub struct LiveState {
+    pub child_detail: Option<ChildDetail>,
+    child_stream_supported: bool,
     pub plan: Vec<crate::protocol::PlanPhase>,
     pub session_files: Option<crate::protocol::SessionFiles>,
     pub waiver: Option<crate::protocol::Waiver>,
@@ -858,6 +885,8 @@ pub struct LiveState {
 impl LiveState {
     pub fn new() -> Self {
         LiveState {
+            child_detail: None,
+            child_stream_supported: false,
             plan: Vec::new(),
             session_files: None,
             waiver: None,
@@ -1020,7 +1049,7 @@ impl LiveState {
             }
             PickerIntent::Select { provider, model } => {
                 self.overlay = None;
-                let id = self.next_id('x');
+                let id = local_setup_id.unwrap_or_else(|| self.next_id('x'));
                 self.transcript
                     .push(Entry::Command(format!("/model {provider} {model}")));
                 Some(Action::Send(Command::ModelSelect {
@@ -1030,6 +1059,10 @@ impl LiveState {
                 }))
             }
             PickerIntent::Connect(at) => {
+                if let Some(id) = local_setup_id {
+                    self.outbox
+                        .push(Action::Send(Command::ProviderLocalCancel { id }));
+                }
                 let (flow, intent) = Connect::new(providers, at.as_deref());
                 self.overlay = Some(Overlay::Connect(flow));
                 intent.and_then(|intent| self.connect_intent(intent))
@@ -1309,9 +1342,12 @@ impl LiveState {
                 commands,
                 protocol_min,
                 protocol_max,
+                capabilities,
                 ..
             } => match hello_mismatch(protocol, protocol_min, protocol_max) {
                 None => {
+                    self.child_stream_supported =
+                        capabilities.iter().any(|c| c == "child.subscribe");
                     self.commands = commands;
                     self.link = Link::Ready;
                 }
@@ -1319,6 +1355,34 @@ impl LiveState {
             },
             // Never requested (see above); a stray one changes nothing.
             Event::Initialized { .. } => {}
+            Event::ChildDetail { event } => {
+                if let Some(detail) = &mut self.child_detail {
+                    if detail.event(event) {
+                        self.outbox.push(Action::Send(Command::ChildSubscribe {
+                            key: detail.key.clone(),
+                        }));
+                    }
+                }
+            }
+            Event::ChildSnapshot { snapshot } => {
+                if let Some(detail) = &mut self.child_detail {
+                    detail.snapshot(snapshot);
+                }
+            }
+            Event::Error { id: Some(id), .. }
+                if self
+                    .child_detail
+                    .as_ref()
+                    .is_some_and(|d| id == format!("child:{}", d.key.child)) =>
+            {
+                self.child_detail = None;
+                if let Some(Overlay::Detail(panel)) = &self.overlay {
+                    self.outbox.push(Action::Send(Command::ToolDetail {
+                        id: panel.request.clone(),
+                        evidence: panel.evidence.clone(),
+                    }));
+                }
+            }
             // Only an experimental protocol client requests resume; the TUI never sends it.
             Event::SessionResumed { .. } => {}
             Event::GateStatusResult { id, status, waiver } => {
@@ -1360,7 +1424,17 @@ impl LiveState {
                 context_tokens,
                 context_limit,
                 endpoint_kind,
+                role_routes,
             } => {
+                if self.session.session_id != session
+                    && let Some(child) = self.child_detail.take()
+                {
+                    self.outbox
+                        .push(Action::Send(Command::ChildUnsubscribe { key: child.key }));
+                    if matches!(self.overlay, Some(Overlay::Detail(_))) {
+                        self.overlay = None;
+                    }
+                }
                 self.session_received = true;
                 self.workspace = workspace;
                 self.plan = plan;
@@ -1379,6 +1453,7 @@ impl LiveState {
                     context_tokens,
                     context_limit,
                     endpoint_kind,
+                    role_routes,
                 };
                 self.cancel_requested &= busy;
                 if !self.cancel_requested {
@@ -1759,6 +1834,10 @@ impl LiveState {
                 subject,
                 review,
             } => {
+                if let Some(child) = self.child_detail.take() {
+                    self.outbox
+                        .push(Action::Send(Command::ChildUnsubscribe { key: child.key }));
+                }
                 let lines = review_lines(review.as_ref().unwrap_or(&Review::Unknown));
                 let text: String = lines
                     .iter()
@@ -2145,6 +2224,7 @@ impl LiveState {
 
     /// The sidecar stopped or broke protocol; nothing still running can finish.
     pub fn fail(&mut self, reason: String, code: Option<i32>, stderr: Vec<String>) {
+        self.child_detail = None;
         self.waiver = None;
         self.gate = Gate::Pending;
         self.gate_request = None;
@@ -2186,6 +2266,7 @@ impl LiveState {
     }
 
     pub fn restarted(&mut self) {
+        self.child_detail = None;
         self.waiver = None;
         self.gate = Gate::Pending;
         self.gate_request = None;
@@ -2645,7 +2726,13 @@ impl LiveState {
 
     fn on_help_key(&mut self, key: KeyEvent) {
         match key.code {
-            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q') => self.overlay = None,
+            KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q') => {
+                self.overlay = None;
+                if let Some(detail) = self.child_detail.take() {
+                    self.outbox
+                        .push(Action::Send(Command::ChildUnsubscribe { key: detail.key }));
+                }
+            }
             code => self.scroll_overlay(code),
         }
     }
@@ -3554,6 +3641,7 @@ impl LiveState {
                 show_sidebar,
                 stale: false,
                 pending_revert: None,
+                hunk: HunkReview::default(),
                 action_request: None,
                 banner,
             })),
@@ -3661,6 +3749,10 @@ impl LiveState {
                     review.content = content;
                     review.top = 0;
                     review.left = 0;
+                    let hunk = serde_json::from_str::<serde_json::Value>(output)
+                        .ok()
+                        .and_then(|v| serde_json::from_value(v.get("hunkFeedback")?.clone()).ok())
+                        .unwrap_or_default();
                     review.session = Some(Box::new(SessionReviewData {
                         requested_path: None,
                         snapshot,
@@ -3670,6 +3762,7 @@ impl LiveState {
                         show_sidebar,
                         stale: false,
                         pending_revert: None,
+                        hunk,
                         action_request: None,
                         banner: prev_banner,
                     }));
@@ -3731,6 +3824,64 @@ impl LiveState {
                         session.banner = Some((
                             if success { Tone::Good } else { Tone::Caution },
                             output.to_string(),
+                        ));
+                    }
+                }
+                ReviewMutation::Hunk(intent) => {
+                    let parsed = serde_json::from_str::<serde_json::Value>(output).ok();
+                    if success && intent == "preview" {
+                        if let Some(value) = parsed.as_ref()
+                            && let Some(token) = value["confirmationId"].as_str()
+                            && let Some(patch) = value["patch"].as_str()
+                        {
+                            session.hunk.confirmation = Some(token.to_string());
+                            session.banner = Some((
+                                Tone::Caution,
+                                "Inverse patch preview. [y] apply [n] cancel".into(),
+                            ));
+                            review.content = Loaded::Ready(ReviewContent::operation(
+                                diff_view::parse(patch),
+                                None,
+                            ));
+                            review.top = 0;
+                            review.left = 0;
+                        }
+                    } else if success && (intent == "apply" || intent == "undo") {
+                        let path = session
+                            .snapshot
+                            .files
+                            .get(session.selected_file)
+                            .map(|f| f.path.clone());
+                        let banner = Some((
+                            Tone::Good,
+                            "Hunk updated. Fresh verification required.".into(),
+                        ));
+                        if let Some(action) = self.open_session_review_with_banner(
+                            SessionScope::Session,
+                            true,
+                            banner,
+                        ) {
+                            if let Some(Overlay::Review(r)) = &mut self.overlay
+                                && let Some(s) = &mut r.session
+                            {
+                                s.requested_path = path;
+                            }
+                            self.outbox.push(action);
+                        }
+                    } else {
+                        if success
+                            && (intent == "comment" || intent == "reject")
+                            && let Some(value) = parsed
+                        {
+                            session.hunk.feedback.push(value);
+                        }
+                        session.banner = Some((
+                            if success { Tone::Good } else { Tone::Bad },
+                            if success {
+                                format!("Hunk {intent} recorded.")
+                            } else {
+                                output.to_string()
+                            },
                         ));
                     }
                 }
@@ -3846,6 +3997,158 @@ impl LiveState {
     fn on_review_key(&mut self, key: KeyEvent) -> Option<Action> {
         let page = Self::page(self.layout.overlay_rows);
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+
+        // Hunk actions carry only the opaque ID. The sidecar reconstructs the change.
+        if let Some(Overlay::Review(review)) = &mut self.overlay
+            && let Some(session) = &mut review.session
+        {
+            if let Some((id, text)) = &mut session.hunk.comment {
+                match key.code {
+                    KeyCode::Esc => session.hunk.comment = None,
+                    KeyCode::Backspace => {
+                        text.pop();
+                    }
+                    KeyCode::Char(c) if !ctrl && text.len() < 2000 => text.push(c),
+                    KeyCode::Enter if !text.trim().is_empty() => {
+                        let args = format!("hunk comment {id} {text}");
+                        session.hunk.comment = None;
+                        self.panel_seq += 1;
+                        let req = format!("d{}", self.panel_seq);
+                        session.action_request =
+                            Some((req.clone(), ReviewMutation::Hunk("comment".into())));
+                        return Some(Action::Send(Command::Slash {
+                            id: req,
+                            command: "diff".into(),
+                            args,
+                        }));
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            if let Some(token) = session.hunk.confirmation.clone() {
+                match key.code {
+                    KeyCode::Char('y' | 'Y') => {
+                        if self.session.busy {
+                            return None;
+                        }
+                        session.hunk.confirmation = None;
+                        self.panel_seq += 1;
+                        let req = format!("d{}", self.panel_seq);
+                        session.action_request =
+                            Some((req.clone(), ReviewMutation::Hunk("apply".into())));
+                        return Some(Action::Send(Command::Slash {
+                            id: req,
+                            command: "diff".into(),
+                            args: format!("hunk apply {token}"),
+                        }));
+                    }
+                    KeyCode::Char('n' | 'N') | KeyCode::Esc => {
+                        session.hunk.confirmation = None;
+                        if let Some(file) = session.snapshot.files.get(session.selected_file) {
+                            review.content = Loaded::Ready(ReviewContent::for_session_file(
+                                file,
+                                review.compact_context,
+                            ));
+                        }
+                        review.top = 0;
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            if !ctrl
+                && key.code == KeyCode::Char('U')
+                && !self.session.busy
+                && session.action_request.is_none()
+            {
+                let token = session
+                    .hunk
+                    .edits
+                    .iter()
+                    .rev()
+                    .find(|e| e["state"] == "applied")?["id"]
+                    .as_str()?
+                    .to_string();
+                self.panel_seq += 1;
+                let req = format!("d{}", self.panel_seq);
+                session.action_request = Some((req.clone(), ReviewMutation::Hunk("undo".into())));
+                return Some(Action::Send(Command::Slash {
+                    id: req,
+                    command: "diff".into(),
+                    args: format!("hunk undo {token}"),
+                }));
+            }
+            if !ctrl && matches!(key.code, KeyCode::Char('C' | 'R' | 'P')) {
+                if self.session.busy || session.action_request.is_some() {
+                    return None;
+                }
+                let file = session
+                    .snapshot
+                    .files
+                    .get(session.selected_file)?
+                    .path
+                    .clone();
+                let index = match &review.content {
+                    Loaded::Ready(content) => {
+                        let gaps: Vec<(usize, usize)> = if review.view_mode == DiffViewMode::Split
+                            && (self.layout.overlay_diff_width == 0
+                                || self.layout.overlay_diff_width >= diff_view::MIN_SPLIT_WIDTH)
+                        {
+                            content
+                                .split_rows
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, r)| match r {
+                                    diff_view::SplitRow::Gap(_, h) => Some((i, *h)),
+                                    _ => None,
+                                })
+                                .collect()
+                        } else {
+                            content
+                                .rows
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, r)| match r {
+                                    diff_view::Row::Gap(_, h) => Some((i, *h)),
+                                    _ => None,
+                                })
+                                .collect()
+                        };
+                        gaps.iter()
+                            .rev()
+                            .find(|(i, _)| *i <= review.top)
+                            .or(gaps.first())
+                            .map(|(_, h)| *h)?
+                    }
+                    _ => return None,
+                };
+                let anchor = session
+                    .hunk
+                    .anchors
+                    .iter()
+                    .find(|a| a.path == file && a.index == index)?
+                    .id
+                    .clone();
+                if key.code == KeyCode::Char('C') {
+                    session.hunk.comment = Some((anchor, String::new()));
+                    return None;
+                }
+                let (intent, target) = if key.code == KeyCode::Char('R') {
+                    ("reject", anchor)
+                } else {
+                    ("preview", anchor)
+                };
+                self.panel_seq += 1;
+                let req = format!("d{}", self.panel_seq);
+                session.action_request = Some((req.clone(), ReviewMutation::Hunk(intent.into())));
+                return Some(Action::Send(Command::Slash {
+                    id: req,
+                    command: "diff".into(),
+                    args: format!("hunk {intent} {target}"),
+                }));
+            }
+        }
 
         // Handle inline safe-revert confirmation first (`y` confirms, `n`/`Esc` cancels without closing overlay).
         if let Some(Overlay::Review(review)) = &mut self.overlay
@@ -4232,6 +4535,23 @@ impl LiveState {
             record: Loaded::Waiting,
             scroll: 0,
         }));
+        if self.child_stream_supported
+            && matches!(&self.overlay, Some(Overlay::Detail(d)) if d.tool == "spawn_subagent")
+            && let Some(Entry::Tool { call_id, .. }) =
+                self.selected.and_then(|i| self.transcript.get(i))
+            && let Some(session) = self.session.session_id.clone()
+            && [session.as_str(), call_id.as_str(), evidence.as_str()]
+                .iter()
+                .all(|v| !v.is_empty() && v.len() <= 160)
+        {
+            let key = ChildKey {
+                session,
+                parent: call_id.clone(),
+                child: evidence,
+            };
+            self.child_detail = Some(ChildDetail::new(key.clone()));
+            return Some(Action::Send(Command::ChildSubscribe { key }));
+        }
         Some(Action::Send(Command::ToolDetail {
             id: request,
             evidence,
@@ -4750,6 +5070,45 @@ mod tests {
         state.apply(ev(r#"{"v":1,"type":"hello","protocol":1,"pid":1}"#));
         state.apply(ev(r#"{"v":1,"type":"session.state","workspace":"/w/app","workspace_name":"app","model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false}"#));
         state
+    }
+
+    #[test]
+    fn dx3_delegate_subscription_restores_focus_and_draft() {
+        let mut state = ready();
+        state.session.session_id = Some("s".into());
+        state.child_stream_supported = true;
+        type_text(&mut state, "draft");
+        state.apply(ev(r#"{"v":1,"type":"tool.start","turn_id":"t","call_id":"p","tool":"spawn_subagent","subject":"reviewer","evidence":"e1"}"#));
+        state.focus = Focus::Transcript;
+        state.selected = Some(0);
+        state.scroll_back = 17;
+        let key = ChildKey {
+            session: "s".into(),
+            parent: "p".into(),
+            child: "e1".into(),
+        };
+        assert_eq!(
+            state.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
+            Some(Action::Send(Command::ChildSubscribe { key: key.clone() }))
+        );
+        state.apply(ev(r#"{"v":1,"type":"child.snapshot","snapshot":{"session":"s","parent":"p","child":"e1","seq":1,"lost":true,"events":[],"decisions":{"gate":"blocked"}}}"#));
+        state.apply(ev(r#"{"v":1,"type":"child.detail","event":{"session":"s","parent":"other","child":"e1","seq":2,"kind":"tool","text":"private"}}"#));
+        assert_eq!(state.child_detail.as_ref().unwrap().seq, 1);
+        state.apply(ev(r#"{"v":1,"type":"child.detail","event":{"session":"s","parent":"p","child":"e1","seq":3,"kind":"tool","text":"read"}}"#));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ChildSubscribe { key: key.clone() })]
+        );
+        state.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ChildUnsubscribe { key })]
+        );
+        assert_eq!(state.focus, Focus::Transcript);
+        assert_eq!(state.selected, Some(0));
+        assert_eq!(state.scroll_back, 17);
+        state.focus = Focus::Composer;
+        assert!(state.composer.text().contains("draft"));
     }
 
     fn type_text(state: &mut LiveState, text: &str) {
@@ -5272,6 +5631,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                role_routes: Vec::new(),
             }
         );
     }
@@ -7309,6 +7669,70 @@ mod tests {
         );
     }
 
+    #[test]
+    fn connecting_from_local_picker_cancels_its_setup() {
+        let mut state = ready();
+        type_text(&mut state, "/connect");
+        let Some(Action::Send(Command::ModelsList { id })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!()
+        };
+        state.apply(catalog(&id));
+        state.on_key(key(KeyCode::Enter)); // local appliance option
+        state.on_paste("http://127.0.0.1:1234/v1");
+        state.on_key(key(KeyCode::Enter));
+        state.on_paste("pending-secret");
+        let Some(Action::Send(Command::ProviderConnect { id: request, .. })) =
+            state.on_key(key(KeyCode::Enter))
+        else {
+            panic!()
+        };
+        state.apply(ev(&format!(r#"{{"v":1,"type":"provider.result","id":"{request}","provider":"appliance","success":true,"message":"verified"}}"#)));
+        let outbox = state.take_outbox();
+        let [
+            Action::Send(Command::ModelsList {
+                id: catalog_request,
+            }),
+        ] = outbox.as_slice()
+        else {
+            panic!("expected model discovery after verification")
+        };
+        let catalog_request = catalog_request.clone();
+        state.apply(catalog(&catalog_request));
+        assert!(
+            matches!(&state.overlay, Some(Overlay::Models(picker)) if picker.local_endpoint_setup_id.as_deref() == Some(request.as_str()))
+        );
+        state.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ProviderLocalCancel { id: request })]
+        );
+        assert!(matches!(state.overlay, Some(Overlay::Connect(_))));
+    }
+
+    #[test]
+    fn selecting_from_local_picker_uses_the_setup_request() {
+        let mut state = ready();
+        let Some(Action::Send(Command::ModelsList { id })) =
+            state.open_models(false, Some("appliance".into()))
+        else {
+            panic!("expected models.list")
+        };
+        state.apply(catalog(&id));
+        let Some(Overlay::Models(picker)) = &mut state.overlay else {
+            panic!()
+        };
+        picker.local_endpoint_setup_id = Some("local-setup-identity".into());
+        assert_eq!(
+            state.on_key(key(KeyCode::Enter)),
+            Some(Action::Send(Command::ModelSelect {
+                id: "local-setup-identity".into(),
+                provider: "appliance".into(),
+                model: "engineering/b0".into(),
+            }))
+        );
+    }
+
     /// WP-1317 D-01: approval keys answer a visible, focused choice at once; one short guard against keys already in
     /// flight from the composer when the panel appears.
     mod approval_keys {
@@ -8612,6 +9036,77 @@ mod tests {
             composer: None,
             prompt: None,
         });
+    }
+
+    #[test]
+    fn diff_review_hunk_intents_use_opaque_ids_and_confirm_preview() {
+        let mut state = ready();
+        open_single_file_session_review(
+            &mut state,
+            "src/app.ts",
+            "--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-old\n+new\n",
+        );
+        let Some(Overlay::Review(review)) = &mut state.overlay else {
+            panic!("review")
+        };
+        let session = review.session.as_mut().unwrap();
+        let id = "a".repeat(64);
+        session.hunk.anchors.push(HunkAnchor {
+            id: id.clone(),
+            path: "src/app.ts".into(),
+            index: 0,
+        });
+        assert!(state.on_key(key(KeyCode::Char('C'))).is_none());
+        state.on_key(key(KeyCode::Char('x')));
+        let Some(Action::Send(Command::Slash {
+            id: request, args, ..
+        })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!("comment")
+        };
+        assert_eq!(args, format!("hunk comment {id} x"));
+        state.apply(Event::SlashResult {
+            id: request,
+            command: "diff".into(),
+            success: true,
+            output: r#"{"kind":"comment","state":"resolved"}"#.into(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+        let Some(Action::Send(Command::Slash {
+            id: request, args, ..
+        })) = state.on_key(key(KeyCode::Char('R')))
+        else {
+            panic!("reject")
+        };
+        assert_eq!(args, format!("hunk reject {id}"));
+        state.apply(Event::SlashResult {
+            id: request,
+            command: "diff".into(),
+            success: true,
+            output: r#"{"kind":"reject","state":"open"}"#.into(),
+            format: None,
+            clipboard: None,
+            composer: None,
+            prompt: None,
+        });
+        let Some(Action::Send(Command::Slash {
+            id: request, args, ..
+        })) = state.on_key(key(KeyCode::Char('P')))
+        else {
+            panic!("preview")
+        };
+        assert_eq!(args, format!("hunk preview {id}"));
+        state.apply(Event::SlashResult { id: request, command: "diff".into(), success: true,
+            output: r#"{"confirmationId":"preview-token","patch":"--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-new\n+old\n"}"#.into(),
+            format: None, clipboard: None, composer: None, prompt: None });
+        let Some(Action::Send(Command::Slash { args, .. })) = state.on_key(key(KeyCode::Char('y')))
+        else {
+            panic!("confirm")
+        };
+        assert_eq!(args, "hunk apply preview-token");
     }
 
     #[test]

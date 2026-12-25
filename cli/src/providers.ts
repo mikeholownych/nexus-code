@@ -155,6 +155,7 @@ function catalog(): readonly ProviderDefinition[] {
 export function setOperatorProviders(defs: readonly ProviderDefinition[]): void {
   const next: Record<string, ProviderDefinition> = {};
   for (const def of defs) {
+    if (def.id === "session" || def.id === "appliance") throw new Error(`providers.${def.id}: reserved model picker id`);
     if (Object.prototype.hasOwnProperty.call(PROVIDERS, def.id)) throw new Error(`providers.${def.id}: a built-in provider id cannot be redefined`);
     next[def.id] = def;
   }

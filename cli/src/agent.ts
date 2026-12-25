@@ -1,9 +1,11 @@
+import { firstChatModel } from "./model_catalog.js";
+import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
-import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, ToolCall, ToolDefinition } from "./types.js";
-import { LocalLlmClient, operatorSetting } from "./client.js";
+import { assertValidContinuationBudget, ChatMessage, DEFAULT_CONTINUATION, EvaluationToolReceipt, HarnessConfig, MAX_CONTINUATION_STEPS, MAX_TOOL_INVOCATIONS, MemoryPromptProvenance, ModelRoutingRole, ToolCall, ToolDefinition } from "./types.js";
+import { createRoleClient, LocalLlmClient, operatorSetting } from "./client.js";
 import { normalizeToolArguments } from "./core/tool_arguments.js";
 import { RustCoreBridge } from "./tools.js";
 import { ToolRegistry, createToolRegistry } from "./core/tool_registry.js";
@@ -26,7 +28,8 @@ import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from
 import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
-import { reloadRulesConfigForWorkspace } from "./config.js";
+import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
+import { projectMemory, type FrozenMemoryPrefix } from "./core/memory_admission.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
@@ -40,6 +43,7 @@ import { WorktreeManager } from "./worktree.js";
 import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
+import { git as hardenedGit } from "./worktrunk/git.js";
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core/workspace_git_safety.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
@@ -64,7 +68,8 @@ import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/dura
 import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
-import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
+import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
 import type { SessionApprovalSink } from "./core/denied_approvals.js";
@@ -129,6 +134,162 @@ function objectiveStepCeiling(config: HarnessConfig): number {
 
 /** The task checkout a session runs in; a task checkout also records the destination its work merges back into. */
 export type ActiveWorktree = { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } & Partial<WorktreeDestination> & { mergedTip?: string };
+
+const MEMORY_PREFIX_HEADER = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
+const MEMORY_PREFIX_MARKER = `\n${MEMORY_PREFIX_HEADER}\n`;
+// Fact ids use the canonical memory_v1 schema alphabet/length, not only generated hex ids.
+const MEMORY_FACT_LINE = /^- \[(?:global|project):[A-Za-z0-9_-]{1,128}\] \((?:architecture|build_env|user_correction|invariant|pitfall)(?:, pinned)?\) .+$/;
+const GENERATED_RULES_HEADER = /\n### (?:Project Instructions \(loaded from |Rules \()/;
+
+function promptDigestOf(content: string): string {
+  return createHash("sha256").update(content).digest("hex");
+}
+
+function isSafeOffset(value: unknown, length: number): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0 && value <= length;
+}
+
+/**
+ * Parse a generated Prefix section starting at `start` (including its leading newline); returns its end or null.
+ * Strict mode validates every fact line against the canonical schema and rejects a partially valid mixed-ID span.
+ */
+function generatedMemorySectionEnd(content: string, start: number, strict = true): number | null {
+  if (start < 0 || content.slice(start, start + MEMORY_PREFIX_MARKER.length) !== MEMORY_PREFIX_MARKER) return null;
+  let cursor = start + MEMORY_PREFIX_MARKER.length;
+  let lines = 0;
+  for (;;) {
+    const newline = content.indexOf("\n", cursor);
+    if (newline < 0) return null;
+    const line = content.slice(cursor, newline);
+    const looksLikeFact = line.startsWith("- [global:") || line.startsWith("- [project:");
+    if (!looksLikeFact) break;
+    if (strict ? !MEMORY_FACT_LINE.test(line) : false) return null;
+    lines++;
+    cursor = newline + 1;
+  }
+  return lines > 0 ? cursor : null;
+}
+
+/** Validate saved provenance structurally (without the whole-prompt digest check). */
+function validProvenanceOffsets(value: unknown, content: string): MemoryPromptProvenance | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const candidate = value as Record<string, unknown>;
+  if (typeof candidate.promptDigest !== "string" || !/^[0-9a-f]{64}$/.test(candidate.promptDigest)) return null;
+  if (!isSafeOffset(candidate.memoryStart, content.length) || !isSafeOffset(candidate.memoryEnd, content.length) ||
+      !isSafeOffset(candidate.insertAt, content.length)) return null;
+  if (candidate.memoryStart > candidate.memoryEnd) return null;
+  if (candidate.memoryStart === candidate.memoryEnd) {
+    if (candidate.insertAt !== candidate.memoryStart) return null;
+  } else {
+    const end = generatedMemorySectionEnd(content, candidate.memoryStart);
+    if (end !== candidate.memoryEnd || candidate.insertAt !== candidate.memoryStart) return null;
+  }
+  return {
+    promptDigest: candidate.promptDigest,
+    memoryStart: candidate.memoryStart,
+    memoryEnd: candidate.memoryEnd,
+    insertAt: candidate.insertAt,
+  };
+}
+
+function validatedProvenance(value: unknown, content: string): MemoryPromptProvenance | null {
+  const proven = validProvenanceOffsets(value, content);
+  if (!proven || proven.promptDigest !== promptDigestOf(content)) return null;
+  return proven;
+}
+
+function withPromptProvenance(message: ChatMessage, content: string, provenance: MemoryPromptProvenance | undefined): ChatMessage {
+  const { memoryPromptProvenance: _previous, ...rest } = message;
+  return provenance ? { ...rest, content, memoryPromptProvenance: provenance } : { ...rest, content };
+}
+
+/** Tier-qualified fact rows rendered in a memory span, keyed by their canonical target. */
+function memoryFactRows(text: string): Map<string, string> {
+  const rows = new Map<string, string>();
+  for (const line of text.split("\n")) {
+    const match = /^- \[((?:global|project):[^\]]+)\] /.exec(line);
+    const target = match?.[1];
+    if (target) rows.set(target, line);
+  }
+  return rows;
+}
+
+/** Text of a message content value (string or structured text parts) for explicit target extraction. */
+function targetMessageText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      if (!part || typeof part !== "object") return "";
+      const text = (part as { text?: unknown }).text;
+      return typeof text === "string" ? text : "";
+    })
+    .join("\n");
+}
+
+/** Normalize a prompt token to a workspace-relative/absolute file path, or null when it is not a path reference. */
+function normalizeExplicitWorkspacePath(raw: string): string | null {
+  let value = raw.replace(/[.,;:!?]+$/u, "");
+  if (!value || value.startsWith("~") || value.includes("://")) return null;
+  while (value.startsWith("./")) value = value.slice(2);
+  if (value.endsWith("/")) value = value.slice(0, -1);
+  if (!value || value.startsWith("//")) return null;
+  const body = value.startsWith("/") ? value.slice(1) : value;
+  if (!body) return null;
+  const parts = body.split("/");
+  if (parts.length > 32 || parts.some((part) => !/^[A-Za-z0-9_.-]+$/.test(part) || part === "." || part === "..")) return null;
+  if (parts.length > 1) return value;
+  return /^\.[A-Za-z0-9_-]+$/.test(body) || /^[A-Za-z0-9_-][A-Za-z0-9_.-]*\.[A-Za-z][A-Za-z0-9]{0,9}$/.test(body) ? value : null;
+}
+
+function explicitPathTokens(text: string): string[] {
+  const out: string[] = [];
+  for (const match of text.matchAll(/[A-Za-z0-9_./~-]+/g)) {
+    const normalized = normalizeExplicitWorkspacePath(match[0]);
+    if (normalized) out.push(normalized);
+  }
+  return out;
+}
+
+function parseJsonObject(text: string): Record<string, unknown> | undefined {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Paths proven by a successful tool receipt; requested paths never activate scoped memory on their own. */
+function verifiedToolObservationPaths(name: string, args: Record<string, unknown>, result: string): string[] {
+  if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) return [];
+  const requested = typeof args.path === "string" ? args.path : typeof args.file_path === "string" ? args.file_path : typeof args.file === "string" ? args.file : undefined;
+  if (name === "batch_read") {
+    const parsed = parseJsonObject(result);
+    if (!parsed || !Array.isArray(parsed.files) || !Array.isArray(args.paths)) return [];
+    const requestedPaths = new Set(args.paths.filter((item): item is string => typeof item === "string" && item.trim().length > 0));
+    const observed: string[] = [];
+    for (const entry of parsed.files) {
+      if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+      const record = entry as Record<string, unknown>;
+      if (record.success === true && typeof record.path === "string" && requestedPaths.has(record.path) && typeof record.content === "string") {
+        observed.push(record.path);
+      }
+    }
+    return observed;
+  }
+  if (!requested) return [];
+  const parsed = parseJsonObject(result);
+  if (!parsed || parsed.path !== requested) return [];
+  if (name === "read_file") return typeof parsed.content === "string" ? [requested] : [];
+  if (name === "file_info") return parsed.exists === true ? [requested] : [];
+  if (name === "outline_file") return typeof parsed.outline === "string" ? [requested] : [];
+  if (name === "write_file") return typeof parsed.status === "string" && typeof parsed.bytes_written === "number" ? [requested] : [];
+  if (name === "edit_file") return typeof parsed.replacements === "number" ? [requested] : [];
+  if (name === "delete_file") return parsed.status === "deleted" ? [requested] : [];
+  if (name === "patch_file") return typeof parsed.applied_hunks === "number" && typeof parsed.total_hunks === "number" ? [requested] : [];
+  return [];
+}
 
 export class AutonomousAgent {
   private client: LocalLlmClient;
@@ -354,6 +515,8 @@ export class AutonomousAgent {
   private inheritedWorktreeScope?: { workspace: string; requireSandbox: true };
   private plannerClient: LocalLlmClient;
   private coderClient: LocalLlmClient;
+  private roleClients = new Map<ModelRoutingRole, LocalLlmClient>();
+  private activeInferenceRoute?: NonNullable<InferenceContextManifest["roleRoute"]>;
   private cognitiveRoutingEnabled: boolean = false;
   private activeTier: "planner" | "coder" = "planner";
   private tierStats = { plannerTurns: 0, coderTurns: 0 };
@@ -400,6 +563,26 @@ export class AutonomousAgent {
   private lastRequestCount?: RequestCount & { estimate: number; step: number; admitted?: AdmissionReport; workerDiffers?: boolean };
   private inferenceContextManifests: InferenceContextManifest[] = [];
   private inferenceContextSequence = 0;
+  /** Stored Prefix epoch rendered into messages[0]: request additions exclude these IDs and reserve their usage. */
+  private memoryPrefixEpoch: FrozenMemoryPrefix = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+  private memoryPrefixDigest = "";
+  /** Provenance of the last prompt assembled by buildSystemPrompt, attached to the system message when installed. */
+  private memoryPromptProvenance?: MemoryPromptProvenance;
+  /** Ordered optional-memory shedding applied on full-request overflow for the current turn. */
+  private memoryShedding: { recall: boolean; working: "full" | "compact" | "omit"; prefix: boolean } = { recall: false, working: "full", prefix: false };
+  /** Marker/index of the current turn's operator submission so memory targets ignore earlier turns' messages. */
+  private memoryTurnStartMarker?: ChatMessage;
+  private memoryTurnStartIndex?: number;
+  /** Turn boundary offsets mapped onto compacted candidate/committed message arrays that no longer share indices. */
+  private memoryTurnBoundaries = new WeakMap<ChatMessage[], number>();
+  /** Branch lookup reused across request projections within one turn/admission pass until workspace mutation. */
+  private memoryBranchCache?: { workspace: string; mutationSeq: number; branch: string | null };
+  /** Verified file-observation paths from structured tool receipts, keyed by call ID (never the notice-wrapped text). */
+  private memoryToolObservationPaths = new Map<string, readonly string[]>();
+  /** Digest of the memory projection used by the latest request shaping; changes invalidate admission. */
+  private lastRequestMemoryDigest = "none";
+  /** Exact shaped request bound by counting/admission and reused for dispatch and provider recovery retries. */
+  private admittedRequest?: { readonly messages: ChatMessage[]; readonly tools: ToolDefinition[]; readonly memoryDigest: string };
   /** Why capabilities must be re-read before the next request (a capacity rejection or a changed admission), if so. */
   private capabilitiesStale?: string;
   /** Measured/estimated ratio of the last counted request: admission estimates are scaled by it (0.5..4). */
@@ -541,8 +724,17 @@ export class AutonomousAgent {
       throw new Error("Subagent workspace does not match its inherited worktree authority.");
     }
     const ws = config.workspace || process.cwd();
-    this.client = new LocalLlmClient(config);
-    if (config.plannerModel || config.coderModel) {
+    for (const role of Object.keys(config.roleRoutes ?? {}) as ModelRoutingRole[]) {
+      const client = createRoleClient(config, role);
+      if (client) this.roleClients.set(role, client);
+    }
+    const agentRoute: Partial<Record<NonNullable<HarnessConfig["role"]>, ModelRoutingRole>> = {
+      researcher: "search", architect: "planning", implementer: "coding", tester: "coding", reviewer: "goal_review",
+    };
+    const selectedRole = config.role ? agentRoute[config.role] : undefined;
+    this.client = (selectedRole ? this.roleClients.get(selectedRole) : undefined) ?? new LocalLlmClient(config);
+    const hasCognitiveRole = !config.role && Boolean(config.plannerModel || config.coderModel || this.roleClients.has("planning") || this.roleClients.has("coding"));
+    if (hasCognitiveRole) {
       this.cognitiveRoutingEnabled = true;
       // Role binding: a role's own provider, else its own (legacy) endpoint, else the main connection's provider.
       const plannerConfig: HarnessConfig = {
@@ -562,8 +754,8 @@ export class AutonomousAgent {
         apiKey: config.coderApiKey || config.apiKey,
         credentialOrigin: config.coderApiKey ? credentialOriginOf(config.coderEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
       };
-      this.plannerClient = new LocalLlmClient(plannerConfig, { role: "planner" });
-      this.coderClient = new LocalLlmClient(coderConfig, { role: "coder" });
+      this.plannerClient = this.roleClients.get("planning") ?? (config.plannerModel ? new LocalLlmClient(plannerConfig, { role: "planner" }) : this.client);
+      this.coderClient = this.roleClients.get("coding") ?? (config.coderModel ? new LocalLlmClient(coderConfig, { role: "coder" }) : this.client);
     } else {
       this.plannerClient = this.client;
       this.coderClient = this.client;
@@ -1001,6 +1193,7 @@ export class AutonomousAgent {
     if (this.isolatedReviewer && mode !== "read-only") {
       return;
     }
+    const previousReadOnly = this.isReadOnly();
     // GV-1: a mode that managed policy disables is not entered at runtime (`/mode auto`, an "always" answer). The mode
     // stays as it is and the operator is told which policy decided; the call being approved is not affected.
     const clamp = clampRuntimeApprovalMode(this.bridge?.getSecurityManager().getEffectivePolicy() ?? managedPolicy(), this.config.approvalMode ?? "review", mode, "A request for approval mode 'auto'");
@@ -1021,6 +1214,7 @@ export class AutonomousAgent {
     this.config.readOnly = configuredReadOnly;
     this.config.fullAccess = mode === "auto" ? this.configuredFullAccess : false;
     this.applyReadOnlyAuthority(this.checkpointReadOnlyFallback || configuredReadOnly);
+    this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     this.clearApprovedEgressOrigins();
     this.clearApprovedVerifiers();
   }
@@ -1075,12 +1269,23 @@ export class AutonomousAgent {
 
   /** Restrict this session to read-only authority when its workspace cannot be safely checkpointed. */
   public setCheckpointReadOnlyFallback(enabled: boolean): void {
+    const previousReadOnly = this.isReadOnly();
     this.checkpointReadOnlyFallback = enabled;
     this.applyReadOnlyAuthority(this.readOnlyForMode(this.config.approvalMode ?? "review"));
+    this.refreshSystemPromptAfterAuthorityChange(previousReadOnly);
     if (enabled) {
       this.clearApprovedEgressOrigins();
       this.clearApprovedVerifiers();
     }
+  }
+
+  /** Effective read-only changes alter memory trust; rebuild the stored prompt so no project prefix survives. */
+  private refreshSystemPromptAfterAuthorityChange(previousReadOnly: boolean): void {
+    if (this.isReadOnly() === previousReadOnly) return;
+    const first = this.messages?.[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    const content = this.buildSystemPrompt();
+    this.installSystemPromptContent(first, content);
   }
 
   public isReadOnly(): boolean {
@@ -1271,6 +1476,7 @@ export class AutonomousAgent {
     // A ledger written by an earlier version lacks newer tracking fields (recovery, coverage): complete it now, before
     // anything renders the pinned ledger or estimates a request.
     if (this.objective?.execution) this.objective.execution = normalizeTracking(this.objective.execution);
+    this.restoreMemoryPrefix();
     this.activeProviderRecovery = state.providerRecovery ?? null;
     this.recoveredOperation = state.operation;
     const interruptedOp = recoveryResult.interruptedOperation
@@ -1450,6 +1656,25 @@ export class AutonomousAgent {
     return this.activeWorktree;
   }
 
+  public restoreSessionWorktree(recovery: TaskRecoveryResult): void {
+    const binding = recovery.state.worktreeBinding;
+    if (!binding) return;
+    if (recovery.worktreeStatus !== "consistent") {
+      throw new Error(`Session worktree binding is ${recovery.worktreeStatus}; the recorded checkout was not opened.`);
+    }
+    this.activeWorktree = {
+      taskId: binding.taskId,
+      worktreePath: binding.worktreePath,
+      branch: binding.branch,
+      kind: binding.kind ?? "task",
+      ...readWorktreeDestination(binding),
+      ...(readWorktreeMergedTip(binding) ? { mergedTip: readWorktreeMergedTip(binding) } : {}),
+    };
+    this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
+    this.switchWorktreeWorkspace(binding.worktreePath);
+  }
+
+
   /**
    * Merges the task checkout into the destination it was created for. The head, ref and checkout recorded at creation
    * (and persisted in the durable binding) are rechecked first: a destination that has only advanced needs
@@ -1598,6 +1823,17 @@ export class AutonomousAgent {
 
   public isCognitiveRoutingEnabled(): boolean {
     return this.cognitiveRoutingEnabled;
+  }
+
+  /** A role route is resolved once from operator configuration and never falls through to another role. */
+  public getRoleClient(role: ModelRoutingRole): LocalLlmClient | undefined {
+    return this.roleClients.get(role);
+  }
+
+  /** Effective operator route metadata for status surfaces. Credentials and headers are intentionally omitted. */
+  public getEffectiveRoleRoutes(): Array<{ role: ModelRoutingRole; provider?: string; model: string; revision?: string }> {
+    return (Object.entries(this.config.roleRoutes ?? {}) as Array<[ModelRoutingRole, NonNullable<HarnessConfig["roleRoutes"]>[ModelRoutingRole]]>)
+      .flatMap(([role, route]) => route ? [{ role, provider: route.provider, model: route.model, revision: route.revision }] : []);
   }
 
   public selectCognitiveClient(step: number, recentMessages: ChatMessage[]): { client: LocalLlmClient; tier: "planner" | "coder" } {
@@ -1904,6 +2140,7 @@ export class AutonomousAgent {
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
+    this.memoryToolObservationPaths.clear();
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;
     this.messages = withHarnessProvenance(msgs);
@@ -1918,6 +2155,7 @@ export class AutonomousAgent {
       // to the model as still pending and applied at the first step of the next turn.
       this.objective.continuation = { ...this.objective.continuation, segments: 1, lastProgressStep: 0 };
     }
+    this.restoreMemoryPrefix();
     this.settleUnrecordedToolCalls();
     const recoveredCurrent = isUnresolvedOperation(recovery?.currentOperation) ? recovery?.currentOperation : undefined;
     const recoveredList = (recovery?.unresolvedOperations ?? []).filter(isUnresolvedOperation);
@@ -1928,6 +2166,8 @@ export class AutonomousAgent {
     );
     this.activeProviderRecovery = recovery?.providerRecovery ?? null;
     this.inferenceContextManifests = markInterruptedInferenceManifestsUnknown((recovery?.inferenceContextManifests ?? []).filter(isInferenceContextManifest).slice(-24));
+    const routeChanged = revalidateInferenceContextRoutes(this.inferenceContextManifests, this.config.roleRoutes ?? {});
+    if (routeChanged && this.objective) invalidateContextEvidence(this.objective, "operator model route changed while the session was paused; prior context evidence requires revalidation");
     this.inferenceContextSequence = this.inferenceContextManifests.reduce((max, manifest) => Math.max(max, manifest.sequence), 0);
     this.recoveredOperation = recovery?.operation;
     this.untrustedRecoveredBaseline = recovery?.changeBaseline ?? undefined;
@@ -2273,12 +2513,11 @@ export class AutonomousAgent {
     this.committedCompactions = [];
     this.compactionProvenance = undefined;
     this.archiveForReading = [];
-    this.messages = [
-      {
-        role: "system",
-        content: this.buildSystemPrompt(),
-      },
-    ];
+    this.admittedRequest = undefined;
+    this.resetMemoryShedding();
+    this.memoryToolObservationPaths.clear();
+    const systemPrompt = this.buildSystemPrompt();
+    this.messages = [withPromptProvenance({ role: "system", content: systemPrompt }, systemPrompt, this.memoryPromptProvenance)];
     this.restoreFindings(undefined);
   }
 
@@ -2299,6 +2538,26 @@ export class AutonomousAgent {
 
   public setObserver(observer: AgentObserver | undefined): void {
     this.observer = observer;
+  }
+
+  public addObserver(observer: AgentObserver | undefined): void {
+    if (!observer) return;
+    const previous = this.observer;
+    if (!previous) {
+      this.observer = observer;
+      return;
+    }
+    const combined: Record<string, unknown> = { ...previous };
+    for (const [key, next] of Object.entries(observer)) {
+      const current = combined[key];
+      combined[key] = typeof current === "function" && typeof next === "function"
+        ? (...args: unknown[]) => {
+            current.apply(previous, args);
+            next.apply(observer, args);
+          }
+        : next;
+    }
+    this.observer = combined as AgentObserver;
   }
 
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
@@ -2507,6 +2766,7 @@ export class AutonomousAgent {
     authorizedDisclosureOrigins?: string[];
   }): void {
     const previous = this.client;
+    const hadRoleRoutes = Boolean(Object.keys(this.config.roleRoutes ?? {}).length);
     Object.assign(this.config, {
       provider: target.provider,
       endpoint: target.endpoint,
@@ -2515,9 +2775,12 @@ export class AutonomousAgent {
       credentialOrigin: target.credentialOrigin,
       authorizedDisclosureOrigins: target.authorizedDisclosureOrigins ?? this.config.authorizedDisclosureOrigins,
       fallbackEndpoints: target.provider ? undefined : this.config.fallbackEndpoints,
+      roleRoutes: undefined,
     });
     const next = new LocalLlmClient(this.config, { boundary: previous.getBoundary(), taskId: previous.getTaskId(), sessionId: previous.getSessionId() });
     this.client = next;
+    this.roleClients.clear();
+    if (hadRoleRoutes && this.objective) invalidateContextEvidence(this.objective, "inference route changed during the session; prior context evidence requires revalidation");
     this.plannerClient = next;
     this.coderClient = next;
     this.cognitiveRoutingEnabled = false;
@@ -2574,6 +2837,12 @@ export class AutonomousAgent {
       requirements: reviewCtx.requirements,
       validation: reviewCtx.validation,
     });
+    if (scope === "session") {
+      try {
+        const feedback = listHunkFeedback(this.config.workspace, this.sessionDiff);
+        snapshot.hunkFeedback = { ...feedback, anchors: feedback.anchors.map(({ id, path, index }) => ({ id, path, index })) };
+      } catch { /* Hunk actions require a provable Git candidate and protected journal. */ }
+    }
     const engineeringReview = this.getEngineeringReviewStore().buildDiffAnnotationSummary(snapshot);
     if (engineeringReview) {
       snapshot.engineeringReview = engineeringReview;
@@ -2583,7 +2852,32 @@ export class AutonomousAgent {
         } catch {}
       }
     }
+    if (options.writeArtifact && snapshot.snapshotPath) {
+      writePrivateFile(snapshot.snapshotPath, JSON.stringify(snapshot));
+    }
     return snapshot;
+  }
+
+  /** Invalidate current proof after an approved hunk write, including when undo restores old bytes. */
+  public noteHunkMutation(): void {
+    this.mutationSeq++;
+    if (this.objective) {
+      invalidateVerified(this.objective, "Hunk edit changed the workspace");
+      invalidateValidationChecks(this.objective, "Hunk edit changed the workspace");
+      invalidateContextEvidence(this.objective, "Hunk edit changed the workspace");
+    }
+    this.setUnverifiedChanges(true);
+    this.verificationEvidence = undefined;
+    this.activeValidationReceipt = undefined;
+    this.candidateTracker.invalidateReceipts("Hunk edit changed the workspace");
+    reloadRulesConfigForWorkspace(this.config);
+    const reserves = this.getContextReserves();
+    const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+      ...(this.config.rules ? { rules: this.config.rules } : {}),
+      readOnly: Boolean(this.config.readOnly),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.total),
+    });
+    if (rules.contextLimitReached) throw new RulesContextLimitError(rules.warnings);
   }
 
   /** Run an independent, read-only, policy-isolated engineering review over the current change. */
@@ -3288,16 +3582,535 @@ export class AutonomousAgent {
   }
 
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
-    const messages = labelSummaryBlocks(source);
+    // Resolve the turn boundary on the source array before labelSummaryBlocks may clone it.
+    const sourceTurnStartIndex = this.memoryTurnStartFor(source);
+    // Refresh the actual source first message before summary labelling copies the array.
+    this.revalidateMemoryPrefixForRequest(source);
+    let messages = labelSummaryBlocks(source);
+    let memoryDigest = this.memoryPrefixDigest || "none";
+    const memoryEligible = messages.length > 0 && this.depth === 0 && !this.isolatedReviewer && this.isolatedSystemPrompt === undefined;
+    // Extract targets and the Working anchor before generated projections are inserted: indices refer to the source.
+    const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages, sourceTurnStartIndex) : [];
+    const sourceTurnStart = memoryEligible ? sourceTurnStartIndex : messages.length;
+    let ledgerOffset = 0;
     const ledger = this.objective;
-    if (!ledger || !this.durable || messages.length === 0) return messages;
-    const inContext = this.objectiveInContext(messages);
-    if (!ledgerNeedsPinning(ledger, inContext)) return messages;
-    // A quarter of the context window (≈4 characters per token) for the objective when it must be carried in full.
-    const budget = Math.max(8000, Math.floor(this.contextLimit() * 4 * 0.25));
-    const { presentCalls } = observationPresence(messages);
-    const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
-    return [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+    if (ledger && this.durable && messages.length > 0) {
+      const inContext = this.objectiveInContext(messages);
+      if (ledgerNeedsPinning(ledger, inContext)) {
+        // A quarter of the context window (≈4 characters per token) for the objective when it must be carried in full.
+        const budget = Math.max(8000, Math.floor(this.contextLimit() * 4 * 0.25));
+        const { presentCalls } = observationPresence(messages);
+        const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
+        messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
+        ledgerOffset = 1;
+      }
+    }
+    if (!memoryEligible) {
+      this.lastRequestMemoryDigest = memoryDigest;
+      return messages;
+    }
+    try {
+      const trusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
+      const branch = trusted && !this.memoryShedding.recall ? this.memoryBranchContext() : undefined;
+      // Slot sizing uses the conservative one-token-per-byte fallback here; route-aware slot sizing before admission
+      // remains a documented follow-up (full-request route counting still enforces the final ceiling).
+      const projection = projectMemory({
+        workspace: this.config.workspace,
+        homeDir: operatorConfigHome(),
+        trusted,
+        sessionId: this.currentTaskId,
+        targets: memoryTargets,
+        branch,
+        frozenPrefix: this.memoryPrefixEpoch,
+        memoryPolicy: {
+          omitPrefix: this.memoryShedding.prefix,
+          omitRecall: this.memoryShedding.recall,
+          working: this.memoryShedding.working,
+        },
+      });
+      memoryDigest = `${this.memoryPrefixDigest}|${projection.digest}|${this.memoryShedding.recall ? 1 : 0}:${this.memoryShedding.working}:${this.memoryShedding.prefix ? 1 : 0}`;
+      // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
+      // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
+      const memoryPrelude: ChatMessage[] = [];
+      if (projection.prefix) memoryPrelude.push({ role: "system", content: projection.prefix.text });
+      if (projection.recall) memoryPrelude.push({ role: "system", content: projection.recall.text });
+      if (memoryPrelude.length) messages = [messages[0], ...memoryPrelude, ...messages.slice(1)];
+      if (projection.working) {
+        // Working belongs before the turn's first operator message (or autonomous boundary), after projections.
+        const shifted = sourceTurnStart > 0 ? sourceTurnStart + ledgerOffset + memoryPrelude.length : -1;
+        const at = shifted >= 0 && shifted <= messages.length ? shifted : messages.length;
+        messages = [...messages.slice(0, at), { role: "system", content: projection.working.text }, ...messages.slice(at)];
+      }
+    } catch {
+      memoryDigest = `${this.memoryPrefixDigest}|error`;
+      // A malformed or unavailable memory store never blocks an ordinary request; diagnostics remain in /memory.
+    }
+    this.lastRequestMemoryDigest = memoryDigest;
+    return messages;
+  }
+
+  /** Start index of the current turn's operator/tool messages in a request source. */
+  private memoryTurnStartFor(messages: readonly ChatMessage[]): number {
+    const mapped = this.memoryTurnBoundaries.get(messages as ChatMessage[]);
+    if (mapped !== undefined && mapped >= 0 && mapped <= messages.length) return mapped;
+    const marker = this.memoryTurnStartMarker;
+    if (marker) {
+      const at = messages.indexOf(marker);
+      if (at >= 0) return at;
+    }
+    if (this.activeTurn && this.memoryTurnStartIndex !== undefined && this.memoryTurnStartIndex >= 0 &&
+        this.memoryTurnStartIndex <= messages.length && messages.length === this.messages.length) {
+      return this.memoryTurnStartIndex;
+    }
+    // Outside a tracked turn (direct shaping/tests/resumed history): the latest operator submission starts the
+    // current turn; earlier tool calls and prompts belong to previous turns.
+    for (let i = messages.length - 1; i >= 0; i--) {
+      const message = messages[i];
+      if (message?.role === "user" && message.harness === undefined) return i;
+    }
+    return 0;
+  }
+
+  /**
+   * Workspace-relative paths from operator deliverables, explicit paths in the current operator request, and
+   * successful file tool observations in the current turn; bounded and sorted. Historical turns never contribute.
+   */
+  private memoryTargetsFromMessages(messages: readonly ChatMessage[], turnStartOverride?: number): string[] {
+    const workspace = path.resolve(this.config.workspace);
+    const targets = new Set<string>();
+    const addTarget = (raw: unknown): void => {
+      if (typeof raw !== "string" || !raw.trim()) return;
+      const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspace, raw);
+      const rel = path.relative(workspace, resolved);
+      // Reject the parent segment and descendants outside the workspace, but keep ordinary names like "..notes.md".
+      if (!rel || rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)) return;
+      const normalized = rel.split(path.sep).join("/");
+      if (normalized.split("/").some((part) => part === "" || part === "." || part === "..") || /[\u0000-\u001f\u007f]/.test(normalized)) return;
+      targets.add(normalized);
+    };
+    for (const target of this.config.trustedDeliverableFiles ?? []) addTarget(target);
+    const turnStart = turnStartOverride ?? this.memoryTurnStartFor(messages);
+    const currentTurn = messages.slice(turnStart);
+    for (const message of currentTurn) {
+      if (message.role !== "user" || message.harness !== undefined) continue;
+      for (const token of explicitPathTokens(targetMessageText(message.content))) addTarget(token);
+    }
+    const results = new Map<string, string>();
+    for (const message of currentTurn) {
+      if (message.role === "tool" && typeof message.tool_call_id === "string" && typeof message.content === "string") {
+        results.set(message.tool_call_id, message.content);
+      }
+    }
+    const fileTools = new Set(["read_file", "write_file", "edit_file", "patch_file", "delete_file", "file_info", "outline_file", "batch_read"]);
+    for (const message of currentTurn) {
+      if (message.role !== "assistant" || !Array.isArray(message.tool_calls)) continue;
+      for (const call of message.tool_calls) {
+        const name = call.function?.name;
+        if (!name || !fileTools.has(name)) continue;
+        if (typeof call.id !== "string") continue;
+        const result = results.get(call.id);
+        if (result === undefined) continue;
+        if (/^(?:Tool Error|Error:|Error executing |DENIED|Not executed|Cancelled)/i.test(result)) continue;
+        const observed = this.memoryToolObservationPaths.get(call.id);
+        if (observed !== undefined) {
+          for (const target of observed) addTarget(target);
+          continue;
+        }
+        let args: Record<string, unknown>;
+        try {
+          const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+          args = parsed as Record<string, unknown>;
+        } catch {
+          continue;
+        }
+        for (const path of verifiedToolObservationPaths(name, args, result)) addTarget(path);
+      }
+    }
+    return [...targets].sort((a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b))).slice(0, 64);
+  }
+
+  /** Record verified observation paths from the structured success receipt before presentation notes wrap it. */
+  private rememberToolObservationPaths(call: ToolCall, receipt: ExecutionReceipt): void {
+    this.memoryToolObservationPaths.delete(call.id);
+    if (!receipt.success) return;
+    let args: Record<string, unknown> | undefined;
+    try {
+      const parsed: unknown = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) args = parsed as Record<string, unknown>;
+    } catch {
+      args = undefined;
+    }
+    const paths = args ? verifiedToolObservationPaths(call.function.name, args, receipt.output) : [];
+    this.memoryToolObservationPaths.set(call.id, paths);
+    while (this.memoryToolObservationPaths.size > 256) {
+      const oldest = this.memoryToolObservationPaths.keys().next().value;
+      if (oldest === undefined) break;
+      this.memoryToolObservationPaths.delete(oldest);
+    }
+  }
+
+  /** Current branch for scoped digest recall; detached/unavailable is null and never guessed from task state. */
+  private memoryBranchContext(): string | null {
+    const workspace = path.resolve(this.config.workspace);
+    const cached = this.memoryBranchCache;
+    if (this.activeTurn && cached && cached.workspace === workspace && cached.mutationSeq === this.mutationSeq) return cached.branch;
+    let branch: string | null = null;
+    try {
+      const result = hardenedGit(this.config.workspace, ["rev-parse", "--abbrev-ref", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+      const name = result.status === 0 ? result.stdout.trim() : "";
+      if (name && name !== "HEAD") branch = name;
+      else {
+        const symbolic = hardenedGit(this.config.workspace, ["symbolic-ref", "--short", "HEAD"], { allowFailure: true, timeoutMs: 2000 });
+        const short = symbolic.status === 0 ? symbolic.stdout.trim() : "";
+        branch = short && short !== "HEAD" ? short : null;
+      }
+    } catch {
+      branch = null;
+    }
+    if (this.activeTurn) this.memoryBranchCache = { workspace, mutationSeq: this.mutationSeq, branch };
+    return branch;
+  }
+
+  /** Fresh startup-Prefix snapshot from the current stores/authority; used for build, revalidation and restore. */
+  private currentMemoryPrefix(): { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null {
+    if (this.depth > 0 || this.isolatedReviewer || this.memoryShedding.prefix) return null;
+    try {
+      const projection = projectMemory({
+        workspace: this.config.workspace,
+        homeDir: operatorConfigHome(),
+        trusted: isWorkspaceTrusted(this.config.workspace, this.isReadOnly()),
+        sessionId: this.currentTaskId,
+        targets: this.memoryTargetsFromMessages([]),
+        prefixOnly: true,
+      });
+      const prefix = projection.prefix;
+      if (!prefix) return null;
+      return {
+        text: prefix.text,
+        factIds: [...prefix.factIds],
+        factTargets: [...prefix.factTargets],
+        tokens: prefix.tokens,
+        bytes: prefix.bytes,
+        digest: createHash("sha256").update(prefix.text).digest("hex"),
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Revalidate the frozen Prefix epoch before shaping each request. An external store change is reported as drift,
+   * never by rebuilding the whole system prompt: rules, skills and knowledge must stay byte-stable for the epoch.
+   * Only a destructive change (a frozen fact deleted or superseded) is patched in place, at the verified memory
+   * span, so stale Prefix bytes cannot reach the provider. Explicit `/memory` refresh, reset and resume rebuild.
+   */
+  private revalidateMemoryPrefixForRequest(messages: ChatMessage[]): void {
+    const first = messages[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
+        !first.content.includes("### Operating Rules:")) return;
+    const fresh = this.currentMemoryPrefix();
+    const freshDigest = fresh?.digest ?? "";
+    // Check the actual message being shaped, not only the agent-wide digest: a compaction candidate may still hold an
+    // older system message after another session refreshed the live conversation's Prefix.
+    const existingProvenance = validatedProvenance(first.memoryPromptProvenance, first.content);
+    const spanText = existingProvenance && existingProvenance.memoryStart < existingProvenance.memoryEnd
+      ? first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)
+      : "";
+    if (existingProvenance) {
+      const current = createHash("sha256").update(spanText).digest("hex");
+      if (current === freshDigest) return;
+    } else if (freshDigest === this.memoryPrefixDigest) return;
+
+    const freshTargets = new Set<string>([...(fresh?.factIds ?? []), ...(fresh?.factTargets ? [...fresh.factTargets] : [])]);
+    const removed = [...this.memoryPrefixEpoch.factIds, ...(this.memoryPrefixEpoch.factTargets ? [...this.memoryPrefixEpoch.factTargets] : [])].filter((id) => !freshTargets.has(id));
+    // Compare the candidate's verified rows, not the shared epoch: the live message may have advanced that epoch
+    // while a compaction summary was in flight. A deleted row or a same-ID correction is destructive; a genuine
+    // addition leaves the frozen bytes untouched. Stale Prefix bytes must never be committed or sent to the provider.
+    const freshRows = fresh ? memoryFactRows(fresh.text) : new Map<string, string>();
+    const destructive = existingProvenance
+      ? [...memoryFactRows(spanText)].some(([target, row]) => freshRows.get(target) !== row)
+      : removed.length > 0 || !fresh;
+    if (destructive) {
+      if (existingProvenance) {
+        // Patch the candidate's verified memory span too: a compaction candidate may not be the live first message.
+        // Never rebuild the whole prompt here: rules, skills and knowledge must stay byte-stable for the epoch.
+        messages[0] = this.patchMemorySpanInCandidate(first, existingProvenance, fresh);
+      } else {
+        // A restored/legacy prompt has no verified memory span. A revoked fact must not survive until reset, so this
+        // destructive drift alone rebuilds; non-destructive additions above stay byte-stable.
+        const content = this.buildSystemPrompt();
+        const provenance = this.memoryPromptProvenance;
+        const patched = withPromptProvenance(first, content, provenance);
+        messages[0] = patched;
+        const stored = this.messages[0];
+        if (stored && stored.role === "system" && typeof stored.content === "string" && stored.content === first.content && stored !== first) {
+          this.messages[0] = withPromptProvenance(stored, content, provenance);
+        }
+      }
+    }
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      console.log(`[context_memory] state=memory_prefix_drift destructive=${destructive ? 1 : 0} stored=${this.memoryPrefixDigest || "none"} current=${freshDigest || "none"}`);
+    }
+  }
+
+  private nextMemoryShedStage(): "recall" | "working_compact" | "working_omit" | "prefix" | null {
+    if (!this.memoryShedding.recall) return "recall";
+    if (this.memoryShedding.working === "full") return "working_compact";
+    if (this.memoryShedding.working === "compact") return "working_omit";
+    if (!this.memoryShedding.prefix) return "prefix";
+    return null;
+  }
+
+  /** Apply the next ordered optional-memory reduction when a full request does not fit the active window. */
+  private shedNextMemoryStage(step: number, requestId: string, reason: string): boolean {
+    const stage = this.nextMemoryShedStage();
+    if (!stage) return false;
+    if (stage === "recall") this.memoryShedding.recall = true;
+    else if (stage === "working_compact") this.memoryShedding.working = "compact";
+    else if (stage === "working_omit") this.memoryShedding.working = "omit";
+    else {
+      this.memoryShedding.prefix = true;
+      const first = this.messages?.[0];
+      if (first && first.role === "system" && typeof first.content === "string" && this.isolatedSystemPrompt === undefined &&
+          first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") &&
+          first.content.includes("### Operating Rules:")) {
+        const content = this.buildSystemPrompt();
+        this.installSystemPromptContent(first, content);
+      } else {
+        this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+        this.memoryPrefixDigest = "";
+      }
+    }
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      console.log(`[context_memory] step=${step} request_id=${requestId} state=memory_shed slot=${stage} reason=${reason}`);
+    }
+    return true;
+  }
+
+  /** Bound counting/dispatch messages; recovery retries reuse the admitted projection without re-reading live stores. */
+  public admittedSubmissionMessages(fallback?: ChatMessage[]): ChatMessage[] {
+    if (this.admittedRequest) return this.admittedRequest.messages;
+    return fallback ?? this.requestMessages(this.messages);
+  }
+
+  public admittedSubmissionTools(): ToolDefinition[] {
+    if (this.admittedRequest) return this.admittedRequest.tools;
+    return this.getEffectiveTools();
+  }
+
+  private resetMemoryShedding(): void {
+    this.memoryShedding = { recall: false, working: "full", prefix: false };
+  }
+
+  /**
+   * A restored prompt can carry memory captured in another session before deletions, trust or read-only changes.
+   * Regenerate Nexus system prompts from current stores/authority before the first resumed request and bind the
+   * frozen Prefix epoch to the regenerated bytes. Saved provenance locates the verified memory span exactly; older
+   * records without it use a conservative reconstruction path that never mistakes quoted rule text for the section.
+   */
+  private restoreMemoryPrefix(): void {
+    this.admittedRequest = undefined;
+    this.memoryToolObservationPaths.clear();
+    this.resetMemoryShedding();
+    const first = this.messages?.[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) {
+      this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      return;
+    }
+    if (!first.content.includes("You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.") ||
+        !first.content.includes("### Operating Rules:")) {
+      this.memoryPrefixEpoch = { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+      this.memoryPrefixDigest = "";
+      return;
+    }
+    const fresh = this.currentMemoryPrefix();
+    const saved = validatedProvenance(first.memoryPromptProvenance, first.content);
+    if (saved) {
+      this.applyMemoryPrefixRestore(first, saved.memoryStart, saved.memoryEnd, saved.insertAt, fresh);
+      return;
+    }
+    this.restoreLegacyMemoryPrefix(first, fresh);
+  }
+
+  /** Build the current rule block and generated tail used to verify or place a legacy Prefix section. */
+  private legacyPromptParts(): { rulesSection: string; generatedTail: string } {
+    const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
+    let projectRules: string | null = null;
+    if (!this.config.rulesConfigError) {
+      try {
+        const rulesStartup = resolveTrustedProjectRules(this.config.workspace, undefined, {
+          ...(this.config.rules ? { rules: this.config.rules } : {}),
+          readOnly: Boolean(this.config.readOnly),
+          availableInputTokens,
+        });
+        if (!rulesStartup.contextLimitReached) projectRules = rulesStartup.prompt;
+      } catch {
+        projectRules = null;
+      }
+    }
+    const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
+    const skillsSection = this.skillManager ? `\n${catalog}` : "";
+    const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
+    return { rulesSection, generatedTail: `${skillsSection}${knowledgeSection}\n\n${NEXUS_RUNTIME_IDENTITY}` };
+  }
+
+  /**
+   * Legacy records without provenance: verify the Prefix only at the boundary the current rule block or generated
+   * tail proves. Markers inside saved rules are never treated as generated memory; an unverifiable span is rebuilt
+   * from current authorized state so stale bytes cannot survive.
+   */
+  private restoreLegacyMemoryPrefix(
+    first: ChatMessage,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const content = String(first.content ?? "");
+    const { rulesSection, generatedTail } = this.legacyPromptParts();
+    if (rulesSection) {
+      const rulesAt = content.indexOf(rulesSection);
+      if (rulesAt >= 0) {
+        const boundary = rulesAt + rulesSection.length;
+        if (content.slice(boundary) === generatedTail) {
+          this.applyMemoryPrefixRestore(first, boundary, boundary, boundary, fresh);
+          return;
+        }
+        if (content.startsWith(MEMORY_PREFIX_MARKER, boundary)) {
+          const end = generatedMemorySectionEnd(content, boundary);
+          if (end !== null && content.slice(end) === generatedTail) {
+            this.applyMemoryPrefixRestore(first, boundary, end, boundary, fresh);
+            return;
+          }
+        }
+        this.rebuildRestoredSystemPrompt(first);
+        return;
+      }
+    }
+    const savedHasRules = GENERATED_RULES_HEADER.test(content);
+    if (!savedHasRules && generatedTail && content.endsWith(generatedTail)) {
+      const tailStart = content.length - generatedTail.length;
+      const markerAt = tailStart > 0 ? content.lastIndexOf(MEMORY_PREFIX_MARKER, tailStart - 1) : -1;
+      if (markerAt < 0) {
+        this.applyMemoryPrefixRestore(first, tailStart, tailStart, tailStart, fresh);
+        return;
+      }
+      const end = generatedMemorySectionEnd(content, markerAt);
+      if (end === tailStart) {
+        this.applyMemoryPrefixRestore(first, markerAt, tailStart, markerAt, fresh);
+        return;
+      }
+    }
+    this.rebuildRestoredSystemPrompt(first);
+  }
+
+  /** Rebuild the complete generated prompt from current authorized state and install its provenance. */
+  private rebuildRestoredSystemPrompt(first: ChatMessage): void {
+    const rebuilt = this.buildSystemPrompt();
+    const provenance = this.memoryPromptProvenance;
+    this.messages[0] = withPromptProvenance(first, rebuilt, provenance);
+  }
+
+  /** Compute a verified memory-span patch without installing it, so compaction candidates can be patched in place. */
+  private composeMemoryPrefixRestore(
+    first: ChatMessage,
+    memoryStart: number,
+    memoryEnd: number,
+    insertAt: number,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): { content: string; provenance: MemoryPromptProvenance } {
+    const original = String(first.content ?? "");
+    const hasOld = memoryStart < memoryEnd;
+    const section = fresh ? `\n${fresh.text}\n` : "";
+    let content = original;
+    const targetAt = hasOld ? memoryStart : insertAt;
+    if (fresh) {
+      const unchanged = hasOld && original.slice(memoryStart, memoryEnd) === section;
+      if (!unchanged) {
+        content = hasOld
+          ? original.slice(0, memoryStart) + section + original.slice(memoryEnd)
+          : original.slice(0, insertAt) + section + original.slice(insertAt);
+      }
+      if (content.slice(targetAt, targetAt + section.length) !== section) {
+        throw new Error("Generated memory section verification failed in restored prompt");
+      }
+    } else if (hasOld) {
+      content = original.slice(0, memoryStart) + original.slice(memoryEnd);
+    }
+    return {
+      content,
+      provenance: {
+        promptDigest: promptDigestOf(content),
+        memoryStart: targetAt,
+        memoryEnd: fresh ? targetAt + section.length : targetAt,
+        insertAt: targetAt,
+      },
+    };
+  }
+
+  /** Bind a computed Prefix patch and install it on the live conversation's first system message. */
+  private applyMemoryPrefixRestore(
+    first: ChatMessage,
+    memoryStart: number,
+    memoryEnd: number,
+    insertAt: number,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): void {
+    const { content, provenance } = this.composeMemoryPrefixRestore(first, memoryStart, memoryEnd, insertAt, fresh);
+    this.memoryPromptProvenance = provenance;
+    if (content !== String(first.content ?? "") || first.memoryPromptProvenance?.promptDigest !== provenance.promptDigest ||
+        first.memoryPromptProvenance.memoryStart !== provenance.memoryStart || first.memoryPromptProvenance.memoryEnd !== provenance.memoryEnd ||
+        first.memoryPromptProvenance.insertAt !== provenance.insertAt) {
+      this.messages[0] = withPromptProvenance(first, content, provenance);
+    }
+    this.memoryPrefixEpoch = fresh
+      ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = fresh?.digest ?? "";
+  }
+
+  /** Patch a possibly-cloned system message at a verified memory span and mirror it onto the live first message. */
+  private patchMemorySpanInCandidate(
+    first: ChatMessage,
+    provenance: MemoryPromptProvenance,
+    fresh: { text: string; factIds: string[]; factTargets: string[]; tokens: number; bytes: number; digest: string } | null,
+  ): ChatMessage {
+    const patched = this.composeMemoryPrefixRestore(first, provenance.memoryStart, provenance.memoryEnd, provenance.insertAt, fresh);
+    this.memoryPromptProvenance = patched.provenance;
+    this.memoryPrefixEpoch = fresh
+      ? { factIds: fresh.factIds, factTargets: fresh.factTargets, tokens: fresh.tokens, bytes: fresh.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = fresh?.digest ?? "";
+    const stored = this.messages[0];
+    if (stored && stored.role === "system" && typeof stored.content === "string" && stored.content === first.content) {
+      this.messages[0] = withPromptProvenance(stored, patched.content, patched.provenance);
+    }
+    return withPromptProvenance(first, patched.content, patched.provenance);
+  }
+
+  /** Rebuild the system prompt after an explicit memory edit so the next request uses a fresh prefix epoch. */
+  public refreshMemoryPromptSection(): void {
+    const first = this.messages[0];
+    if (!first || first.role !== "system" || typeof first.content !== "string" || this.isolatedSystemPrompt !== undefined) return;
+    const content = this.buildSystemPrompt();
+    this.installSystemPromptContent(first, content);
+  }
+
+  /** Install a freshly built system prompt together with matching provenance; stale metadata is never copied. */
+  private installSystemPromptContent(first: ChatMessage, content: string): void {
+    const provenance = this.memoryPromptProvenance?.promptDigest === promptDigestOf(content) ? this.memoryPromptProvenance : undefined;
+    this.memoryPromptProvenance = provenance;
+    this.messages[0] = withPromptProvenance(first, content, provenance);
+  }
+
+  /** Carry saved provenance across an edit after the memory span (skill catalog resizing), refreshing its digest. */
+  private adjustedSystemPromptProvenance(first: ChatMessage, content: string): void {
+    const previous = first.memoryPromptProvenance ?? this.memoryPromptProvenance;
+    const offsets = validProvenanceOffsets(previous, content);
+    this.memoryPromptProvenance = offsets ? { ...offsets, promptDigest: promptDigestOf(content) } : undefined;
   }
 
   /** User messages the pinned ledger already carries (the objective and steering); compaction does not repeat them. */
@@ -3636,11 +4449,15 @@ export class AutonomousAgent {
    */
   private async measureAdmission(client: LocalLlmClient, step: number, requestId: string, signal?: AbortSignal): Promise<void> {
     const strict = Boolean(this.config.strictTokenCount);
+    let memoryRetries = 0;
+    let estimateRetries = 0;
     for (let round = 0; ; round++) {
       const limit = this.contextLimit();
       const reserves = this.getContextReserves();
       const messages = this.requestMessages(this.messages);
+      const memoryDigest = this.lastRequestMemoryDigest;
       const tools = this.getEffectiveTools();
+      const toolsDigest = JSON.stringify(tools);
       const estimate = calculateContextBudget(messages, tools, limit).totalActiveTokens;
       const caps = this.capabilities;
       let count: RequestCount | undefined;
@@ -3662,11 +4479,11 @@ export class AutonomousAgent {
           this.tokenCountingState = "supported";
           this.tokenCountingDetail = undefined;
           if (caps) caps.tokenCounting = "supported";
-        } catch (err: any) {
+        } catch (err) {
           if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
           const kind = err instanceof TokenCountError ? err.kind : "unavailable";
           this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
-          this.tokenCountingDetail = `${kind}: ${String(err?.message ?? err).slice(0, 160)}`;
+          this.tokenCountingDetail = `${kind}: ${String(err instanceof Error ? err.message : err).slice(0, 160)}`;
           this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
           if (caps) {
             caps.tokenCounting = this.tokenCountingState;
@@ -3679,8 +4496,27 @@ export class AutonomousAgent {
             : `request counting ${this.tokenCountingDetail}`;
         }
       }
+      // A live memory or tool change after admission (or during asynchronous counting) invalidates the counted
+      // pair: re-admit and re-measure the fresh projection instead of binding an unchecked payload.
+      this.requestMessages(this.messages);
+      const memoryChangedAfterCount = this.lastRequestMemoryDigest !== memoryDigest;
+      const toolsChangedAfterCount = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+      if (memoryChangedAfterCount || toolsChangedAfterCount) {
+        if (memoryRetries++ >= 3) {
+          throw new ContextBudgetError(estimate, reserves.completion, reserves.toolResponse, limit, { source: "client_estimate", unmeasured: "memory or tools changed repeatedly during admission" });
+        }
+        this.admittedRequest = undefined;
+        await this.admitWithFindings(client, step, requestId, signal);
+        round = -1;
+        continue;
+      }
       const source: CountSource = count?.source ?? "client_estimate";
       const tokens = count?.promptTokens ?? estimate;
+      const promptCeiling = this.rejectedFallbackTargetTokens;
+      const promptEstimate = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
+      const fitsAdmission = (promptTokens: number): boolean =>
+        isContextAdmissible(promptTokens, limit, reserves.completion, reserves.toolResponse)
+        && (promptCeiling === undefined || promptTokens <= promptCeiling);
       this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(count?.limitsVersion ? { limitsVersion: count.limitsVersion } : {}), ...(count?.contextLength ? { contextLength: count.contextLength } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
       if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
         console.log(`[token_count] step=${step} request_id=${requestId} source=${source} prompt_tokens=${tokens} client_estimate=${estimate} context_limit=${limit} (${caps?.contextSource ?? "client_default"}) output_allowance=${reserves.completion} (${caps?.outputSource ?? "client_default"}) tool_headroom_policy=${reserves.toolResponse}${count?.workerId ? ` worker=${count.workerId}` : ""}${count?.limitsVersion ? ` limits_version=${count.limitsVersion}` : ""}${unmeasured ? ` unmeasured="${unmeasured}"` : ""}`);
@@ -3688,7 +4524,19 @@ export class AutonomousAgent {
       if (strict && source !== "exact_sampled_worker" && source !== "exact_admitted") {
         throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, unmeasured: `strict counting: ${unmeasured ?? `only a ${source} count is available`}` });
       }
-      if (!count) return;
+      if (!count) {
+        if (fitsAdmission(promptEstimate)) {
+          this.admittedRequest = { messages, tools, memoryDigest };
+          return;
+        }
+        if (this.shedNextMemoryStage(step, requestId, "estimate_overflow") || estimateRetries++ < 2) {
+          this.admittedRequest = undefined;
+          await this.admitWithFindings(client, step, requestId, signal);
+          round = -1;
+          continue;
+        }
+        throw new ContextBudgetError(promptEstimate, reserves.completion, reserves.toolResponse, limit, { source, ...(unmeasured ? { unmeasured } : {}) });
+      }
       // The counted worker reports a different capacity than the provider advertised: refresh before relying on either.
       // (Compared with the advertised capacity, not the limit in effect, which an operator may have set lower.)
       const advertisedContext = caps?.advertised?.contextLength;
@@ -3697,13 +4545,24 @@ export class AutonomousAgent {
         continue;
       }
       if (estimate > 0) this.estimateScale = Math.min(4, Math.max(0.5, count.promptTokens / estimate));
-      if (isContextAdmissible(count.promptTokens, limit, reserves.completion, reserves.toolResponse)) return;
-      if (round >= 2) throw new ContextBudgetError(count.promptTokens, reserves.completion, reserves.toolResponse, limit, { source });
+      if (fitsAdmission(count.promptTokens)) {
+        this.admittedRequest = { messages, tools, memoryDigest };
+        return;
+      }
+      if (round >= 2) {
+        if (this.shedNextMemoryStage(step, requestId, "measured_overflow")) {
+          this.admittedRequest = undefined;
+          await this.admitWithFindings(client, step, requestId, signal);
+          round = -1;
+          continue;
+        }
+        throw new ContextBudgetError(count.promptTokens, reserves.completion, reserves.toolResponse, limit, { source });
+      }
       // Measured over budget: admit again with estimates calibrated to the measurement (compacting further).
+      this.admittedRequest = undefined;
       await this.admitWithFindings(client, step, requestId, signal);
     }
   }
-
 
   /**
    * @param unseen tool results in `messages` the model has not been shown yet (default: those after the last
@@ -4169,6 +5028,7 @@ export class AutonomousAgent {
    * characters in total (shortest kept whole first), each cut marked as truncated and counted as removed.
    */
   private compactionCandidate(source: ChatMessage[], recentToolTurns: number, detailBudgetChars: number, unseenOutputChars?: number): { messages: ChatMessage[]; removedObservations: string[] } {
+    const sourceBoundary = this.memoryTurnStartFor(source);
     const system = source[0];
     // The operator's latest request; a note Nexus wrote after it (skill note, recovery, notice) is not the request.
     const currentUserIndex = source.map((message, index) => message.role === "user" && !isHarnessNote(message) ? index : -1).filter((index) => index >= 0).at(-1);
@@ -4226,7 +5086,18 @@ export class AutonomousAgent {
         if (share < text.length) selected.set(index, { ...source[index], content: `${text.slice(0, share)}${unseenTruncationNotice(share, text.length)}` });
       });
     }
-    for (const [index, message] of Array.from(selected.entries()).sort((left, right) => left[0] - right[0])) compacted.push(message);
+    const orderedSelected = Array.from(selected.entries()).sort((left, right) => left[0] - right[0]);
+    let compactedBoundary = compacted.length + orderedSelected.length;
+    let boundaryPlaced = false;
+    for (const [index, message] of orderedSelected) {
+      if (!boundaryPlaced && index >= sourceBoundary) {
+        compactedBoundary = compacted.length;
+        boundaryPlaced = true;
+      }
+      compacted.push(message);
+    }
+    if (!boundaryPlaced) compactedBoundary = compacted.length;
+    this.memoryTurnBoundaries.set(compacted, compactedBoundary);
     const { present: kept, truncated } = observationPresence(compacted);
     const removed = messagesToSummarize.length ? summary.removedObservations.filter((key) => !kept.has(key)) : [];
     for (const key of truncated) if (!removed.includes(key)) removed.push(key);
@@ -4287,6 +5158,9 @@ export class AutonomousAgent {
    * came from; nothing is recorded when the call fails or returns nothing. Returns whether anything was recorded.
    */
   private async recordFindings(client: LocalLlmClient, step: number, source: ChatMessage[], removed: string[], signal?: AbortSignal): Promise<boolean> {
+    // Search extraction is a distinct optional route; an unconfigured role keeps the established caller route.
+    client = this.roleClients.get("search") ?? client;
+    if (this.roleClients.has("search")) await this.refreshCapabilities(client, "search role", false, signal);
     const wanted = new Set(removed.filter((key) => !this.distilledObservations.has(key)));
     const unseen = new Set(this.unseenToolResults(source));
     const callKeys = new Map<string, string>();
@@ -4395,9 +5269,15 @@ export class AutonomousAgent {
    * take: the same request would run as long and fail the same way. Every later submission of the step says what
    * happened and asks for less at once, and once one completes, so does the step's first tool result.
    */
-  private async submitGuardingLength<T>(guard: { step: number; cutAfterMs: number }, messages: ChatMessage[], send: (messages: ChatMessage[]) => Promise<T>): Promise<T> {
+  private async submitGuardingLength<T>(
+    guard: { step: number; cutAfterMs: number },
+    messages: ChatMessage[],
+    send: (messages: ChatMessage[]) => Promise<T>,
+    recheckAmended?: (request: ChatMessage[]) => Promise<ChatMessage[]>,
+  ): Promise<T> {
     const seconds = Math.round(guard.cutAfterMs / 1000);
-    const request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    let request = guard.cutAfterMs ? [...messages, { role: "user" as const, content: cutResponseNotice(guard.step, seconds) }] : messages;
+    if (guard.cutAfterMs && recheckAmended) request = await recheckAmended(request);
     const manifest = this.captureInferenceContextRequest(request, guard.step);
     const started = this.recoveryClock.now();
     try {
@@ -4411,6 +5291,113 @@ export class AutonomousAgent {
       this.settleInferenceContextRequest(manifest.id, "unknown_effect");
       throw err;
     }
+  }
+
+  /**
+   * Before each recovery attempt (including retries after provider waits), verify the admitted projection still reflects
+   * live memory. A differing projection invalidates the bound payload and runs admission/measurement again.
+   */
+  private async refreshAdmittedRequestForRecovery(
+    client: LocalLlmClient,
+    step: number,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<{ messages: ChatMessage[]; tools: ToolDefinition[] }> {
+    const bound = this.admittedRequest;
+    if (bound) {
+      this.requestMessages(this.messages);
+      const tools = this.getEffectiveTools();
+      if (this.lastRequestMemoryDigest === bound.memoryDigest && JSON.stringify(tools) === JSON.stringify(bound.tools)) {
+        return { messages: bound.messages, tools: bound.tools };
+      }
+    }
+    this.admittedRequest = undefined;
+    await this.admitWithFindings(client, step, requestId, signal);
+    await this.measureAdmission(client, step, requestId, signal);
+    return { messages: this.admittedSubmissionMessages(), tools: this.admittedSubmissionTools() };
+  }
+
+  /**
+   * A recovery retry with the length-guard notice appended is a different request. Recheck its count/estimate and
+   * admission ceiling; when over budget, shed optional memory and re-admit before resending the amended payload.
+   */
+  private async recheckAmendedRecoveryRequest(
+    client: LocalLlmClient,
+    request: ChatMessage[],
+    step: number,
+    requestId: string,
+    signal?: AbortSignal,
+  ): Promise<ChatMessage[]> {
+    const strict = Boolean(this.config.strictTokenCount);
+    const notice = request[request.length - 1]!;
+    let current = request;
+    let lastTokens = 0;
+    let lastSource: CountSource = "client_estimate";
+    let lastUnmeasured: string | undefined;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const limit = this.contextLimit();
+      const reserves = this.getContextReserves();
+      const tools = this.getEffectiveTools();
+      const toolsDigest = JSON.stringify(tools);
+      const boundMemoryDigest = this.admittedRequest?.memoryDigest;
+      const estimate = calculateContextBudget(current, tools, limit).totalActiveTokens;
+      const scaled = this.estimateScale === 1 ? estimate : Math.ceil(estimate * this.estimateScale);
+      const caps = this.capabilities;
+      const canTokenize = Boolean(caps?.advertised?.tokenize || caps?.advertised?.via === "llamacpp" || caps?.advertised?.via === "vllm");
+      let count: RequestCount | undefined;
+      let unmeasured: string | undefined;
+      if (!canTokenize) {
+        unmeasured = "the connection advertises no request counting";
+      } else if (this.tokenCountingState === "unavailable" && Date.now() < this.tokenCountingCooldownUntil) {
+        unmeasured = `request counting unavailable (${this.tokenCountingDetail ?? "no detail"})`;
+      } else if (this.tokenCountingState === "unsupported") {
+        unmeasured = "request counting unsupported";
+      } else {
+        try {
+          count = await client.countRequestTokens(current, tools, requestId, signal);
+          this.tokenCountingState = "supported";
+          if (caps) caps.tokenCounting = "supported";
+        } catch (err) {
+          if (err instanceof TokenCountError && err.kind === "aborted") throw new InferenceError("aborted", "operator", "Request counting cancelled by operator", { requestId, failoverEligible: false });
+          const kind = err instanceof TokenCountError ? err.kind : "unavailable";
+          this.tokenCountingState = kind === "unsupported" ? "unsupported" : "unavailable";
+          this.tokenCountingDetail = `${kind}: ${String(err instanceof Error ? err.message : err).slice(0, 160)}`;
+          this.tokenCountingCooldownUntil = Date.now() + TOKEN_COUNT_COOLDOWN_MS;
+          if (caps) caps.tokenCounting = this.tokenCountingState;
+          unmeasured = `request counting ${this.tokenCountingDetail}`;
+        }
+      }
+      // Revalidate after every asynchronous count attempt, including rejection/estimate fallback.
+      this.requestMessages(this.messages);
+      const memoryChanged = boundMemoryDigest === undefined ? this.admittedRequest === undefined : this.lastRequestMemoryDigest !== boundMemoryDigest;
+      const toolsChanged = JSON.stringify(this.getEffectiveTools()) !== toolsDigest;
+      if (memoryChanged || toolsChanged) {
+        const fresh = await this.refreshAdmittedRequestForRecovery(client, step, requestId, signal);
+        current = [...fresh.messages, notice];
+        continue;
+      }
+      const source: CountSource = count?.source ?? "client_estimate";
+      const tokens = count?.promptTokens ?? scaled;
+      lastTokens = tokens; lastSource = source; lastUnmeasured = unmeasured;
+      this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
+      if (strict && source !== "exact_sampled_worker" && source !== "exact_admitted") {
+        throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, unmeasured: `strict counting: ${unmeasured ?? `only a ${source} count is available`}` });
+      }
+      const ceiling = this.rejectedFallbackTargetTokens;
+      const fits = isContextAdmissible(tokens, limit, reserves.completion, reserves.toolResponse)
+        && (ceiling === undefined || tokens <= ceiling);
+      if (fits) return current;
+      if (!this.shedNextMemoryStage(step, requestId, "recovery_amended_overflow")) {
+        throw new ContextBudgetError(tokens, reserves.completion, reserves.toolResponse, limit, { source, ...(unmeasured ? { unmeasured } : {}) });
+      }
+      this.admittedRequest = undefined;
+      await this.admitWithFindings(client, step, requestId, signal);
+      await this.measureAdmission(client, step, requestId, signal);
+      current = [...this.admittedSubmissionMessages(), notice];
+    }
+    const limit = this.contextLimit();
+    const reserves = this.getContextReserves();
+    throw new ContextBudgetError(lastTokens, reserves.completion, reserves.toolResponse, limit, { source: lastSource, ...(lastUnmeasured ? { unmeasured: lastUnmeasured } : {}) });
   }
 
   /** Record only source references and measurements for the exact arrays passed to an adapter. */
@@ -4430,6 +5417,7 @@ export class AutonomousAgent {
       outputAllowance: reserves.completion,
       outputAllowanceSource: this.capabilities?.outputSource ?? (this.config.completionReserveTokens ? "operator" : "client_default_or_unknown"),
       toolResponseReserve: reserves.toolResponse,
+      ...(this.activeInferenceRoute ? { roleRoute: this.activeInferenceRoute } : {}),
     });
     this.inferenceContextManifests = retainInferenceContextManifest(this.inferenceContextManifests, manifest);
     if (!this.persistInferenceContextManifests()) {
@@ -4520,6 +5508,7 @@ export class AutonomousAgent {
 
   /** Returns the observations the accepted compaction removed (none when no compaction was needed). */
   private admitContext(step: number, requestId: string): string[] {
+    this.admittedRequest = undefined;
     const contextLimit = this.contextLimit();
     const reserves = this.getContextReserves();
     const targetPromptCeiling = this.rejectedFallbackTargetTokens;
@@ -4528,6 +5517,9 @@ export class AutonomousAgent {
       && (targetPromptCeiling === undefined || promptTokens <= targetPromptCeiling);
     const original = this.messages;
     let budget = this.scaledBudget(original, contextLimit);
+    while (!fitsTarget(budget.totalActiveTokens) && this.shedNextMemoryStage(step, requestId, "full_request_overflow")) {
+      budget = this.scaledBudget(this.messages, contextLimit);
+    }
     const initialTokens = budget.totalActiveTokens;
     const initiallyAdmissible = fitsTarget(initialTokens);
     let compacted = false;
@@ -4685,6 +5677,7 @@ export class AutonomousAgent {
     compacted: ChatMessage[],
     meta: { trigger: "auto" | "manual" | "manual_llm"; step: number; beforeTokens: number; afterTokens: number; pressureOnly: boolean; summary?: string },
   ): CompactionOutcome {
+    this.revalidateMemoryPrefixForRequest(compacted);
     const kept = new Set(compacted);
     const replaced = original.filter((message, index) => index > 0 && !kept.has(message) && message.role !== "system");
     const id = `c${this.compactions + 1}-${randomUUID().slice(0, 8)}`;
@@ -4696,6 +5689,11 @@ export class AutonomousAgent {
       id, trigger: meta.trigger, durable, archived: replaced.length, beforeTokens: meta.beforeTokens, afterTokens: meta.afterTokens, records, message,
     });
     if (!replaced.length) {
+      // A pass may only refresh generated system records (e.g. re-budgeted durable notes) without removing a
+      // conversation message; publish that refreshed view so admission and dispatch see the fitting revision.
+      if (compacted !== original && compacted.some((message, index) => message !== original[index] || message.content !== original[index]?.content)) {
+        this.messages = compacted;
+      }
       // Nothing earlier could be removed: no compaction (no id, no archive lines). Under pressure alone, that is
       // still thrash evidence: the same attempt would recur every step without reducing anything.
       if (tracker && meta.pressureOnly) {
@@ -4897,6 +5895,8 @@ export class AutonomousAgent {
     }
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
+    // A configured memory route is used only when the operator explicitly asks for model-assisted compaction.
+    const summaryClient = await this.compactionClient(useLlm, signal);
 
     if (useLlm) {
       try {
@@ -4917,7 +5917,7 @@ export class AutonomousAgent {
           this.messages = original;
           this.pendingCompaction = undefined;
         }
-        const res = await this.submitGenAiRequest(this.client, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => this.client.chatCompletion(request, [], requestId, signal, "compaction")));
+        const res = await this.submitGenAiRequest(summaryClient, requestId, () => this.submitGuardingLength({ step, cutAfterMs: 0 }, admittedPrompt, (request) => summaryClient.chatCompletion(request, [], requestId, signal, "compaction")));
         if (typeof res.content === "string" && res.content.trim()) {
           // CX-3: a second bounded call checks the model's summary against the gating requirements before it is used.
           const verdict = await this.probeCompactionSummary(res.content.trim(), signal);
@@ -4947,6 +5947,14 @@ export class AutonomousAgent {
       if (!(err instanceof CompactionCommitError)) throw err;
       return { ok: false, durable: false, message: err.outcome.message + llmNote, outcome: err.outcome };
     }
+  }
+
+  private async compactionClient(useLlm: boolean, signal?: AbortSignal): Promise<LocalLlmClient> {
+    if (!useLlm) return this.client;
+    const memoryClient = this.roleClients.get("memory");
+    if (!memoryClient) return this.client;
+    await this.refreshCapabilities(memoryClient, "memory role", false, signal);
+    return memoryClient;
   }
 
   /**
@@ -5033,7 +6041,9 @@ export class AutonomousAgent {
       const span = findCatalogSpan(first.content);
       if (!span || span.end - span.start <= budget) return;
       const text = this.skillManager.getPromptSection(budget);
-      this.messages[0] = { ...first, content: first.content.slice(0, span.start) + text + first.content.slice(span.end) };
+      const content = first.content.slice(0, span.start) + text + first.content.slice(span.end);
+      this.adjustedSystemPromptProvenance(first, content);
+      this.messages[0] = withPromptProvenance(first, content, this.memoryPromptProvenance);
       this.skillCatalog = { text, limit, discovered: Boolean(this.capabilities) };
       return;
     }
@@ -5047,7 +6057,9 @@ export class AutonomousAgent {
     // A catalog that shrank to nothing (windows under about 3K tokens) is not put back: the per-prompt skill notes
     // and the `activate_skill` lookup reach the skills without it, and rewriting `messages[0]` drops the prefix cache.
     const at = first.content.indexOf(sized.text);
-    this.messages[0] = { ...first, content: first.content.slice(0, at) + text + first.content.slice(at + sized.text.length) };
+    const content = first.content.slice(0, at) + text + first.content.slice(at + sized.text.length);
+    this.adjustedSystemPromptProvenance(first, content);
+    this.messages[0] = withPromptProvenance(first, content, this.memoryPromptProvenance);
     this.skillCatalog = { text, limit, discovered };
   }
 
@@ -5069,8 +6081,44 @@ export class AutonomousAgent {
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
   }
 
+  private prefixSourceRevision?: string;
+  private prefixPromptDigest?: string;
+
+  /** Revalidate persisted or previously assembled policy before each main request. */
+  private refreshPromptPrefix(): string {
+    const trusted = isWorkspaceTrusted(this.config.workspace);
+    // Normal CLI configurations retain the operator flags needed to reload rules settings.
+    if (this.isolatedSystemPrompt === undefined && this.config.rulesFlags !== undefined) {
+      reloadRulesConfigForWorkspace(this.config);
+    }
+    const reserves = this.getContextReserves();
+    const rules = this.isolatedSystemPrompt !== undefined || this.config.rulesConfigError ? undefined
+      : resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+    const knowledge = this.isolatedSystemPrompt === undefined ? this.knowledge?.exportPromptSection() : undefined;
+    const revision = createHash("sha256").update(JSON.stringify([
+      trusted, Boolean(this.config.readOnly), rules?.generation, rules?.prompt, this.config.rulesConfigError,
+      knowledge, this.role, Boolean(this.objective?.requirements.length), this.isolatedSystemPrompt,
+    ])).digest("hex");
+    const first = this.messages[0];
+    const currentDigest = first?.role === "system" && typeof first.content === "string"
+      ? createHash("sha256").update(first.content).digest("hex") : undefined;
+    if (revision !== this.prefixSourceRevision || !currentDigest || currentDigest !== this.prefixPromptDigest) {
+      const prompt = this.buildSystemPrompt();
+      const replacement: ChatMessage = { role: "system", content: prompt };
+      this.messages = first?.role === "system" ? [replacement, ...this.messages.slice(1)] : [replacement, ...this.messages];
+      this.prefixSourceRevision = revision;
+      this.prefixPromptDigest = createHash("sha256").update(prompt).digest("hex");
+    }
+    return revision;
+  }
+
   private buildSystemPrompt(): string {
     if (this.isolatedSystemPrompt !== undefined) {
+      this.memoryPromptProvenance = undefined;
       this.systemPromptSectionReferences = [{
         sourceType: "client_system_prompt",
         sourceLocation: "client:isolated-reviewer-system-prompt",
@@ -5102,6 +6150,12 @@ export class AutonomousAgent {
       projectRules = rulesStartup.prompt;
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
+    const memoryPrefix = this.currentMemoryPrefix();
+    this.memoryPrefixEpoch = memoryPrefix
+      ? { factIds: memoryPrefix.factIds, factTargets: memoryPrefix.factTargets, tokens: memoryPrefix.tokens, bytes: memoryPrefix.bytes }
+      : { factIds: [], factTargets: [], tokens: 0, bytes: 0 };
+    this.memoryPrefixDigest = memoryPrefix?.digest ?? "";
+    const memorySection = memoryPrefix ? `\n${memoryPrefix.text}\n` : "";
     const catalog = this.skillManager ? this.skillManager.getPromptSection(skillCatalogBudget(limit)) : "";
     this.skillCatalog = { text: catalog, limit, discovered: Boolean(this.capabilities) };
     const skillsSection = this.skillManager ? `\n${catalog}` : "";
@@ -5123,7 +6177,7 @@ export class AutonomousAgent {
     const verifierCommand = this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace)?.command;
     // Fixed text first and per-workspace text last: a provider's prompt cache reuses the longest unchanged prefix, so
     // the workspace path and project sections must not sit above the operating rules.
-    const prompt = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
+    const promptHead = `You are Nexus Code, an autonomous AI software engineering agent running in a Linux shell environment.
 You solve coding problems, build features, fix bugs, and refactor codebases by iteratively exploring, reading, editing, and verifying files.
 
 ### Operating Rules:
@@ -5145,14 +6199,24 @@ Always explain your reasoning before or alongside your tool calls.
 ${verifierCommand ? `- Test command (Nexus verifies with it): \`${verifierCommand}\`\n` : ""}${this.objective?.requirements.length ? `
 ### Acceptance Requirements:
 The pinned Objective Ledger lists the operator's requirements; your plan never replaces them. Record progress with \`update_requirements\` (implemented/verified only with evidence; blocked/descoped only with a reason). Steering messages from the operator apply on top of the objective.
-` : ""}${rulesSection}${skillsSection}${knowledgeSection}
+` : ""}${rulesSection}`;
+    const memoryStart = promptHead.length;
+    const memoryEnd = memoryStart + memorySection.length;
+    const prompt = `${promptHead}${memorySection}${skillsSection}${knowledgeSection}
 
 ${NEXUS_RUNTIME_IDENTITY}`;
+    this.memoryPromptProvenance = {
+      promptDigest: promptDigestOf(prompt),
+      memoryStart,
+      memoryEnd,
+      insertAt: memoryStart,
+    };
     const definitions: SystemPromptSectionDefinition[] = [
       { key: "few_shots", sourceType: "few_shot_examples", sourceLocation: "client:fewshots", scope: "profile", trust: "system_instruction", retention: "runtime_prompt", inclusionReason: "canonical examples selected by the client for this request", retrievalMethod: "few_shot_selector", text: fewShotSection },
       ...(tddSection ? [{ key: "tdd_policy", sourceType: "tdd_policy", sourceLocation: "profile:tdd", scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "operator-configured test-driven development policy", retrievalMethod: "agent_config", text: tddSection }] : []),
       ...(roleSection ? [{ key: "role_profile", sourceType: "role_profile", sourceLocation: `profile:${this.role}`, scope: "profile" as const, trust: "system_instruction" as const, retention: "runtime_prompt", inclusionReason: "selected specialist role instructions", retrievalMethod: "role_profile_registry", text: roleSection }] : []),
       ...(rulesSection ? [{ key: "project_rules", sourceType: "project_rules", sourceLocation: "repository:project-rules", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "workspace_rules_policy", inclusionReason: "workspace rules included by the startup trust policy; their text remains untrusted input", retrievalMethod: "trusted_project_rules", text: rulesSection }] : []),
+      ...(memorySection ? [{ key: "memory_prefix", sourceType: "operator_memory_prefix", sourceLocation: "memory:prefix", scope: "user" as const, trust: "persisted_unverified" as const, retention: "operator_memory_policy", inclusionReason: "operator facts and pinned project facts admitted under independent bounded memory slots; memory is not evidence", retrievalMethod: "memory_projection", text: memorySection }] : []),
       ...(skillsSection ? [{ key: "skill_catalog", sourceType: "skill_catalog_prompt", sourceLocation: "profile:eligible-skills", scope: "profile" as const, trust: "persisted_unverified" as const, retention: "skill_source_policy", inclusionReason: "eligible skill descriptions included for discovery; this does not activate skills or grant permission", retrievalMethod: "skill_manager", text: skillsSection }] : []),
       ...(knowledgeSection ? [{ key: "project_knowledge", sourceType: "durable_knowledge_prompt", sourceLocation: "repository:project-knowledge", scope: "repository" as const, trust: "persisted_unverified" as const, retention: "knowledge_graph_policy", inclusionReason: "durable project knowledge was rendered into the active prompt; memory is not evidence", retrievalMethod: "knowledge_graph", text: knowledgeSection }] : []),
     ];
@@ -5207,6 +6271,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     onConfirm?: ConfirmHandler
   ): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
     const toolName = call.function.name;
+    // A refused, blocked or failed attempt must never reuse paths cached for an earlier call with the same ID.
+    this.memoryToolObservationPaths.delete(call.id);
     // Direct dispatcher callers have no model conversation to reuse. Unknown state cannot prove a repeat.
     if (actor === "agent" && this.duplicateReads && !this.stateIdentityUncertainty && this.turnStartState !== "unknown") {
       const error = this.duplicateReads.before(call, () => readFingerprint(call, this.activeWorktree?.worktreePath ?? this.config.workspace, () => this.workspaceStateIdentity()));
@@ -5229,6 +6295,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
+      this.rememberToolObservationPaths(call, result.receipt);
       if (result.receipt.candidateMutated) this.duplicateReads?.reset();
       else if (actor === "agent" && !result.receipt.success) this.duplicateReads?.failed(call);
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {
@@ -5324,8 +6391,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   private setDefaultModel(model: string): void {
     this.config.model = model;
     this.client.setModel(model);
-    if (this.plannerClient !== this.client && !this.config.plannerModel) this.plannerClient.setModel(model);
-    if (this.coderClient !== this.client && !this.config.coderModel) this.coderClient.setModel(model);
+    if (this.plannerClient !== this.client && !this.config.plannerModel && !this.config.roleRoutes?.planning) this.plannerClient.setModel(model);
+    if (this.coderClient !== this.client && !this.config.coderModel && !this.config.roleRoutes?.coding) this.coderClient.setModel(model);
   }
 
   /**
@@ -5337,7 +6404,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.pendingModelDetection = (async () => {
       try {
         const models = await this.client.listModels();
-        if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+        const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
       } catch {
         // Keep the placeholder; the request will surface the connection problem.
       }
@@ -5351,7 +6419,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.modelDetectionDeferred = false;
     try {
       const models = await this.client.listModels();
-      if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+      const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
     } catch {
       // Keep the placeholder; the request will surface the connection problem.
     }
@@ -5519,6 +6588,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         clients.add(this.plannerClient);
         clients.add(this.coderClient);
       }
+      for (const client of this.roleClients.values()) clients.add(client);
       // After a resume the hosts probe right after restoring: inside an endpoint's provider window nothing is sent to
       // it. The resumed turn waits it out and re-probes through live recovery, so no warning is lost. Such an endpoint
       // is unknown to the gate (never a definitive failure); the others are probed as usual.
@@ -5610,6 +6680,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // A suspicion is about the step counter of the turn that raised it; a new operator message starts a new turn.
     if (!delegatedWorktreeCall) {
       this.suspectedInjection = undefined;
+      this.memoryToolObservationPaths.clear();
       this.duplicateReads = new DuplicateReads();
       this.sessionTurnSeq++;
     }
@@ -5638,6 +6709,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   private async runTurnImpl(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    this.resetMemoryShedding();
     return runTurnImpl.call(this, taskPrompt, onConfirm, options);
   }
 
@@ -5958,7 +7030,11 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let assistantMessage: ChatMessage;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
+      const prefixRevision = this.refreshPromptPrefix();
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
+activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
+      let dispatchedMessages: ChatMessage[] = [];
+      let dispatchedTools: ToolDefinition[] = [];
       try {
         // Subagent inference uses the selected connection's advertised limits too; after the first discovery the depth
         // guard prevents nested workers from repeatedly reading the same catalog.
@@ -5967,13 +7043,36 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         await this.measureAdmission(activeClient, currentStep, requestId, signal);
         const policy = this.recoveryPolicy ?? recoveryPolicyFromEnv();
         const lengthGuard = { step: currentStep, cutAfterMs: 0 };
+        let admittedMessages = this.admittedSubmissionMessages(this.messages);
+        let admittedTools = this.admittedSubmissionTools();
+        dispatchedMessages = admittedMessages;
+        dispatchedTools = admittedTools;
         assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
-          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, () =>
-            this.submitGuardingLength(lengthGuard, this.messages, (request) =>
-              activeClient.chatCompletion(request, this.getEffectiveTools(), s.requestId, signal))),
+          submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
+            const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
+            admittedMessages = refreshed.messages;
+            admittedTools = refreshed.tools;
+            dispatchedMessages = admittedMessages;
+            dispatchedTools = admittedTools;
+            return this.submitGuardingLength(
+              lengthGuard,
+              admittedMessages,
+              (request: ChatMessage[]) => {
+                dispatchedMessages = request;
+                dispatchedTools = admittedTools;
+                return activeClient.chatCompletion(request, admittedTools, s.requestId, signal);
+              },
+              async (amended: ChatMessage[]) => {
+                const rechecked = await this.recheckAmendedRecoveryRequest(activeClient, amended, currentStep, s.requestId, signal);
+                admittedMessages = this.admittedSubmissionMessages(this.messages);
+                admittedTools = this.admittedSubmissionTools();
+                return rechecked;
+              },
+            );
+          }),
           probe: (probeSignal, opts) =>
             typeof activeClient.probeAvailability === "function"
               ? activeClient.probeAvailability(probeSignal, { timeoutMs: policy.probeTimeoutMs, ...opts })
@@ -5997,8 +7096,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
       previousReplyTruncated = false;
       const promptEst = calculateContextBudget(
-        this.requestMessages(this.messages),
-        this.getEffectiveTools(),
+        dispatchedMessages,
+        dispatchedTools,
         this.contextLimit(),
       ).totalActiveTokens;
       const compContent = typeof assistantMessage.content === "string"
@@ -6037,6 +7136,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       let inputState = state;
       for (const call of parsed.toolCalls) {
         const toolName = call.function.name;
+        this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
           this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Cancelled by operator before execution. No action was taken." });
           continue;
@@ -6145,6 +7245,15 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   private async submitGenAiRequest<T>(client: LocalLlmClient, requestId: string, submit: () => Promise<T>): Promise<T> {
+    const previousRoute = this.activeInferenceRoute;
+    const roleEntry = [...this.roleClients.entries()].find(([, roleClient]) => roleClient === client);
+    const configuredRoute = roleEntry ? this.config.roleRoutes?.[roleEntry[0]] : undefined;
+    this.activeInferenceRoute = configuredRoute ? {
+      role: roleEntry![0],
+      ...(configuredRoute.provider ? { provider: configuredRoute.provider } : {}),
+      model: configuredRoute.model,
+      ...(configuredRoute.revision ? { revision: configuredRoute.revision } : {}),
+    } : undefined;
     let providerName = "unknown";
     let requestModel = this.config.model;
     try {
@@ -6161,11 +7270,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     try {
       const response = await submit();
-      this.safeEndTraceSpan(span, "ok");
+      this.safeEndTraceSpan(span, "ok", promptPrefixTraceAttributes(client.getPromptPrefixMeasurement?.()));
       return response;
     } catch (error) {
       this.safeEndTraceSpan(span, "error");
       throw error;
+    } finally {
+      this.activeInferenceRoute = previousRoute;
     }
   }
 

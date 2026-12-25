@@ -346,6 +346,7 @@ test("a real RED then GREEN run is not completed without independent verificatio
       temperature: 0,
       approvalMode: "auto",
       fullAccess: true,
+      sandbox: "auto",
       authoritativeVerifierCommand: "env -u NODE_TEST_CONTEXT node --test test/value.test.js",
       trustedDeliverableFiles: ["src/value.js"],
     } as any,
@@ -895,7 +896,7 @@ test("a greenfield TDD RED then GREEN run on node --test is not capped as unboun
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
-    baseConfig: { endpoint: gw.url, model: "m", workspace: repo, shell: "bash", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true,
+    baseConfig: { endpoint: gw.url, model: "m", workspace: repo, shell: "bash", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true, sandbox: "auto",
       authoritativeVerifierCommand: "env -u NODE_TEST_CONTEXT node --test test/value.test.js", trustedDeliverableFiles: ["src/value.js"] } as any,
     tdd: true,
   });

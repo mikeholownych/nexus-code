@@ -30,8 +30,9 @@ import {
 } from "./core/trigger_spec.js";
 import { parseTriggerFile, specSha256 } from "./core/trigger_load.js";
 import { globToRegExp, isExcludedEventPath, resolveInside, specPathProblem, workspaceKey } from "./core/trigger_paths.js";
-import { planTriggerRun, type TriggerEvent } from "./core/trigger_run.js";
+import { changedPathPayload, planTriggerRun, type TriggerEvent } from "./core/trigger_run.js";
 import { limiterView, queueRelease, readTriggerState, triggerStatePaths, type TriggerRuntime, type TriggerStateDoc } from "./core/trigger_state.js";
+import { WorkspaceRateLimiter } from "./core/trigger_rate_limit.js";
 import { runnerAlive } from "./core/job_runner.js";
 import { runnerPaths } from "./core/runner_store.js";
 import { realWorkspace } from "./workspace_trust.js";
@@ -285,8 +286,11 @@ export function registerTriggerCommands(program: Command, deps: TriggersCliDeps 
         if (!ids.length) console.log("  (no triggers)");
       }
       let mayRun = false;
-      for (const one of ids) mayRun = printTriggerStatus(one, { now: clock(), workspace, real, parsed, entries, runner });
-      process.exitCode = (id !== undefined && !mayRun) || runner.problem ? 1 : 0;
+      for (const one of ids) {
+        const eligible = printTriggerStatus(one, { now: clock(), workspace, real, parsed, entries, runner });
+        if (id !== undefined) mayRun = eligible;
+      }
+      process.exitCode = (id !== undefined && !mayRun) || runner.problem || runner.doc?.limiterProblem ? 1 : 0;
     });
 
   triggers
@@ -364,12 +368,12 @@ function stateWord(decision: ReturnType<typeof decideTriggerTrust>, runtime: Tri
 /** Prints one trigger's state and returns whether it may run now. */
 function printTriggerStatus(id: string, ctx: StatusContext): boolean {
   const spec = ctx.parsed.specs.find((s) => s.id === id);
-  const decision = decideTriggerTrust(ctx.entries, ctx.real, spec, spec ? specSha256(spec) : undefined);
+  const decision = decideTriggerTrust(ctx.entries, ctx.real, spec, spec ? specSha256(spec) : undefined, id);
   const runtime = ctx.runner.doc?.triggers.find((t) => t.workspace === ctx.real && t.id === id);
   const view = limiterView(ctx.runner.doc?.limiter, ctx.real, id, ctx.now);
   // The runner denies every firing while its state is refused or its limiter is locked, so nothing "may run" then.
   const refused = ctx.runner.problem ?? ctx.runner.doc?.limiterProblem;
-  const may = triggerMayRun(decision) && !refused;
+  const may = triggerMayRun(decision) && !refused && !view.quarantine;
   console.log(`trigger ${hookLine(id, 80)} in ${ctx.workspace}`);
   if (refused) console.log(`  ${pc.red(`REFUSED STATE: ${hookLine(refused, 400)}`)}`);
   console.log(`  trusted: ${decision.workspaceTrusted ? "yes" : "no"} (the trusted-workspaces store; NEXUS_TRUST_WORKSPACE=1 does not count for triggers)`);
@@ -383,7 +387,7 @@ function printTriggerStatus(id: string, ctx: StatusContext): boolean {
     return may;
   }
   if (runtime) {
-    console.log(`  armed: ${runtime.armed ? "yes" : "no"}${runtime.note ? ` (${hookLine(runtime.note, 300)})` : ""}${runtime.watchedDirs !== undefined ? `; ${runtime.watchedDirs} director${runtime.watchedDirs === 1 ? "y" : "ies"} watched` : ""}`);
+    console.log(`  last recorded armed: ${runtime.armed ? "yes" : "no"}${runtime.note ? ` (${hookLine(runtime.note, 300)})` : ""}${runtime.watchedDirs !== undefined ? `; ${runtime.watchedDirs} director${runtime.watchedDirs === 1 ? "y" : "ies"} watched` : ""}`);
     console.log(`  fired: ${runtime.fired}${runtime.lastFire ? `; last ${runtime.lastFire.at} job ${runtime.lastFire.jobId} event ${runtime.lastFire.eventId}` : ""}`);
     console.log(`  refused: ${runtime.refused}${runtime.lastRefusal ? `; last ${runtime.lastRefusal.at}: ${hookLine(runtime.lastRefusal.reason, 400)}` : ""}`);
     const d = runtime.dropped;
@@ -392,7 +396,7 @@ function printTriggerStatus(id: string, ctx: StatusContext): boolean {
   } else console.log("  runner: it has not recorded this trigger yet");
   if (spec) console.log(`  rate used: ${view.used.minute}/${spec.rate.maxPerMinute} per minute, ${view.used.hour}/${spec.rate.maxPerHour} per hour, ${view.used.day}/${spec.rate.maxPerDay} per day`);
   if (view.quarantine) console.log(`  quarantine: ${hookLine(view.quarantine.reason, 200)}${view.quarantine.until ? ` until ${view.quarantine.until}` : " until an operator releases it"}; clear it with \`nexus triggers release ${id}\``);
-  if (ctx.runner.doc.limiterProblem) console.log(`  limiter: ${hookLine(ctx.runner.doc.limiterProblem, 400)}`);
+  if (ctx.runner.doc.limiterProblem) console.log(`  limiter: ${hookLine(ctx.runner.doc.limiterProblem.replace(/nexus triggers release --limiter/g, "nexus triggers release <id> --limiter"), 400)}`);
   return may;
 }
 
@@ -431,7 +435,7 @@ function fireTest(id: string, workspace: string, options: { path?: string[]; bod
     }
     if (!(options.path ?? []).length) refusals.push("give at least one --path to test");
     else if (!counted.length) refusals.push("none of the paths would count as an event");
-    event = { id: "fc-dry-run", kind: "file-change", paths: counted };
+    event = { id: "fc-dry-run", kind: "file-change", ...changedPathPayload(counted) };
   } else {
     const name = spec.event.secretEnv;
     const secret = spec.event.secret ?? (name ? process.env[name] : undefined);
@@ -442,10 +446,16 @@ function fireTest(id: string, workspace: string, options: { path?: string[]; bod
   }
 
   const runner = readRunnerState();
-  const view = limiterView(runner.doc?.limiter, real, id, nowMs);
-  if (view.quarantine) refusals.push(`quarantined: ${view.quarantine.reason}`);
-  if (view.used.minute >= spec.rate.maxPerMinute || view.used.hour >= spec.rate.maxPerHour || view.used.day >= spec.rate.maxPerDay) refusals.push("rate limit reached (per the runner's last state)");
+  if (runner.problem) refusals.push(runner.problem);
   if (runner.doc?.limiterProblem) refusals.push(runner.doc.limiterProblem);
+  // Evaluate on a restored copy. No quota or failure count is written to disk.
+  const limiter = new WorkspaceRateLimiter();
+  if (runner.doc?.limiter !== undefined && !limiter.restore(runner.doc.limiter)) {
+    refusals.push("the stored limiter state is invalid");
+  } else {
+    const admission = limiter.checkAndRecord(real, id, spec.rate, new Date(nowMs));
+    if (!admission.admitted) refusals.push(admission.quarantined ? `quarantined: ${admission.quarantined.reason}` : admission.reason ?? "rate limit reached");
+  }
 
   if (event && !refusals.length) {
     try {

@@ -142,3 +142,18 @@ describe("doctor on a very large state directory", () => {
     assert.ok(STATE_SCAN_MAX_ENTRIES >= 100_000);
   });
 });
+
+test("deep diagnosis detects invalid lifecycle and future schema without changing records", async () => {
+  const home = tmp("nexus-state-record-");
+  const dir = path.join(home, ".nexus", "tasks");
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const records = { bad: { schemaVersion: 1, taskId: "bad", messages: [], status: "broken" }, future: { schemaVersion: 99, taskId: "future", messages: [] } };
+  for (const [id, data] of Object.entries(records)) fs.writeFileSync(path.join(dir, id + ".json"), JSON.stringify(data), { mode: 0o600 });
+  try {
+    const report = await runDoctor({ home, deep: true });
+    const finding = find(report, "state.integrity")[0];
+    assert.equal(finding.status, "warn");
+    assert.match(finding.explanation, /lifecycle/);
+    for (const [id, data] of Object.entries(records)) assert.equal(fs.readFileSync(path.join(dir, id + ".json"), "utf8"), JSON.stringify(data));
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
