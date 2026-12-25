@@ -700,6 +700,8 @@ export interface DurableOperationState {
   updatedAt: string;
   units: WorkUnit[];
   resources: ResourceDescriptor[];
+  /** Whether model metadata discovery was explicitly enabled for this operation. Absent in older records. */
+  discoverCatalog?: boolean;
   conditions: ResourceConditionRecord[];
   wait?: { since: string; wakeAt: string; reason: string; parkedUnits: string[] };
   blocked?: { since: string; decisions: EscalationDecision[] };
@@ -945,6 +947,21 @@ export function newOperation(
   }
   if (!units.some((u) => u.required !== false)) throw new Error("An operation needs at least one required work unit");
   assertAcyclic(units);
+  const dependenciesOf = (unitId: string, seen = new Set<string>()): Set<string> => {
+    const unit = byId.get(unitId);
+    if (!unit) return seen;
+    for (const dependency of unit.dependsOn ?? []) {
+      if (seen.has(dependency)) continue;
+      seen.add(dependency);
+      dependenciesOf(dependency, seen);
+    }
+    return seen;
+  };
+  for (const unit of units) for (const source of unit.requires?.independentOf ?? []) {
+    if (source === unit.id || dependenciesOf(source).has(unit.id)) {
+      throw new Error(`Work unit '${unit.id}' cannot be an independentOf source dependency of '${source}' because that creates a scheduling cycle`);
+    }
+  }
   validateOperationPolicy(policy);
   validateResourceSlots(resources);
   const at = new Date(now).toISOString();

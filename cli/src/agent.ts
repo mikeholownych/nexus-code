@@ -1,3 +1,4 @@
+import { firstChatModel } from "./model_catalog.js";
 import { listHunkFeedback } from "./core/hunk_feedback.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
@@ -1654,6 +1655,25 @@ export class AutonomousAgent {
   public getActiveWorktree(): ActiveWorktree | undefined {
     return this.activeWorktree;
   }
+
+  public restoreSessionWorktree(recovery: TaskRecoveryResult): void {
+    const binding = recovery.state.worktreeBinding;
+    if (!binding) return;
+    if (recovery.worktreeStatus !== "consistent") {
+      throw new Error(`Session worktree binding is ${recovery.worktreeStatus}; the recorded checkout was not opened.`);
+    }
+    this.activeWorktree = {
+      taskId: binding.taskId,
+      worktreePath: binding.worktreePath,
+      branch: binding.branch,
+      kind: binding.kind ?? "task",
+      ...readWorktreeDestination(binding),
+      ...(readWorktreeMergedTip(binding) ? { mergedTip: readWorktreeMergedTip(binding) } : {}),
+    };
+    this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
+    this.switchWorktreeWorkspace(binding.worktreePath);
+  }
+
 
   /**
    * Merges the task checkout into the destination it was created for. The head, ref and checkout recorded at creation
@@ -6384,7 +6404,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.pendingModelDetection = (async () => {
       try {
         const models = await this.client.listModels();
-        if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+        const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
       } catch {
         // Keep the placeholder; the request will surface the connection problem.
       }
@@ -6398,7 +6419,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     this.modelDetectionDeferred = false;
     try {
       const models = await this.client.listModels();
-      if (models.length > 0 && this.config.model === "local-model") this.setDefaultModel(models[0]);
+      const model = firstChatModel(models);
+        if (model && this.config.model === "local-model") this.setDefaultModel(model);
     } catch {
       // Keep the placeholder; the request will surface the connection problem.
     }

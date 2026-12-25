@@ -133,5 +133,10 @@
     "protocol": 1,
     "schemaSha256": "b0d72a1cd05552ed9e2afc435594595fa31fae048910cabcd9b21afd3c79d82f",
     "note": "Add optional keyed child detail subscriptions and bounded snapshots for DX3; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "c2b496ef98230c0e517ce72b8f24fdb249375ad5dd6d6626e17d5e976b20b539",
+    "note": "Add optional opaque destination identity to model references. Existing protocol v1 fields retain their meaning."
   }
 ]
