@@ -972,3 +972,70 @@ test("after return() cancels a turn, an approval it still raises is denied and n
   await f.say(goodResult(prompt.id));
   await f.client.close();
 });
+
+// An unusable frame decides the turn: a good result behind it in the same chunk is not a success.
+const unusableBeforeResult: Array<[string, (turnId: string) => string]> = [
+  ["a malformed matching result", (turnId) => wire({ ...goodResult(turnId), turn: {} })],
+  ["invalid JSON", () => "not json\n"],
+  ["another protocol version", () => "{\"v\":2,\"type\":\"notice\",\"text\":\"x\"}\n"],
+];
+
+test("an unusable frame followed by a good result in one chunk never yields success", async (t) => {
+  for (const [name, bad] of unusableBeforeResult) {
+    for (const delivery of ["inside the prompt write", "after the write"] as const) {
+      for (const mode of ["runTask", "streamTurns"] as const) {
+        await t.test(`${name}, ${delivery}, ${mode}`, async () => {
+          const chunk = (turnId: string) => bad(turnId) + wire(goodResult(turnId));
+          const f = fixture({}, {}, undefined, delivery === "inside the prompt write"
+            ? (command, raw) => { if (command.type === "prompt.submit") raw(chunk(command.id)); }
+            : undefined);
+          await f.client.connect();
+          const yielded: string[] = [];
+          const run = mode === "runTask"
+            ? f.client.runTask("do work").then(() => { yielded.push("turn.result"); })
+            : (async () => { for await (const event of f.client.streamTurns("do work")) yielded.push(event.type); })();
+          const rejected = assert.rejects(run, isCode("PROTOCOL_ERROR"));
+          await tick();
+          if (delivery === "after the write") f.raw(chunk(submitted(f).id));
+          await rejected;
+          assert.deepEqual(yielded, []);
+          await f.client.close();
+        });
+      }
+    }
+  }
+});
+
+// The approval handler is user code: it must not start once the turn is over, however the turn ended.
+test("an approval handler queued behind a cancellation is never invoked after it", async (t) => {
+  const endings = ["return()", "cancel()", "abort"] as const;
+  for (const ending of endings) {
+    // Each depth lands the cancellation at a different point between the request arriving and the handler starting.
+    for (let depth = 0; depth <= 6; depth += 1) {
+      await t.test(`${ending} after ${depth} microtasks`, async () => {
+        const f = fixture();
+        await f.client.connect();
+        const abort = new AbortController();
+        let ended = false;
+        let invokedAfterEnd = false;
+        const options = { signal: abort.signal, onApproval: () => { invokedAfterEnd ||= ended; return "approve" as const; } };
+        const iterator = f.client.streamTurns("do work", options)[Symbol.asyncIterator]();
+        const reads = (async () => { while (!(await iterator.next()).done); })().catch(() => {});
+        await tick();
+        const prompt = submitted(f);
+        f.raw(wire({ type: "approval.request", id: "queued-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } }));
+        for (let i = 0; i < depth; i += 1) await Promise.resolve();
+        ended = true;
+        if (ending === "return()") void iterator.return?.();
+        else if (ending === "cancel()") f.client.cancel();
+        else abort.abort();
+        await tick();
+        assert.equal(invokedAfterEnd, false);
+        assert.ok(f.commands().some((command) => command.id === "queued-1" && (command.type === "deny" || command.type === "approve")), "the request is answered");
+        await f.say(goodResult(prompt.id));
+        await reads;
+        await f.client.close();
+      });
+    }
+  }
+});

@@ -126,7 +126,7 @@ export class NexusClient implements AsyncDisposable {
   async runTask(prompt: string, options: PromptOptions = {}): Promise<TaskResult> {
     const sidecar = this.beginTurn(options.signal);
     try {
-      const result = await sidecar.prompt(prompt, this.promptOptions(options));
+      const result = await sidecar.prompt(prompt, options);
       return {
         execution: result.turn.execution,
         outcome: result.turn.outcome,
@@ -186,7 +186,7 @@ export class NexusClient implements AsyncDisposable {
       signal();
     };
     sidecar.on("event", onEvent);
-    const promptPromise = promptWithTurnId(sidecar, prompt, this.promptOptions(options), (id) => { turnId = id; }).then(
+    const promptPromise = promptWithTurnId(sidecar, prompt, options, (id) => { turnId = id; }).then(
       () => { done = true; signal(); },
       (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
     );
@@ -308,24 +308,6 @@ export class NexusClient implements AsyncDisposable {
     if (!event || event.type !== type || !validReply(command, event as unknown as Record<string, unknown>)) {
       throw new NexusClientError("PROTOCOL_ERROR", `invalid ${type} response`);
     }
-  }
-
-  private promptOptions(options: PromptOptions): PromptOptions {
-    const handler = options.onApproval;
-    if (!handler) return options;
-    let pending = Promise.resolve<unknown>(undefined);
-    return {
-      ...options,
-      onApproval: (request) => {
-        const answer = pending.then(async () => {
-          if (options.signal?.aborted) return "deny";
-          const decision = await handler(request);
-          return options.signal?.aborted ? "deny" : decision;
-        });
-        pending = answer.then(() => undefined, () => undefined);
-        return answer as ReturnType<ApprovalHandler>;
-      },
-    };
   }
 
   private phaseError(): NexusClientError {
