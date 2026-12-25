@@ -42,6 +42,14 @@ export class AmbiguousSessionResumeError extends Error {
   }
 }
 
+export class SessionIdentityMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionIdentityMismatchError";
+  }
+}
+
+
 /**
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
  */
@@ -174,6 +182,12 @@ function retainedCompactions(committed: string[], read: ArchiveRead<ChatMessage>
 }
 
 export class SessionManager {
+  private static reservedPersistenceId(id: string): boolean {
+    const clean = id.replace(/\.json$/, "");
+    return clean === "index" || id.endsWith(".json") ||
+      clean.endsWith(".diff-ledger") || clean.endsWith(".review-snapshot") || clean.endsWith(".review-ledger");
+  }
+
   private static isSessionRecordFile(file: string): boolean {
     return (
       file.endsWith(".json")
@@ -311,50 +325,37 @@ export class SessionManager {
   private resolveResumeIdLocked(prefix: string): string | null {
     const cleanId = prefix.replace(/\.json$/, "");
     if (!cleanId) return null;
-
-    // 1. Exact match check against session file on disk
-    const exactFilePath = path.join(this.sessionsDir, `${cleanId}.json`);
-    if (fs.existsSync(exactFilePath)) {
-      return cleanId;
-    }
+    if (SessionManager.reservedPersistenceId(cleanId)) return null;
 
     if (!fs.existsSync(this.sessionsDir)) return null;
 
-    // 2. Gather candidates for prefix matching
-    const candidates = new Set<string>();
-    const files = fs.readdirSync(this.sessionsDir);
-    for (const file of files) {
+    // Resolve aliases from live envelopes. One physical record gets one vote,
+    // even when its task, session and compatibility IDs all match the prefix.
+    const matches = new Map<string, boolean>();
+    for (const file of fs.readdirSync(this.sessionsDir)) {
       if (!SessionManager.isSessionRecordFile(file)) continue;
-      const id = file.replace(/\.json$/, "");
-      if (id === cleanId) {
-        return id;
-      }
-      if (id.startsWith(cleanId)) {
-        candidates.add(id);
-      }
-    }
-
-    // Also check index entries in case IDs differ
-    const indexPath = this.getIndexPath();
-    if (fs.existsSync(indexPath)) {
+      const physicalId = file.slice(0, -".json".length);
+      let raw: Record<string, unknown>;
       try {
-        const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-        if (raw && typeof raw.sessions === "object") {
-          for (const key of Object.keys(raw.sessions)) {
-            const entry = raw.sessions[key];
-            const sid = entry?.id || entry?.cleanId || key;
-            if (sid === cleanId || key === cleanId) {
-              return sid;
-            }
-            if (sid.startsWith(cleanId)) {
-              candidates.add(sid);
-            }
-          }
-        }
-      } catch {}
+        const parsed: unknown = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, file), "utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        raw = parsed as Record<string, unknown>;
+      } catch {
+        if (physicalId === cleanId || physicalId.startsWith(cleanId)) matches.set(physicalId, physicalId === cleanId);
+        continue;
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const aliases = new Set([physicalId, raw.taskId, raw.sessionId, raw.id]
+        .filter((value): value is string => typeof value === "string" && value.length > 0)
+        .map(value => value.replace(/\.json$/, "")));
+      const exact = aliases.has(cleanId);
+      if (exact || [...aliases].some(alias => alias.startsWith(cleanId))) {
+        matches.set(physicalId, exact);
+      }
     }
-
-    const candidateList = Array.from(candidates).sort();
+    const exact = [...matches].filter(([, isExact]) => isExact).map(([physicalId]) => physicalId);
+    if (exact.length === 1) return exact[0];
+    const candidateList = [...matches.keys()].sort();
     if (candidateList.length === 1) {
       return candidateList[0];
     }
@@ -411,6 +412,20 @@ export class SessionManager {
   /**
    * Recovers a session, validating candidate state on disk and detecting interrupted operations.
    */
+  /** Recover the same identity that was loaded before any surface changes its active session. */
+  public recoverLoadedSession(session: SessionData, options: TaskRecoveryOptions): TaskRecoveryResult {
+    if (!Array.isArray(session.messages)) throw new Error(`Session ${session.id} is unreadable: it has no message list.`);
+    const recovery = this.recoverSession(session.id, options);
+    if (!recovery) throw new Error(`Session ${session.id} could not be recovered from its durable state.`);
+    if (recovery.state.sessionId !== session.id || recovery.state.taskId !== session.taskId) {
+      throw new SessionIdentityMismatchError("The recovered session identity differs from the loaded record.");
+    }
+    if (session.worktreeBinding && !recovery.state.worktreeBinding) {
+      throw new Error(`Session ${session.id} records a worktree binding that its durable state does not contain.`);
+    }
+    return recovery;
+  }
+
   public recoverSession(
     sessionId: string,
     options?: TaskRecoveryOptions
@@ -432,7 +447,7 @@ export class SessionManager {
       const workspacePath = this.workspacePathFromSessionFile(targetId);
       return this.stateManager.recoverTaskState(targetId, {
         ...options,
-        workspacePaths: workspacePath ? [workspacePath] : undefined,
+        workspacePaths: options?.workspacePaths ?? (workspacePath ? [workspacePath] : undefined),
       });
     } catch (err: any) {
       if (
@@ -783,7 +798,9 @@ export class SessionManager {
     if (fs.existsSync(indexPath)) {
       try {
         const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-        if (raw && raw.version === 1 && typeof raw.sessions === "object") {
+        if (raw && raw.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions) &&
+            Object.values(raw.sessions as Record<string, unknown>).every((entry: unknown) => entry !== null && typeof entry === "object" &&
+              "id" in entry && typeof entry.id === "string" && "cleanId" in entry && typeof entry.cleanId === "string" && "mtime" in entry && Number.isFinite(entry.mtime))) {
           index = raw as SessionIndexData;
         }
       } catch {

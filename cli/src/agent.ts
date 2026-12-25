@@ -1655,6 +1655,25 @@ export class AutonomousAgent {
     return this.activeWorktree;
   }
 
+  public restoreSessionWorktree(recovery: TaskRecoveryResult): void {
+    const binding = recovery.state.worktreeBinding;
+    if (!binding) return;
+    if (recovery.worktreeStatus !== "consistent") {
+      throw new Error(`Session worktree binding is ${recovery.worktreeStatus}; the recorded checkout was not opened.`);
+    }
+    this.activeWorktree = {
+      taskId: binding.taskId,
+      worktreePath: binding.worktreePath,
+      branch: binding.branch,
+      kind: binding.kind ?? "task",
+      ...readWorktreeDestination(binding),
+      ...(readWorktreeMergedTip(binding) ? { mergedTip: readWorktreeMergedTip(binding) } : {}),
+    };
+    this.originalWorkspace = this.originalWorkspace ?? this.primaryWorkspacePathIdentity.value;
+    this.switchWorktreeWorkspace(binding.worktreePath);
+  }
+
+
   /**
    * Merges the task checkout into the destination it was created for. The head, ref and checkout recorded at creation
    * (and persisted in the durable binding) are rechecked first: a destination that has only advanced needs

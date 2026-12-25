@@ -817,6 +817,12 @@ export class DurableStateManager {
     if (state.taskId && taskId && state.taskId !== taskId && state.sessionId !== taskId) {
       throw new TaskIdentityMismatchError(taskId, state.taskId);
     }
+    // The compatibility id may name the task in older records. Reject unrelated
+    // identities before exposing the canonical session id to any restore surface.
+    if (!state.sessionId || (state.id !== state.sessionId && state.id !== state.taskId)) {
+      throw new TaskIdentityMismatchError(state.sessionId || taskId, String(state.id));
+    }
+    state.id = state.sessionId;
     const lifecycleProblem = taskLifecycleProblem(state);
     if (lifecycleProblem) throw new CorruptStateError(taskId, lifecycleProblem, this.quarantineFile(record.filePath));
 

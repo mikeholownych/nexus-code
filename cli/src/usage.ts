@@ -9,6 +9,7 @@
 import { snapshotModel } from "./core/models_snapshot.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { ensurePrivateDir, appendPrivateFile } from "./core/durable_file.js";
 import { ensureSelfIgnore } from "./core/git_exclude.js";
 
@@ -167,7 +168,16 @@ function addTotals(target: UsageTotals, extra: UsageTotals | undefined): UsageTo
   return target;
 }
 
+export type TurnUsageReceipt = Pick<InferenceReceipt, "usage" | "usageConfidence" | "costConfidence">;
+
 export class UsageLedger {
+  private readonly turnReceipts = new AsyncLocalStorage<TurnUsageReceipt[]>();
+  /** Collect only requests descended from this turn, including delegated requests and receipt opt-outs. */
+  async withTurnUsage<T>(work: () => Promise<T>): Promise<{ value: T; receipts: TurnUsageReceipt[] }> {
+    const receipts: TurnUsageReceipt[] = [];
+    const value = await this.turnReceipts.run(receipts, work);
+    return { value, receipts };
+  }
   private static instance?: UsageLedger;
   static global(): UsageLedger {
     return (UsageLedger.instance ??= new UsageLedger());
@@ -251,6 +261,11 @@ export class UsageLedger {
   }
 
   record(receipt: InferenceReceipt, workspace?: string): void {
+    this.turnReceipts.getStore()?.push({
+      usage: receipt.usage ? { ...receipt.usage } : undefined,
+      usageConfidence: receipt.usageConfidence,
+      costConfidence: receipt.costConfidence,
+    });
     this.reserved.delete(receipt.requestId);
     this.reservedBy.delete(receipt.requestId);
     if (process.env.NEXUS_RECEIPTS === "0") {
