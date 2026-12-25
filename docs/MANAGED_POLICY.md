@@ -102,16 +102,20 @@ not change and it needs no migration.
 
 ## Restrict-only
 
-A policy can refuse, require a human decision, switch a convenience off, narrow an allowlist or raise a floor. It
-cannot grant anything: there is no key that allows a command, trusts a workspace, enables a mode or lowers a
-protection. This holds in two places.
+A policy can refuse, require a human decision, switch a convenience off, narrow an allowlist or raise a floor. The
+`approval.scoped_waivers` key is an operator opt-in that permits a narrowly scoped reviewed waiver when no veto
+applies. Other policy keys cannot grant a command, trust a workspace, enable a mode or lower a protection. This holds
+in two places.
 
-- **In the format.** Every key restricts when it is set. `verification.mode` accepts only `"approve"` and `"block"`;
+- **In the format.** Every restrictive key restricts when it is set. `approval.scoped_waivers` is an operator opt-in.
+  `verification.mode` accepts only `"approve"` and `"block"`;
   `"off"` is a type error, not a weaker setting. `[commands]` has `forbid` and `prompt` and no `allow`.
-- **In the merge.** The tiers are combined key by key with the rule in the table below: OR for switches, union for
-  lists of things to refuse or protect, intersection for allowlists, the maximum for floors. With these rules a tier
-  can only make the result stricter, and a tier that is absent changes nothing. Deleting the user or the project file
-  therefore never takes the result below the system tier.
+- **In the merge.** The tiers are combined key by key with the rule in the table below: OR for restrictive switches,
+  union for lists of things to refuse or protect, intersection for allowlists, the maximum for floors. The
+  `approval.scoped_waivers` opt-in has its own rule: system or user `true` permits waivers, except that an explicit
+  user `false` vetoes a system `true`; an omitted user value does not veto. Project policy cannot enable waivers.
+  Other merged rules can only make the result stricter, and an absent tier changes nothing. Deleting the user or the
+  project file therefore never takes the result below the system tier.
 
 Precedence is **system > user > project**. Because no tier can loosen another, precedence never changes a value. It
 decides *attribution*: which tier is named beside a decision.
@@ -215,7 +219,9 @@ Everything else is optional. Unknown tables and unknown keys are errors. `plugin
 
 Notes on the types:
 
-- **A boolean** restricts when `true`. `false` is the same as leaving the key out.
+- **A boolean** restricts when `true`. `false` is the same as leaving the key out, except for
+  `approval.scoped_waivers`, where operator `false` is an explicit veto of a system `true`. Omitting the user setting
+  leaves the system value in effect.
 - **An allowlist** that is absent means "unrestricted". One that is present, **even empty**, means "only these":
   `allow = []` admits nothing.
 - **A command prefix** is command words separated by single spaces, at most 16. It matches a command, or any part of

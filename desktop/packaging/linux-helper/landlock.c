@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
     int rules = syscall(SYS_landlock_create_ruleset, &attr, sizeof(attr), 0);
     if (rules < 0) return 1;
     uint64_t read = LANDLOCK_ACCESS_FS_EXECUTE | LANDLOCK_ACCESS_FS_READ_FILE | LANDLOCK_ACCESS_FS_READ_DIR;
-    const char *system[] = { "/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/proc", "/dev/null", NULL };
+    const char *system[] = { "/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/ssl", "/etc/pki", "/proc", "/dev/null", NULL };
     for (int i = 0; system[i]; i++) if (add(rules, system[i], read) < 0) goto fail;
     if (add(rules, argv[2], all) < 0 || add(rules, "/tmp", all) < 0 || add(rules, "/dev/null", LANDLOCK_ACCESS_FS_WRITE_FILE | LANDLOCK_ACCESS_FS_READ_FILE) < 0) goto fail;
     int i = 3;

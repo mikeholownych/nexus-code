@@ -12,7 +12,18 @@ import { shellQuote, scanHostKey } from "../src/ssh/profiles.js";
 import { workspaceUri } from "../src/contracts/uri.js";
 
 const exec = promisify(execFile);
-test("one persistent SSH transport multiplexes scoped requests", { skip: process.platform !== "linux", timeout: 30000 }, async () => {
+const sshTestUser = process.env.NEXUS_DESKTOP_SSH_TEST_USER;
+const sshTestHome = process.env.NEXUS_DESKTOP_SSH_TEST_HOME;
+let sshIsolationSkip: string | false = false;
+if (process.platform !== "linux") sshIsolationSkip = "Linux sshd fixture required";
+else if (process.getuid?.() !== 0 || !sshTestUser || !sshTestHome) sshIsolationSkip = "requires root and NEXUS_DESKTOP_SSH_TEST_USER / NEXUS_DESKTOP_SSH_TEST_HOME for an isolated SSH account";
+else {
+  try {
+    const { stdout } = await exec("getent", ["passwd", sshTestUser]);
+    if (stdout.trim().split(":")[5] !== sshTestHome) sshIsolationSkip = "configured SSH test account home does not match its isolated home";
+  } catch { sshIsolationSkip = "configured isolated SSH test account is unavailable"; }
+}
+test("one persistent SSH transport multiplexes scoped requests", { skip: sshIsolationSkip, timeout: 30000 }, async () => {
   const dir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus ssh server "));
   const hostKey = path.join(dir, "host"), clientKey = path.join(dir, "client");
   const reserve = createServer();
@@ -27,10 +38,11 @@ test("one persistent SSH transport multiplexes scoped requests", { skip: process
     for (const key of [hostKey, clientKey]) await exec("/usr/bin/ssh-keygen", ["-q", "-t", "ed25519", "-N", "", "-f", key]);
     const key = (await fs.readFile(hostKey + ".pub", "utf8")).trim().split(" ").slice(0, 2).join(" ");
     await fs.copyFile(clientKey + ".pub", path.join(dir, "authorized_keys"));
+    await exec("chown", ["-R", sshTestUser!, dir]);
     const cfg = path.join(dir, "sshd_config");
     await fs.writeFile(cfg, [
       `Port ${port}`, "ListenAddress 127.0.0.1", `HostKey "${hostKey}"`,
-      `AuthorizedKeysFile "${path.join(dir, "authorized_keys")}"`, "PasswordAuthentication no",
+      `AuthorizedKeysFile "${path.join(dir, "authorized_keys")}"`, `AllowUsers ${sshTestUser}`, "PasswordAuthentication no",
       "KbdInteractiveAuthentication no", "UsePAM no", "StrictModes no", "PermitUserRC no", "LogLevel VERBOSE",
       `PidFile "${path.join(dir, "pid")}"`, "AllowTcpForwarding no", "PermitTTY no",
     ].join("\n") + "\n");
@@ -48,7 +60,7 @@ test("one persistent SSH transport multiplexes scoped requests", { skip: process
       await new Promise(resolve => setTimeout(resolve, 50));
     }
     const profile = { id: "00000000-0000-4000-8000-000000000001", name: "Fixture", host: "127.0.0.1",
-      user: os.userInfo().username, port, identity: clientKey, directory: dir, key };
+      user: sshTestUser!, port, identity: clientKey, directory: dir, key };
     assert.ok((await scanHostKey(profile, "/usr/bin/ssh-keyscan")).some(k => k.key === key));
     const cmd = ["HOME=" + shellQuote(dir), "exec", shellQuote(process.execPath), shellQuote(path.resolve("dist/host.cjs"))].join(" ");
     const connection = await sshLaunch("/usr/bin/ssh", profile, undefined, cmd, dir);

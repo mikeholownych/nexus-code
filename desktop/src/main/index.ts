@@ -182,9 +182,11 @@ app.whenReady().then(() => {
     await disconnectProfiles(id); await profiles.put({ ...p, key: undefined });
   });
   handle("profiles.verify", async (entry, arg) => {
-    const id = profileId.parse(arg), p = (await profiles.list()).find(v => v.id === id);
+    const id = profileId.parse(arg), all = await profiles.list(), p = all.find(v => v.id === id);
     if (!p) throw new DesktopError("invalid", "Unknown profile");
-    const keys = await scanHostKey(p, sshTool("ssh-keyscan"));
+    const jump = p.jumpId ? all.find(v => v.id === p.jumpId) : undefined;
+    if (p.jumpId && !jump) throw new DesktopError("denied", "Verified jump profile required");
+    const keys = await scanHostKey(p, sshTool("ssh-keyscan"), jump, sshTool("ssh"));
     const key = p.key ? keys.find(k => k.key === p.key) : keys.find(k => k.key.startsWith("ssh-ed25519 ")) ?? keys[0];
     if (!key) throw new DesktopError("denied", "Host key changed or unavailable");
     if (!p.key) {

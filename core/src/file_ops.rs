@@ -536,6 +536,12 @@ pub fn write_file_atomically_checked(
 
     let existing = effective_target.metadata().ok();
     if let Some(meta) = &existing {
+        if !meta.is_file() {
+            return Err(format!(
+                "Refusing to write non-regular file: {}",
+                effective_target.display()
+            ));
+        }
         if meta.permissions().readonly() {
             return Err(format!(
                 "Permission denied: {} is read-only",
@@ -3031,7 +3037,10 @@ mod tests {
                 let result = receive
                     .recv_timeout(Duration::from_secs(1))
                     .expect("blocked FIFO open was released");
-                assert!(result.is_err(), "a FIFO is not a regular writable file");
+                assert!(
+                    result.as_ref().is_err_and(|error| error.contains("non-regular file")),
+                    "the non-regular-file guard must reject the FIFO, got {result:?}"
+                );
                 None
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -3043,9 +3052,12 @@ mod tests {
             completed_without_reader.is_some(),
             "a hard-linked FIFO blocked while waiting for a reader"
         );
+        let completed = completed_without_reader.unwrap();
         assert!(
-            completed_without_reader.unwrap().is_err(),
-            "a FIFO must be refused"
+            completed
+                .as_ref()
+                .is_err_and(|error| error.contains("non-regular file")),
+            "the non-regular-file guard must reject the FIFO, got {completed:?}"
         );
         let reader = OpenOptions::new()
             .read(true)
@@ -3054,8 +3066,8 @@ mod tests {
             .unwrap();
         let with_reader = write_file_atomically(&target, b"must not be written", &root);
         assert!(
-            with_reader.is_err(),
-            "a FIFO must be refused even when a reader is present"
+            with_reader.is_err_and(|error| error.contains("non-regular file")),
+            "the non-regular-file guard must reject the FIFO even when a reader is present"
         );
         drop(reader);
         assert!(fs::metadata(&target).unwrap().file_type().is_fifo());
@@ -3983,7 +3995,9 @@ mod tests {
                 );
             }
             Err(e) if e.raw_os_error() == Some(1314) => {
-                eprintln!("File symlink test requires Windows symlink privilege");
+                panic!(
+                    "File symlink test prerequisite missing: Windows symlink privilege is required: {e}"
+                );
             }
             Err(e) => panic!("Failed to create file symlink: {e}"),
         }

@@ -49,6 +49,11 @@
     "cli/scripts/**",
     "cli/src/providers.generated.json",
     "cli/src/providers.pins.json",
+    "desktop/package*.json",
+    "desktop/tsconfig*.json",
+    "desktop/eslint.config.*",
+    "desktop/packaging/**",
+    "desktop/scripts/**",
     "cli/test/fixtures/ceri/**",
     "core/.gitignore",
     "core/LICENSE",
@@ -127,6 +132,7 @@
         "desktop/src/preload/**",
         "desktop/src/sandbox/**",
         "desktop/src/ssh/**",
+        "desktop/src/contracts/**",
         "desktop/packaging/**",
         "desktop/scripts/**"
       ]

@@ -4,7 +4,7 @@ import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
-import { ProfileStore, profileSchema, shellQuote, fingerprint } from "../src/ssh/profiles.js";
+import { ProfileStore, profileSchema, shellQuote, fingerprint, scanHostKey } from "../src/ssh/profiles.js";
 import { sshLaunch } from "../src/ssh/transport.js";
 import { remoteHostCommand } from "../src/ssh/provision.js";
 
@@ -28,6 +28,17 @@ test("profiles preserve trust and reject injection and invalid jump relationship
     const key = "ssh-ed25519 YWJjZA==";
     await store.put({ ...p, key });
     assert.match(fingerprint(key), /^SHA256:/);
+    const targetKey = "ssh-ed25519 AQIDBA==";
+    const jump = { ...p, id: randomUUID(), name: "Jump", host: "jump.example.test", key };
+    const target = { ...p, id: randomUUID(), name: "Target", host: "target.internal", jumpId: jump.id };
+    const fakeSsh = path.join(dir, "ssh-fixture.mjs"), configCapture = path.join(dir, "ssh-config.txt");
+    await fs.writeFile(fakeSsh, `#!/usr/bin/env node\nimport fs from 'node:fs';\nconst config=fs.readFileSync(process.argv[3],'utf8');\nfs.writeFileSync(${JSON.stringify(configCapture)},config);\nconst known=config.match(/^  UserKnownHostsFile \"([^\"]+)\"/m)?.[1];\nif(!config.includes('ProxyJump nexus-jump')||!known)process.exit(2);\nfs.appendFileSync(known,\"nexus-target ${targetKey}\\n\");\nprocess.exit(255);\n`, { mode: 0o700 });
+    const throughJump = await scanHostKey(target, "/unused/ssh-keyscan", jump, fakeSsh);
+    assert.deepEqual(throughJump.map(value => value.key), [targetKey]);
+    const verifyConfig = await fs.readFile(configCapture, "utf8");
+    assert.match(verifyConfig, /ProxyJump nexus-jump/);
+    assert.match(verifyConfig, /HostKeyAlias nexus-jump/);
+    assert.match(verifyConfig, /StrictHostKeyChecking yes/);
     await assert.rejects(store.put({ ...p, host: "other.test", key }), /new host trust/);
     const connection = await sshLaunch("/usr/bin/ssh", { ...p, key }, undefined, "echo fixed", dir);
     const config = await fs.readFile(connection.launch.args[1], "utf8");

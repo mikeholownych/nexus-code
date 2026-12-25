@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { spawn } from "node:child_process";
+import { constants } from "node:fs";
 import { HostSupervisor } from "../src/host/supervisor.js";
 import { workspaceUri } from "../src/contracts/uri.js";
 import { Files } from "../src/host/files.js";
@@ -50,6 +52,44 @@ test("workspace refuses untrusted roots and symlink escapes", async t => {
   } finally { await fs.rm(tmp, { recursive: true, force: true }); }
 });
 
+test("filesystem operations reject a replaced workspace root and a substituted parent", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus descriptor root "));
+  try {
+    const root = path.join(tmp, "workspace"), outside = path.join(tmp, "outside");
+    await fs.mkdir(root); await fs.mkdir(outside);
+    const workspace = await Workspace.open(root, true), files = new Files(workspace);
+    const directory = path.join(root, "child"); await fs.mkdir(directory);
+    const movedRoot = path.join(tmp, "original-workspace");
+    await fs.rename(root, movedRoot);
+    await fs.symlink(outside, root);
+    await assert.rejects(files.create(workspaceUri(workspace.scope.workspaceId, ["escape"]), false));
+    await fs.rm(root);
+    await fs.rename(movedRoot, root);
+    await fs.rm(directory, { recursive: true });
+    await fs.symlink(outside, directory);
+    await assert.rejects(files.create(workspaceUri(workspace.scope.workspaceId, ["child", "escape"]), false));
+    await assert.rejects(fs.access(path.join(outside, "escape")), { code: "ENOENT" });
+  } finally { await fs.rm(tmp, { recursive: true, force: true }); }
+});
+
+test("workspace file operations reject symlink and junction escapes and out-of-root URIs", async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus reparse guard "));
+  try {
+    const root = path.join(tmp, "workspace"), outside = path.join(tmp, "outside");
+    await fs.mkdir(root); await fs.mkdir(outside);
+    const workspace = await Workspace.open(root, true), files = new Files(workspace);
+    const link = path.join(root, "linked-directory");
+    await fs.symlink(outside, link, process.platform === "win32" ? "junction" : "dir");
+    await assert.rejects(files.create(workspaceUri(workspace.scope.workspaceId, ["linked-directory", "escaped.txt"]), false));
+    await assert.rejects(fs.access(path.join(outside, "escaped.txt")), { code: "ENOENT" });
+    await assert.rejects(
+      files.create(`nexus-fs://${workspace.scope.workspaceId}/%2e%2e/outside.txt`, false),
+      /Invalid workspace URI/,
+    );
+    await assert.rejects(fs.access(path.join(tmp, "outside.txt")), { code: "ENOENT" });
+  } finally { await fs.rm(tmp, { recursive: true, force: true }); }
+});
+
 test("atomic file saves preserve the existing mode despite a restrictive umask", async () => {
   const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus save mode "));
   const previousUmask = process.umask();
@@ -65,6 +105,34 @@ test("atomic file saves preserve the existing mode despite a restrictive umask",
     assert.equal((await fs.stat(path.join(tmp, "mode.txt"))).mode & 0o777, 0o660);
   } finally {
     process.umask(previousUmask);
+    await fs.rm(tmp, { recursive: true, force: true });
+  }
+});
+
+test("atomic save exchange preserves a file replaced after the last TypeScript check", { skip: process.platform !== "linux" }, async () => {
+  const tmp = await fs.mkdtemp(path.join(os.tmpdir(), "nexus exchange conflict "));
+  const targetName = "document.txt", stagedName = ".nexus-conflict-test";
+  const target = path.join(tmp, targetName), staged = path.join(tmp, stagedName);
+  let directory: fs.FileHandle | undefined;
+  try {
+    await fs.writeFile(target, "reviewed bytes");
+    await fs.writeFile(staged, "saved bytes");
+    const expected = await fs.stat(target, { bigint: true });
+    directory = await fs.open(tmp, constants.O_RDONLY | constants.O_DIRECTORY);
+    const external = path.join(tmp, "external.tmp");
+    await fs.writeFile(external, "newer external bytes");
+    await fs.rename(external, target);
+    const helper = path.resolve("dist/file-replace");
+    const args = [targetName, stagedName, expected.dev.toString(), expected.ino.toString()];
+    const code = await new Promise<number | null>((resolve, reject) => {
+      const child = spawn(helper, args, { stdio: ["ignore", "ignore", "pipe", directory!.fd] });
+      child.once("error", reject); child.once("close", resolve);
+    });
+    assert.equal(code, 3, "a mismatched displaced inode must report a conflict");
+    assert.equal(await fs.readFile(target, "utf8"), "saved bytes");
+    assert.equal(await fs.readFile(staged, "utf8"), "newer external bytes");
+  } finally {
+    await directory?.close();
     await fs.rm(tmp, { recursive: true, force: true });
   }
 });

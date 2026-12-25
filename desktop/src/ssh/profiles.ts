@@ -1,6 +1,7 @@
 import { z } from "zod";
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
+import * as os from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
@@ -66,8 +67,35 @@ export class ProfileStore {
     });
   }
 }
-export async function scanHostKey(profile: Profile, keyscan: string): Promise<{ key: string; fingerprint: string }[]> {
+export async function scanHostKey(profile: Profile, keyscan: string, jump?: Profile, ssh = "ssh"): Promise<{ key: string; fingerprint: string }[]> {
   profileSchema.parse(profile);
+  if (jump) {
+    profileSchema.parse(jump);
+    if (!jump.key || profile.jumpId !== jump.id || jump.jumpId) throw new DesktopError("denied", "Verified jump-host key required");
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), "nexus-ssh-verify-"));
+    const known = path.join(dir, "known_hosts"), config = path.join(dir, "config");
+    const quote = (value: string) => '"' + value.replace(/\\/g, "\\\\").replace(/"/g, '\\"') + '"';
+    const knownHosts = `nexus-jump ${jump.key}\n`;
+    const section = (alias: string, p: Profile, jumpHost = false) => [
+      `Host ${alias}`, `  HostName ${p.host}`, `  User ${p.user}`, `  Port ${p.port}`, `  HostKeyAlias ${alias}`,
+      `  UserKnownHostsFile ${quote(known)}`, "  GlobalKnownHostsFile none",
+      `  StrictHostKeyChecking ${jumpHost ? "yes" : "accept-new"}`,
+      "  UpdateHostKeys no", "  BatchMode yes", "  ForwardAgent no", "  ClearAllForwardings yes",
+      ...(p.identity ? [`  IdentityFile ${quote(p.identity)}`, "  IdentitiesOnly yes"] : []),
+      ...(!jumpHost ? ["  PreferredAuthentications none", "  PasswordAuthentication no", "  KbdInteractiveAuthentication no", "  NumberOfPasswordPrompts 0", "  ProxyJump nexus-jump"] : []),
+    ].join("\n");
+    try {
+      await fs.writeFile(known, knownHosts, { mode: 0o600 });
+      await fs.writeFile(config, section("nexus-target", profile) + "\n" + section("nexus-jump", jump, true) + "\n", { mode: 0o600 });
+      try { await exec(ssh, ["-F", config, "-o", "ConnectTimeout=5", "-T", "nexus-target", "true"], { timeout: 8000, maxBuffer: 65536 }); } catch { /* Host keys are recorded before the deliberately disabled destination authentication. */ }
+      const lines = (await fs.readFile(known, "utf8")).split("\n");
+      return lines.flatMap(line => {
+        const m = /^nexus-target (ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) ([A-Za-z0-9+/]+={0,2})$/.exec(line.trim());
+        if (!m) return [];
+        const key = m[1] + " " + m[2]; return [{ key, fingerprint: fingerprint(key) }];
+      });
+    } finally { await fs.rm(dir, { recursive: true, force: true }); }
+  }
   const { stdout } = await exec(keyscan, ["-T", "5", "-p", String(profile.port), profile.host], { timeout: 8000, maxBuffer: 65536 });
   return stdout.split("\n").flatMap(line => {
     const m = /^\S+ (ssh-ed25519|ecdsa-sha2-nistp(?:256|384|521)|ssh-rsa) ([A-Za-z0-9+/]+={0,2})$/.exec(line.trim());

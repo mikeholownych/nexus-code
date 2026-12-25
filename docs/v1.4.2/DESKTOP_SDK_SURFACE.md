@@ -1,6 +1,6 @@
 # Desktop scoped waiver SDK surface
 
-These rows extend the SidecarClient surface inventory in [SDK §15.3](../v1.4.0/SDK.md#153-surface-and-compatibility). The SDK parity test checks the combined inventories against the current protocol.
+These rows extend the [SidecarClient surface inventory](../v1.4.0/SDK.md#sidecarclient-surface). The SDK parity test checks the combined inventories against the current protocol.
 
 | Message | Kind | Surface | Reason |
 |---|---|---|---|

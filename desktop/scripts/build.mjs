@@ -16,7 +16,11 @@ await Promise.all([
 await fs.copyFile("src/renderer/renderer.html", "dist/renderer.html");
 await fs.copyFile("src/renderer/renderer.css", "dist/shell.css");
 
-if (process.platform === "linux") execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "packaging/linux-helper/pty-guard.c", "-o", "dist/pty-guard"]);
+if (process.platform === "linux") {
+  execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "packaging/linux-helper/pty-guard.c", "-o", "dist/pty-guard"]);
+  execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "packaging/linux-helper/landlock.c", "-o", "dist/landlock-helper"]);
+  execFileSync("cc", ["-O2", "-Wall", "-Wextra", "-Werror", "packaging/linux-helper/file-replace.c", "-o", "dist/file-replace"]);
+}
 
 // npm publishes the macOS PTY helper without executable bits.
 if (process.platform === "darwin") {

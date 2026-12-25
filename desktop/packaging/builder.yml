@@ -8,6 +8,8 @@ directories:
   output: out
 files:
   - dist/**
+asarUnpack:
+  - dist/file-replace
   - package.json
   - "!**/*.map"
 extraResources:

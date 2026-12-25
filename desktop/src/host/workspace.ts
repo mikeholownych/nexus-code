@@ -6,13 +6,14 @@ import { DesktopError, LIMITS, sameScope, type Scope } from "../contracts/protoc
 import { nativeSegments, parseWorkspaceUri, workspaceUri } from "../contracts/uri.js";
 
 export class Workspace {
-  private constructor(readonly scope: Scope, private readonly rootPath: string) {}
+  private constructor(readonly scope: Scope, private readonly rootPath: string, readonly identity: { dev: number; ino: number }) {}
   static async open(root: string, trusted: boolean): Promise<Workspace> {
     if (!trusted) throw new DesktopError("denied", "Workspace trust required");
     if (!path.isAbsolute(root)) throw new DesktopError("invalid", "Absolute root required");
     const resolved = await fs.realpath(root);
-    if (!(await fs.stat(resolved)).isDirectory()) throw new DesktopError("invalid", "Directory required");
-    return new Workspace({ workspaceId: randomUUID(), generation: randomUUID() }, resolved);
+    const stat = await fs.stat(resolved);
+    if (!stat.isDirectory()) throw new DesktopError("invalid", "Directory required");
+    return new Workspace({ workspaceId: randomUUID(), generation: randomUUID() }, resolved, { dev: stat.dev, ino: stat.ino });
   }
   get root(): string { return workspaceUri(this.scope.workspaceId); }
   get displayPath(): string { return this.rootPath; }

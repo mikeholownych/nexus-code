@@ -26,7 +26,7 @@ const seatbelt = `(version 1)
 export function sandboxSpec(policy: Policy, executable: string, args: readonly string[]): LaunchSpec {
   if (!path.isAbsolute(policy.workspace) || !path.isAbsolute(policy.helper) || !path.isAbsolute(executable)) throw new DesktopError("denied", "Absolute paths required");
   if ((policy.engine === "bubblewrap" || policy.engine === "bubblewrap-landlock") && process.platform === "linux") {
-    const mounts = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d"];
+    const mounts = ["/usr", "/bin", "/lib", "/lib64", "/etc/ld.so.cache", "/etc/ld.so.conf", "/etc/ld.so.conf.d", "/etc/ssl", "/etc/pki"];
     const ro = [...new Set([...mounts, ...policy.readOnly])];
     if (policy.engine === "bubblewrap-landlock" && (!policy.landlockHelper || !path.isAbsolute(policy.landlockHelper))) throw new DesktopError("unavailable", "Landlock helper required");
     const nativeExecutable = executable.startsWith(policy.workspace + path.sep) ? "/workspace/" + path.relative(policy.workspace, executable) : executable;
