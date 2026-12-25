@@ -453,7 +453,6 @@ pub fn render(
 
 /// Renders an assistant message with a persistent accent gutter. `width` includes the gutter, so callers can place
 /// the returned lines directly in the transcript's allotted width.
-#[allow(dead_code)] // Exposed for transcript chrome integration, which is owned by another slice.
 pub fn render_assistant(
     text: &str,
     width: usize,

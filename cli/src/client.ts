@@ -6,8 +6,10 @@ import { parse as parseDotenv } from "dotenv";
 import { CONTENT_CALL_NOTE, isContentCallReply } from "./core/content_tool_call.js";
 import { acceptsToolChoice } from "./core/models_snapshot.js";
 import { parseAdmissionHeaders, parseAdvertisement, parseOllamaVersion, parseServerContext, parseTokenizeResponse, parseVllmVersion, serverKindOf, type AdmissionReport, type Advertisement, type RequestCount, type ServerKind } from "./core/provider_capabilities.js";
-import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled } from "./core/tool_grammar_provider.js";
-import { ChatMessage, ToolDefinition, HarnessConfig, ToolCall } from "./types.js";
+import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled, stableToolDefinitions } from "./core/tool_grammar_provider.js";
+import { PromptPrefixTracker, type PrefixEvidence, type PrefixMeasurement } from "./core/stable_prompt_prefix.js";
+import { isWorkspaceTrusted } from "./workspace_trust.js";
+import { ChatMessage, ToolDefinition, HarnessConfig, ToolCall, ModelRoutingRole } from "./types.js";
 import { InformationFlowBoundary, DestinationTrustBoundary } from "./core/egress.js";
 import pc from "picocolors";
 import type {
@@ -281,7 +283,7 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
   const total: UsageReport = {};
   for (const report of reports) {
     if (!report) continue;
-    for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "reasoningTokens", "costUsd"] as const) {
+    for (const key of ["inputTokens", "outputTokens", "cachedInputTokens", "cacheWriteTokens", "reasoningTokens", "costUsd"] as const) {
       if (report[key] !== undefined) total[key] = (total[key] ?? 0) + report[key]!;
     }
   }
@@ -292,16 +294,25 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
 interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effectiveModel?: string; endpoint?: string; executions?: number }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
+type ModelListEntry = { id?: unknown; slug?: unknown; name?: unknown; visibility?: unknown; supportedGenerationMethods?: unknown };
 function modelIds(body: any): string[] {
-  if (Array.isArray(body?.data)) return body.data.map((m: any) => m?.id).filter((id: unknown): id is string => typeof id === "string");
-  if (Array.isArray(body?.models) && body.models.some((m: any) => typeof m?.name === "string" && m.name.startsWith("models/"))) {
+  if (!body || typeof body !== "object" || body.error) throw new Error("Invalid model list response");
+  if (Array.isArray(body?.data)) {
+    const ids = body.data.map((m: ModelListEntry | null | undefined) => m?.id).filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0);
+    if (body.data.length && !ids.length) throw new Error("Invalid model list response: no valid model IDs");
+    return ids;
+  }
+  if (Array.isArray(body?.models) && body.models.some((m: ModelListEntry | null | undefined) => typeof m?.name === "string" && m.name.startsWith("models/"))) {
     // Gemini: `models/<id>`; only models that can generate content are chat models.
     return body.models
-      .filter((m: any) => typeof m?.name === "string" && (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent")))
-      .map((m: any) => (m.name as string).replace(/^models\//, ""));
+      .filter((m: ModelListEntry | null | undefined) => typeof m?.name === "string" && (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent")))
+      .map((m: ModelListEntry | null | undefined) => (m?.name as string).replace(/^models\//, ""));
   }
-  if (Array.isArray(body?.models)) return body.models.filter((m: any) => !m?.visibility || m.visibility === "list").map((m: any) => m?.slug ?? m?.id).filter((id: unknown): id is string => typeof id === "string");
-  return [];
+  if (Array.isArray(body?.models)) {
+    if (body.models.length && !body.models.some((m: ModelListEntry | null | undefined) => typeof (m?.slug ?? m?.id) === "string")) throw new Error("Invalid model list response: no valid model IDs");
+    return body.models.filter((m: ModelListEntry | null | undefined) => !m?.visibility || m.visibility === "list").map((m: ModelListEntry | null | undefined) => m?.slug ?? m?.id).filter((id: unknown): id is string => typeof id === "string");
+  }
+  throw new Error("Invalid model list response: expected data or models");
 }
 
 /** Optional request parameters a provider may reject; dropping one never changes what the request asks for. */
@@ -730,6 +741,51 @@ const STALE_RESEND_WINDOW_MS = 60_000;
 const CONNECTION_CLOSED_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
 
 export class LocalLlmClient {
+  private readonly prefixTracker = new PromptPrefixTracker();
+  private prefixWorkspace: string;
+  private readonly prefixReadOnly: boolean;
+  private readonly prefixRouteRevision?: string;
+  private prefixSourceRevision?: string;
+  private prefixAttempt?: { evidence: PrefixEvidence; started?: number; firstToken?: number };
+
+  public setPromptSourceRevision(revision: string, workspace?: string): void {
+    this.prefixSourceRevision = revision;
+    if (workspace !== undefined) this.prefixWorkspace = workspace;
+  }
+  public getPromptPrefixMeasurement(): PrefixMeasurement | undefined { return this.prefixTracker.snapshot(); }
+
+  private serializePrefix(body: Record<string, unknown>, messages: ChatMessage[], tools: ToolDefinition[], endpoint: string): string {
+    const credential = this.credentialFor(endpoint);
+    const principal = JSON.stringify([process.getuid?.() ?? os.userInfo().username, credential ? accountMarker(credential) : null, this.oauthAccountId ?? null]);
+    const prepared = this.prefixTracker.prepare(body, messages, {
+      host: os.hostname(), workspace: this.prefixWorkspace, principal, endpoint,
+      adapter: `${this.conn.providerId ?? "local"}:${this.conn.protocol}`, model: this.model,
+      trusted: isWorkspaceTrusted(this.prefixWorkspace, this.prefixReadOnly),
+      sourceRevision: this.prefixSourceRevision,
+      routeRevision: this.prefixRouteRevision,
+    }, tools);
+    this.prefixAttempt = { evidence: prepared.evidence };
+    return prepared.payload;
+  }
+
+  private startPrefixAttempt(): void {
+    if (this.prefixAttempt) this.prefixAttempt.started = performance.now();
+  }
+
+  private completePrefixAttempt(usage?: UsageReport): void {
+    const attempt = this.prefixAttempt;
+    if (attempt?.started !== undefined) {
+      this.prefixTracker.complete(attempt.evidence, performance.now() - attempt.started,
+        attempt.firstToken === undefined ? undefined : attempt.firstToken - attempt.started, usage);
+    }
+  }
+
+  private measuredTokenCallback(callback?: StreamTokenCallback): StreamTokenCallback {
+    return (token) => {
+      if (token && this.prefixAttempt && this.prefixAttempt.firstToken === undefined) this.prefixAttempt.firstToken = performance.now();
+      callback?.(token);
+    };
+  }
   private endpoints: string[] = [];
   private activeEndpointIndex: number = 0;
   /** Endpoints that have answered HTTP 2xx at least once in this session (REQ-TUI-105). */
@@ -805,6 +861,9 @@ export class LocalLlmClient {
       allowCredentialReload?: boolean;
     }
   ) {
+    this.prefixWorkspace = config.workspace;
+    this.prefixReadOnly = Boolean(config.readOnly);
+    this.prefixRouteRevision = config.roleRoutes?.[options?.role as ModelRoutingRole]?.revision;
     this.conn = connectionFor(config.provider, config.model);
     this.unsupportedParams = this.initialUnsupportedParams();
     // A provider's base URL already carries its API path and version; only the legacy endpoint path appends /v1.
@@ -953,6 +1012,7 @@ export class LocalLlmClient {
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
     this.pending = undefined;
+    this.prefixAttempt = undefined;
     this.reservations = [];
     const pending = (): PendingRequest | undefined => this.pending;
     const base = () => {
@@ -985,6 +1045,7 @@ export class LocalLlmClient {
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
+      this.completePrefixAttempt(pending()?.usage);
       UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage ? "provider" : "uncertain" }, this.workspace);
       return result;
     } catch (err: any) {
@@ -1997,7 +2058,7 @@ export class LocalLlmClient {
           }
           outboundTools = toolsEgress.sanitizedPayload || tools;
         }
-        outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
+        outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", stableToolDefinitions(outboundTools));
 
         const payload: any = this.chatBody(
           false,
@@ -2024,6 +2085,8 @@ export class LocalLlmClient {
           // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
           // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
           watchdog = this.createWatchdog(signal, currentEp);
+          const wirePayload = this.serializePrefix(payload, outboundMessages, outboundTools, currentEp);
+          this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
             headers: {
@@ -2033,7 +2096,7 @@ export class LocalLlmClient {
               "X-Request-ID": requestId,
               ...this.routingHeaders(currentEp),
             },
-            body: JSON.stringify(payload),
+            body: wirePayload,
             signal: watchdog.signal,
             ...this.fetchPolicy(),
           });
@@ -2191,7 +2254,7 @@ export class LocalLlmClient {
       }
       outboundTools = toolsEgress.sanitizedPayload || tools;
     }
-    outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", outboundTools);
+    outboundTools = adaptToolDefinitionsForServer(LocalLlmClient.serverKindCache.get(this.kindKey(currentEp)) ?? "unknown", stableToolDefinitions(outboundTools));
 
     const payload: any = this.chatBody(
       true,
@@ -2239,6 +2302,8 @@ export class LocalLlmClient {
           dispatchMarked = true;
           // Do not charge the durable dispatch-marker write against the provider's response deadline.
           watchdog = this.createWatchdog(signal, currentEp, true);
+          const wirePayload = this.serializePrefix(payload, messages, tools, currentEp);
+          this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
             headers: {
@@ -2248,7 +2313,7 @@ export class LocalLlmClient {
               "X-Request-ID": requestId,
               ...this.routingHeaders(currentEp),
             },
-            body: JSON.stringify(payload),
+            body: wirePayload,
             signal: watchdog.signal,
             ...this.fetchPolicy(),
           });
@@ -2292,7 +2357,7 @@ export class LocalLlmClient {
         this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
         this.pending = { endpoint: currentEp, executions: this.pending?.executions };
         let parser!: ReturnType<typeof chatStreamParser>;
-        parser = chatStreamParser(guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
+        parser = chatStreamParser(guardedStreamTokenCallback(this.measuredTokenCallback(onToken), signal, requestId, () => parser.text()));
         const syncReported = () => {
           const r = parser.reported();
           if (this.pending) {
@@ -2459,7 +2524,7 @@ export class LocalLlmClient {
         const input: NativeRequestInput = {
           model: this.model,
           messages: outbound.messages,
-          tools: outbound.tools,
+          tools: stableToolDefinitions(outbound.tools),
           temperature: this.temperature,
           maxOutputTokens: outputLimit.maxOutputTokens,
           stream,
@@ -2485,7 +2550,7 @@ export class LocalLlmClient {
         this.pending = { endpoint: currentEp };
         let watchdog: StreamWatchdog | undefined;
         let res: Response;
-        const payload = JSON.stringify(req.body);
+        const payload = this.serializePrefix(req.body, outbound.messages, outbound.tools, currentEp);
         const headers: Record<string, string> = { "Content-Type": "application/json", ...this.authorization(url), ...this.providerHeaders(outbound.messages), "X-Request-ID": requestId };
         if (wire.sign) {
           try {
@@ -2499,6 +2564,7 @@ export class LocalLlmClient {
           dispatchMarked = true;
           // The durable dispatch marker must be saved before starting the per-request deadline.
           watchdog = this.createWatchdog(signal, currentEp, stream);
+          this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
             headers,
@@ -2554,7 +2620,7 @@ export class LocalLlmClient {
           }
         } else {
           let parser!: ReturnType<typeof wire.stream>;
-          parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(onToken, signal, requestId, () => parser.text()));
+          parser = wire.stream(owner, keepReasoning, guardedStreamTokenCallback(this.measuredTokenCallback(onToken), signal, requestId, () => parser.text()));
           try {
             await (wire.readStream ?? readSse)(
               res.body!,
@@ -2712,4 +2778,19 @@ export class LocalLlmClient {
       throw new Error("Invalid embedding response format");
     });
   }
+}
+
+/** Build an isolated client for one explicitly configured operator route. It has no fallback endpoints. */
+export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole): LocalLlmClient | undefined {
+  const route = config.roleRoutes?.[role];
+  if (!route) return undefined;
+  return new LocalLlmClient({
+    ...config,
+    provider: route.provider,
+    endpoint: route.endpoint,
+    model: route.model,
+    apiKey: route.apiKey,
+    credentialOrigin: route.credentialOrigin,
+    fallbackEndpoints: undefined,
+  }, { role });
 }

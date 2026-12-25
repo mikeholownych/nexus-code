@@ -63,7 +63,8 @@ import {
 } from "./core/audit_bundle.js";
 import { decodeStrictUtf8, parseStrictJson } from "./core/strict_json.js";
 import {
-  VERIFY_REASONS, VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, verifyExitNameFor, verifyVerdictFor, type VerifyReason,
+  VERIFY_REASONS, VERIFY_RESULT_SCHEMA_VERSION, verifyExitCode, verifyExitNameFor, verifyVerdictFor,
+  type VerifyGuard, type VerifyJsonResult, type VerifyReason, type VerifyReview, type VerifyRunRecord, type VerifyTypecheck,
 } from "./verify_contract.js";
 import { getBuildIdentity } from "./build_identity.js";
 import { computeCandidateIdentitySync } from "./core/candidate.js";
@@ -194,6 +195,16 @@ const printable = (value: string): string => {
 const errorCode = (err: unknown): string => (err && typeof (err as { code?: unknown }).code === "string" ? (err as { code: string }).code : err instanceof Error ? err.name : "error");
 const isObject = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === "object" && !Array.isArray(value);
 
+// Each vocabulary is a record keyed by the contract's union, so adding or removing a member there fails the build here.
+const RECEIPT_OUTCOMES: Record<VerifyJsonResult["outcome"], true> = { VERIFIED: true, REGRESSION_FREE: true, UNVERIFIED: true, NOT_ESTABLISHED: true };
+const RECEIPT_TYPECHECK_STATUSES: Record<VerifyTypecheck["status"], true> = {
+  NOT_RUN: true, PASSED: true, FAILED: true, TIMED_OUT: true, ENVIRONMENT: true, NOT_APPLICABLE: true, PREEXISTING: true, UNAVAILABLE: true,
+};
+const RECEIPT_GUARD_STATUSES: Record<VerifyGuard["status"], true> = { NOT_RUN: true, CLEAR: true, BLOCKED: true };
+const RECEIPT_REVIEW_VERDICTS: Record<Extract<VerifyReview, { status: "COMPLETE" }>["verdict"], true> = { ACCEPT: true, REJECT: true };
+const RECEIPT_RUN_PHASES: Record<VerifyRunRecord["phase"], true> = { base: true, head: true, base_tests_on_head: true };
+const inVocabulary = (vocabulary: Record<string, true>, value: unknown): boolean => typeof value === "string" && Object.hasOwn(vocabulary, value);
+
 // New imports use the current result envelope. A VerifyJsonError has no
 // verdict. Existing bundles remain byte-verified without reinterpreting them.
 function isVerifyReceipt(value: unknown): boolean {
@@ -208,24 +219,21 @@ function isVerifyReceipt(value: unknown): boolean {
       !count(value.durationMs) || !count(value.changedFileCount) ||
       ![value.changedFiles, value.deliverables, value.approvedVerificationEdits,
         value.linkedDependencyDirs, value.environment].every(strings)) return false;
-  if (typeof value.outcome !== "string" ||
-      !["VERIFIED", "REGRESSION_FREE", "UNVERIFIED", "NOT_ESTABLISHED"].includes(value.outcome)) return false;
+  if (!inVocabulary(RECEIPT_OUTCOMES, value.outcome)) return false;
   if (!isObject(limits) || !count(limits.maxTreeFiles) || !count(limits.maxTreeBytes) ||
       typeof limits.timeoutSecs !== "number" || !Number.isFinite(limits.timeoutSecs) || limits.timeoutSecs < 0) return false;
-  if (!isObject(typecheck) || typeof typecheck.status !== "string" ||
-      !["NOT_RUN", "PASSED", "FAILED", "TIMED_OUT", "ENVIRONMENT", "NOT_APPLICABLE", "PREEXISTING", "UNAVAILABLE"].includes(typecheck.status)) return false;
-  if (!isObject(guard) || typeof guard.complete !== "boolean" || typeof guard.status !== "string" ||
-      !["NOT_RUN", "BLOCKED", "CLEAR"].includes(guard.status) || !Array.isArray(guard.findings) ||
+  if (!isObject(typecheck) || !inVocabulary(RECEIPT_TYPECHECK_STATUSES, typecheck.status)) return false;
+  if (!isObject(guard) || typeof guard.complete !== "boolean" || !inVocabulary(RECEIPT_GUARD_STATUSES, guard.status) || !Array.isArray(guard.findings) ||
       !guard.findings.every(finding => isObject(finding) && typeof finding.path === "string" &&
         typeof finding.class === "string" && typeof finding.kind === "string" &&
         typeof finding.requiresApproval === "boolean" && typeof finding.approved === "boolean")) return false;
   if (!isObject(review) || (review.status !== "NOT_RUN" && !(review.status === "COMPLETE" &&
-      (review.verdict === "ACCEPT" || review.verdict === "REJECT") && strings(review.verifiedObservations) &&
+      inVocabulary(RECEIPT_REVIEW_VERDICTS, review.verdict) && strings(review.verifiedObservations) &&
       strings(review.unprovenCriteria) && strings(review.scopeViolations) && typeof review.reviewerConfidenceNote === "string" &&
       Array.isArray(review.suspectedDefects) && review.suspectedDefects.every(item =>
         isObject(item) && typeof item.path === "string" && typeof item.description === "string")))) return false;
   return Array.isArray(value.runs) && value.runs.every(run => isObject(run) &&
-    (run.phase === "base" || run.phase === "head" || run.phase === "base_tests_on_head") &&
+    inVocabulary(RECEIPT_RUN_PHASES, run.phase) &&
     typeof run.passed === "boolean" && typeof run.timedOut === "boolean" && typeof run.executedTests === "boolean" &&
     typeof run.outputSha256 === "string" && typeof run.outputTruncated === "boolean" && count(run.durationMs) &&
     (run.exitCode === null || Number.isSafeInteger(run.exitCode)));
@@ -328,9 +336,30 @@ function stateFile(dir: string, id: string): string {
 }
 
 /** Whether the store holds a record under exactly this id. `index.json` of the session store is its index, not a session. */
-function storeHas(dir: string, store: AuditStore, id: string): boolean {
-  if (store === "sessions" && id === "index") return false;
-  return fs.lstatSync(stateFile(dir, id), { throwIfNoEntry: false })?.isFile() === true;
+function storeRecordId(dir: string, store: AuditStore, id: string): string | undefined {
+  if (store !== "sessions") {
+    return fs.lstatSync(stateFile(dir, id), { throwIfNoEntry: false })?.isFile() === true ? id : undefined;
+  }
+  if (id === "index") return undefined;
+  if (!fs.existsSync(dir)) return undefined;
+  const candidates = new Set<string>();
+  for (const name of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (!name.isFile() || !name.name.endsWith(".json") || name.name === "index.json" || name.name.startsWith(".corrupt-") ||
+        name.name.endsWith(".diff-ledger.json") || name.name.endsWith(".review-snapshot.json") || name.name.endsWith(".review-ledger.json")) continue;
+    const physicalId = name.name.slice(0, -".json".length);
+    if (physicalId === id) {
+      candidates.add(physicalId);
+      continue;
+    }
+    try {
+      const raw = JSON.parse(fs.readFileSync(path.join(dir, name.name), "utf8"));
+      if (raw && typeof raw === "object" && [raw.sessionId, raw.taskId, raw.id].some(alias => alias === id)) candidates.add(physicalId);
+    } catch {
+      // A malformed file can be selected only by its exact physical key. Its error is surfaced by snapshotStore.
+    }
+  }
+  if (candidates.size > 1) throw new AuditExportError("usage", `${id} matches more than one session record; specify a unique session id`);
+  return [...candidates][0];
 }
 
 /** The subject's own files, each read once, under the store's guard when the store has one. Nothing is written. */
@@ -665,13 +694,16 @@ export function exportAuditBundle(request: AuditExportRequest): AuditExport {
 
   // 3. The subject: found by its exact id, its files read once, loaded from a private copy.
   const dirs: Record<AuditStore, string> = { tasks: request.tasksDir ?? defaultTaskStateDir(), sessions: request.sessionsDir ?? defaultSessionsDir() };
-  const present = (["tasks", "sessions"] as const).filter((store) => (request.store === undefined || request.store === store) && storeHas(dirs[store], store, id));
+  const present = (["tasks", "sessions"] as const)
+    .filter((store) => request.store === undefined || request.store === store)
+    .map((store) => ({ store, physicalId: storeRecordId(dirs[store], store, id) }))
+    .filter((entry): entry is { store: AuditStore; physicalId: string } => entry.physicalId !== undefined);
   if (present.length === 0) throw new AuditExportError("subject_not_found", `no task or session has the id ${id}${request.store ? ` in the ${request.store} store` : ""} (the id must be exact; a prefix is not accepted)`);
   if (present.length > 1) usage(`${id} is both a task and a session; say which with --store tasks or --store sessions`);
-  const store = present[0];
-  const snapshot = snapshotStore(dirs[store], store, id);
+  const { store, physicalId } = present[0];
+  const snapshot = snapshotStore(dirs[store], store, physicalId);
   omitted.push(...snapshot.omitted);
-  const loaded = loadFromPrivateCopy(snapshot, id, now);
+  const loaded = loadFromPrivateCopy(snapshot, physicalId, now);
   const { session } = loaded;
   const raw = snapshot.raw;
   if (loaded.rewritten) {

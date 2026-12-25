@@ -8,6 +8,7 @@ import type { ResourceSlotLease } from "./core/shared_resource_admission.js";
 import { ApplicationCore } from "./core/app.js";
 import { pinBase, VERIFY_KILL_GRACE_MS, VerifyService, type PinnedBase, type VerifyServiceDeps } from "./core/verify_service.js";
 import { formatSafeSidecarDiagnostic, SidecarServer } from "./sidecar.js";
+import type { ReceiptSection } from "./evidence.js";
 import { PROTOCOL_VERSION, SIDECAR_MAX_HISTORY_PAGES, type SidecarEvent } from "./protocol.js";
 import {
   ACP_CANCEL_REQUEST_METHOD, ACP_ERROR, ACP_MAX_INFLIGHT_REQUESTS, ACP_MAX_PENDING_PERMISSIONS_PER_SESSION,
@@ -20,7 +21,7 @@ import {
 } from "./acp/jsonrpc.js";
 import {
   approvalToPermissionRequest, assistantDeltaToUpdate, bindApprovalToToolCall, cancelledRequestError,
-  fileDiffToUpdate, historyToReplay, initializeResult, loadSessionResult, newSessionResult, nexusReceipt,
+  fileDiffToUpdate, historyToReplay, historyToolPairsValid, initializeResult, loadSessionResult, newSessionResult, nexusReceipt,
   permissionReplyToCommand, promptResult, sessionUpdate, sidecarErrorToRpc, toolEndToUpdate, toolStartToUpdate,
   turnToStop, verificationFromTurn, verificationUpdate, verdictChunk,
 } from "./acp/mapping.js";
@@ -40,6 +41,10 @@ type Session = {
   pendingReceipt?: { commandId: string; resolve: (event: SidecarEvent | undefined) => void };
   /** The prompt was answered early (cancelled request, refused checkpoint) and its turn is still winding down: no new prompt until the turn's result arrives, or that result would answer the new prompt. */
   stopping?: boolean;
+  /** The command id of the turn that is stopping: only its result ends the stop. */
+  stoppingCommandId?: string;
+  /** The turn ended and its receipt is being fetched: no new prompt until that settles, so one receipt request is in flight per session and its reply is never attributed to another turn. */
+  finishing?: boolean;
 };
 
 export interface AcpStdioOptions {
@@ -54,6 +59,8 @@ export interface AcpStdioOptions {
   verifyDeps?: VerifyServiceDeps;
   /** Test seam for simulating shared admission exhaustion and lease cleanup. */
   acquireSessionLease?: () => ResourceSlotLease | null;
+  /** How long a finished turn waits for the sidecar's receipt before it is answered without one (default 2 s). */
+  receiptTimeoutMs?: number;
 }
 
 const ACP_SHUTDOWN_GRACE_MS = 10_000;
@@ -68,6 +75,8 @@ export class AcpStdioServer {
   private readonly sessions = new Map<string, Session>();
   private readonly receipts = new Map<string, ReturnType<typeof nexusReceipt>>();
   private readonly latestReceipts = new Map<string, string>();
+  /** Validation receipt id -> the store key of the latest turn it covered: several turns can share one validation receipt. */
+  private readonly receiptAliases = new Map<string, string>();
   private readonly pending = new Map<string, AcpId>();
   private readonly loadingSessionIds = new Set<string>();
   private readonly verifyService: VerifyService;
@@ -77,9 +86,13 @@ export class AcpStdioServer {
    * commit then keeps that answer, or committing and opening another session would choose the base.
    */
   private readonly workspaceBases = new Map<string, PinnedBase | { error: string }>();
+  /** Counts accepted prompts. A turn's identity comes from it, never from the client's request id (numeric 3 and "3", or one truncated id, would collide). */
+  private turnSeq = 0;
   private startingSessions = 0;
   private initialized = false;
   private closed = false;
+  private closePromise?: Promise<void>;
+  private readonly receiving = new Set<Promise<void>>();
 
   constructor(private readonly options: AcpStdioOptions) {
     this.write = options.write ?? ((line) => process.stdout.write(line));
@@ -112,12 +125,20 @@ export class AcpStdioServer {
         this.write(encodeMessage(oversizedLineError()));
         if (this.reader.oversizedLines >= ACP_MAX_OVERSIZED_LINES) void this.close();
       }
-      else void this.receive(event.text);
+      else {
+        const work = this.receive(event.text);
+        this.receiving.add(work);
+        void work.then(() => this.receiving.delete(work), () => this.receiving.delete(work));
+      }
     }
   }
 
-  async close(): Promise<void> {
+  close(): Promise<void> {
     this.closed = true;
+    return this.closePromise ??= this.finishClose();
+  }
+
+  private async finishClose(): Promise<void> {
     const shutdowns: Promise<void>[] = [];
     const sessions = [...this.sessions.values()];
     for (const session of sessions) {
@@ -129,7 +150,8 @@ export class AcpStdioServer {
     this.sessions.clear();
     this.pending.clear();
     this.latestReceipts.clear();
-    await Promise.allSettled(shutdowns);
+    await Promise.allSettled([...shutdowns, ...this.receiving]);
+    this.receiptAliases.clear();
     for (const session of sessions) {
       session.admission?.release();
       delete session.admission;
@@ -252,6 +274,7 @@ export class AcpStdioServer {
         }
         if (id !== undefined) {
           for (const session of this.sessions.values()) if (session.pendingPrompt?.rpcId === id) {
+            session.stoppingCommandId = session.pendingPrompt.commandId;
             session.pendingPrompt = undefined;
             session.stopping = true;
             // The permission the cancelled prompt was waiting on dies with it; left in place it would silently deny
@@ -384,7 +407,7 @@ export class AcpStdioServer {
             return value.role === "outcome" && (value.heading === undefined || typeof value.heading === "string") &&
               (value.text === undefined || typeof value.text === "string");
           })));
-      if (!valid || !first) {
+      if (!valid || !first || !historyToolPairsValid(pages)) {
         await session.sidecar.handleLine(JSON.stringify({ v: PROTOCOL_VERSION, type: "shutdown" }));
         this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: first?.error ?? "session history is incomplete or invalid; no history was replayed" });
         return;
@@ -418,7 +441,8 @@ export class AcpStdioServer {
     if (!parsed.ok) { this.replyError(id, parsed.error); return; }
     if (session.pendingPrompt) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "this session already has a prompt in progress" }); return; }
     if (session.stopping) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "the previous prompt of this session is still stopping; send the prompt again" }); return; }
-    const commandId = `acp-${String(id).slice(0, 180)}`;
+    if (session.finishing) { this.replyError(id, { code: ACP_ERROR.INTERNAL_ERROR, message: "the previous prompt of this session is still finishing; send the prompt again" }); return; }
+    const commandId = `acp-${++this.turnSeq}`;
     session.pendingPrompt = { rpcId: id, commandId };
     await this.sidecarCommand(session, { type: "prompt.submit", id: commandId, text: parsed.value.text });
   }
@@ -427,10 +451,11 @@ export class AcpStdioServer {
     const parsed = validateReceiptGet(params);
     if (!parsed.ok) { this.replyError(id, parsed.error); return; }
     const explicitReceiptId = parsed.value.receiptId !== undefined;
-    const receiptId = parsed.value.receiptId ?? this.latestReceipts.get(parsed.value.sessionId);
+    const requested = parsed.value.receiptId ?? this.latestReceipts.get(parsed.value.sessionId);
+    const receiptId = requested !== undefined && !this.receipts.has(requested) ? (this.receiptAliases.get(requested) ?? requested) : requested;
     // A verification receipt is read by its id only: a request without one returns turn receipts, as it always has.
-    if (explicitReceiptId) {
-      const verificationReceipt = this.verifyService.receipt(receiptId, parsed.value.sessionId);
+    if (parsed.value.receiptId !== undefined) {
+      const verificationReceipt = this.verifyService.receipt(parsed.value.receiptId, parsed.value.sessionId);
       if (verificationReceipt) {
         this.send(resultResponse(id, { ...verificationReceipt, surface: "acp", session_id: parsed.value.sessionId }));
         return;
@@ -450,7 +475,7 @@ export class AcpStdioServer {
   }
 
   private hasPromptOverlap(cwd: string): boolean {
-    return [...this.sessions.values()].some((session) => (session.pendingPrompt || session.stopping) && this.workspacesOverlap(cwd, session.cwd));
+    return [...this.sessions.values()].some((session) => (session.pendingPrompt || session.stopping || session.finishing) && this.workspacesOverlap(cwd, session.cwd));
   }
 
   private workspacesOverlap(left: string, right: string): boolean {
@@ -518,7 +543,12 @@ export class AcpStdioServer {
     else if (event.type === "tool.end") this.send(sessionUpdate(session.id, toolEndToUpdate(event as any)));
     else if (event.type === "approval.request") this.permission(session, event as any);
     else if (event.type === "checkpoint.choice.request") this.checkpointChoice(session, event);
-    else if (event.type === "turn.result") void this.finishPrompt(session, event as any);
+    else if (event.type === "turn.result") {
+      // Only the result of the turn this adapter submitted (or is stopping) may change prompt, permission or receipt
+      // state: a replayed, foreign or id-less result is ignored.
+      const expected = session.pendingPrompt?.commandId ?? session.stoppingCommandId;
+      if (expected !== undefined && event.turn_id === expected) void this.finishPrompt(session, event);
+    }
     else if (event.type === "error" && session.pendingPrompt && event.id === session.pendingPrompt.commandId) {
       this.replyError(session.pendingPrompt.rpcId, sidecarErrorToRpc(event as any));
       this.pending.delete(this.requestKey(session.pendingPrompt.rpcId));
@@ -531,7 +561,7 @@ export class AcpStdioServer {
       if (!session.id && event.session) session.id = event.session;
       // A pre-turn refusal (for example a cancelled checkpoint choice or provider-gate cancellation) ends with a
       // terminal `error`, not `turn.result`. Keep the session blocked until Sidecar confirms its job is idle.
-      if (session.stopping && event.busy === false) session.stopping = false;
+      if (session.stopping && event.busy === false) { session.stopping = false; session.stoppingCommandId = undefined; }
     }
   }
 
@@ -555,6 +585,7 @@ export class AcpStdioServer {
     if (prompt) {
       session.pendingPrompt = undefined;
       session.stopping = true;
+      session.stoppingCommandId = prompt.commandId;
       this.replyError(prompt.rpcId, { code: ACP_ERROR.INTERNAL_ERROR, message: formatSafeSidecarDiagnostic([event.message]) });
       this.pending.delete(this.requestKey(prompt.rpcId));
     }
@@ -578,37 +609,51 @@ export class AcpStdioServer {
   }
 
   private async finishPrompt(session: Session, event: Extract<SidecarEvent, { type: "turn.result" }>): Promise<void> {
+    // Claim the turn before the first await: from here no second result, cancellation or prompt can act on it, and
+    // only this call answers the prompt. The prompt stops being cancellable now: a $/cancel_request while the receipt is
+    // awaited would otherwise answer it a second time and wait for a turn that has ended.
     const pending = session.pendingPrompt;
+    session.pendingPrompt = undefined;
+    session.stoppingCommandId = undefined;
     // The turn is over, so nothing can still be waiting on a permission, whether or not a prompt is waiting on the turn.
     session.stopping = false;
-    await this.dropPendingApproval(session, false);
-    if (!pending) { session.tools = []; return; }
-    // From here the prompt is being answered. It stops being cancellable now, before the receipt is awaited: a
-    // $/cancel_request in that window would otherwise answer it a second time and wait for a turn that has ended.
-    session.pendingPrompt = undefined;
+    if (pending) session.finishing = true;
     session.tools = [];
-    const resultId = `acp-receipt-${pending.commandId}`;
-    let sections: any[] = [];
+    await this.dropPendingApproval(session, false);
+    if (!pending) return;
     try {
-      const detail = await new Promise<SidecarEvent | undefined>((resolve) => {
-        const timer = setTimeout(() => { if (session.pendingReceipt?.commandId === resultId) session.pendingReceipt = undefined; resolve(undefined); }, 2_000);
-        session.pendingReceipt = { commandId: resultId, resolve: (value) => { clearTimeout(timer); resolve(value); } };
-        void this.sidecarCommand(session, { type: "receipt", id: resultId });
-      });
-      if (detail?.type === "receipt") sections = detail.sections;
-    } catch { /* A missing receipt is represented as missing evidence, never as a passed verifier. */ }
-    const turnId = event.turn_id ?? null;
-    const verification: AcpVerification = verificationFromTurn({ sessionId: session.id, turnId, turn: event.turn, sections });
-    const receipt = nexusReceipt(session.id, verification, sections);
-    this.receipts.set(receipt.receipt_id, receipt);
-    this.latestReceipts.set(session.id, receipt.receipt_id);
-    while (this.receipts.size > ACP_RECEIPT_STORE_SIZE) this.receipts.delete(this.receipts.keys().next().value as string);
-    const mapped = turnToStop(event.turn);
-    this.send(sessionUpdate(session.id, verificationUpdate(verification) as any));
-    this.send(sessionUpdate(session.id, verdictChunk(event.heading, event.line)));
-    if ("error" in mapped) this.replyError(pending.rpcId, mapped.error);
-    else this.send(resultResponse(pending.rpcId, promptResult(mapped.stopReason, verification)));
-    this.pending.delete(this.requestKey(pending.rpcId));
+      const resultId = `acp-receipt-${pending.commandId}`;
+      let sections: ReceiptSection[] = [];
+      try {
+        const detail = await new Promise<SidecarEvent | undefined>((resolve) => {
+          const timer = setTimeout(() => { if (session.pendingReceipt?.commandId === resultId) session.pendingReceipt = undefined; resolve(undefined); }, this.options.receiptTimeoutMs ?? 2_000);
+          session.pendingReceipt = { commandId: resultId, resolve: (value) => { clearTimeout(timer); resolve(value); } };
+          void this.sidecarCommand(session, { type: "receipt", id: resultId });
+        });
+        if (detail?.type === "receipt") sections = detail.sections;
+      } catch { /* A missing receipt is represented as missing evidence, never as a passed verifier. */ }
+      const turnId = event.turn_id ?? null;
+      const verification: AcpVerification = verificationFromTurn({ sessionId: session.id, turnId, turn: event.turn, sections });
+      const receipt = nexusReceipt(session.id, verification, sections);
+      // Stored under the turn's own key: the validation receipt id is shared by every turn it covers.
+      const storeKey = `turn:${session.id}:${turnId ?? "last"}`;
+      this.receipts.set(storeKey, receipt);
+      if (receipt.receipt_id !== storeKey) this.receiptAliases.set(receipt.receipt_id, storeKey);
+      this.latestReceipts.set(session.id, storeKey);
+      while (this.receipts.size > ACP_RECEIPT_STORE_SIZE) {
+        const evicted = this.receipts.keys().next().value as string;
+        this.receipts.delete(evicted);
+        for (const [alias, key] of this.receiptAliases) if (key === evicted) this.receiptAliases.delete(alias);
+      }
+      const mapped = turnToStop(event.turn);
+      this.send(sessionUpdate(session.id, verificationUpdate(verification)));
+      this.send(sessionUpdate(session.id, verdictChunk(event.heading, event.line)));
+      if ("error" in mapped) this.replyError(pending.rpcId, mapped.error);
+      else this.send(resultResponse(pending.rpcId, promptResult(mapped.stopReason, verification)));
+      this.pending.delete(this.requestKey(pending.rpcId));
+    } finally {
+      session.finishing = false;
+    }
   }
 }
 

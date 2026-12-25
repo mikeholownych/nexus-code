@@ -259,6 +259,18 @@ test("ACC-VER-04: multi-runner hasExecutedTests recognizes real runs and rejects
   assert.equal(hasExecutedTests("  0 passing (10ms)"), false, "mocha 0 passing should be false");
 });
 
+test("heterogeneous test summaries aggregate independently in either order", () => {
+  const skippedNode = "ℹ tests 1\nℹ suites 1\nℹ pass 0\nℹ fail 0\nℹ cancelled 0\nℹ skipped 1\nℹ todo 0";
+  const passingPytest = "======= 2 passed in 0.01s =======";
+  const passingTap = "# tests 1\n# suites 1\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n# duration_ms 1";
+  assert.equal(hasExecutedTests(`${skippedNode}\n${passingPytest}`), true);
+  assert.equal(hasExecutedTests(`${passingPytest}\n${skippedNode}`), true);
+  assert.equal(hasExecutedTests(`${passingTap}\n${skippedNode}`), true);
+  assert.equal(hasExecutedTests(`${skippedNode}\n${skippedNode}`), false);
+  assert.equal(hasExecutedTests(`${skippedNode}\nno reporter output`), false);
+  assert.equal(hasExecutedTests(`${skippedNode}\n======= 1 failed, 2 skipped in 0.01s =======`), true);
+});
+
 test("ACC-VER-03: VERIFIED binding requires operator scope and an executed unchanged import", () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "a2tester-"));
   try {

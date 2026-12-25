@@ -224,6 +224,6 @@ export function describeDeletion(workspace: string, args: Record<string, any>, l
     }
     return [...header, "special file (not a regular file or folder) · contents are not shown."].join("\n");
   } catch {
-    return [shown || "(no path given)", "could not be inspected · the delete will still be attempted as written."].join("\n");
+    return [shown || "(no path given)", "could not be inspected · withhold approval until the target can be inspected."].join("\n");
   }
 }

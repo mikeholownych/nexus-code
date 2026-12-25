@@ -991,3 +991,9 @@ describe("provider refusals are never an ordinary completion (DR21/D37)", () => 
     } finally { await m.close(); }
   });
 });
+
+test("explicit provider model names survive automatic model detection", async () => {
+  const { autoDetectModel } = await import("../src/config.js");
+  const cfg = { provider: "openai", model: "local-model" } as HarnessConfig;
+  assert.equal(await autoDetectModel(cfg), cfg);
+});

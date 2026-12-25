@@ -178,10 +178,10 @@ describe("DR06 D09 charged input is computed once per protocol", () => {
       l.record(proto("anthropic-messages", { inputTokens: 100, outputTokens: 10, cachedInputTokens: 300, cacheWriteTokens: -1e9 }));
       assert.match(admitV(l, "x", 91) ?? "", /410 used/, "the cap still trips");
     });
-    test(`${scope}: fractional counts are kept`, () => {
+    test(`${scope}: fractional token counts are unknown`, () => {
       const l = scoped(scope, { maxTokens: 500 });
       l.record(proto("anthropic-messages", { inputTokens: 100.5, outputTokens: 10, cacheWriteTokens: 0.25 }));
-      assert.equal(l.cloudTotals().inputTokens, 100.75);
+      assert.equal(l.cloudTotals().inputTokens, 0);
     });
     test(`${scope}: cache writes count even when no cache reads were reported`, () => {
       const l = scoped(scope, { maxTokens: 500 });
@@ -378,4 +378,21 @@ describe("DR06 D10 which failed requests make cost unknown", () => {
     assert.match(scopedMsg, /vendor/);
     assert.doesNotMatch(scopedMsg, /secret|\b7\b|\b9\b/);
   });
+});
+
+test("global spending settings reject malformed limits and preserve fractional USD", async () => {
+  const { spendingLimitsFromEnv } = await import("../src/usage.js");
+  for (const [key, value] of [["NEXUS_CLOUD_MAX_REQUESTS", "ten"], ["NEXUS_CLOUD_MAX_TOKENS", "1_000"], ["NEXUS_CLOUD_MAX_COST_USD", "$1"], ["NEXUS_CLOUD_MAX_TOKENS", "1.5"]]) {
+    assert.throws(() => spendingLimitsFromEnv({ [key]: value }), new RegExp(key));
+  }
+  assert.deepEqual(spendingLimitsFromEnv({ NEXUS_CLOUD_MAX_REQUESTS: "0", NEXUS_CLOUD_MAX_TOKENS: " ", NEXUS_CLOUD_MAX_COST_USD: "0.25" }), { maxRequests: undefined, maxTokens: undefined, maxCostUsd: 0.25 });
+  for (const suppressed of [false, true]) {
+    const previous = process.env.NEXUS_RECEIPTS;
+    try {
+      if (suppressed) process.env.NEXUS_RECEIPTS = "0"; else delete process.env.NEXUS_RECEIPTS;
+      const l = ledger({ "302ai": { maxCostUsd: 1 } });
+      l.record(receipt("302ai", "MiniMax-M1", { inputTokens: -100, outputTokens: 1, costUsd: -1 }, true));
+      assert.match(l.admit("next", 1, true, "302ai", "MiniMax-M1") ?? "", /cannot be enforced/);
+    } finally { if (previous === undefined) delete process.env.NEXUS_RECEIPTS; else process.env.NEXUS_RECEIPTS = previous; }
+  }
 });

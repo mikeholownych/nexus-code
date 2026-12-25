@@ -13,5 +13,10 @@
     "schema_version": 2,
     "schemaSha256": "7a3282c82897352241a5843d45c56b90deebc74d3e5de403cfbf46fb0991aa22",
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "f3d45a7488802ae566400512d0e28b32581c157907befbb8613ba44f083a819f",
+    "note": "v3 persists the first stop decision and its timestamp. The reader accepts v1 and v2 records without a stop decision, using the recorded update time for legacy STOPPING records."
   }
 ]
