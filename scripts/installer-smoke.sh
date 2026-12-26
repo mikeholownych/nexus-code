@@ -529,7 +529,7 @@ if grep -q $'\033' "$TMP/vis.out"; then
   echo "non-TTY output contained ANSI escape bytes" >&2; exit 1
 fi
 grep -q 'Installed Nexus Code' "$TMP/vis.out" || { echo "visual install message missing" >&2; exit 1; }
-grep -q 'Run .nexus --help. to get started' "$TMP/vis.out" || { echo "next-steps hint missing" >&2; exit 1; }
+grep -q 'Run .nexus doctor. to check the setup' "$TMP/vis.out" || { echo "next-steps hint missing" >&2; exit 1; }
 # NEXUS_COLOR=always forces color even when stderr is not a TTY.
 HOME="$VISHOME" NEXUS_COLOR=always NEXUS_VERSION="$VERSION" NEXUS_PREFIX="$TMP/vis-prefix2" \
   NEXUS_RELEASE_BASE_URL="http://127.0.0.1:$PORT" \
