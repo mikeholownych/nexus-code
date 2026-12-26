@@ -613,6 +613,28 @@ test("streamTurns never yields a malformed turn.result", async (t) => {
   }
 });
 
+test("a malformed approval for a foreign turn does not fail the active stream", async () => {
+  const f = fixture();
+  const { iterator, first, turnId } = await activeStream(f);
+  await f.say({ type: "approval.request", id: "approval-foreign", turn_id: "lib-foreign", tool: "run_command", subject: "x", preview: "{}", review: {} });
+  assert.equal(cancelCount(f), 0);
+  await f.say(resultEvent(turnId));
+  assert.equal((await first).value?.type, "turn.result");
+  await iterator.return?.();
+  await f.client.close();
+});
+
+test("a malformed approval without a usable turn ID still fails the active stream", async () => {
+  const f = fixture();
+  const { iterator, first } = await activeStream(f);
+  const rejected = assert.rejects(first, isCode("PROTOCOL_ERROR"));
+  await f.say({ type: "approval.request", id: "approval-empty-turn", turn_id: "", tool: "run_command", subject: "x", preview: "{}", review: {} });
+  await rejected;
+  assert.equal(cancelCount(f), 1);
+  await iterator.return?.();
+  await f.client.close();
+});
+
 test("a valid turn.result with additive fields still resolves and is yielded", async () => {
   const f = fixture();
   await f.client.connect();
@@ -656,6 +678,134 @@ test("a discarded line rejects a pending gate inspection or receipt request", as
   await rejectedReceipt;
   assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
   await f.client.close();
+});
+
+const cancels = (f: ReturnType<typeof fixture>) => f.commands().filter((command) => command.type === "cancel").length;
+const burst = (f: ReturnType<typeof fixture>, events: Array<Record<string, unknown>>) => f.raw(events.map((event) => `${JSON.stringify({ v: 1, ...event })}\n`).join(""));
+const settledWithin = async (promise: Promise<unknown>, ticks = 5): Promise<boolean> => {
+  let settled = false;
+  void promise.then(() => { settled = true; }, () => { settled = true; });
+  for (let i = 0; i < ticks && !settled; i += 1) await tick();
+  return settled;
+};
+const busy = (f: ReturnType<typeof fixture>) => f.client.runTask("busy?").then(() => "ran", (error: unknown) => (error instanceof NexusClientError ? error.code : "other"));
+
+test("return() interrupts a pending first read, cancels once and keeps the client busy until the sidecar settles", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  const returned = iterator.return?.();
+  assert.equal(await settledWithin(read), true, "the pending read settles without a frame from the sidecar");
+  assert.equal((await read).done, true);
+  assert.equal(await settledWithin(returned as Promise<unknown>), true);
+  assert.equal(cancels(f), 1);
+  assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+  assert.equal(await busy(f), "BUSY");
+  await f.say(resultEvent(prompt.id));
+  await tick();
+  const next = f.client.runTask("after");
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  assert.equal(submits.length, 2);
+  await f.say(goodResult(submits[1].id));
+  await next;
+  assert.equal(cancels(f), 1);
+  await f.client.close();
+});
+
+test("return() while a second read stalls cancels once", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await f.say(delta(prompt.id, "one"));
+  assert.equal((await first).value?.type, "assistant.delta");
+  const second = iterator.next();
+  await tick();
+  const returned = iterator.return?.();
+  assert.equal(await settledWithin(second), true);
+  assert.equal(await settledWithin(returned as Promise<unknown>), true);
+  assert.equal(cancels(f), 1);
+  await f.say(resultEvent(prompt.id));
+  await f.client.close();
+});
+
+test("break after a delta cancels once and a return after completion cancels nothing", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const stream = (async () => { for await (const event of f.client.streamTurns("one")) { void event; break; } })();
+  await tick();
+  const prompt = submitted(f);
+  await f.say(delta(prompt.id, "one"));
+  await stream;
+  assert.equal(cancels(f), 1);
+  await f.say(resultEvent(prompt.id));
+  await tick();
+
+  const iterator = f.client.streamTurns("two")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  await tick();
+  const second = f.commands().filter((command) => command.type === "prompt.submit")[1];
+  await f.say(goodResult(second.id));
+  assert.equal((await read).value?.type, "turn.result");
+  await iterator.return?.();
+  assert.equal(cancels(f), 1, "no cancel for a turn that already ended");
+  await f.client.close();
+});
+
+test("a burst past the buffer limit sends one cancel and one PROTOCOL_ERROR and the next turn is clean", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  const rejected = assert.rejects(read, isCode("PROTOCOL_ERROR"));
+  await tick();
+  const prompt = submitted(f);
+  burst(f, [...Array.from({ length: 1100 }, (_, i) => delta(prompt.id, String(i))), goodResult(prompt.id)]);
+  await rejected;
+  assert.equal(cancels(f), 1);
+  assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+  await f.say(goodResult(prompt.id));
+  await tick();
+  const next = f.client.runTask("after");
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  assert.equal(submits.length, 2);
+  await f.say(goodResult(submits[1].id));
+  assert.equal((await next).turnId, submits[1].id);
+  assert.equal(cancels(f), 1);
+  await f.client.close();
+});
+
+test("exactly 256 buffered events are delivered; the 257th overflows", async (t) => {
+  for (const [count, overflows] of [[256, false], [257, true]] as const) {
+    await t.test(`${count} events in one burst`, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+      const read = iterator.next();
+      await tick();
+      const prompt = submitted(f);
+      burst(f, Array.from({ length: count }, (_, i) => delta(prompt.id, String(i))));
+      if (overflows) {
+        await assert.rejects(read, isCode("PROTOCOL_ERROR"));
+        assert.equal(cancels(f), 1);
+      } else {
+        let seen = (await read).done ? 0 : 1;
+        while (seen < count && !(await iterator.next()).done) seen += 1;
+        assert.equal(seen, count);
+        assert.equal(cancels(f), 0);
+        await iterator.return?.();
+      }
+      await f.say(goodResult(prompt.id));
+      await f.client.close();
+    });
+  }
 });
 
 const wire = (event: Record<string, unknown>) => `${JSON.stringify({ v: 1, ...event })}\n`;
@@ -736,6 +886,24 @@ test("a malformed result for another turn fails neither the live task nor a conc
   await f.client.close();
 });
 
+test("streamTurns ignores an attributable malformed result for another turn", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await f.say({ ...goodResult("lib-99"), turn: {} });
+  await f.say(goodResult(prompt.id));
+  const result = await first;
+  assert.equal(result.done, false);
+  assert.equal(result.value.type, "turn.result");
+  assert.equal(result.value.turn_id, prompt.id);
+  assert.equal((await iterator.next()).done, true);
+  assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
 test("a malformed result for the active turn fails that turn only", async () => {
   const f = fixture({}, { capabilities: ["gate.status"] });
   await f.client.connect();
@@ -759,6 +927,17 @@ test("a valid result followed by a bad line in the same chunk is still the turn'
   f.raw(wire(goodResult(submitted(f).id)) + "not json\n");
   assert.equal((await running).execution, "COMPLETED");
   assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
+test("a bad line followed by a terminal result in the same chunk rejects the turn", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+  await tick();
+  f.raw("not json\n" + wire(goodResult(submitted(f).id)));
+  await rejected;
   await f.client.close();
 });
 
@@ -824,4 +1003,90 @@ test("a turn.result whose turn id cannot be read ends the connection instead of 
   await tick();
   await tick();
   await assert.rejects(f.client.runTask("after"), (error: unknown) => error instanceof NexusClientError && error.code !== "BUSY");
+});
+
+test("after return() cancels a turn, an approval it still raises is denied and never reaches the handler", async () => {
+  const f = fixture();
+  await f.client.connect();
+  let asked = 0;
+  const iterator = f.client.streamTurns("do work", { onApproval: () => { asked += 1; return "approve"; } })[Symbol.asyncIterator]();
+  const read = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await iterator.return?.();
+  await read;
+  await f.say({ type: "approval.request", id: "late-2", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } });
+  assert.equal(asked, 0);
+  assert.ok(f.commands().some((command) => command.type === "deny" && command.id === "late-2"));
+  assert.equal(f.commands().some((command) => command.type === "approve"), false);
+  assert.equal(cancels(f), 1);
+  await f.say(goodResult(prompt.id));
+  await f.client.close();
+});
+
+// An unusable frame decides the turn: a good result behind it in the same chunk is not a success.
+const unusableBeforeResult: Array<[string, (turnId: string) => string]> = [
+  ["a malformed matching result", (turnId) => wire({ ...goodResult(turnId), turn: {} })],
+  ["invalid JSON", () => "not json\n"],
+  ["another protocol version", () => "{\"v\":2,\"type\":\"notice\",\"text\":\"x\"}\n"],
+];
+
+test("an unusable frame followed by a good result in one chunk never yields success", async (t) => {
+  for (const [name, bad] of unusableBeforeResult) {
+    for (const delivery of ["inside the prompt write", "after the write"] as const) {
+      for (const mode of ["runTask", "streamTurns"] as const) {
+        await t.test(`${name}, ${delivery}, ${mode}`, async () => {
+          const chunk = (turnId: string) => bad(turnId) + wire(goodResult(turnId));
+          const f = fixture({}, {}, undefined, delivery === "inside the prompt write"
+            ? (command, raw) => { if (command.type === "prompt.submit") raw(chunk(command.id)); }
+            : undefined);
+          await f.client.connect();
+          const yielded: string[] = [];
+          const run = mode === "runTask"
+            ? f.client.runTask("do work").then(() => { yielded.push("turn.result"); })
+            : (async () => { for await (const event of f.client.streamTurns("do work")) yielded.push(event.type); })();
+          const rejected = assert.rejects(run, isCode("PROTOCOL_ERROR"));
+          await tick();
+          if (delivery === "after the write") f.raw(chunk(submitted(f).id));
+          await rejected;
+          assert.deepEqual(yielded, []);
+          await f.client.close();
+        });
+      }
+    }
+  }
+});
+
+// The approval handler is user code: it must not start once the turn is over, however the turn ended.
+test("an approval handler queued behind a cancellation is never invoked after it", async (t) => {
+  const endings = ["return()", "cancel()", "abort"] as const;
+  for (const ending of endings) {
+    // Each depth lands the cancellation at a different point between the request arriving and the handler starting.
+    for (let depth = 0; depth <= 6; depth += 1) {
+      await t.test(`${ending} after ${depth} microtasks`, async () => {
+        const f = fixture();
+        await f.client.connect();
+        const abort = new AbortController();
+        let ended = false;
+        let invokedAfterEnd = false;
+        const options = { signal: abort.signal, onApproval: () => { invokedAfterEnd ||= ended; return "approve" as const; } };
+        const iterator = f.client.streamTurns("do work", options)[Symbol.asyncIterator]();
+        const reads = (async () => { while (!(await iterator.next()).done); })().catch(() => {});
+        await tick();
+        const prompt = submitted(f);
+        f.raw(wire({ type: "approval.request", id: "queued-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } }));
+        for (let i = 0; i < depth; i += 1) await Promise.resolve();
+        ended = true;
+        if (ending === "return()") void iterator.return?.();
+        else if (ending === "cancel()") f.client.cancel();
+        else abort.abort();
+        await tick();
+        assert.equal(invokedAfterEnd, false);
+        assert.ok(f.commands().some((command) => command.id === "queued-1" && (command.type === "deny" || command.type === "approve")), "the request is answered");
+        await f.say(goodResult(prompt.id));
+        await reads;
+        await f.client.close();
+      });
+    }
+  }
 });

@@ -29,7 +29,7 @@ Operational record for the release drive. It complements [PLAN.md](PLAN.md), [DE
 | F | Defect remediation | 513 contracts (199 High, 284 Medium, 30 Low), 259 slices, 131 batches | IMPLEMENTING | #1396, #1397, #1400–1415 | DR01 and DR02 merged. Review the 16 native slices below. Reconcile DR237, DR221, DR56, DR62 and DR05 |
 | G | Integration and qualification | Compatibility, docs, installed matrix, review | NOT STARTED | — | Tracks READINESS.csv |
 
-Defect dispositions by severity are the status column of [DEFECTS.csv](DEFECTS.csv). At this baseline all 513 rows are `OPEN` and none is qualified.
+Defect dispositions by severity are the status column of [DEFECTS.csv](DEFECTS.csv). As of 26 December 2026, 95 rows are `SOURCE_PASS`: the ones with a DONE entry in [PLAN.md](PLAN.md), which records source verification only. `FixSHA` is that entry's implementation commit, checked to be on `release/v1.4.2`, and `GreenEvidence` names the entry. The other 418 rows are `OPEN`, including slices merged without a DONE entry, which still need reconciling. None is reviewed, integrated or qualified here.
 
 ## Slice log
 

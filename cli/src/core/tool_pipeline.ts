@@ -65,6 +65,30 @@ import { InformationFlowBoundary } from "./egress.js";
 
 type FileSnapshot = ReturnType<typeof snapshot>;
 
+/** Partial or malformed execution evidence cannot be recorded as a verifier attempt. */
+export function shouldRecordRunTestsAttempt(parsed: {
+  command?: unknown;
+  noVerifier?: unknown;
+  cancelled?: unknown;
+  evidenceMissing?: unknown;
+}): boolean {
+  return typeof parsed.command === "string"
+    && parsed.command !== "none"
+    && !parsed.noVerifier
+    && parsed.cancelled !== true
+    && parsed.evidenceMissing !== true;
+}
+
+/** The runner's deadline is a distinct durable attempt outcome, even if output parsing reports a pass. */
+export function runTestsAttemptStatus(
+  parsed: { passed?: unknown; timedOut?: unknown },
+  receiptSucceeded: boolean,
+  hasExecuted: boolean,
+): "PASSED" | "FAILED" | "TIMED_OUT" {
+  if (parsed.timedOut === true) return "TIMED_OUT";
+  return parsed.passed === true && receiptSucceeded && hasExecuted ? "PASSED" : "FAILED";
+}
+
 export function parseToolArguments(call: ToolCall): { args: any; structurallyRepaired: boolean } {
   const toolName = call.function.name;
   let args: any = {};
@@ -1190,7 +1214,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     await agent.captureChangeBaseline(onConfirm);
   }
   // A tool of a group not offered yet still runs (the model may know it from earlier); offer its group from now on.
-  const calledGroup = toolGroupOf(toolName);
+  const calledGroup = toolName.startsWith("mcp__") ? agent.groupOfTool(toolName) : toolGroupOf(toolName);
   if (calledGroup) agent.enabledToolGroups.add(calledGroup);
   const workspaceAvailableBeforeBytes = toolName === "run_command" && process.env.NEXUS_EVAL_TOOL_RECEIPTS === "1"
     ? agent.workspaceAvailableBytes()
@@ -1364,10 +1388,6 @@ function enforceCompletionObligations(agent: CompletionObligationAgent, toolName
   return { ...receipt, success: false, output: "", error: `Not complete: ${blockers.join("\n")}` };
 }
 
-function verificationAttemptStatus(passed: boolean, timedOut: boolean): "PASSED" | "TIMED_OUT" | "FAILED" {
-  return passed ? "PASSED" : timedOut ? "TIMED_OUT" : "FAILED";
-}
-
 export async function afterToolCall(agent: any, state: ExecutedToolCall): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
   const { call, currentStep, toolName, args, dispatch, diffTarget, before } = state;
   let receipt = state.receipt;
@@ -1381,7 +1401,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
     try {
       const parsed = JSON.parse(receipt.output || "{}");
       const verifierState = agent.verifierState();
-      if (verifierState && typeof parsed.command === "string" && parsed.command !== "none" && !parsed.noVerifier) {
+      if (verifierState && shouldRecordRunTestsAttempt(parsed)) {
         const rawOutput = typeof parsed.report === "string" ? parsed.report : (receipt.output || "");
         const hasExecuted = hasExecutedTests(rawOutput);
         const baselineTests = agent.changeBaseline?.tests;
@@ -1406,7 +1426,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
           isDeliverableBound,
           ...(judged ? { independent: judged !== "needs-copy" && judged.independent } : {}),
           filtered,
-          status: verificationAttemptStatus(parsed.passed === true && receipt.success && hasExecuted, parsed.timedOut === true),
+          status: runTestsAttemptStatus(parsed, receipt.success, hasExecuted),
           ...(parsed.timedOut === true ? { deadlineSecs: verifierTimeoutSecs(agent.config.verifierTimeoutSecs) } : {}),
           ...(parsed.passed === true ? {} : { failedCheck: failedCheckFrom(`${rawOutput}\n${receipt.error ?? ""}`), ...attemptEvidence(`${rawOutput}\n${receipt.error ?? ""}`, typeof parsed.exitCode === "number" ? parsed.exitCode : undefined, { timedOut: parsed.timedOut === true, executorFailed: parsed.executorFailed === true }) }),
         }, undefined, rawOutput);
