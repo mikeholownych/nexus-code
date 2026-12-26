@@ -496,6 +496,8 @@ export class ApplicationCore extends EventEmitter {
    */
   public async recoverTask(taskId: string, options: TaskRecoveryOptions = {}): Promise<TaskRecoveryResult> {
     const recoveryResult = await this.agent.recoverFromTaskState(taskId, options);
+    // The count is kept in the session record, not in the task state.
+    this.agent.restoreSettledTurns(this.sessionManager.loadSession(recoveryResult.state.taskId));
     this.emit("task:recovered", recoveryResult);
     return recoveryResult;
   }

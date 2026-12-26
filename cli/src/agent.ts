@@ -598,6 +598,11 @@ export class AutonomousAgent {
   private settledTurns = 0;
   private pendingTurnMessage?: ChatMessage;
   public getSettledTurns(): number { return this.settledTurns; }
+  /** Adopts the count of a saved session, so a resumed conversation continues it. */
+  public restoreSettledTurns(session: { settledTurns?: number; contextInventory?: { settledTurns?: number } } | null): void {
+    this.settledTurns = Number.isSafeInteger(session?.settledTurns) && session!.settledTurns! >= 0
+      ? session!.settledTurns! : session?.contextInventory?.settledTurns ?? 0;
+  }
   private settlePendingTurn(): void {
     if (this.pendingTurnMessage) { this.pendingTurnMessage.settledTurn = true; this.settledTurns++; }
   }
@@ -3554,8 +3559,7 @@ export class AutonomousAgent {
     },
     readArchive: (committed?: ReadonlySet<string>) => ArchiveRead<ChatMessage>,
   ): string | undefined {
-    this.settledTurns = Number.isSafeInteger(session.settledTurns) && session.settledTurns! >= 0
-      ? session.settledTurns! : session.contextInventory?.settledTurns ?? 0;
+    this.restoreSettledTurns(session);
     // Nothing is saved until the whole record is restored: a save part-way (restoreSession marks changes pending)
     // would write the session record without its last turn, history or model, poorer than the one being restored.
     this.restoringConversation = true;
