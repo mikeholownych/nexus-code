@@ -648,6 +648,26 @@ export function setupSpineHandlersImpl(this: any): void {
       }
     }
 
+    // Checks that project rules require for what this work changed. They are due whatever verifier ran, and also when
+    // the repository has none; a refusal here leaves the change unverified.
+    let ruleReceipt: string | undefined;
+    if (
+      (this.hasPendingModifications || worktreeHasChanges || this.configuredVerifierGatesCompletion()) &&
+      !this.config.dryRun && !this.config.diagnosticRun && !this.config.operationVerificationOwned && !this.isReadOnly()
+    ) {
+      const passed = verifierSucceeded && this.verificationEvidence?.command && this.verificationEvidence.outputSha256
+        ? { command: this.verificationEvidence.command, outputSha256: this.verificationEvidence.outputSha256 } : undefined;
+      const rules = await this.runRuleChecks(passed);
+      if (rules.evidence && this.verificationEvidence) {
+        this.verificationEvidence = {
+          ...this.verificationEvidence, ruleChecks: rules.evidence,
+          ...(rules.ok || this.verificationEvidence.status !== "PASSED" ? {} : { status: "FAILED" as const, exitSuccess: false }),
+        };
+      }
+      if (!rules.ok) return { success: false, output: "", error: rules.error };
+      ruleReceipt = rules.binding;
+    }
+
     // The obligation is discharged only by a passing run of the selected verifier (never by command text).
     // Zero executed tests does not discharge the obligation.
     if (!noApplicableVerifier && hasExecuted && verifierSucceeded && isDeliverableBound && this.verificationEvidence?.definitionBound !== false) {
@@ -655,6 +675,9 @@ export function setupSpineHandlersImpl(this: any): void {
       // A trusted pre-change baseline must be established by a fresh task or a future authenticated verifier.
       if (this.verificationBaselineInvalidated) this.verificationBaselineInvalidated = false;
       this.setUnverifiedChanges(false);
+      // This candidate's rule checks passed with it; the next change is judged against the rules in effect then.
+      this.ruleBaseline = undefined;
+      this.scopedRules.resetCandidate();
     }
     // A passing deliverable-bound run inside a named (linked) worktree is recorded for `nexus worktree merge`, which
     // needs a verification for the exact state it merges. Recording never affects the task outcome. Recording runs
@@ -675,6 +698,7 @@ export function setupSpineHandlersImpl(this: any): void {
       verified: isVerified,
       verifier: this.verificationEvidence?.command || this.config.authoritativeVerifierCommand?.trim() || "verifier",
       before: verificationStateBefore,
+      ...(ruleReceipt ? { rules: ruleReceipt } : {}),
     });
     if (this.activeWorktree) {
       const canValidate =

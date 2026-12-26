@@ -54,6 +54,8 @@ export interface RulesResolution {
   readonly tokens: number;
   readonly limits: Readonly<{ maxBytes: number; maxTokens: number }>;
   readonly knownComplete: boolean;
+  /** Rule modules, or their directory, that exist but could not be read; each may hold a required check. */
+  readonly unreadModules: readonly string[];
   readonly blocksCertification: boolean;
   readonly contextLimitReached: boolean;
   /** Source metadata before projection; kept for the compatibility facade and internal callers only. */
@@ -594,6 +596,9 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
     tokens: promptTokens,
     limits: Object.freeze({ maxBytes, maxTokens }),
     knownComplete,
+    unreadModules: Object.freeze(discovery.skipped
+      .filter((skip) => skip.code !== "RULE_SOURCE_EMPTY" && (skip.relPath === ".nexus" || skip.relPath.startsWith(".nexus/rules")))
+      .map((skip) => `${cleanPath(skip.relPath)}: ${skip.code}`)),
     blocksCertification,
     contextLimitReached,
     includeSourceIds: Object.freeze(entries.filter((entry) => entry.projectionStatus === "INCLUDED" || entry.projectionStatus === "PARTIAL").map((entry) => entry.id)),

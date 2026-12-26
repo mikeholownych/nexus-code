@@ -31,6 +31,8 @@ export interface VerificationRecord {
   tree: string;
   verifier: string;
   recordedAt: string;
+  /** The Markdown rules inventory and passing rule checks this receipt covers (rules/check_plan.ts); absent when no rule required a check. */
+  rules?: string;
   /**
    * Hex HMAC-SHA256 of the other fields under the operator receipt key. Absent on a record written before the key
    * existed; those records do not authorise a merge.
@@ -110,7 +112,7 @@ function parseRegistry(text: string): Registry {
     }
     return entry as unknown as RegistryEntry;
   });
-  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac"]);
+  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac", "rules"]);
   const waivers = parseRecords<WaiverRecord>(root.waivers, ["branch", "head", "reason", "recordedAt"], "waivers");
   return {
     version: 1, ...(root.previous !== undefined ? { previous: root.previous as string } : {}), worktrees,

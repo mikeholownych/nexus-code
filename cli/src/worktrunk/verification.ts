@@ -18,6 +18,8 @@ import { statusOf } from "./core.js";
 import { git, gitOut, nestedRepositoryReason, parseSubmoduleStatus } from "./git.js";
 import { MAX_BRANCH_LENGTH, MAX_RECORDS, readRegistry, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
 import { currentEntry, openRepo } from "./repo.js";
+import { ruleReceiptProblem } from "../rules/check_plan.js";
+import { checkoutRuleInventory } from "../core/rule_checks.js";
 
 /** Version tag on the bytes the receipt MAC covers. A change here invalidates every existing receipt. */
 export const RECEIPT_MAC_VERSION = "nexus-worktree-receipt-v1";
@@ -32,6 +34,8 @@ function errorCode(error: unknown): string | undefined {
 /** Length-prefixed fields, so a value cannot absorb the separator. `mac` is not an input. */
 export function receiptSigningInput(record: Omit<VerificationRecord, "mac">): Buffer {
   const fields = [record.branch, record.head, record.tree, record.verifier, record.recordedAt];
+  // A sixth field only when rules required a check, so receipts without one keep the bytes they were signed with.
+  if (record.rules !== undefined) fields.push(record.rules);
   const body = fields.map((field) => `${Buffer.byteLength(field, "utf8")}\n${field}`).join("\n");
   return Buffer.from(`${RECEIPT_MAC_VERSION}\n${body}`, "utf8");
 }
@@ -291,20 +295,21 @@ export function captureVerificationState(workspace: string): WorkingState | unde
  * (the state captured before the verifier started) nothing is recorded if the working state is no longer that state:
  * an edit made while the verifier ran was not tested. Never throws.
  */
-export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
+export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome(), rules?: string): boolean {
   if (verifier.startsWith("goal-v1:")) return false; // Reserved for authenticated goal manifests.
   try {
-    return withHunkVerificationGuard(workspace, expected?.hunkEpoch, () => recordVerificationUnderGuard(workspace, verifier, expected, home));
+    return withHunkVerificationGuard(workspace, expected?.hunkEpoch, () => recordVerificationUnderGuard(workspace, verifier, expected, home, false, rules));
   } catch { return false; }
 }
 
-function recordVerificationUnderGuard(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome(), requireExistingKey = false): boolean {
+function recordVerificationUnderGuard(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome(), requireExistingKey = false, rules?: string): boolean {
   try {
     const repo = openRepo(workspace);
     const entry = currentEntry(repo);
     if (!entry || entry.isMain || !entry.branch || entry.branch.length > MAX_BRANCH_LENGTH) return false;
     const state = certifiableState(entry.path);
     if (!state) return false;
+    if (rulesProblem(entry.path, home, rules)) return false;
     if (expected && (expected.head !== state.head || expected.tree !== state.tree)) return false;
     const branch = entry.branch;
     let key: Buffer;
@@ -322,6 +327,7 @@ function recordVerificationUnderGuard(workspace: string, verifier: string, expec
       tree: state.tree,
       verifier: redactSecrets(verifier).slice(0, 200) || "verifier",
       recordedAt: new Date().toISOString(),
+      ...(rules !== undefined ? { rules } : {}),
     };
     const mac = receiptMac(key, body);
     updateRegistry(repo.commonDir, (reg) => {
@@ -358,9 +364,9 @@ export function goalReceiptDigest(workspace: string, verifier: string, expected:
 }
 
 /** Called while the caller holds the hunk seal guard. Lost keys are never replaced during recovery. */
-export function recordGoalReceiptUnderSealGuard(workspace: string, verifier: string, expected: WorkingState, home = operatorConfigHome()): string | undefined {
+export function recordGoalReceiptUnderSealGuard(workspace: string, verifier: string, expected: WorkingState, home = operatorConfigHome(), rules?: string): string | undefined {
   if (!/^goal-v1:[0-9a-f]{64}$/.test(verifier)) return undefined;
-  if (!recordVerificationUnderGuard(workspace, verifier, expected, home, true)) return undefined;
+  if (!recordVerificationUnderGuard(workspace, verifier, expected, home, true, rules)) return undefined;
   return goalReceiptDigest(workspace, verifier, expected, home);
 }
 
@@ -377,27 +383,41 @@ export interface RecordRequest {
   before?: WorkingState;
   /** Operator home that holds the receipt key. Defaults to the same home merge checks. */
   home?: string;
+  /** The signed rules statement (rules/check_plan.ts) when a Markdown rule required a check. */
+  rules?: string;
 }
 
 /** The agent's recording step: a receipt only for a passing, deliverable-bound, configured-or-independent run on the state that was tested. */
 export function recordVerificationIfEligible(workspace: string, request: RecordRequest): boolean {
   if (request.unrecordableWorktree || request.dryRun || !request.verifierSucceeded || !request.hasExecuted || !request.deliverableBound || !request.verified) return false;
   if (!request.before) return false;
-  return recordVerification(workspace, request.verifier, request.before, request.home);
+  return recordVerification(workspace, request.verifier, request.before, request.home, request.rules);
 }
 
 /**
  * Whether the registry holds a verification matching this exact branch, HEAD, and tree whose MAC matches the
  * operator receipt key in `home`. A missing key, a missing mac, or a bad mac is not a match.
  */
-export function hasVerification(registry: Registry, branch: string, state: WorkingState, home: string = operatorConfigHome()): boolean {
-  return verificationReason(registry, branch, state, home) === "match";
+export function hasVerification(registry: Registry, branch: string, state: WorkingState, home: string, worktree: string): boolean {
+  return verificationReason(registry, branch, state, home, worktree) === "match";
 }
 
 export type GateReason = "match" | "absent" | "stale_head" | "wrong_tree" | "signature_invalid"
-  | "key_unavailable" | "registry_unreadable" | "not_a_worktree" | "hunk_feedback_open";
+  | "key_unavailable" | "registry_unreadable" | "not_a_worktree" | "hunk_feedback_open"
+  /** A Markdown rule requires a check the receipt does not cover, or the rules changed after it was issued. */
+  | "rules_proof_missing" | "rules_stale";
 
-function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string, matched?: (mac: string) => void): GateReason {
+/** Whether the rules in effect for this checkout today still agree with what a receipt states about them. */
+function rulesProblem(worktree: string, home: string, binding: string | undefined): "rules_proof_missing" | "rules_stale" | undefined {
+  try {
+    return ruleReceiptProblem(binding, checkoutRuleInventory(worktree, home));
+  } catch {
+    // Unreadable rules configuration: the required checks are unknown, so no receipt can be shown to cover them.
+    return "rules_stale";
+  }
+}
+
+function verificationReason(registry: Registry, branch: string, state: WorkingState, home: string, worktree: string, matched?: (mac: string) => void): GateReason {
   let key: Buffer | undefined;
   try {
     key = readReceiptKey(home);
@@ -413,6 +433,8 @@ function verificationReason(registry: Registry, branch: string, state: WorkingSt
   if (!key) return "key_unavailable";
   const record = trees.find(item => macMatches(key, item));
   if (!record?.mac) return "signature_invalid";
+  const rules = rulesProblem(worktree, home, record.rules);
+  if (rules) return rules;
   matched?.(record.mac);
   return "match";
 }
@@ -457,7 +479,7 @@ export function inspectGate(cwd: string, branch?: string, home = operatorConfigH
   }} : {};
   try {
     let digest: string | undefined;
-    const reason = verificationReason(registry, entry.branch, state, home, mac => {
+    const reason = verificationReason(registry, entry.branch, state, home, entry.path, mac => {
       digest = createHash("sha256").update(mac, "hex").digest("hex");
     });
     return { ...result(reason, entry.branch, state), ...history, ...(digest ? { receipt_digest: digest } : {}) };

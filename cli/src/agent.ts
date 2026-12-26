@@ -73,6 +73,7 @@ import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
 import { ScopedRules, ruleTarget } from "./core/scoped_rules.js";
+import type { RuleBaseline, RuleCheckOutcome } from "./core/rule_checks.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
@@ -124,7 +125,7 @@ import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
 import { DuplicateReads, readFingerprint } from "./core/duplicate_reads.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
 import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
-import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
+import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runRuleChecksImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
 export { DEFAULT_VERIFIER_TIMEOUT_SECS, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, foldVoluminousOutput } from "./core/agent_support.js";
 export type { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome } from "./core/agent_support.js";
 
@@ -405,6 +406,8 @@ export class AutonomousAgent {
   private rulesStartupError?: RulesConfigurationError;
   /** Rules whose `paths` match files this turn touched; rendered per request, never stored in history. */
   private readonly scopedRules = new ScopedRules();
+  /** Rules that could require a check before the first change of this candidate. */
+  private ruleBaseline?: RuleBaseline;
   private scopedRulesOmitted: readonly string[] = [];
   private scopedRulesMutationSeq?: number;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
@@ -1546,6 +1549,7 @@ export class AutonomousAgent {
     this.typecheckBaselineUnavailableAfterResume = true;
     this.bridge.getConcurrencyCoordinator().resetBaselinesOnResume();
     this.preTaskChanged = undefined;
+    this.ruleBaseline = undefined;
     this.untrustedRecoveredBaseline = state.changeBaseline ?? undefined;
     this.recheckOnResume();
     this.restoreHistory(state.history);
@@ -2622,6 +2626,7 @@ export class AutonomousAgent {
 
   public resetConversation(): void {
     this.scopedRules.resetCandidate();
+    this.ruleBaseline = undefined;
     this.settledTurns = 0;
     this.pendingTurnMessage = undefined;
     this.resumedProviderWaits = [];
@@ -6933,6 +6938,10 @@ ${NEXUS_RUNTIME_IDENTITY}`;
    * and review roles produce non-mutating reports, so a workspace verifier cannot establish those reports. Mutating
    * work units have no parent turn to verify them; their configured verifier remains a completion gate.
    */
+  public async runRuleChecks(verifierPass?: { command: string; outputSha256: string }): Promise<RuleCheckOutcome> {
+    return runRuleChecksImpl.call(this, verifierPass);
+  }
+
   private configuredVerifierGatesCompletion(): boolean {
     // Read-only roles (researcher, reviewer, the read-only specialists) cannot write or run a verifier; the architect
     // plans without writing. A role that can write (implementer, tester, failure_debugger) is never exempt.

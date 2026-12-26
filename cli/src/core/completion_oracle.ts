@@ -10,6 +10,9 @@ import { runTestSuiteWithExecutor, discoverTypechecks, runTypecheck, typecheckMo
 import { isInlineProgramVerifier, snapshotVerifierDefinitionWithReason, judgeWithoutCopy, prepareBaselineTestsCopy, snapshotTests, type ChangeBaseline, type Independence } from "./independent_check.js";
 import { TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
+import { captureRuleBaseline, planCandidateRuleChecks, runRuleCheckPlan, type RuleCheckOutcome } from "./rule_checks.js";
+import { inferGoalCheckKind } from "../goal_runtime.js";
+import { operatorConfigHome } from "../config.js";
 import { failedCheckFrom, attemptEvidence, priorAttempt, recordAttempt } from "./objective.js";
 import { DEFAULT_VERIFIER_TIMEOUT_SECS, ConfirmHandler, foldVoluminousOutput } from "./agent_support.js";
 
@@ -207,6 +210,11 @@ export async function captureChangeBaselineImpl(this: any, confirmHandler?: Conf
       this.preTaskChanged = new Set(workspaceChangedPaths(this.config.workspace));
     } catch {}
   }
+  // The rules in effect before the first change, so the change cannot drop a check it owes. Not recorded over pending
+  // changes: they may already include an edited rule, and the plan then compares rule files with their commit.
+  if (!this.ruleBaseline && !this.hasPendingModifications && !this.config.rulesConfigError) {
+    this.ruleBaseline = captureRuleBaseline(this.config.workspace, operatorConfigHome(), this.config.rules);
+  }
   // A new conversation does not make candidate writes from an interrupted or
   // resumed task trustworthy. Do not establish a discovered-verifier baseline
   // from a workspace that still carries an unverified-change obligation.
@@ -335,4 +343,35 @@ export async function captureTypecheckBaselineImpl(this: any, confirmHandler: Co
       else if (run.status === "PREEXISTING") this.typecheckBaseline.set(check.command, new Set(run.signatures ?? []));
     }
   } catch {}
+}
+
+/** Runs every check Markdown rules require for the current candidate; `verifierPass` is the verifier that just passed. */
+export async function runRuleChecksImpl(this: any, verifierPass?: { command: string; outputSha256: string }): Promise<RuleCheckOutcome> {
+  if (this.config.rulesConfigError) return { ok: false, error: `RULES_CONFIG_INVALID: ${this.config.rulesConfigError.source} (${this.config.rulesConfigError.field}): ${this.config.rulesConfigError.message}` };
+  const plan = () => planCandidateRuleChecks({
+    workspace: this.config.workspace,
+    homeDir: operatorConfigHome(),
+    stage: this.config.rulesStage === "release" ? "release" : "test",
+    baseline: this.ruleBaseline,
+    touched: this.scopedRules.candidateTargets(),
+    ...(this.config.rules ? { config: this.config.rules } : {}),
+  });
+  const deadlineSecs = this.config.verifierTimeoutSecs ?? DEFAULT_VERIFIER_TIMEOUT_SECS;
+  return runRuleCheckPlan(plan(), {
+    approve: (command, origin, binding) => this.ensureVerifierApproved(command, undefined, origin, binding),
+    alreadyPassed: (command) => command === verifierPass?.command ? verifierPass.outputSha256 : undefined,
+    identity: () => this.verifierState()?.inputs,
+    replan: plan,
+    run: async (command) => {
+      this.activity("verifying", { tool: command });
+      const run = await runTestSuiteWithExecutor(this.config.workspace, (c) => this.bridge.executeTool("run_command", { command: c, timeout_secs: deadlineSecs }), command);
+      const output = run.rawOutput || "";
+      this.turnVerifierRuns.push({ command, phase: "completion", passed: run.success });
+      return {
+        success: run.success, output: run.success ? output : foldVoluminousOutput(output), exitCode: run.exitCode, timedOut: run.timedOut,
+        cancelled: run.cancelled, evidenceMissing: run.evidenceMissing,
+        executed: inferGoalCheckKind(command) !== "test" || hasExecutedTests(output),
+      };
+    },
+  });
 }
