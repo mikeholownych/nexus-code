@@ -20,6 +20,8 @@ import { buildAnthropicRequest } from "../src/protocols/anthropic.js";
 import { buildResponsesRequest } from "../src/protocols/openai_responses.js";
 import { stateDigest } from "../src/protocols/common.js";
 import { UsageLedger } from "../src/usage.js";
+import { parseProvidersDocument } from "../src/provider_file.js";
+import { setOperatorProviders } from "../src/providers.js";
 
 // These suites mutate process-wide provider credentials and credential authority. Keep them serial on Node 24 as well
 // as Node 22 so one journey cannot observe another test's temporary provider configuration.
@@ -586,6 +588,23 @@ describe("OpenAI Responses adapter", () => {
     } finally { await m.close(); }
   });
 
+  test("partial text on a truncated or unfinished Responses stream never carries a secret (DR22 review)", async () => {
+    const SECRET = "partial sk-ant-api03-AAAABBBBCCCCDDDDEEEE and Bearer abcdefghijklmnop1234567890";
+    const leaky = (v: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(v));
+    const m = await mock((_s, res, n) => sendSse(res, n === 1
+      ? r.text(SECRET) + r.completed([{ type: "message", content: [{ type: "output_text", text: SECRET }] }], "incomplete", { incomplete_details: { reason: "max_output_tokens" } })
+      : r.text(SECRET)));
+    try {
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const a = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(a.kind, "output_truncated");
+      assert.equal(leaky(a.partialText) || leaky(a.message), false, "truncated: partial text redacted");
+      const b = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(b.kind, "stream_incomplete");
+      assert.equal(leaky(b.partialText) || leaky(b.message), false, "unfinished: partial text redacted");
+    } finally { await m.close(); }
+  });
+
   test("encrypted reasoning items are owner-scoped: replayed to the same model, never to another provider", async () => {
     const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "ENC-abc", summary: [] };
     const call = { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}", status: "completed" };
@@ -858,6 +877,134 @@ describe("parameters a provider rejects", () => {
     try {
       await rejects(new LocalLlmClient(cfg(undefined, m.url, { apiKey: "local" })).chatCompletion(msgs, []));
       assert.equal(m.seen.length, 1);
+    } finally { await m.close(); }
+  });
+});
+
+// ---------------------------------------------------------------- provider refusals (DR21)
+
+describe("provider refusals are never an ordinary completion (DR21/D37)", () => {
+  const call = { type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" };
+  const responses = (content: any[], extra: any[] = []) => ({ id: "r1", status: "completed", output: [{ type: "message", content }, ...extra] });
+  const bedrock = (stopReason: string, content: any[]) => ({ output: { message: { content } }, stopReason, usage: { inputTokens: 3, outputTokens: 1 } });
+  const adapters = [
+    {
+      provider: "anthropic", base: "/v1",
+      text: { id: "m1", content: [{ type: "text", text: "I will not do that." }, { type: "tool_use", id: "t1", name: "read_file", input: {} }], stop_reason: "refusal", usage: {} },
+      empty: { id: "m2", content: [], stop_reason: "refusal", usage: {} },
+      ok: { id: "m3", content: [{ type: "text", text: "I will not do that." }], stop_reason: "end_turn", usage: {} },
+    },
+    {
+      provider: "openai", base: "/v1",
+      text: responses([{ type: "refusal", refusal: "I will not do that." }], [call]),
+      empty: responses([{ type: "refusal", refusal: "" }]),
+      ok: responses([{ type: "output_text", text: "I will not do that." }]),
+    },
+    {
+      provider: "bedrock-fixture", base: "",
+      text: bedrock("guardrail_intervened", [{ text: "I will not do that." }, { toolUse: { toolUseId: "t1", name: "read_file", input: {} } }]),
+      empty: bedrock("content_filtered", []),
+      ok: bedrock("end_turn", [{ text: "I will not do that." }]),
+    },
+  ];
+  for (const x of adapters) {
+    test(`${x.provider}: text-bearing and empty refusals fail the request without retry; an ordinary answer completes`, async () => {
+      const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "AWS_SESSION_TOKEN"] as const;
+      const saved = aws.map((k) => process.env[k]);
+      process.env.AWS_ACCESS_KEY_ID = "AK";
+      process.env.AWS_SECRET_ACCESS_KEY = "SK";
+      process.env.AWS_REGION = "us-east-1";
+      delete process.env.AWS_SESSION_TOKEN;
+      const m = await mock((_s, res, n) => json(res, 200, [x.text, x.empty, x.ok][n - 1]));
+      setOperatorProviders(parseProvidersDocument({ providers: { "bedrock-fixture": { label: "Bedrock fixture", protocol: "bedrock-converse", baseUrl: m.url, auth: "sigv4" } } }));
+      try {
+        const client = new LocalLlmClient(cfg(x.provider, `${m.url}${x.base}`));
+        const e = await rejects(client.chatCompletion(msgs, TOOLS, "refused-text"));
+        assert.equal(e.kind, "protocol_error");
+        assert.equal(e.failoverEligible, false);
+        assert.match(e.message, /refus/i);
+        assert.match(e.message, /I will not do that\./);
+        assert.equal(e.partialText, "I will not do that.");
+        const none = await rejects(client.chatCompletion(msgs, TOOLS, "refused-empty"));
+        assert.equal(none.kind, "protocol_error");
+        assert.match(none.message, /refus/i);
+        assert.equal((await client.chatCompletion(msgs, TOOLS, "answered")).content, "I will not do that.");
+        assert.equal(m.seen.length, 3, "a refusal is never retried");
+        assert.deepEqual(UsageLedger.global().all().map((r) => [r.requestId, r.outcome]), [["refused-text", "failed"], ["refused-empty", "failed"], ["answered", "completed"]]);
+      } finally {
+        setOperatorProviders([]);
+        await m.close();
+        aws.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+      }
+    });
+  }
+
+  const SECRET_TEXT = "I cannot use sk-ant-api03-AAAABBBBCCCCDDDDEEEE or Bearer abcdefghijklmnop1234567890 here.";
+  const leaks = (value: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(value));
+
+  test("a key or bearer token in a refusal never reaches the error or the receipt, streamed or not", async () => {
+    const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"] as const;
+    const saved = aws.map((k) => process.env[k]);
+    process.env.AWS_ACCESS_KEY_ID = "AK";
+    process.env.AWS_SECRET_ACCESS_KEY = "SK";
+    process.env.AWS_REGION = "us-east-1";
+    const bodies: Record<string, unknown> = {
+      anthropic: { id: "m1", content: [{ type: "text", text: SECRET_TEXT }], stop_reason: "refusal", usage: {} },
+      openai: responses([{ type: "refusal", refusal: SECRET_TEXT }]),
+      "bedrock-fixture": bedrock("guardrail_intervened", [{ text: SECRET_TEXT }]),
+    };
+    const streams: Record<string, string> = {
+      anthropic: a.start() + a.text(0, SECRET_TEXT) + a.end("refusal"),
+      openai: sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT }) + r.completed([{ type: "message", content: [{ type: "refusal", refusal: SECRET_TEXT }] }]),
+    };
+    try {
+      for (const provider of Object.keys(bodies)) {
+        for (const stream of [false, true]) {
+          if (stream && !streams[provider]) continue;
+          UsageLedger.resetGlobal();
+          const m = await mock((_s, res) => (stream ? sendSse(res, streams[provider]) : json(res, 200, bodies[provider])));
+          setOperatorProviders(parseProvidersDocument({ providers: { "bedrock-fixture": { label: "Bedrock fixture", protocol: "bedrock-converse", baseUrl: m.url, auth: "sigv4" } } }));
+          try {
+            const client = new LocalLlmClient(cfg(provider, provider === "bedrock-fixture" ? m.url : `${m.url}/v1`));
+            const e = await rejects(stream ? client.chatCompletionStream(msgs, TOOLS, () => {}) : client.chatCompletion(msgs, TOOLS));
+            const label = `${provider} ${stream ? "streamed" : "non-streamed"}`;
+            assert.equal(e.kind, "protocol_error", label);
+            assert.equal(e.failoverEligible, false, label);
+            assert.equal(m.seen.length, 1, `${label}: one POST`);
+            assert.equal(leaks(e.message), false, `${label}: message`);
+            assert.equal(leaks(e.partialText), false, `${label}: partial text`);
+            assert.equal(leaks(UsageLedger.global().all()), false, `${label}: receipt`);
+            assert.match(e.message, /I cannot use/, `${label}: the refusal is still shown`);
+          } finally { setOperatorProviders([]); await m.close(); }
+        }
+      }
+    } finally {
+      aws.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+    }
+  });
+
+  test("a Responses refusal delta never reaches the stream callback, only the sanitized error", async () => {
+    const m = await mock((_s, res) => sendSse(res,
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(0, 20) }) +
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(20) }) +
+      r.completed([{ type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" }])));
+    try {
+      const tokens: string[] = [];
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const e = await rejects(client.chatCompletionStream(msgs, TOOLS, (t) => tokens.push(t)));
+      assert.equal(e.kind, "protocol_error");
+      assert.deepEqual(tokens, [], "no refusal text is forwarded to the stdout/assistant-delta callback");
+      assert.equal(leaks(e.message) || leaks(e.partialText), false);
+      assert.match(e.message, /I cannot use/);
+    } finally { await m.close(); }
+  });
+
+  test("a refusal's provider-controlled text cannot move the operator's terminal", async () => {
+    const m = await mock((_s, res) => json(res, 200, { id: "m1", content: [{ type: "text", text: `\u001b[2J${"x".repeat(5000)}` }], stop_reason: "refusal", usage: {} }));
+    try {
+      const e = await rejects(new LocalLlmClient(cfg("anthropic", `${m.url}/v1`)).chatCompletion(msgs, []));
+      assert.equal(e.message.includes("\u001b"), false);
+      assert.ok(e.message.length < 800);
     } finally { await m.close(); }
   });
 });

@@ -48,6 +48,7 @@ import { providerDefinition } from "./providers.js";
 import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, InferenceAdmissionPersistenceError, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
+import { printable } from "./core/printable.js";
 
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
@@ -2654,9 +2655,9 @@ export class LocalLlmClient {
         }
         this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.pending?.executions };
         if (result.finish === "incomplete") {
-          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
+          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended without a completed response from the provider (no terminal event, or an unfinished status); response is incomplete and no tool call from it runs.", {
             requestId,
-            partialText: result.text,
+            partialText: redactSecrets(result.text),
           });
         }
         if (result.finish === "length") {
@@ -2666,7 +2667,18 @@ export class LocalLlmClient {
             result.message.tool_calls?.length
               ? "Model output was truncated (max output tokens) inside a tool call; refusing to run partial arguments."
               : "Model output was truncated (max output tokens); refusing to treat it as a complete answer.",
-            { requestId, partialText: result.text, failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
+            { requestId, partialText: redactSecrets(result.text), failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
+          );
+        }
+        if (result.finish === "refusal") {
+          // As finish_reason=content_filter on Chat Completions: not a complete answer, and asking again or elsewhere
+          // would only repeat the question. No tool call from it runs; its text is shown redacted, bounded and escaped.
+          const refusal = redactSecrets(result.text);
+          throw new InferenceError(
+            "protocol_error",
+            "provider",
+            `Provider refused the request or withheld the answer; refusing to treat it as a complete answer.${refusal ? ` Provider text: ${printable(refusal, 500)}` : ""}`,
+            { requestId, partialText: refusal, failoverEligible: false },
           );
         }
         return result.message;
