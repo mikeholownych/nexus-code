@@ -14,7 +14,8 @@ import { acquireFileGuard } from "../src/core/file_guard.js";
 import { captureChildMemory, assertChildMemoryCurrent, parseDistillation, withChildMemory, childMemoryPrompt, mergeChildFindings, childMemoryAllowsWrite } from "../src/core/child_memory.js";
 import { AgentWorkUnitExecutor } from "../src/core/operation_runner.js";
 import { RustCoreBridge } from "../src/tools.js";
-import { createManageKnowledgeHandler } from "../src/core/spine_handlers.js";
+import { createManageKnowledgeHandler, prepareTransient } from "../src/core/spine_handlers.js";
+import { AutonomousAgent } from "../src/agent.js";
 
 function fixture(t: TestContext) {
   isolateGitConfig(t);
@@ -217,4 +218,26 @@ test("a specialist reports findings beside its required result, not instead of i
   assert.equal(estimated, prompt, "the budget is checked on the prompt that is sent");
   assert.equal(outcome.kind, "completed", JSON.stringify(outcome));
   assert.doesNotMatch(JSON.stringify(outcome), /memory_findings/, "the result keeps only its own fields");
+});
+
+test("a delegation admitted before a write in the same reply is still the one dispatched", t => {
+  const { workspace } = fixture(t);
+  const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:1/v1", model: "test", maxSteps: 1, temperature: 0, workspace, shell: "bash" });
+  t.after(() => agent.shutdown());
+  const prepared = () => {
+    const ready = prepareTransient.call(agent as never, { prompt: "look around" }, {});
+    assert.ok("snapshot" in ready, JSON.stringify(ready));
+    return ready;
+  };
+  const admitted = prepared();
+  assert.ok(admitted.memory.scope, "precondition: the workspace fingerprint is available");
+  assert.equal(admitted.memory.entries.length, 1);
+
+  fs.writeFileSync(path.join(workspace, "written-by-an-earlier-call.txt"), "x\n");
+  const afterWrite = prepared();
+  assert.notEqual(afterWrite.memory.scope, admitted.memory.scope, "precondition: the write changed the fingerprint");
+  assert.equal(afterWrite.snapshot, admitted.snapshot);
+
+  new KnowledgeGraph(workspace).set("layout", "Changed", "architecture");
+  assert.notEqual(prepared().snapshot, admitted.snapshot, "changed memory entries are still refused");
 });

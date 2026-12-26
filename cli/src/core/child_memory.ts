@@ -193,7 +193,9 @@ export function captureChildMemory(workspace: string, role: string, batch?: obje
     usedBytes += bytes;
     return true;
   }));
-  const id = hash([parent.revision, role, allowance, entries]);
+  // Identifies what the child is given. `revision` covers the workspace and moves with any write, so it is
+  // checked separately (assertChildMemoryCurrent) and left out of the identity.
+  const id = hash([workspace, role, allowance, entries]);
   return Object.freeze({ workspace, role, scope: parent.scope, revision: parent.revision, allowance, entries,
     id, evidenceRefs: Object.freeze([...new Set(entries.flatMap(e => e.refs))]) });
 }
