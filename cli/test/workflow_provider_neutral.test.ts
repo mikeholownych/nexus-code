@@ -166,7 +166,7 @@ async function startAnthropicGateway() {
     req.on("data", (chunk) => raw += chunk);
     req.on("end", () => {
       let body: any = {};
-      try { body = raw ? JSON.parse(raw) : {}; } catch {}
+      body = raw ? JSON.parse(raw) : {};
       if (req.method === "GET" && req.url?.endsWith("/models")) {
         res.writeHead(200, { "content-type": "application/json" });
         res.end(JSON.stringify({ data: [{ id: "fixture-anthropic-a" }, { id: "fixture-anthropic-b" }] }));

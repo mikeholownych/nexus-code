@@ -18,7 +18,7 @@ async function server(handler: (req: http.IncomingMessage, body: any, res: http.
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = null;
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       seen.push({ url: req.url, body });
       handler(req, body, res);
     });

@@ -192,11 +192,7 @@ describe("ACC-SAFE-04 & REQ-SEC-104: Read-only HOME masking and workspace path c
         assert.doesNotMatch(result.output, /REPLACEMENT_WORKSPACE_SECRET/);
       } finally {
         bridge.shutdown();
-        try {
-          fs.unlinkSync(workspace);
-        } catch {
-          // The workspace path may still be the original directory if setup failed.
-        }
+        fs.rmSync(workspace, { force: true });
         if (fs.existsSync(originalWorkspace)) fs.renameSync(originalWorkspace, workspace);
       }
     });

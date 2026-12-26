@@ -14,6 +14,7 @@ import { spawnSync } from "node:child_process";
 import { RustCoreBridge, coreBinaryCandidates, resolveCoreBinary } from "../src/tools.js";
 import { isBwrapAvailable, isDockerAvailable, setSandboxNetworkFlag, wrapSandboxedWorker, workerRuntimeFiles, DOCKER_WORKER_LABEL } from "../src/sandbox.js";
 import { getBuildIdentity } from "../src/build_identity.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 // The private proxy listens on 127.0.0.1 inside a different namespace. If both
 // kernels pick the same ephemeral port, a TCP handshake there proves nothing
@@ -50,12 +51,8 @@ const bridge = (sandbox: boolean | string): RustCoreBridge => {
  */
 const sh = async (b: RustCoreBridge, command: string, extra: Record<string, unknown> = {}) => {
   const res = await (b as any).executeViaRpc("run_command", { command, shell: "bash", ...extra });
-  let parsed: any = {};
-  try {
-    parsed = JSON.parse(res?.output || "{}");
-  } catch {
-    /* not JSON */
-  }
+  // A refused call reports plain text, not a result object.
+  const parsed: any = String(res?.output ?? "").startsWith("{") ? JSON.parse(res.output) : {};
   return { ...res, stdout: String(parsed.stdout ?? ""), stderr: String(parsed.stderr ?? ""), exit: parsed.exit_code as number | undefined };
 };
 
@@ -191,11 +188,7 @@ describe("the native worker inside the sandbox", { skip: SKIP }, () => {
     // If shutdown regresses, clean up only this test's process group and worker. Never signal
     // every bwrap process on the host: another test or user's session may own those.
     if (groupExists) {
-      try {
-        process.kill(-Number(pgid), "SIGKILL");
-      } catch {
-        /* gone */
-      }
+      signalIfAlive(-Number(pgid), "SIGKILL");
     }
     if (!workerExited) worker.kill("SIGKILL");
     assert.equal(groupExists, false, "the die-with-parent box ended the command process group owned by its worker");

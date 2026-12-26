@@ -131,7 +131,7 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     // The sidecar appends to this log while the test reads it: only newline-terminated lines are complete events.
     const events = () => read(eventsLog).split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
 
-    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch(() => {
+    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch((error) => {
       throw new Error(`the live TUI never became ready${diag()}`);
     });
     await sleep(300);
@@ -152,7 +152,7 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     await send("\r");
 
     // 1. Exactly one prompt.submit, byte-exact.
-    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch(() => {
+    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch((error) => {
       throw new Error(`no turn.result within 30 s${diag()}`);
     });
     const commands = read(commandsLog);

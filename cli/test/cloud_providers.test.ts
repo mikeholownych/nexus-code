@@ -26,6 +26,7 @@ import { UsageLedger } from "../src/usage.js";
 const describe = (name: string, fn: () => void) => nodeDescribe(name, { concurrency: false }, fn);
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
 import { fakeClock } from "./helpers/provider_fixture.js";
+import { onlyError } from "./helpers/expected_errors.js";
 
 // ---------------------------------------------------------------- mock provider
 
@@ -40,7 +41,7 @@ async function mock(respond: Responder): Promise<Mock> {
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = raw;
-      try { body = raw ? JSON.parse(raw) : undefined; } catch {}
+      body = raw ? JSON.parse(raw) : undefined;
       const authenticatedModelRead = req.method === "GET" && req.url?.split("?", 1)[0].endsWith("/models")
         && (req.headers.authorization || req.headers["x-api-key"]);
       if (req.method !== "POST" && !authenticatedModelRead) {
@@ -278,7 +279,7 @@ describe("connections: endpoint paths, credentials and disclosure gate", () => {
       assert.match(e.message, /OPENROUTER_API_KEY/);
       assert.equal(m.seen.length, 0, "nothing was sent");
       // The appliance path to the same origin still gets its token (unchanged behaviour).
-      await new LocalLlmClient(cfg(undefined, m.url, { apiKey: "local" })).listModels().catch(() => {});
+      await new LocalLlmClient(cfg(undefined, m.url, { apiKey: "local" })).listModels().catch(onlyError(/expected data or models/));
       assert.equal(m.seen[0].headers.authorization, "Bearer tok-APPLIANCE-secret");
     } finally {
       await m.close();

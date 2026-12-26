@@ -192,10 +192,7 @@ ptyTest("the whole live TUI through a pseudo-terminal", { timeout: 420_000 }, as
     const r = JSON.parse(out.trim().split("\n").pop()!);
     const events = lines(plan.env.NEXUS_RECORD_EVENTS);
     const commands = lines(plan.env.NEXUS_RECORD_COMMANDS);
-    let head = "unknown";
-    try {
-      head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-    } catch {}
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
     const metrics = path.join(EVIDENCE, "tui_surface.metrics.json");
     fs.writeFileSync(metrics, JSON.stringify({ run: { id: randomUUID(), generatedAt: new Date().toISOString(), gitHead: head, tuiSha256: sha256(TUI), sidecarSha256: sha256(SIDECAR) }, ...r }, null, 2) + "\n");
     fs.writeFileSync(path.join(EVIDENCE, "tui_surface.manifest.json"), JSON.stringify({ files: Object.fromEntries([plan.cast, plan.screens, metrics].map((f) => [path.basename(f), sha256(f)])) }, null, 2) + "\n");

@@ -324,7 +324,7 @@ test("a conflicted stash pop is refused before anything is staged or committed",
     fs.writeFileSync(path.join(dir, "a.txt"), "stashed edit\n");
     git(dir, "stash", "push", "-q");
     commitFile(dir, "a.txt", "committed edit\n", "edit a");
-    try { git(dir, "stash", "pop"); } catch { /* the pop conflicts, which is the point */ }
+    assert.throws(() => git(dir, "stash", "pop"), { status: 1 });
     assert.match(git(dir, "status", "--porcelain"), /^UU a\.txt/m);
     const head = git(dir, "rev-parse", "HEAD");
 

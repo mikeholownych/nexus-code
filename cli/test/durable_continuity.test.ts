@@ -28,6 +28,7 @@ import { WorkspacePath } from "../src/core/workspace_path.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { type HarnessConfig, DEFAULT_CONTINUATION } from "../src/types.js";
 import { readTaskMessages, updateTaskMessages } from "../src/core/task_message_log.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const srcIndex = path.join(cliRoot, "src/index.ts");
@@ -229,7 +230,7 @@ async function gateway(script: (body: any) => Reply, ids: IdStyle = "low-entropy
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       gw.requests.push(body);
       const reply = script(body);
       if ("hold" in reply) {
@@ -1091,7 +1092,7 @@ describe("V2: unverified changes survive retries, step limits, restarts and resu
         // The abandoned first turn must end, or its provider wait keeps the test process alive.
         await server1.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
         await gw.close();
-        await Promise.race([abandoned.catch(() => {}), new Promise((r) => setTimeout(r, 5_000))]);
+        await Promise.race([abandoned, new Promise((r) => setTimeout(r, 5_000))]);
         app2?.shutdown();
         app1.shutdown();
         fs.rmSync(repo, { recursive: true, force: true });
@@ -1131,7 +1132,7 @@ describe("V2: a tool still running when an interactive host ends", () => {
         assert.equal(result.turn.outcome, "UNVERIFIED", `resumed turn: ${result.turn.outcome}`);
       } finally {
         await server1.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
-        await Promise.race([abandoned.catch(() => {}), new Promise((r) => setTimeout(r, 10_000))]);
+        await Promise.race([abandoned, new Promise((r) => setTimeout(r, 10_000))]);
         await gw.close();
         app2?.shutdown();
         app1.shutdown();
@@ -1529,7 +1530,7 @@ function cliProcess(args: string[], o: { cwd: string; home: string }) {
   child.stderr.on("data", (d) => (err += d.toString()));
   const exited = new Promise<number | null>((resolve) => child.on("close", (code) => resolve(code)));
   return {
-    kill: () => { try { process.kill(-child.pid!, "SIGKILL"); } catch {} },
+    kill: () => { signalIfAlive(-child.pid!, "SIGKILL"); },
     done: async () => ({ code: await exited, out, err }),
   };
 }

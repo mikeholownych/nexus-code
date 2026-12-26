@@ -14,18 +14,14 @@ import { execFileSync } from "node:child_process";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
 import { loadEnvironment } from "../src/config.js";
 import { buildCommandEnvironment, isCredentialName } from "../src/command_env.js";
+import { exitZero, onlyCodes } from "./helpers/expected_errors.js";
 
 const SENTINEL = "sk-sentinel-123";
 const GATEWAY_SENTINEL = "gw-sentinel-456";
 const PROJECT_SENTINEL = "project-sentinel-789";
 
 function hasBwrap(): boolean {
-  try {
-    execFileSync("bwrap", ["--version"], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
+  return onlyCodes(["ENOENT"], () => exitZero(() => execFileSync("bwrap", ["--version"], { stdio: "ignore" })), false);
 }
 
 const savedEnv = { ...process.env };
@@ -79,12 +75,9 @@ function bridge(sandbox: boolean | string = false): RustCoreBridge {
 
 /** The engine returns a JSON document with the command's stdout; fall back to the raw text for anything else. */
 function stdoutOf(output: string): string {
-  try {
-    const parsed = JSON.parse(output);
-    return typeof parsed.stdout === "string" ? parsed.stdout + "\n" + (parsed.stderr ?? "") : output;
-  } catch {
-    return output;
-  }
+  if (!output.startsWith("{")) return output;
+  const parsed = JSON.parse(output);
+  return typeof parsed.stdout === "string" ? parsed.stdout + "\n" + (parsed.stderr ?? "") : output;
 }
 
 function assertScrubbed(raw: string): void {

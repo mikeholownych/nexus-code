@@ -7,6 +7,7 @@ import { spawnSync, spawn } from "node:child_process";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { wrapSandboxedCommand, isBwrapAvailable, isDockerAvailable, sandboxHomeMounts, setSandboxNetworkFlag, sandboxNetworkNotice, sandboxWorkspaceOverlays, hideDirectoryFromSandbox, isPathWithin, wrapSandboxedWorker } from "../src/sandbox.js";
 import { defaultTaskStateDir } from "../src/core/state.js";
+import { isAlive } from "./helpers/expected_errors.js";
 
 const SKIP = isBwrapAvailable() ? false : "bwrap is not installed on this host";
 
@@ -170,7 +171,7 @@ PY`;
     let alive = before;
     for (let i = 0; i < 50 && alive.length; i++) {
       await new Promise((r) => setTimeout(r, 100));
-      alive = alive.filter((pid) => { try { process.kill(pid, 0); return true; } catch { return false; } });
+      alive = alive.filter(isAlive);
     }
     assert.deepEqual(alive, [], "the sandboxed background child survived its parent");
   });

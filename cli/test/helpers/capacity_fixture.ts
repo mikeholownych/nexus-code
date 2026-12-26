@@ -16,7 +16,7 @@ export async function gateway(script: (n: number) => { tool?: { name: string; ar
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
       if (!isChat) {
         res.statusCode = 404;

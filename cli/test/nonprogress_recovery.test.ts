@@ -472,10 +472,12 @@ describe("recovery state continuity", () => {
   /** Whole read_file results for f.txt still in the conversation (independent of the tracker). */
   const wholeReads = (agent: AutonomousAgent) =>
     toolMessages(agent).filter((m) => {
+      // Refusals and errors are plain text, some of it starting with a brace: not a result object.
       try {
         const r = JSON.parse(String(m.content));
         return r.path === "f.txt" && typeof r.content === "string" && r.end_line === r.total_lines;
-      } catch {
+      } catch (error) {
+        if (!(error instanceof SyntaxError)) throw error;
         return false;
       }
     });

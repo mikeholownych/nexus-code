@@ -19,6 +19,7 @@ import {
   scanTasks,
   scanSessions,
 } from "../src/core/retention.js";
+import { exitZero } from "./helpers/expected_errors.js";
 
 function tmp(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -235,11 +236,7 @@ describe("PLAN-08 PR-8c: Persistence retention, GC, and indexed sessions (REQ-PE
 
         // Verify git ref was pruned!
         let refExists = true;
-        try {
-          execSync(`git rev-parse --verify refs/nexus/checkpoints/${cp.id}`, { cwd: testWs, stdio: "ignore" });
-        } catch {
-          refExists = false;
-        }
+        refExists = exitZero(() => execSync(`git rev-parse --verify refs/nexus/checkpoints/${cp.id}`, { cwd: testWs, stdio: "ignore" }), 128);
         assert.equal(refExists, false, "git ref refs/nexus/checkpoints/<id> must be deleted");
       } finally {
         process.env.HOME = origHome;

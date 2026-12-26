@@ -180,7 +180,7 @@ process.on("exit", () => fs.appendFileSync(${JSON.stringify(proxyExitFile)}, Str
   } finally {
     if (child && child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
     await resumed?.shutdown();
-    let leakedProcess = false;
+    let leakedProcess: string | undefined;
     try {
       await waitFor("all real worker proxies and workers to exit", () => {
         if (!fs.existsSync(proxyPidFile) || !fs.existsSync(workerPidFile)) return true;
@@ -192,8 +192,8 @@ process.on("exit", () => fs.appendFileSync(${JSON.stringify(proxyExitFile)}, Str
           : [];
         return proxies.every((pid) => proxyExits.includes(pid)) && workers.every((pid) => workerExits.includes(Number(pid)));
       }, 5_000);
-    } catch {
-      leakedProcess = true;
+    } catch (error) {
+      leakedProcess = String(error);
     } finally {
       const proxyPids = fs.existsSync(proxyPidFile) ? fs.readFileSync(proxyPidFile, "utf8").trim().split("\n").filter(Boolean).map(Number) : [];
       const workerPids = fs.existsSync(workerPidFile) ? fs.readFileSync(workerPidFile, "utf8").trim().split("\n").filter(Boolean).map(Number) : [];
@@ -213,6 +213,6 @@ process.on("exit", () => fs.appendFileSync(${JSON.stringify(proxyExitFile)}, Str
     fs.rmSync(root, { recursive: true, force: true });
     if (previous.home === undefined) delete process.env.HOME; else process.env.HOME = previous.home;
     if (previous.xdg === undefined) delete process.env.XDG_CONFIG_HOME; else process.env.XDG_CONFIG_HOME = previous.xdg;
-    assert.equal(leakedProcess, false, "all Rust workers and test proxies exit after recovery and shutdown");
+    assert.equal(leakedProcess, undefined, "all Rust workers and test proxies exit after recovery and shutdown");
   }
 });

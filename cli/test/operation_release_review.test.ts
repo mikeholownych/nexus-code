@@ -363,7 +363,7 @@ function childRun(script: string, env: NodeJS.ProcessEnv): ChildRun {
 
 async function stopChild(run: ChildRun): Promise<void> {
   if (run.child.exitCode === null && run.child.signalCode === null) run.child.kill("SIGKILL");
-  await Promise.race([run.exited.catch(() => undefined), new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref())]);
+  await Promise.race([run.exited, new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref())]);
 }
 
 async function waitFor(condition: () => boolean, description: string, timeoutMs = 10_000): Promise<void> {

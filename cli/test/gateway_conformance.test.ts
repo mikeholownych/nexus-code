@@ -9,6 +9,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const SCRIPT = path.resolve(here, "../../scripts/gateway_conformance.mjs");
@@ -33,7 +34,7 @@ const claims = () => path.join(dir, "claims");
 function run(args: string[], env: NodeJS.ProcessEnv = {}) {
   return spawnSync(process.execPath, [SCRIPT, ...args], { encoding: "utf8", env: { ...process.env, NEXUS_CLAIMS_DIR: claims(), ...env } });
 }
-const log = () => { try { return fs.readFileSync(path.join(dir, "nexus-claims.log"), "utf8"); } catch { return ""; } };
+const log = () => { return onlyCodes(["ENOENT"], () => fs.readFileSync(path.join(dir, "nexus-claims.log"), "utf8"), ""); };
 
 describe("MQ-4 gateway conformance", () => {
   test("every alias conformant: exit 0, no alert, and the claim is released and logged", () => {

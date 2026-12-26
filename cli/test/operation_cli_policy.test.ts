@@ -467,10 +467,10 @@ test("CLI operation run enforces its persisted per-unit tool cap at dispatch", {
       requests.push(JSON.parse(body));
       try {
         observedPolicies.push(store.load(operationId).policy.maxToolInvocationsPerUnit);
-      } catch {
+      } catch (error) {
         policyReadFailed = true;
         response.writeHead(500);
-        response.end("fixture policy read failed");
+        response.end(`fixture policy read failed: ${String(error)}`);
         return;
       }
       response.writeHead(200, { "content-type": "text/event-stream" });

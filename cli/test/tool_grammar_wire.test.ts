@@ -6,6 +6,7 @@ import { LocalLlmClient } from "../src/client.js";
 import { HARNESS_TOOLS } from "../src/core/capabilities.js";
 import { generateToolArgumentsGbnf, generateToolCallBlockGbnf } from "../src/core/tool_grammar.js";
 import { constrainTextModeToolCall, isGrammarRejection, toolGrammarDefault, toolGrammarEnabled } from "../src/core/tool_grammar_provider.js";
+import { onlyError } from "./helpers/expected_errors.js";
 
 type Handler = (req: http.IncomingMessage, res: http.ServerResponse, body: string) => void;
 async function withEndpoint<T>(handler: Handler, run: (endpoint: string) => Promise<T>): Promise<T> {
@@ -217,7 +218,7 @@ test("an unrelated 400 (context overflow) does not disable the grammar", async (
     done(res);
   }), async (endpoint) => {
     const client = await textModeClient(endpoint);
-    await client.chatCompletion(msg, [readFile]).catch(() => undefined);
+    await client.chatCompletion(msg, [readFile]).catch(onlyError(/exceeds the available context size/));
     await client.chatCompletion(msg, [readFile]);
   }));
   assert.deepEqual(grammars, [true, true]);

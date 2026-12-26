@@ -8,6 +8,7 @@ import { execSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { trackResource } from "./leak_registry.js";
+import { isAlive, onlyCodes } from "./expected_errors.js";
 
 export const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -18,10 +19,9 @@ export const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url))
 function newestInputMtime(cliDir: string): number {
   let newest = 0;
   const consider = (file: string): void => {
-    try {
-      const stat = fs.statSync(file);
-      if (!stat.isDirectory()) newest = Math.max(newest, stat.mtimeMs);
-    } catch { /* a dangling link or a file that went away is not an input */ }
+    // A dangling link or a file that went away is not an input.
+    const stat = onlyCodes(["ENOENT"], () => fs.statSync(file), undefined);
+    if (stat && !stat.isDirectory()) newest = Math.max(newest, stat.mtimeMs);
   };
   const src = path.join(cliDir, "src");
   for (const entry of fs.existsSync(src) ? fs.readdirSync(src, { withFileTypes: true, recursive: true }) : []) {
@@ -139,7 +139,7 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
       req.on("data", (c) => (raw += c));
       req.on("end", () => {
         let body: any = {};
-        try { body = JSON.parse(raw); } catch {}
+        if (raw) body = JSON.parse(raw);
         tokenizeRequests.push(body);
         if (!options.tokenize) {
           res.statusCode = 404;
@@ -161,7 +161,7 @@ export async function startGateway(script: (n: number, body?: any) => Reply, opt
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       // Count only chat-completion requests as "requests" for test assertions; probes/models/tokenize are tracked separately.
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
       if (!isChat) {
@@ -315,13 +315,7 @@ export async function acquirePtyLock(timeoutMs = 15 * 60_000): Promise<() => voi
       } catch (readErr: any) {
         if (readErr?.code === "ENOENT") continue;
       }
-      let alive = false;
-      try {
-        if (pid > 0) {
-          process.kill(pid, 0);
-          alive = true;
-        }
-      } catch {}
+      const alive = pid > 0 && isAlive(pid);
       // A lock without a live owner (crashed run, or an owner not yet written for a while) is taken over.
       let ageMs = 0;
       try {

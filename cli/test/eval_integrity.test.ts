@@ -12,6 +12,7 @@ import path from "node:path";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { expectError, onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const proxyModule = path.join(ROOT, "eval/model_proxy.mjs");
@@ -85,7 +86,7 @@ test("the evaluation proxy bounds request count and body size", async () => {
   const port = (upstream.address() as any).port;
   const proxy = await startModelProxy({ upstream: `http://127.0.0.1:${port}/v1`, maxRequests: 1, maxRequestBytes: 8 });
   try {
-    const oversized = await fetch(`${proxy.url}/chat/completions`, { method: "POST", body: "123456789" }).catch(() => null);
+    const oversized = await fetch(`${proxy.url}/chat/completions`, { method: "POST", body: "123456789" });
     assert.ok(oversized === null || oversized.status === 413);
     assert.equal(upstreamRequests, 0, "oversized bodies never reach the provider");
     assert.equal((await fetch(`${proxy.url}/models`)).status, 429);
@@ -1046,13 +1047,13 @@ test("qualification runtime mounts cannot overlap the task tree, held-out store,
     const hostMounts = candidateSandboxHostMountSources({ ...mountContext, readOnlyPaths: [readOnlyRuntime] });
     const expectedToolchains = Object.values(candidateToolchainRootSources()).filter(Boolean);
     const existingDirectories = ["/usr/bin", "/usr/lib", "/usr/lib64", "/usr/libexec", "/usr/share/git-core/templates", "/usr/share/terminfo", "/usr/share/zoneinfo", "/lib", "/lib64", "/usr/local/lib"]
-      .filter((item) => { try { return fs.statSync(item).isDirectory(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isDirectory(), false); });
     const existingEtcFiles = ["/etc/ld.so.cache", "/etc/passwd", "/etc/group", "/etc/nsswitch.conf", "/etc/localtime"]
-      .filter((item) => { try { return fs.statSync(item).isFile(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isFile(), false); });
     const existingNodeBuiltinFiles = ["/usr/share/nodejs/acorn-walk/dist/walk.js", "/usr/share/nodejs/acorn/dist/acorn.js", "/usr/share/nodejs/cjs-module-lexer/dist/lexer.js", "/usr/share/nodejs/cjs-module-lexer/lexer.js", "/usr/share/nodejs/minimatch/dist/cjs/index.bundle.js", "/usr/share/nodejs/undici/undici-fetch.js"]
-      .filter((item) => { try { return fs.statSync(item).isFile(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isFile(), false); });
     const existingEtcDirectories = ["/etc/alternatives"]
-      .filter((item) => { try { return fs.statSync(item).isDirectory(); } catch { return false; } });
+      .filter((item) => { return onlyCodes(["ENOENT"], () => fs.statSync(item).isDirectory(), false); });
     assert.deepEqual(hostMounts.systemDirectories, existingDirectories);
     assert.ok(!hostMounts.systemDirectories.includes("/usr/share"), "candidate runtimes do not mount the host's broad application-data tree");
     assert.deepEqual(hostMounts.systemFiles, existingEtcFiles);
@@ -1822,7 +1823,7 @@ function runSandbox(command: string, args: string[], input: string): Promise<{ s
     let stderr = "";
     let settled = false;
     const timer = setTimeout(() => {
-      try { process.kill(-child.pid!, "SIGKILL"); } catch { child.kill("SIGKILL"); }
+      if (!signalIfAlive(-child.pid!, "SIGKILL")) child.kill("SIGKILL");
     }, 10_000);
     child.stdout.setEncoding("utf8").on("data", (chunk) => { stdout += chunk; });
     child.stderr.setEncoding("utf8").on("data", (chunk) => { stderr += chunk; });
@@ -1899,7 +1900,7 @@ test("the model proxy injects each scheduled fault into the chat request it name
     assert.equal(overloaded.status, 503);
     assert.equal(overloaded.headers.get("retry-after"), "1");
     await overloaded.text();
-    const cut = await chat().then((r) => r.text()).catch(() => "");
+    const cut = await chat().then((r) => r.text()).catch((error) => { expectError(error, /^TypeError: fetch failed/); return ""; });
     assert.ok(!cut.includes("finish_reason"), "stream_cut: nothing after the first tool-call fragment arrives");
     const truncated = await (await chat()).text();
     assert.match(truncated, /"finish_reason":"length"/);

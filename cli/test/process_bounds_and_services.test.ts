@@ -18,6 +18,7 @@ import { SlashHost, SlashReply } from "../src/slash/catalog.js";
 import { routeSlash } from "../src/slash/router.js";
 import { receiptSections } from "../src/evidence.js";
 import { CheckpointManager } from "../src/checkpoint.js";
+import { isAlive, signalIfAlive } from "./helpers/expected_errors.js";
 
 function makeRepo(): string {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-bounds-"));
@@ -27,12 +28,7 @@ function makeRepo(): string {
 }
 
 function isPidRunning(pid: number): boolean {
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch {
-    return false;
-  }
+  return isAlive(pid);
 }
 
 async function until(check: () => boolean, ms: number): Promise<boolean> {
@@ -185,7 +181,7 @@ describe("process bounds, read caps, and background services", { skip: resolveCo
       assert.ok(await until(() => !isPidRunning(servicePgid!), 5000), "Service should be killed on app shutdown");
     } finally {
       if (servicePgid && isPidRunning(servicePgid)) {
-        try { process.kill(-servicePgid, "SIGKILL"); } catch {}
+        signalIfAlive(-servicePgid, "SIGKILL");
       }
       app.shutdown();
       fs.rmSync(repo, { recursive: true, force: true });

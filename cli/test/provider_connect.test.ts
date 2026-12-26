@@ -34,7 +34,9 @@ async function mock(respond: (s: Seen, res: http.ServerResponse, n: number) => v
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = raw;
-      try { body = raw ? JSON.parse(raw) : undefined; } catch {}
+      // OAuth token and device requests are form-encoded and stay text.
+      if (!raw) body = undefined;
+      else if (req.headers["content-type"]?.includes("json")) body = JSON.parse(raw);
       const requestPath = req.url?.split("?", 1)[0] ?? "";
       const hostHealthProbe = req.method === "GET" && ["/metrics", "/props", "/get_server_info", "/api/version", "/info"].includes(requestPath);
       if (hostHealthProbe) {

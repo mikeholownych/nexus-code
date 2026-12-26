@@ -18,11 +18,7 @@ function throwawayWorkspace(): { root: string; cleanup: () => void } {
   return {
     root,
     cleanup: () => {
-      try {
-        fs.rmSync(root, { recursive: true, force: true });
-      } catch {
-        /* ignore */
-      }
+      fs.rmSync(root, { recursive: true, force: true });
     },
   };
 }

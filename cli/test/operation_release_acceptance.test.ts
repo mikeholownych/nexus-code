@@ -71,7 +71,7 @@ async function agentGateway(script: (body: any) => Reply): Promise<AgentGateway>
     req.on("data", (chunk) => (raw += chunk));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       gw.requests.push(body);
       const reply = script(body);
       if (reply.kind === "hold") {
@@ -209,7 +209,7 @@ function childRunner(script: string, env: NodeJS.ProcessEnv): ChildHandle {
 async function stopChild(handle: ChildHandle): Promise<void> {
   if (handle.child.exitCode === null && handle.child.signalCode === null) handle.child.kill("SIGKILL");
   await Promise.race([
-    handle.exited.catch(() => undefined),
+    handle.exited,
     new Promise<void>((resolve) => setTimeout(resolve, 2_000).unref()),
   ]);
 }

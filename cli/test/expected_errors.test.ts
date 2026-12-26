@@ -3,8 +3,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn } from "node:child_process";
-import { isAlive, onlyCodes, onlyError, signalIfAlive } from "./helpers/expected_errors.js";
+import { execFileSync, spawn } from "node:child_process";
+import { completeJsonLines, exitZero, isAlive, onlyCodes, onlyError, signalIfAlive } from "./helpers/expected_errors.js";
 
 const fail = (code?: string) => () => { throw Object.assign(new Error(code ?? "boom"), code ? { code } : {}); };
 
@@ -29,4 +29,18 @@ test("process probes treat only a missing process as gone", async () => {
   assert.equal(isAlive(child.pid!), false);
   assert.equal(signalIfAlive(child.pid!, "SIGKILL"), false);
   assert.throws(() => signalIfAlive(child.pid!, "SIGNOPE" as NodeJS.Signals), { code: "ERR_UNKNOWN_SIGNAL" });
+});
+
+test("a command's non-zero exit is an answer; a command that cannot run is an error", () => {
+  const node = (code: number) => () => execFileSync(process.execPath, ["-e", `process.exit(${code})`], { stdio: "ignore" });
+  assert.equal(exitZero(node(0)), true);
+  assert.equal(exitZero(node(1)), false);
+  assert.equal(exitZero(node(1), 1), false);
+  assert.throws(() => exitZero(node(2), 1), { status: 2 });
+  assert.throws(() => exitZero(() => execFileSync("nexus-no-such-command", { stdio: "ignore" })), { code: "ENOENT" });
+});
+
+test("only an unfinished last line of a JSON-lines file is left out", () => {
+  assert.deepEqual(completeJsonLines('{"a":1}\n{"a":2}\n{"a":'), [{ a: 1 }, { a: 2 }]);
+  assert.throws(() => completeJsonLines('{"a":\n{"a":2}\n'), SyntaxError);
 });

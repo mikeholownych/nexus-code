@@ -58,7 +58,7 @@ async function gateway(script: (req: Req) => Reply, checkpoint: (req: Req) => Re
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       const log = isCheckpoint(body) ? gw.checkpoints : gw.requests;
       const r: Req = { n: log.length + 1, body, stream: Boolean(body.stream), authorization: req.headers.authorization };
       log.push(r);
@@ -625,7 +625,8 @@ const outputs: string[] = [];
 
 /** The real CLI in a child process: env files load exactly as in production, from `cwd`. */
 function cli(args: string[], o: { cwd: string; home: string; env?: Record<string, string> }): Promise<{ code: number | null; out: string }> {
-  const env: Record<string, string | undefined> = { ...process.env, HOME: o.home, ...(o.env ?? {}) };
+  // XDG_CONFIG_HOME outranks HOME: without it the child reads the developer's real config directory.
+  const env: Record<string, string | undefined> = { ...process.env, HOME: o.home, XDG_CONFIG_HOME: path.join(o.home, ".config"), ...(o.env ?? {}) };
   for (const k of GATEWAY_KEYS) if (k !== "HOME" && !(o.env && k in o.env)) delete env[k];
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", tsxLoader, srcIndex, ...args], { cwd: o.cwd, env, stdio: ["ignore", "pipe", "pipe"] });

@@ -154,7 +154,7 @@ test("V132-01: a real process kill during loop child execution becomes UNKNOWN_E
       if (child && child.process.exitCode === null && child.process.signalCode === null) child.process.kill("SIGKILL");
     }
     for (const child of [resumed, running]) {
-      if (child) await child.exited.catch(() => undefined);
+      if (child) await child.exited;
     }
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
@@ -218,7 +218,7 @@ test("V132-01: a real process kill after child completion recovers parent settle
       if (child && child.process.exitCode === null && child.process.signalCode === null) child.process.kill("SIGKILL");
     }
     for (const child of [resumed, running]) {
-      if (child) await child.exited.catch(() => undefined);
+      if (child) await child.exited;
     }
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });

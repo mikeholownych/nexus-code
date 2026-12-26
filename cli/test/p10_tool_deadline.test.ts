@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import fs from "node:fs";
 import { RustCoreBridge } from "../src/tools.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const tempDir = () => fs.mkdtempSync(path.join(os.tmpdir(), "nexus-p10-tool-deadline-"));
 
@@ -53,11 +54,8 @@ test("one-shot worker fallback is cancelled with its process group and reports u
   // start-ups, which take several hundred milliseconds on a slow CPU. The safety timer only bounds a worker that never starts.
   const pidFile = path.join(workspace, "worker-pids.json");
   const workerRecordedPids = (): boolean => {
-    try {
-      return Array.isArray(JSON.parse(fs.readFileSync(pidFile, "utf8")));
-    } catch {
-      return false;
-    }
+    const text = onlyCodes(["ENOENT"], () => fs.readFileSync(pidFile, "utf8"), "");
+      return text.endsWith("]") && Array.isArray(JSON.parse(text));
   };
   let abortedAt = 0;
   const abort = (): void => {

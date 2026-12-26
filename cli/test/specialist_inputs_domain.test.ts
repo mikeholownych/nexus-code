@@ -10,6 +10,7 @@ import { AgentWorkUnitExecutor } from "../src/core/operation_runner_execution.js
 import { candidateDiff, gitlinkHunks, openRegular, plainCandidateDiff, snapshotSupport } from "../src/core/specialist_inputs.js";
 import { OperationGit, ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "../src/core/operation_git.js";
 import type { WorkUnit } from "../src/core/operation.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const sh = (cwd: string, ...a: string[]) => execFileSync("git", a, { cwd, stdio: "pipe", encoding: "utf8" });
 const put = (d: string, rel: string, text: string) => { fs.mkdirSync(path.dirname(path.join(d, rel)), { recursive: true }); fs.writeFileSync(path.join(d, rel), text); };
@@ -54,7 +55,7 @@ const REFUSED = [
     const cur = sh(d, "rev-parse", "--abbrev-ref", "HEAD").trim();
     sh(d, "checkout", "-q", "-b", "side"); put(d, "in/a.txt", "side\n"); sh(d, "commit", "-qam", "side");
     sh(d, "checkout", "-q", cur); put(d, "in/a.txt", "main\n"); sh(d, "commit", "-qam", "main");
-    try { sh(d, "merge", "side"); } catch { /* conflict expected */ }
+    assert.throws(() => sh(d, "merge", "side"), { status: 1 });
   }, /merge conflicts/],
 ] as Array<[string, Setup, RegExp]>;
 
@@ -86,7 +87,7 @@ test("a workspace that is a subdirectory of its repository is refused", () => {
 
 test("a SHA-256 repository is refused with a reason", () => {
   const d = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-domain-sha256-"));
-  try { sh(d, "init", "-q", "--object-format=sha256"); } catch { return; } // git without SHA-256 support: nothing to test
+  sh(d, "init", "-q", "--object-format=sha256");
   sh(d, "config", "user.email", "a@b"); sh(d, "config", "user.name", "t"); put(d, "a.txt", "a\n"); sh(d, "add", "-A"); sh(d, "commit", "-qm", "base");
   const r = candidateDiff(d, undefined);
   assert.ok("error" in r && /sha256/.test(r.error), JSON.stringify(r));
@@ -148,17 +149,17 @@ const SWEEP: Array<[string, Setup]> = [
     const cur = sh(d, "rev-parse", "--abbrev-ref", "HEAD").trim();
     sh(d, "checkout", "-q", "-b", "side"); put(d, "in/a.txt", "side\n"); sh(d, "commit", "-qam", "side");
     sh(d, "checkout", "-q", cur); put(d, "in/a.txt", "main\n"); sh(d, "commit", "-qam", "main");
-    try { sh(d, "merge", "side"); } catch { /* conflict expected */ }
+    assert.throws(() => sh(d, "merge", "side"), { status: 1 });
     put(d, "in/a.txt", `a ${MARK}\n`); sh(d, "add", "in/a.txt");
   }],
   ["cherry-pick in progress, resolved in the index", (d) => {
     const cur = sh(d, "rev-parse", "--abbrev-ref", "HEAD").trim();
     sh(d, "checkout", "-q", "-b", "side"); put(d, "in/a.txt", "side\n"); sh(d, "commit", "-qam", "side");
     sh(d, "checkout", "-q", cur); put(d, "in/a.txt", "main\n"); sh(d, "commit", "-qam", "main");
-    try { sh(d, "cherry-pick", "side"); } catch { /* conflict expected */ }
+    assert.throws(() => sh(d, "cherry-pick", "side"), { status: 1 });
     put(d, "in/a.txt", `a ${MARK}\n`); sh(d, "add", "in/a.txt");
   }],
-  ...REFUSED.map(([n, s]) => [n, (d: string) => { s(d); try { put(d, "in/a.txt", `a ${MARK}\n`); } catch { /* path may be unwritable */ } }] as [string, Setup]),
+  ...REFUSED.map(([n, s]) => [n, (d: string) => { s(d); onlyCodes(["EACCES", "EPERM", "EISDIR", "ENOTDIR", "ELOOP"], () => put(d, "in/a.txt", `a ${MARK}\n`), undefined); }] as [string, Setup]),
 ];
 for (const [name, setup] of SWEEP) {
   test(`sweep: ${name} gives a correct diff or an explicit unsupported reason`, () => {
@@ -308,7 +309,7 @@ const SOURCES: Array<[string, (d: string) => string | undefined]> = [
   ["symlink to a file", (d) => { put(d, "store/value.cfg", SECRET); fs.symlinkSync("store/value.cfg", path.join(d, ".env")); return SECRET; }],
   ["symlink to a directory", (d) => { put(d, "store/value.cfg", SECRET); fs.symlinkSync("store", path.join(d, ".env")); return SECRET; }],
   ["dangling symlink", (d) => { fs.symlinkSync("missing.cfg", path.join(d, ".env")); return undefined; }],
-  ["FIFO (no readable content; falls back to a regular file where mkfifo is missing)", (d) => { try { execFileSync("mkfifo", [path.join(d, ".env")]); return undefined; } catch { fs.writeFileSync(path.join(d, ".env"), SECRET); return SECRET; } }],
+  ["FIFO (no readable content)", (d) => { execFileSync("mkfifo", [path.join(d, ".env")]); return undefined; }],
   ["oversized file (over the comparison bound)", (d) => { fs.writeFileSync(path.join(d, ".env"), SECRET + "filler line\n".repeat(500_000)); return SECRET; }],
   ["unreadable file", (d) => { fs.writeFileSync(path.join(d, ".env"), SECRET); fs.chmodSync(path.join(d, ".env"), 0o000); return SECRET; }],
   ["directory in its place", (d) => { put(d, ".env/inner.txt", SECRET); return SECRET; }],
@@ -334,7 +335,7 @@ for (const [kind, make] of SOURCES) {
           assert.match(r.diff, new RegExp(MARK), "the ordinary change is still shown");
         }
       } finally {
-        try { fs.chmodSync(path.join(d, ".env"), 0o600); } catch { /* not there */ }
+        onlyCodes(["ENOENT"], () => fs.chmodSync(path.join(d, ".env"), 0o600), undefined);
       }
     });
   }
@@ -435,9 +436,8 @@ test("openRegular never returns a file reached through a link, a swapped parent,
   assert.equal(openRegular(d, "swapped/secret.txt"), "cannot", "a parent that resolves outside the root is refused");
   assert.equal(openRegular(d, "dir"), "cannot", "a directory is not a regular file");
   assert.equal(openRegular(d, "missing.txt"), "gone");
-  let fifo = false;
-  try { execFileSync("mkfifo", [path.join(d, "fifo")]); fifo = true; } catch { /* no mkfifo on this host */ }
-  if (fifo) assert.equal(openRegular(d, "fifo"), "cannot", "a FIFO is never opened for reading");
+  execFileSync("mkfifo", [path.join(d, "fifo")]);
+  assert.equal(openRegular(d, "fifo"), "cannot", "a FIFO is never opened for reading");
   const ok = openRegular(d, "plain.txt");
   assert.ok(typeof ok === "object");
   if (typeof ok === "object") { assert.equal(fs.readFileSync(ok.fd, "utf8"), "p\n"); fs.closeSync(ok.fd); }

@@ -75,8 +75,8 @@ test("an explicit read-only launch stays read-only after /mode auto and cannot r
       "the reported session mode stayed read-only",
     );
   } finally {
-    await server.handleLine(JSON.stringify({ v: 1, type: "cancel" })).catch(() => {});
-    await server.idle().catch(() => {});
+    await server.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
+    await server.idle();
     app.shutdown();
     process.env.HOME = previousHome;
     fs.rmSync(repo, { recursive: true, force: true });

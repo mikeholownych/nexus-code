@@ -35,3 +35,33 @@ export function isAlive(pid: number): boolean {
     throw error;
   }
 }
+
+/**
+ * True when the command `fn` runs exits 0, false when it exits with one of `no` (any non-zero status when none is
+ * given). A command that cannot run, or is killed by a signal, is an error.
+ */
+export function exitZero(fn: () => unknown, ...no: number[]): boolean {
+  try {
+    fn();
+    return true;
+  } catch (error) {
+    const status = (error as { status?: unknown }).status;
+    if (typeof status === "number" && (no.length === 0 || no.includes(status))) return false;
+    throw error;
+  }
+}
+
+/** The records of a JSON-lines text that may still be being written: the unterminated tail is not a record yet. */
+export function completeJsonLines(text: string): any[] {
+  return text.slice(0, text.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((line) => JSON.parse(line));
+}
+
+/** Inside a `catch` or an error listener: returns when `error` carries one of `codes`, otherwise throws it. */
+export function expectCode(error: unknown, ...codes: string[]): void {
+  if (!codes.includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+}
+
+/** Inside a `catch`: returns when `error` matches `expected`, otherwise throws it. */
+export function expectError(error: unknown, expected: RegExp): void {
+  onlyError(expected)(error);
+}

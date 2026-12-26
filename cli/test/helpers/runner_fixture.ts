@@ -14,6 +14,7 @@ import { JobRunner, runnerAlive, specDigest, submitRequest, unattendedSpec, type
 import { descendants, identityOf, sameProcess, signalProcess, type ProcessIdentity } from "../../src/core/process_identity.js";
 import { DEFAULT_JOB_BUDGETS, listJobs, newJobIds, readJob, RUNNER_FILE_VERSION, runnerPaths, writePrivateJson, type JobRecord, type JobState, type JobSubmission, type RunnerPaths, type WorkerResult } from "../../src/core/runner_store.js";
 import { cliEntry } from "./audit_fixture.js";
+import { onlyCodes, signalIfAlive } from "./expected_errors.js";
 
 const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -51,7 +52,7 @@ export interface RunnerWorld {
 export async function until<T>(read: () => T | undefined | false, timeoutMs: number, what: () => string): Promise<T> {
   for (const deadline = Date.now() + timeoutMs; ;) {
     let value: T | undefined | false;
-    try { value = read(); } catch { value = undefined; }
+    value = read();
     if (value !== undefined && value !== false) return value;
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what()}`);
     await new Promise((resolve) => setTimeout(resolve, 50));
@@ -119,21 +120,19 @@ export function runnerWorld(): RunnerWorld {
       return record && states.includes(record.state) ? record : undefined;
     }, timeoutMs, () => {
       let stderr = "";
-      try { stderr = fs.readFileSync(paths.stderr(id), "utf8").slice(-2000); } catch { /* none */ }
+      stderr = onlyCodes(["ENOENT"], () => fs.readFileSync(paths.stderr(id), "utf8").slice(-2000), "");
       return `job ${id} to be ${states.join(" or ")}; it is ${JSON.stringify(job(id), null, 1)}\nworker stderr: ${stderr}\nrunner: ${started.map((c) => c.stderr().slice(-1500)).join("\n---\n")}`;
     }),
     remember,
     survivors: () => remembered.filter((identity) => sameProcess(identity)),
     cleanup: async () => {
       // Workers are detached from the runner, so each is found through the record of its attempts.
-      try {
-        for (const record of listJobs(paths).jobs) for (const attempt of record.attempts) remember(attempt.pid);
-      } catch { /* no jobs directory */ }
+      for (const record of onlyCodes(["ENOENT"], () => listJobs(paths).jobs, [])) for (const attempt of record.attempts) remember(attempt.pid);
       for (const cli of started) if (cli.proc.pid !== undefined && cli.proc.exitCode === null && cli.proc.signalCode === null) remember(cli.proc.pid);
       for (const identity of remembered) signalProcess(identity, "SIGKILL");
       for (const cli of started) {
         if (cli.proc.exitCode === null && cli.proc.signalCode === null) cli.proc.kill("SIGKILL");
-        await Promise.race([cli.exited.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
+        await Promise.race([cli.exited, new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
       }
       fs.rmSync(root, { recursive: true, force: true });
     },
@@ -242,7 +241,7 @@ export function bench(repoDir: string): Bench {
         if (child.exitCode !== null || child.signalCode !== null) continue;
         const closed = new Promise((resolve) => child.once("close", resolve));
         // Its own group (detached), so this reaches what it started and nothing else.
-        if (identity && sameProcess(identity)) { try { process.kill(-identity.pid, "SIGKILL"); } catch { signalProcess(identity, "SIGKILL"); } }
+        if (identity && sameProcess(identity)) { if (!signalIfAlive(-identity.pid, "SIGKILL")) signalProcess(identity, "SIGKILL"); }
         await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
       }
       fs.rmSync(root, { recursive: true, force: true });
@@ -272,7 +271,7 @@ export async function stalledGateway(): Promise<{ url: string; requests: unknown
         return;
       }
       let body: any = {};
-      try { body = JSON.parse(raw); } catch { body = raw; }
+      body = raw ? JSON.parse(raw) : raw;
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
       if (!isChat) {
         res.statusCode = 404;

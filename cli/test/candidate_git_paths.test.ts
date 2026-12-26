@@ -146,7 +146,7 @@ describe("unmerged entries", () => {
         git(repo, "checkout", "-q", main);
         if (side === "theirs-deleted") { fs.writeFileSync(path.join(repo, "f.txt"), "main change\n"); } else { git(repo, "rm", "-q", "f.txt"); }
         git(repo, "commit", "-qam", "main");
-        try { git(repo, "merge", "other"); } catch { /* the conflict is the point */ }
+        assert.throws(() => git(repo, "merge", "other"), { status: 1 });
         assert.match(git(repo, "status", "--porcelain"), /^(DU|UD) f\.txt/m);
         const before = id(repo);
         fs.writeFileSync(path.join(repo, "f.txt"), "edited without staging\n");

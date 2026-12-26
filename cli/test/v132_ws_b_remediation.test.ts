@@ -20,6 +20,7 @@ import { discoverRepositoryContext } from "../src/core/context_discovery.js";
 import { SessionDiffTracker } from "../src/core/session_diff.js";
 import { computeValidationFingerprint } from "../src/core/task_contract.js";
 import { ValidationCommandManager } from "../src/core/validation_commands.js";
+import { isAlive } from "./helpers/expected_errors.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", args, { cwd, encoding: "utf8" }).trim();
@@ -199,13 +200,8 @@ test("WS-B #6: ValidationCommandManager.cancelCheck kills detached child process
   let alive = true;
   const killDeadline = Date.now() + 2_000;
   while (Date.now() < killDeadline) {
-    try {
-      process.kill(childPid, 0);
-      await new Promise((r) => setTimeout(r, 30));
-    } catch {
-      alive = false;
-      break;
-    }
+    if (!isAlive(childPid)) { alive = false; break; }
+        await new Promise((r) => setTimeout(r, 30));
   }
   assert.equal(alive, false, `detached child pid ${childPid} must not remain orphaned after cancelCheck`);
 });

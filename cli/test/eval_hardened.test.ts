@@ -12,6 +12,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { startGateway } from "./helpers/fixtures.js";
+import { onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const hardened = () => import(path.join(ROOT, "eval/hardened_check.mjs"));
@@ -94,12 +95,8 @@ test("compiler inventory exits promptly and reaps enumeration after SIGTERM", { 
       try {
         const pids = fs.readFileSync(childrenPath, "utf8").trim().split(/\s+/).filter(Boolean);
         findPid = pids.map(Number).find((pid) => {
-          try {
-            const args = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
-            return args[0] === "/usr/bin/find" && args.includes("-mindepth") && args.includes("-maxdepth");
-          } catch {
-            return false;
-          }
+          const args = onlyCodes(["ENOENT", "ESRCH", "EACCES"], () => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8"), "").split("\0");
+          return args[0] === "/usr/bin/find" && args.includes("-mindepth") && args.includes("-maxdepth");
         });
       } catch (error) {
         if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
@@ -131,7 +128,7 @@ test("compiler inventory exits promptly and reaps enumeration after SIGTERM", { 
     assert.fail(`enumeration process ${findPid} survived scanner cancellation`);
   } finally {
     if (findPid !== undefined) {
-      try { process.kill(findPid, "SIGKILL"); } catch { /* The child may already have exited. */ }
+      signalIfAlive(findPid, "SIGKILL");
     }
     if (scannerChild && scannerChild.exitCode === null) {
       scannerChild.kill("SIGKILL");

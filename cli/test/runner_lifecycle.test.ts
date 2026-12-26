@@ -16,6 +16,7 @@ import { sameProcess } from "../src/core/process_identity.js";
 import { ensureRunnerTree, MAX_QUEUED_JOBS, parseJobSpecFile, RUNNER_FILE_VERSION, writePrivateJson } from "../src/core/runner_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
 import { bench, runnerWorld, stalledGateway, startedJobId, until, type StandIn } from "./helpers/runner_fixture.js";
+import { expectError } from "./helpers/expected_errors.js";
 
 const mode = (file: string) => fs.lstatSync(file).mode & 0o777;
 
@@ -215,7 +216,7 @@ test("bounds and outcomes: jobs run up to --max-jobs, the queue holds 32, a queu
 
     const ids = Array.from({ length: MAX_QUEUED_JOBS + 3 }, () => b.submit());
     runner.tick();
-    const states = () => ids.map((id) => { try { return b.job(id).state; } catch { return "REFUSED"; } });
+    const states = () => ids.map((id) => { try { return b.job(id).state; } catch (error) { expectError(error, /no job job-/); return "REFUSED"; } });
     assert.equal(states().filter((s) => s === "STARTING").length, 2, "two run at once");
     assert.equal(states().filter((s) => s === "QUEUED").length, MAX_QUEUED_JOBS - 2);
     assert.equal(states().filter((s) => s === "REFUSED").length, 3, "the queue holds 32");
@@ -246,7 +247,7 @@ test("bounds and outcomes: jobs run up to --max-jobs, the queue holds 32, a queu
       for (const other of b.workers.filter((w) => w.child.exitCode === null && w.child.signalCode === null)) submitRequest(b.paths, { kind: "stop", jobId: other.jobId });
       for (const other of ids) if (states()[ids.indexOf(other)] === "QUEUED") submitRequest(b.paths, { kind: "stop", jobId: other });
       submitRequest(b.paths, { kind: "start", job, spec });
-      await b.drive(runner, () => { try { return b.job(job.id).outcome !== undefined; } catch { return false; } });
+      await b.drive(runner, () => { return b.job(job.id).outcome !== undefined; });
       return { job: b.job(job.id), receipt: readReceipt(b.paths, job.id)! };
     };
     const complete = await outcome({ operationStatus: "COMPLETE", exit: 0 });

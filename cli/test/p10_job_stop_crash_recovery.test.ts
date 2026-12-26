@@ -22,7 +22,7 @@ async function startBlockedGateway(): Promise<{ url: string; requests: unknown[]
     req.on("data", (chunk) => { raw += chunk; });
     req.on("end", () => {
       if (req.url?.endsWith("/chat/completions")) {
-        try { requests.push(JSON.parse(raw)); } catch { requests.push(raw); }
+        requests.push(raw ? JSON.parse(raw) : raw);
         // Keep the request unresolved until the worker's cancellation signal aborts its HTTP call.
         return;
       }

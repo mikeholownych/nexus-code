@@ -15,6 +15,7 @@ import type { DurableOperationState } from "../src/core/operation.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
 import { TeamOrchestrator } from "../src/team.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const resource = (id: string, model: string): ResourceDescriptor => ({
   id, provider: "fixture", endpoint: `http://127.0.0.1:${id === "a" ? 1 : 2}/v1`, model, capabilities: ["tools"],
@@ -274,7 +275,7 @@ test("a zombie driver (exited, not reaped) is gone: no start time, not running, 
     const parent = spawn("python3", ["-c", "import os,time; pid=os.fork(); os._exit(0) if pid == 0 else None; print(pid, flush=True); time.sleep(60)"], { stdio: ["ignore", "pipe", "ignore"] });
     f.children.push(parent);
     const zombie = await new Promise<number>((resolve) => parent.stdout!.once("data", (chunk) => resolve(Number(String(chunk).trim()))));
-    const stat = (): string => { try { return fs.readFileSync(`/proc/${zombie}/stat`, "utf8"); } catch { return ""; } };
+    const stat = (): string => { return onlyCodes(["ENOENT", "ESRCH"], () => fs.readFileSync(`/proc/${zombie}/stat`, "utf8"), ""); };
     const deadline = Date.now() + 10_000;
     while (!stat().includes(") Z") && Date.now() < deadline) await new Promise((r) => setTimeout(r, 25));
     assert.match(stat(), /\) Z/, "setup: a real zombie");

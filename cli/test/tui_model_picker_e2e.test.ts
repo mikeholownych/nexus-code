@@ -105,7 +105,7 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     const events = () => read(eventsLog).split("\n").slice(0, -1).filter(Boolean).map((l) => JSON.parse(l));
     const screenSince = (mark: number) => stripCsi(pty.slice(mark));
 
-    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch(() => {
+    await waitUntil(() => read(eventsLog).includes('"type":"session.state"') && stripCsi(pty).includes("newline"), 20_000).catch((error) => {
       throw new Error(`the live TUI never became ready${diag()}`);
     });
     await sleep(300);
@@ -114,7 +114,7 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     let mark = pty.length;
     await send("/model");
     await send("\r");
-    await waitUntil(() => read(eventsLog).includes('"type":"models.catalog"'), 20_000).catch(() => { throw new Error(`no catalog${diag()}`); });
+    await waitUntil(() => read(eventsLog).includes('"type":"models.catalog"'), 20_000).catch((error) => { throw new Error(`no catalog${diag()}`, { cause: error }); });
     await sleep(400);
     assert.ok(screenSince(mark).includes("Select model"), diag());
     assert.ok(screenSince(mark).replace(/\s+/g, "").includes("ConnectAnthropic"), diag());
@@ -130,22 +130,22 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     await send("\r");
     await send(`\x1b[200~${KEY}\x1b[201~`);
     await send("\r");
-    await waitUntil(() => events().some((e) => e.type === "provider.result"), 20_000).catch(() => { throw new Error(`no provider.result${diag()}`); });
+    await waitUntil(() => events().some((e) => e.type === "provider.result"), 20_000).catch((error) => { throw new Error(`no provider.result${diag()}`, { cause: error }); });
     const result = events().find((e) => e.type === "provider.result");
     assert.equal(result.success, true, diag());
 
     // 3. The picker returns showing Anthropic's models; enter switches the session.
-    await waitUntil(() => events().filter((e) => e.type === "models.catalog").length >= 2, 20_000).catch(() => { throw new Error(`picker did not reopen${diag()}`); });
+    await waitUntil(() => events().filter((e) => e.type === "models.catalog").length >= 2, 20_000).catch((error) => { throw new Error(`picker did not reopen${diag()}`, { cause: error }); });
     await sleep(400);
     await send("\r");
-    await waitUntil(() => events().some((e) => e.type === "model.result"), 20_000).catch(() => { throw new Error(`no model.result${diag()}`); });
+    await waitUntil(() => events().some((e) => e.type === "model.result"), 20_000).catch((error) => { throw new Error(`no model.result${diag()}`, { cause: error }); });
     assert.equal(events().find((e) => e.type === "model.result").success, true, diag());
-    await waitUntil(() => events().some((e) => e.type === "session.state" && e.model === "anthropic · claude-e2e"), 5_000).catch(() => { throw new Error(`session did not switch${diag()}`); });
+    await waitUntil(() => events().some((e) => e.type === "session.state" && e.model === "anthropic · claude-e2e"), 5_000).catch((error) => { throw new Error(`session did not switch${diag()}`, { cause: error }); });
 
     // 4. The next prompt is answered by Anthropic with its own key.
     await send("hello");
     await send("\r");
-    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch(() => { throw new Error(`no turn.result${diag()}`); });
+    await waitUntil(() => read(eventsLog).includes('"type":"turn.result"'), 30_000).catch((error) => { throw new Error(`no turn.result${diag()}`, { cause: error }); });
     const messages = anth.seen.filter((s) => s.path.startsWith("/v1/messages"));
     assert.equal(messages.length, 1, diag());
     assert.equal(messages[0].key, KEY);

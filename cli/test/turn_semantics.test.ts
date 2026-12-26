@@ -69,7 +69,7 @@ async function startGateway(script: (n: number, body: any) => Reply): Promise<Ga
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       requests.push({
         body,
         id: req.headers["x-request-id"] as string | undefined,
@@ -616,7 +616,7 @@ function runCli(gw: Gateway, repo: string, home: string, prompt: string, extraAr
     child.on("close", (code) => {
       clearTimeout(killer);
       let json: any;
-      try { json = JSON.parse(stdout); } catch { json = undefined; }
+      json = stdout.trim().startsWith("{") ? JSON.parse(stdout) : undefined;
       resolve({ code, json, stdout, stderr });
     });
   });

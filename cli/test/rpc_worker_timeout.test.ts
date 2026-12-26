@@ -8,6 +8,7 @@ import { once, type EventEmitter } from "node:events";
 import { spawnSync } from "node:child_process";
 import { CORE_PROTOCOL_VERSION, RustCoreBridge } from "../src/tools.js";
 import { getBuildIdentity } from "../src/build_identity.js";
+import { isAlive, signalIfAlive } from "./helpers/expected_errors.js";
 
 let root = "";
 let workspace = "";
@@ -439,21 +440,17 @@ process.on("SIGTERM", () => {});
 
     let descendantAlive = true;
     for (let attempt = 0; attempt < 40; attempt++) {
-      try {
-        process.kill(descendantPid!, 0);
+      if (!isAlive(descendantPid!)) { descendantAlive = false; break; }
         const state = spawnSync("ps", ["-o", "stat=", "-p", String(descendantPid)], { encoding: "utf8" }).stdout.trim();
         if (state.startsWith("Z")) { descendantAlive = false; break; }
-      } catch {
-        descendantAlive = false;
-        break;
-      }
+
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     assert.equal(descendantAlive, false, "the child started by the retired worker must not survive its process-group kill");
   } finally {
     bridge.shutdown();
     if (descendantPid) {
-      try { process.kill(descendantPid, "SIGKILL"); } catch {}
+      signalIfAlive(descendantPid, "SIGKILL");
     }
   }
 });

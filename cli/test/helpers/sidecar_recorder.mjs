@@ -17,8 +17,8 @@ process.stdin.on("data", (chunk) => {
   child.stdin.write(chunk);
 });
 process.stdin.on("end", () => child.stdin.end());
-child.stdin.on("error", () => {});
-process.stdout.on("error", () => {});
+child.stdin.on("error", (error) => { if (error.code !== "EPIPE") throw error; });
+process.stdout.on("error", (error) => { if (error.code !== "EPIPE") throw error; });
 
 child.stdout.on("data", (chunk) => {
   fs.appendFileSync(eventsLog, chunk);

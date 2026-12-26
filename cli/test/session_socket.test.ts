@@ -12,6 +12,7 @@ import {
   SOCKET_ATTACH_TIMEOUT_MS, SOCKET_MAX_CONNECTIONS, SOCKET_MAX_LINE_BYTES, SOCKET_MAX_PREAUTH, SessionSocketServer, type SocketSession,
 } from "../src/session_socket.js";
 import { newToken, readDescriptor, realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath, sweepStaleSockets, tokenMatches } from "../src/core/socket_files.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const REFUSAL = '{"v":1,"type":"error","code":"UNAUTHORIZED","message":"attach refused"}\n';
 const scratch: string[] = [];
@@ -90,7 +91,7 @@ class Client {
       while ((at = this.buffer.indexOf("\n")) >= 0) { this.lines.push(this.buffer.slice(0, at + 1)); this.buffer = this.buffer.slice(at + 1); }
     });
     socket.on("close", () => { this.ended = true; });
-    socket.on("error", () => { this.ended = true; });
+    socket.on("error", (error) => { expectCode(error, "ECONNRESET", "EPIPE"); this.ended = true; });
   }
   send(text: string): void { this.socket.write(text.endsWith("\n") ? text : `${text}\n`); }
   async until(test: () => boolean, what: string, ms = 3000): Promise<void> {
