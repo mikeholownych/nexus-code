@@ -73,7 +73,7 @@ export class Ledger {
   }
 }
 
-const emptyTrial = () => ({ requests: 0, answered: 0, upstreamFailures: 0, upstreamRetries: 0, refusedForBudget: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: 0, estimatedRequests: 0, providers: {}, overwritten: {} });
+const emptyTrial = () => ({ requests: 0, answered: 0, upstreamFailures: 0, upstreamRetries: 0, rejected: 0, refusedForBudget: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: 0, estimatedRequests: 0, providers: {}, overwritten: {} });
 
 /** Pulls the last `usage` object (and the serving provider) out of a streamed or whole answer as it passes. */
 function usageReader(streamed) {
@@ -231,6 +231,7 @@ export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream
     }
     const ok = answer.statusCode >= 200 && answer.statusCode < 300;
     if (ok) stats.answered++;
+    else if (!RETRYABLE.has(answer.statusCode)) stats.rejected++;
     const reader = usageReader(/event-stream/.test(String(answer.headers["content-type"] ?? "")));
     const headers = {};
     for (const name of ["content-type", "retry-after"]) if (answer.headers[name]) headers[name] = answer.headers[name];

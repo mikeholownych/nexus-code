@@ -75,6 +75,8 @@ Things a reader of the scores should know:
 - A trial is *invalid* when something other than the agent's work decided it (`trialRow` in `score.mjs` holds the one
   rule for both agents). Invalid trials count as failures and are listed. If they exceed 5% for either agent, no
   comparison is made.
+- When the model server refuses a request, for example because a filter finds a private key in the conversation, the
+  trial is scored as it ended. The summary lists these trials, because a filter can end a run for either agent.
 - The difference in pass rate has a 95% interval from resampling whole tasks, because repeats of one task are not
   independent. Nexus is reported ahead or behind only when that interval excludes zero, otherwise "too close to call".
 - The summary lists every task where Nexus did worse, and every time Nexus said VERIFIED and the task's verifier

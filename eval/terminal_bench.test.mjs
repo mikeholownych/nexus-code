@@ -104,6 +104,7 @@ test("transient upstream failures are retried for the agent and an unusable requ
   assert.equal((await chat(second.proxy.origin, {})).status, 400);
   assert.equal(bad.seen.length, 1);
   assert.equal(second.ledger.reservedUsd, 0);
+  assert.deepEqual([stats.rejected, second.proxy.stats()["trial-1"].rejected], [0, 1]);
 });
 
 test("an answer cut before its usage report is charged by estimate, not for free", async (t) => {
@@ -171,7 +172,7 @@ test("the agents take turns going first, and the estimate covers both of them", 
   assert.equal(plan.usd.expected, 40 * c.costPerTrialUsd.expected);
 });
 
-const usage = { requests: 2, answered: 2, upstreamFailures: 0, upstreamRetries: 0, refusedForBudget: 0, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, costUsd: 0.1, estimatedRequests: 0, providers: { p: 2 }, overwritten: {} };
+const usage = { requests: 2, answered: 2, upstreamFailures: 0, upstreamRetries: 0, rejected: 0, refusedForBudget: 0, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, costUsd: 0.1, estimatedRequests: 0, providers: { p: 2 }, overwritten: {} };
 const phase = { started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:00Z" };
 const result = (over = {}) => ({ task_name: "org/t", trial_name: "t__1", task_checksum: "c", agent_info: { version: "1" }, agent_setup: phase, agent_execution: phase, verifier_result: { rewards: { reward: 1 } }, exception_info: null, ...over });
 const rowOf = (over, model = usage) => trialRow(result(over), { agent: "nexus", sample: 1, proxy: model ? { t__1: model } : {} });
@@ -199,6 +200,13 @@ test("the verdict follows the interval in both directions, and a loss is reporte
   const s = summary(rowsFor([[0, 3], [3, 3]]));
   assert.equal(s.arms.nexus.falselyClaimedVerified.length, 3);
   assert.match(renderMarkdown(s, config("selftest")), /did worse\n\n- t0: nexus 0\/3, goose 3\/3/);
+});
+
+test("a request the model server refuses is reported and the trial still counts", () => {
+  const rows = rowsFor([[1, 1]], 1).map((r) => (r.agent === "goose" ? { ...r, model: { ...usage, rejected: 2 } } : r));
+  const s = summary(rows);
+  assert.deepEqual([s.arms.nexus.rejected.length, s.arms.goose.passed], [0, 1]);
+  assert.match(renderMarkdown(s, config("selftest")), /goose, t0, sample 1: 2 refused, passed/);
 });
 
 test("no comparison is claimed from an incomplete, scripted or broken run", () => {

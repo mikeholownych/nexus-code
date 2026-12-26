@@ -4,7 +4,7 @@ import path from "node:path";
 
 /** Above this share of broken trials in either arm, the pass rates describe the setup and not the agents. */
 export const MAX_INVALID_SHARE = 0.05;
-const COUNTERS = ["requests", "answered", "upstreamFailures", "upstreamRetries", "refusedForBudget", "inputTokens", "cachedInputTokens", "outputTokens", "costUsd", "estimatedRequests"];
+const COUNTERS = ["requests", "answered", "upstreamFailures", "upstreamRetries", "rejected", "refusedForBudget", "inputTokens", "cachedInputTokens", "outputTokens", "costUsd", "estimatedRequests"];
 
 export function mergeProxyStats(before = {}, after = {}) {
   const merged = structuredClone(before);
@@ -110,6 +110,7 @@ export function summarise(rows, { agents, expectedTrials, spentUsd, stopped = nu
       tasksWithMixedResults: perTask.filter((t) => t[agent].passed > 0 && t[agent].passed < t[agent].runs).length,
       timedOut: mine.filter((r) => r.timedOut).length,
       invalid: mine.filter((r) => r.invalid).map((r) => ({ task: r.task, sample: r.sample, reason: r.invalid, exception: r.exception })),
+      rejected: mine.filter((r) => r.model?.rejected).map((r) => ({ task: r.task, sample: r.sample, requests: r.model.rejected, passed: r.passed })),
       costUsd: sum(mine, "costUsd"), inputTokens: sum(mine, "inputTokens"), cachedInputTokens: sum(mine, "cachedInputTokens"), outputTokens: sum(mine, "outputTokens"), requests: sum(mine, "requests"),
       costPerPassUsd: passed ? sum(mine, "costUsd") / passed : null,
       medianAgentSeconds: median(mine.map((r) => r.agentSeconds)),
@@ -139,6 +140,7 @@ export function renderMarkdown(s, config) {
   const forIt = s.perTask.filter((t) => t[subject].passed / t[subject].runs > t[rival].passed / t[rival].runs);
   const list = (ts) => ts.length ? ts.map((t) => `- ${t.task}: ${subject} ${t[subject].passed}/${t[subject].runs}, ${rival} ${t[rival].passed}/${t[rival].runs}`).join("\n") : "- none";
   const invalid = [subject, rival].flatMap((a) => arms[a].invalid.map((i) => `- ${a}, ${i.task}, sample ${i.sample}: ${i.reason}${i.exception ? ` (${i.exception})` : ""}`));
+  const rejected = [subject, rival].flatMap((a) => arms[a].rejected.map((r) => `- ${a}, ${r.task}, sample ${r.sample}: ${r.requests} refused, ${r.passed ? "passed" : "failed"}`));
   const falseClaims = arms[subject].falselyClaimedVerified;
   return `# ${config.name}
 
@@ -155,6 +157,7 @@ ${row("Pass rate in each sample", (a) => a.passRateBySample.map(pct).join(", "))
 ${row("Tasks that both passed and failed", (a) => a.tasksWithMixedResults)}
 ${row("Hit the task time limit", (a) => a.timedOut)}
 ${row("Invalid trials (counted as failures)", (a) => a.invalid.length)}
+${row("Trials where the model server refused a request", (a) => a.rejected.length)}
 ${row("Model cost", (a) => `$${a.costUsd.toFixed(2)}`)}
 ${row("Cost per pass", (a) => a.costPerPassUsd === null ? "n/a" : `$${a.costPerPassUsd.toFixed(3)}`)}
 ${row("Input tokens (cached)", (a) => `${a.inputTokens} (${a.cachedInputTokens})`)}
@@ -173,7 +176,7 @@ ${list(forIt)}
 ## Invalid trials
 
 ${invalid.length ? invalid.join("\n") : "- none"}
-${s.excluded.length ? `\n## Left out before the run, because the task's own solution fails on this machine\n\n${s.excluded.map((t) => `- ${t}`).join("\n")}\n` : ""}${falseClaims ? `
+${rejected.length ? `\n## Trials where the model server refused a request (counted as scored)\n\n${rejected.join("\n")}\n` : ""}${s.excluded.length ? `\n## Left out before the run, because the task's own solution fails on this machine\n\n${s.excluded.map((t) => `- ${t}`).join("\n")}\n` : ""}${falseClaims ? `
 ## ${subject} said VERIFIED but the task's verifier disagreed
 
 ${falseClaims.length ? falseClaims.map((f) => `- ${f.task}, sample ${f.sample}`).join("\n") : `- none (${arms[subject].claimedVerified} VERIFIED claims)`}
