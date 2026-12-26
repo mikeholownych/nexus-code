@@ -398,6 +398,7 @@ test("context inspection enforces a total retrieval budget and records timed-out
     getLastRequestCount: () => undefined,
     getContextBudget: () => ({ contextLimit: 2048 }),
     getTaskId: () => "ctx-task",
+    getSettledTurns: () => 7,
     getWorkspaceContextFingerprint: () => "b".repeat(64),
     getInferenceContextManifests: () => [],
   };
@@ -667,6 +668,7 @@ test("context inspection and maturity execute without provider calls and emit pa
     getLastRequestCount: () => undefined,
     getContextBudget: () => ({ contextLimit: 2048 }),
     getTaskId: () => "ctx-task",
+    getSettledTurns: () => 7,
     getWorkspaceContextFingerprint: () => "b".repeat(64),
     getInferenceContextManifests: () => [buildInferenceContextManifest({
       id: "ctxreq_aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee", sequence: 1,
@@ -688,6 +690,7 @@ test("context inspection and maturity execute without provider calls and emit pa
   assert.equal(inspected.success, true);
   const snapshot = JSON.parse(inspected.output);
   assert.equal(snapshot.sessionId, "ctx-session");
+  assert.equal(snapshot.settledTurns, 7);
   assert.equal(snapshot.coverage, "partial");
   assert.equal(JSON.stringify(snapshot).includes("private prompt text"), false);
   assert.ok(snapshot.items.some((item: any) => item.sourceType === "inference_request_manifest"));

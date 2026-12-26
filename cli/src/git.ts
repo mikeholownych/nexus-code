@@ -50,7 +50,7 @@ export function trustedGitArgs(workspace: string): string[] {
 
 /** `git status` in `format` for the workspace's repository, without Nexus state. Throws when git fails. */
 export function workspaceStatus(workspace: string, format: "--porcelain" | "--short", pin: string[] = trustedGitArgs(workspace)): string {
-  return execFileSync("git", [...pin, "status", format, ...WITHOUT_NEXUS_STATE], {
+  return execFileSync("git", ["--no-optional-locks", ...pin, "status", format, ...WITHOUT_NEXUS_STATE], {
     cwd: workspace,
     env: pathspecEnv(),
     encoding: "utf-8",
@@ -64,7 +64,7 @@ export function workspaceStatus(workspace: string, format: "--porcelain" | "--sh
  * changed them: an edit tool, a shell command or a formatter. Throws when git fails (not a repository, refused checkout).
  */
 export function workspaceChangedPaths(workspace: string): string[] {
-  const out = execFileSync("git", [...trustedGitArgs(workspace), "-c", "core.quotepath=off", "status", "--porcelain=v1", "-z", "--untracked-files=all", ...WITHOUT_NEXUS_STATE], {
+  const out = execFileSync("git", ["--no-optional-locks", ...trustedGitArgs(workspace), "-c", "core.quotepath=off", "status", "--porcelain=v1", "-z", "--untracked-files=all", ...WITHOUT_NEXUS_STATE], {
     cwd: workspace,
     env: pathspecEnv(),
     encoding: "utf-8",

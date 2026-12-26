@@ -2,6 +2,7 @@
  * A test may treat a specific outcome as expected, never "any error". Each helper names what it allows
  * and throws everything else.
  */
+import fs from "node:fs";
 
 /** `fn()`, or `fallback` when it throws one of `codes`. */
 export function onlyCodes<T, F>(codes: readonly string[], fn: () => T, fallback: F): T | F {
@@ -66,4 +67,9 @@ export function expectCode(error: unknown, ...codes: string[]): void {
 /** Inside a `catch`: returns when `error` matches `expected`, otherwise throws it. */
 export function expectError(error: unknown, expected: RegExp): void {
   onlyError(expected)(error);
+}
+
+/** A `/proc/<pid>` file of another process, or "" when that process has exited: before the open (ENOENT) or during the read (ESRCH). */
+export function procText(file: string | number): string {
+  return onlyCodes(["ENOENT", "ESRCH"], () => fs.readFileSync(file, "utf8"), "");
 }

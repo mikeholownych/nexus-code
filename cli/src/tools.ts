@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpathAllowingMissing } from "./core/socket_files.js";
+import { isPathWithin } from "./path_within.js";
 import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
@@ -901,6 +903,20 @@ function warnIfCommandsAreUnsandboxed(sandbox: boolean | string, readOnly: boole
   console.error("nexus: command execution is not sandboxed. Pass --sandbox auto, bwrap, or docker to confine it.");
 }
 
+/**
+ * A delegate sees only its memory snapshot. The sandbox masks `.nexus` from it, but a parent running with
+ * `--sandbox none` has an unconfined worker, so a path into that directory is refused here for every engine.
+ */
+function childMemoryRefusal(workspace: string, target: string): string | undefined {
+  if (!hasChildMemoryContext()) return undefined;
+  const stateDir = path.join(fs.realpathSync(workspace), ".nexus");
+  const resolved = realpathAllowingMissing(path.resolve(workspace, target));
+  // Compared without case: a case-insensitive volume opens the same directory under any spelling.
+  return isPathWithin(resolved.toLowerCase(), stateDir.toLowerCase())
+    || isPathWithin(resolved.toLowerCase(), realpathAllowingMissing(stateDir).toLowerCase())
+    ? "Child memory isolation: a delegate cannot use the workspace's .nexus directory; it works from its inherited snapshot." : undefined;
+}
+
 export class RustCoreBridge {
   private static activeBridges: Set<RustCoreBridge> = new Set();
   private workspace: string;
@@ -1758,13 +1774,8 @@ export class RustCoreBridge {
       const targetPath = args.path || args.target_file || args.file_path || args.path_filter || args.output_path || "";
       if (targetPath) {
         const check = this.securityManager.isPathProtected(targetPath);
-        if (check.protected) {
-          return {
-            success: false,
-            output: "",
-            error: check.reason,
-          };
-        }
+        const refused = check.protected ? check.reason : childMemoryRefusal(this.workspace, String(targetPath));
+        if (refused) return { success: false, output: "", error: refused };
       }
     }
 
@@ -1782,13 +1793,8 @@ export class RustCoreBridge {
     if (toolName === "batch_read" && Array.isArray(args.paths)) {
       for (const p of args.paths) {
         const check = this.securityManager.isPathProtected(p || "");
-        if (check.protected) {
-          return {
-            success: false,
-            output: "",
-            error: check.reason,
-          };
-        }
+        const refused = check.protected ? check.reason : childMemoryRefusal(this.workspace, String(p || ""));
+        if (refused) return { success: false, output: "", error: refused };
       }
     }
 

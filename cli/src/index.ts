@@ -3,6 +3,7 @@ import { firstChatModel } from "./model_catalog.js";
 import { parseOperatorAnswers } from "./core/needs_input.js";
 import { forkStartError, forkStartNotice, startFork } from "./core/fork_start.js";
 import type { StartupSessionOptions } from "./core/startup_gc.js";
+import { latestWorkspaceSessionId } from "./session.js";
 import { Command } from "commander";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -294,7 +295,7 @@ async function startRepl(options: any): Promise<void> {
     exitAfterFlush(2);
     return;
   }
-  await runStartupGc(options);
+  await runStartupGc({ ...options, workspace: config.workspace });
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
   if (!config.provider && config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
@@ -312,6 +313,7 @@ async function startRepl(options: any): Promise<void> {
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
+  if (options.continue) resumeId = latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__";
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {
@@ -361,7 +363,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    await runStartupGc(options);
+    await runStartupGc({ ...options, workspace: buildConfig(options).workspace });
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -377,7 +379,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    await runStartupGc(options);
+    await runStartupGc({ ...options, workspace: buildConfig(options).workspace });
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -406,6 +408,7 @@ function commandOptions(cmd: Command): Record<string, any> {
       }
     }
   }
+  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
   return options;
 }

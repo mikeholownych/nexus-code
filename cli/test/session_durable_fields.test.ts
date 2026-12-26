@@ -39,6 +39,7 @@ function fixture(prefix: string) {
     hasUnverifiedChanges: () => false,
     getTokenStats: () => ({ prompt: 0, completion: 0, total: 0 }),
     getActivePlan: () => [],
+    getSettledTurns: () => 3,
     getObjective: () => null,
     getFindings: () => [],
     getHistoryCompleteness: () => ({ complete: true, compactions: 0, archivedMessages: 0 }),
@@ -112,10 +113,12 @@ test("REPL and sidecar save the complete durable recovery envelope", () => {
       getActiveValidationReceipt: () => null,
     };
     sidecar.sessionId = "sidecar-recovery";
+    sidecar.sessionAttachments = new Map();
     sidecar.saveSession("interactive session");
 
     for (const id of ["repl-recovery", "sidecar-recovery"]) {
       const restored = f.manager.loadSession(id)!;
+      assert.equal(restored.settledTurns, 3, id);
       assert.equal(restored.operation?.id, f.operation.id, id);
       assert.deepEqual(restored.providerRecovery, f.providerRecovery, id);
       assert.deepEqual(restored.changeBaseline, f.changeBaseline, id);
@@ -169,6 +172,7 @@ function interactiveWriters(f: ReturnType<typeof fixture>) {
         getSessionManager: () => f.manager, getActiveValidationReceipt: () => null,
       };
       sidecar.sessionId = id;
+      sidecar.sessionAttachments = new Map();
       sidecar.saveSession("progress");
     },
   };

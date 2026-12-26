@@ -23,7 +23,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { onlyCodes } from "./helpers/expected_errors.js";
+import { onlyCodes, procText } from "./helpers/expected_errors.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MIB = 1024 * 1024;
@@ -112,7 +112,7 @@ function scopesHolding(marker: string) {
     const procs = read(path.join(scopeParent(), entry, "payload", "cgroup.procs"));
     if (!procs) continue;
     for (const pid of procs.split("\n").filter(Boolean)) {
-      if ((read(`/proc/${pid}/cmdline`) ?? "").includes(marker)) { found.push(path.join(scopeParent(), entry)); break; }
+      if (procText(`/proc/${pid}/cmdline`).includes(marker)) { found.push(path.join(scopeParent(), entry)); break; }
     }
   }
   return found;

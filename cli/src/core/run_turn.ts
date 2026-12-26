@@ -353,13 +353,14 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     const historyBeforeSubmission = this.messages.length;
     if (!skipPromptSubmission) {
       this.memoryTurnStartIndex = historyBeforeSubmission;
-      const operatorMessage: ChatMessage = {
+      const userMessage: ChatMessage = {
         role: "user",
         content: effectiveUserContent,
         ...{ nexusReplay: { origin: "user", contextSuffix: typeof taskPrompt === "string" && runtimeContext ? `\n${runtimeContext}` : "" } },
       };
-      this.messages.push(operatorMessage);
-      this.memoryTurnStartMarker = operatorMessage;
+      this.messages.push(userMessage);
+      this.pendingTurnMessage = userMessage;
+      this.memoryTurnStartMarker = userMessage;
       // Skills whose descriptions fit this message, written once right after it and never moved: every later
       // request extends the earlier ones, so the provider's prefix cache survives each new prompt.
       const skillNote = this.skillNoteFor(taskPrompt);
@@ -1469,7 +1470,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           this.persistProgress({messages:true});
           continue;
         }
-        if (delegate) activeDelegate.set(this, { snapshot: delegate.snapshot });
+        if (delegate) activeDelegate.set(this, { snapshot: delegate.snapshot, childId: randomUUID() });
         turn.phase = "tool";
         turn.currentTool = toolName;
         const { receipt, shouldExit } = await this.dispatchToolCall(

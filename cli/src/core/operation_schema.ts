@@ -59,7 +59,7 @@ import {
 export { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./operation_budget_constants.js";
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
-export const CURRENT_OPERATION_SCHEMA_VERSION = 26;
+export const CURRENT_OPERATION_SCHEMA_VERSION = 27;
 
 /** The caps earlier versions applied by default and v26 no longer does. */
 const LEGACY_DEFAULT_POLICY_CAPS = {
@@ -326,9 +326,11 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
     migrated.policy = { ...policy };
     // Before v26 these were applied as defaults, so a stored value equal to one is indistinguishable from "unset" and
     // would cap a resumed operation at a limit nobody chose. A value that differs was set by an operator and stays.
-    for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULT_POLICY_CAPS)) {
-      const stored = migrated.policy as unknown as Record<string, unknown>;
-      if (stored[key] === legacyDefault) delete stored[key];
+    if (version < 26) {
+      for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULT_POLICY_CAPS)) {
+        const stored = migrated.policy as unknown as Record<string, unknown>;
+        if (stored[key] === legacyDefault) delete stored[key];
+      }
     }
     migrated.activeElapsedMs ??= 0;
     migrated.activeElapsedHistoryComplete ??= false;

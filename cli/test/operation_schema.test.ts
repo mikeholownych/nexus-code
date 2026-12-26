@@ -491,3 +491,12 @@ test("a real v1.0.0 record captured from the v1.0.0 tag loads, migrates and sche
   };
   assert.deepEqual(decide(loaded), [["test", "primary"]], "the migrated record schedules its runnable unit on the preferred resource");
 });
+
+
+test("GOAL3 schema 26 retains explicitly selected caps equal to old defaults", () => {
+  const caps = { maxWaitMs: 12 * 60 * 60_000, maxRunsPerUnit: 25, maxTotalActiveMs: 4_320 * 60_000, maxInferenceCalls: 1000 };
+  const original = { ...state(), schemaVersion: 26, policy: { ...state().policy, ...caps } };
+  const migrated = migrateOperationState(original);
+  for (const key of Object.keys(caps) as Array<keyof typeof caps>) assert.equal(migrated.policy[key], caps[key]);
+  assert.deepEqual(original.policy, { ...state().policy, ...caps });
+});

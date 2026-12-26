@@ -19,30 +19,40 @@ import { processRunning, processStartTicks } from "./process_identity.js";
 import { validateGoalRecord, type GoalRecord } from "../goal_reducer.js";
 import { validateGoalProgressState, type GoalProgressState } from "./goal_progress.js";
 
-/** GOAL1/GOAL2 journals are optional additive fields in the same durable task envelope; old records stay readable. */
-type GoalJournalTaskState = DurableTaskState & {
-  goalJournal?: GoalRecord | null;
-  goalProgress?: GoalProgressState | null;
-};
+/** Older builds wrote goal journals beside the operation. Read them until the first migrated write. */
+type LegacyGoalFields = DurableTaskState & { goalJournal?: GoalRecord | null; goalProgress?: GoalProgressState | null };
 
 function readGoalJournalField(state: DurableTaskState): GoalRecord | null {
-  const value = (state as GoalJournalTaskState).goalJournal;
-  return value === undefined || value === null ? null : value;
-}
-
-function writeGoalJournalField(state: DurableTaskState, journal: GoalRecord | null): void {
-  if (journal === null) delete (state as GoalJournalTaskState).goalJournal;
-  else (state as GoalJournalTaskState).goalJournal = journal;
+  const payload = state.operation?.goalPayload;
+  if (payload !== undefined) {
+    if (!payload || payload.version !== 1 || !payload.journal || !Object.hasOwn(payload, "progress")) throw new Error("Invalid goal payload");
+    return payload.journal;
+  }
+  return (state as LegacyGoalFields).goalJournal ?? null;
 }
 
 function readGoalProgressField(state: DurableTaskState): GoalProgressState | null {
-  const value = (state as GoalJournalTaskState).goalProgress;
-  return value === undefined || value === null ? null : value;
+  if (state.operation?.goalPayload !== undefined) {
+    readGoalJournalField(state);
+    return state.operation.goalPayload.progress;
+  }
+  return (state as LegacyGoalFields).goalProgress ?? null;
+}
+
+function writeGoalFields(state: DurableTaskState, journal: GoalRecord | null, progress: GoalProgressState | null): void {
+  if (!state.operation) throw new Error("Goal state requires an operation document");
+  if (journal) state.operation = { ...state.operation, goalPayload: { version: 1, journal, progress } };
+  else delete state.operation.goalPayload;
+  delete (state as LegacyGoalFields).goalJournal;
+  delete (state as LegacyGoalFields).goalProgress;
+}
+
+function writeGoalJournalField(state: DurableTaskState, journal: GoalRecord | null): void {
+  writeGoalFields(state, journal, readGoalProgressField(state));
 }
 
 function writeGoalProgressField(state: DurableTaskState, progress: GoalProgressState | null): void {
-  if (progress === null) delete (state as GoalJournalTaskState).goalProgress;
-  else (state as GoalJournalTaskState).goalProgress = progress;
+  writeGoalFields(state, readGoalJournalField(state), progress);
 }
 
 // ---------------------------------------------------------------- persistence
@@ -230,11 +240,19 @@ export class OperationStore {
       validationReceipts: [],
       messages: [],
       currentOperation: null,
-      operation: op,
+      operation: { ...op },
     };
-    writeGoalJournalField(state, journal);
-    writeGoalProgressField(state, progress);
+    writeGoalFields(state, journal, progress);
     this.manager.saveTaskState(state, [this.workspace]);
+  }
+
+  private migrateGoalDocument(state: DurableTaskState): void {
+    if (!state.operation) throw new Error("Goal state requires an operation document");
+    const version = state.operation.schemaVersion;
+    if (needsMigrationBackup(version)) {
+      this.backupBeforeMigration(state.taskId, version ?? LEGACY_OPERATION_SCHEMA_VERSION);
+      state.operation = migrateOperationState(state.operation);
+    }
   }
 
   /** The durable GOAL1 journal for an operation, or undefined for a legacy goal. A corrupt journal fails closed. */
@@ -252,6 +270,12 @@ export class OperationStore {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal journal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
     const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    this.migrateGoalDocument(state);
+    const previous = readGoalJournalField(state);
+    if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
+        || validated.record.revision < previous.revision
+        || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
+      throw new Error("Goal journal identity or revision changed");
     writeGoalJournalField(state, validated.record);
     this.manager.saveTaskState(state, [this.workspace]);
     return validated.record;
@@ -272,6 +296,8 @@ export class OperationStore {
     const validated = validateGoalProgressState(progress);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal progress for '${id}': ${validated.reason}`);
     const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+    this.migrateGoalDocument(state);
+    if (validated.state.goalId !== id) throw new Error("Goal progress identity mismatch");
     writeGoalProgressField(state, validated.state);
     this.manager.saveTaskState(state, [this.workspace]);
     return validated.state;
@@ -283,6 +309,12 @@ export class OperationStore {
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal seal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
     const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
     state.objective = objective;
+    this.migrateGoalDocument(state);
+    const previous = readGoalJournalField(state);
+    if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
+        || validated.record.revision < previous.revision
+        || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
+      throw new Error("Goal journal identity or revision changed");
     writeGoalJournalField(state, validated.record);
     this.manager.saveTaskState(state, [this.workspace]);
     return validated.record;

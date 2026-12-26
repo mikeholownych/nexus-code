@@ -50,7 +50,7 @@ for (const [surface, forked] of [["repl", false], ["repl", true], ["sidecar", fa
         live = () => repl.config.workspace;
       } else {
         const side = Object.create(SidecarServer.prototype) as any;
-        side.app = app; side.childStream = { clear() {} }; side.childSubscriptions = new Map(); side.emit = () => {}; side.emitHistory = () => {};
+        side.app = app; side.childStream = { clear() {} }; side.childSubscriptions = new Map(); side.childTargets = new Map(); side.childIds = new Map(); side.childStableIds = new Map(); side.sessionAttachments = new Map(); side.emit = () => {}; side.emitHistory = () => {};
         const resumed = side.resumeSession(forkedId);
         assert.equal(resumed.ok, true, resumed.message);
         save = () => side.saveSession("progress");

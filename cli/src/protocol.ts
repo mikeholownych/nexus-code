@@ -29,19 +29,25 @@ export const MAX_PROTOCOL_NUMBER = 65_535;
 export const MAX_CLIENT_FIELD = 100;
 
 /**
- * Stable features of this sidecar, announced in `hello` and `initialized`. Each name is the `type` of a command a
- * client may send beyond the minimal set every sidecar handles (`prompt.submit`, `cancel`, `approve`, `deny`,
- * `shutdown`), so a client checks `capabilities.includes(type)` before it sends that command. Sorted; a name is
+ * Stable features of this sidecar, announced in `hello` and `initialized`. Most names are command types a client
+ * may send beyond the minimal set every sidecar handles (`prompt.submit`, `cancel`, `approve`, `deny`, `shutdown`).
+ * `goal.progress` instead advertises the optional goal snapshot on `session.state`. Names are sorted; a name is
  * never removed or given a new meaning within a protocol version.
  */
 export const SIDECAR_CAPABILITIES = [
   /** `answer`: the operator's decision on a question a turn ended BLOCKED / NEEDS_INPUT with. */
   "answer",
+  /** `attachment.store`: text that later `steer` and `child.steer` commands name by id; answered with `attachment.stored`. */
+  "attachment.store",
   /** `checkpoint.choice`: the answer to a `checkpoint.choice.request` event. */
   "checkpoint.choice",
+  /** `child.steer`: guidance for a running delegated child; answered with `steer.ack`. */
+  "child.steer",
   "child.subscribe",
   "child.unsubscribe",
   "gate.status",
+  /** Optional negotiated goal snapshots on `session.state`; this is event data, not a client command. */
+  "goal.progress",
   /** `model.select`: switch model between turns; answered with `model.result`. */
   "model.select",
   /** `models.list`: providers and models; answered with `models.catalog`. */
@@ -135,6 +141,7 @@ export type ChildSnapshot = ChildKey & {
 export type SidecarEvent =
   | { type: "child.detail"; event: ChildEvent }
   | { type: "child.snapshot"; snapshot: ChildSnapshot }
+  | { type: "child.status"; key: ChildKey; child_id?: string; profile: string; status: "running" | "needs_input" | "blocked" | "completed" | "cancelled" | "deadline" | "failed" }
   | {
       type: "hello";
       /** The version the sidecar speaks by default. */
@@ -162,6 +169,8 @@ export type SidecarEvent =
       workspace: string;
       workspace_name: string;
       gate_status?: boolean;
+      goal?: import("./goal_projection.js").GoalProgressSnapshot | null;
+      settled_turns?: number;
       session_files?: {
         total: number; added: number | null; removed: number | null;
         files: {path: string; added: number | null; removed: number | null}[];
@@ -225,8 +234,9 @@ export type SidecarEvent =
       full_path?: string;
       note?: string;
     }
-  | { type: "steer.ack"; id: string; status: SteerStatus; message: string; text?: string }
-  | { type: "tool.start"; profile?: string; display_title?: string; turn_id: string; call_id: string; tool: string; subject: string; evidence: string }
+  | { type: "steer.ack"; id: string; status: SteerStatus; message: string; text?: string; attachment_ids?: string[]; child_id?: string }
+  | { type: "attachment.stored"; id: string; attachment_id: string }
+  | { type: "tool.start"; profile?: string; child_id?: string; display_title?: string; turn_id: string; call_id: string; tool: string; subject: string; evidence: string }
   | {
       type: "tool.end";
       profile?: string;
@@ -320,6 +330,8 @@ export type SidecarEvent =
   | { type: "model.result"; id: string; success: boolean; message: string };
 
 export type SidecarCommand =
+  | { type: "attachment.store"; id: string; attachment_id: string; text: string }
+  | { type: "child.steer"; id: string; key?: ChildKey; child_id: string; text: string; attachment_ids?: string[] }
   | { type: "child.subscribe"; key: ChildKey }
   | { type: "child.unsubscribe"; key: ChildKey }
   /**
@@ -334,7 +346,7 @@ export type SidecarCommand =
   | { type: "receipt.verify"; id: string }
   | { type: "prompt.submit"; id: string; text: string }
   /** Operator guidance for the work in progress (see SteerStatus). */
-  | { type: "steer"; id: string; text: string }
+  | { type: "steer"; id: string; text: string; attachment_ids?: string[] }
   | { type: "cancel" }
   | { type: "approve"; id: string; always: boolean }
   | { type: "deny"; id: string }
@@ -365,6 +377,17 @@ export class ProtocolError extends Error {
   }
 }
 
+export function validAttachmentId(value: unknown): value is string {
+  return typeof value === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(value);
+}
+
+function attachmentIds(value: unknown, id: string): string[] | undefined {
+  if (value === undefined) return;
+  if (!Array.isArray(value) || value.length > 8 || !value.every(validAttachmentId) || new Set(value).size !== value.length)
+    throw new ProtocolError("attachment_ids requires up to 8 distinct attachment ids", id);
+  return value;
+}
+
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/g;
 
 /** Truncation can split a surrogate pair; a lone surrogate would serialize as JSON the client cannot decode. */
@@ -392,6 +415,24 @@ export function parseCommand(line: string): SidecarCommand {
     return id;
   };
   switch (msg.type) {
+    case "attachment.store": {
+      const requestId = requireId("attachment.store");
+      if (!validAttachmentId(msg.attachment_id) || typeof msg.text !== "string" || Buffer.byteLength(msg.text) > 65536)
+        throw new ProtocolError("attachment.store requires an id and text of at most 65536 bytes", requestId);
+      return { type: "attachment.store", id: requestId, attachment_id: msg.attachment_id, text: msg.text };
+    }
+    case "child.steer": {
+      const requestId = requireId("child.steer");
+      const key = msg.key as Partial<ChildKey> | undefined;
+      const childId = typeof msg.child_id === "string" && msg.child_id.length > 0 && Buffer.byteLength(msg.child_id) <= 160 ? msg.child_id : undefined;
+      const validKey = key && [key.session, key.parent, key.child].every(v => typeof v === "string" && v.length > 0 && Buffer.byteLength(v) <= 160);
+      if (!childId || typeof msg.text !== "string" || !msg.text.trim())
+        throw new ProtocolError("child.steer requires a child id and text", requestId);
+      if (msg.key !== undefined && !validKey) throw new ProtocolError("child.steer key is invalid", requestId);
+      const attachments = attachmentIds(msg.attachment_ids, requestId);
+      return { type: "child.steer", id: requestId, ...(validKey ? { key: key as ChildKey } : {}), child_id: childId, text: msg.text,
+        ...(attachments ? { attachment_ids: attachments } : {}) };
+    }
     case "initialize": {
       const requestId = requireId("initialize");
       const client = msg.client;
@@ -454,7 +495,8 @@ export function parseCommand(line: string): SidecarCommand {
       const requestId = requireId("steer");
       const text = msg.text;
       if (typeof text !== "string" || !text.trim()) throw new ProtocolError("steer requires non-empty text", requestId);
-      return { type: "steer", id: requestId, text };
+      const attachments = attachmentIds(msg.attachment_ids, requestId);
+      return { type: "steer", id: requestId, text, ...(attachments ? { attachment_ids: attachments } : {}) };
     }
     case "cancel":
       return { type: "cancel" };

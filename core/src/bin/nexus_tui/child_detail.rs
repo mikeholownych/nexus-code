@@ -13,6 +13,37 @@ pub struct ChildKey {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ChildStatus {
+    pub key: ChildKey,
+    #[serde(default)]
+    pub child_id: Option<String>,
+    pub profile: String,
+    pub status: String,
+}
+
+impl ChildStatus {
+    pub fn valid(&self, session: Option<&str>) -> bool {
+        session == Some(self.key.session.as_str())
+            && self.child_id.as_ref().is_none_or(|id| {
+                !id.is_empty() && id.len() <= 160 && !id.chars().any(char::is_control)
+            })
+            && [&self.key.parent, &self.key.child, &self.profile]
+                .iter()
+                .all(|s| !s.is_empty() && s.len() <= 160 && !s.chars().any(char::is_control))
+            && matches!(
+                self.status.as_str(),
+                "running"
+                    | "needs_input"
+                    | "blocked"
+                    | "completed"
+                    | "cancelled"
+                    | "deadline"
+                    | "failed"
+            )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ChildEvent {
     #[serde(flatten)]
     pub key: ChildKey,
@@ -39,6 +70,9 @@ pub struct ChildDetail {
     pub needs_snapshot: bool,
     pub events: Vec<ChildEvent>,
     pub decisions: BTreeMap<String, String>,
+    pub steer_input: Option<String>,
+    pub pending_steer: Option<(String, String)>,
+    pub child_id: Option<String>,
 }
 
 impl ChildDetail {
@@ -50,6 +84,9 @@ impl ChildDetail {
             needs_snapshot: true,
             events: Vec::new(),
             decisions: BTreeMap::new(),
+            steer_input: None,
+            pending_steer: None,
+            child_id: None,
         }
     }
 

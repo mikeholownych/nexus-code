@@ -127,13 +127,21 @@ export function runnerWorld(): RunnerWorld {
     survivors: () => remembered.filter((identity) => sameProcess(identity)),
     cleanup: async () => {
       // Workers are detached from the runner, so each is found through the record of its attempts.
-      for (const record of onlyCodes(["ENOENT"], () => listJobs(paths).jobs, [])) for (const attempt of record.attempts) remember(attempt.pid);
+      const rememberWorkers = () => {
+        for (const record of onlyCodes(["ENOENT"], () => listJobs(paths).jobs, [])) for (const attempt of record.attempts) remember(attempt.pid);
+      };
+      rememberWorkers();
       for (const cli of started) if (cli.proc.pid !== undefined && cli.proc.exitCode === null && cli.proc.signalCode === null) remember(cli.proc.pid);
       for (const identity of remembered) signalProcess(identity, "SIGKILL");
       for (const cli of started) {
         if (cli.proc.exitCode === null && cli.proc.signalCode === null) cli.proc.kill("SIGKILL");
         await Promise.race([cli.exited, new Promise((resolve) => setTimeout(resolve, 5_000).unref())]);
       }
+      // The runner can record one more worker before it dies. A killed process can still finish a write, so the files are
+      // removed only once every process is gone.
+      rememberWorkers();
+      for (const identity of remembered) signalProcess(identity, "SIGKILL");
+      await until(() => !remembered.some((identity) => sameProcess(identity)), 10_000, () => "the killed runner processes to exit");
       fs.rmSync(root, { recursive: true, force: true });
     },
   };

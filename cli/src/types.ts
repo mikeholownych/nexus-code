@@ -25,6 +25,8 @@ export interface EvaluationToolReceipt {
 }
 
 export interface ChatMessage {
+  /** Harness-owned marker on the user message that began a settled turn. */
+  settledTurn?: true;
   role: "system" | "user" | "assistant" | "tool";
   content?: string | null | any[];
   tool_calls?: ToolCall[];

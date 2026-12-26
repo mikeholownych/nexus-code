@@ -4,7 +4,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync, spawn } from "node:child_process";
-import { completeJsonLines, exitZero, isAlive, onlyCodes, onlyError, signalIfAlive } from "./helpers/expected_errors.js";
+import { completeJsonLines, exitZero, isAlive, onlyCodes, onlyError, procText, signalIfAlive } from "./helpers/expected_errors.js";
 
 const fail = (code?: string) => () => { throw Object.assign(new Error(code ?? "boom"), code ? { code } : {}); };
 
@@ -55,4 +55,17 @@ test("an exited process group is gone, also where the kernel answers EPERM for i
   assert.throws(() => signalIfAlive(4242, "SIGKILL"), { code: "EPERM" }, "a single process: a real refusal");
   Object.defineProperty(process, "platform", { ...platform, value: "linux" });
   assert.throws(() => signalIfAlive(-4242, "SIGKILL"), { code: "EPERM" }, "elsewhere: a real refusal");
+});
+
+test("a process that exits while its /proc file is being read is gone, not an error", { skip: process.platform !== "linux" && "/proc is Linux-only" }, async (t) => {
+  const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
+  const fd = fs.openSync(`/proc/${child.pid}/status`, "r");
+  t.after(() => fs.closeSync(fd));
+  const exited = new Promise((resolve) => child.on("exit", resolve));
+  child.kill("SIGKILL");
+  await exited;
+  assert.throws(() => fs.readFileSync(fd), { code: "ESRCH" }, "precondition: the kernel answers ESRCH");
+  assert.equal(procText(fd), "");
+  assert.equal(procText("/proc/2147483647/cmdline"), "");
+  assert.throws(() => procText("/proc/self"), { code: "EISDIR" });
 });

@@ -73,7 +73,7 @@ Nexus 为受支持的工作流提供三项核心承诺：
 | 操作中途 / 流式输出中途 `SIGKILL` | 持久化状态恢复，零静默副作用重放；未决的进行中外部操作在恢复前先核对 | [`docs/RUNNER.md`](docs/RUNNER.md) |
 | 未经验证的合并尝试 | 除非存在与当前精确 Git 树匹配的 SHA-256 验证回执，否则 `nexus worktree merge` 拒绝合并 | [`docs/WORKTREES.md`](docs/WORKTREES.md) |
 | 故障注入测试套件（T4） | 精确发布产物 45/45 全部通过（9 类故障 × 5 次运行），0 次虚假 `VERIFIED` 声明 | [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) |
-| 不可信命令 / 网络外联 | 可选 `bwrap` / Docker 沙箱（默认禁网）+ 仅文件访问工作进程 + `--read-only` 外联与写入阻断 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
+| 不可信命令 / 网络外联 | 默认启用沙箱：Linux 使用 `bwrap`，macOS 使用 Seatbelt，可选 Docker（默认禁网）+ 仅文件访问工作进程 + `--read-only` 外联与写入阻断 | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 
 ---
 
@@ -88,7 +88,13 @@ Nexus 为受支持的工作流提供三项核心承诺：
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-请使用发布安装脚本安装 v1.4.0。npm 仓库中的包仍是更早的版本。
+请使用发布安装脚本，而不要使用 npm：npm 仓库中的包仍是 v1.3.2。
+
+在 Linux 上还需要安装 [Bubblewrap](https://github.com/containers/bubblewrap)，Nexus 默认在该沙箱中运行命令；缺少它时，除非用 `--sandbox docker` 选择 Docker，或用 `--sandbox none` 在无沙箱保护下运行命令，否则会话不会启动（参见 [Linux 沙箱设置](docs/SANDBOX_PROFILES.md#linux-setup)）。安装脚本会先征求同意，再使用 `sudo` 安装它。也可以自行安装：
+
+```sh
+sudo apt-get update && sudo apt-get install -y bubblewrap
+```
 
 发布安装脚本会校验 SHA-256 摘要，将程序安装至 `~/.local/lib/nexus`，并在 `~/.local/bin/nexus` 创建符号链接。请确保 `~/.local/bin` 已加入 `PATH`：
 
@@ -218,7 +224,7 @@ nexus run "Add unit tests for the token bucket rate limiter in src/rate_limiter.
 
 ### 纵深防御沙箱
 - **工作区路径隔离：** Rust 文件工具会拒绝工作区之外的路径，包括 `..` 与符号链接逃逸。
-- **可选命令沙箱：** `--sandbox` 在 Bubblewrap（`bwrap`）或 Docker 中运行命令。写入模式下的 `bwrap` 会遮蔽 `$HOME`（`~/.ssh`、`~/.aws`、`~/.config/nexus`），仅以只读方式挂载工具链目录（可通过 `NEXUS_SANDBOX_HOME_READONLY` 扩展），默认禁网（除非显式传入 `--sandbox-network`，`--yes` 不会开启网络），并在运行器退出时一并终止子命令。启用 `bwrap` 时，原生工作进程（`harness-core`）本身也在同一沙箱内运行（`--sandbox bwrap` 拒绝在沙箱外启动）。Docker 模式以当前用户 UID 运行摘要固定镜像，丢弃全部 Linux capabilities、挂载只读根文件系统且默认禁网；在 Linux 上工作进程同样运行于容器内。启用沙箱工作进程时，文件工具会由第二个仅文件工作进程处理，它拒绝执行命令且即使启用 `--sandbox-network` 也无网络权限。不使用 `--sandbox` 时，宿主机命令以当前用户权限运行；`--read-only` 在 `bwrap` 可用时会遮蔽 `$HOME`。
+- **默认启用的命令沙箱：** 命令在 Linux 上于 Bubblewrap（`bwrap`）中运行，在 macOS 上于 Seatbelt 中运行；`--sandbox docker` 选择 Docker。引擎缺失或不可用时会话拒绝启动并说明修复方法，绝不会自动转为无沙箱运行；`--sandbox none` 显式关闭沙箱。写入模式下的 `bwrap` 会遮蔽 `$HOME`（`~/.ssh`、`~/.aws`、`~/.config/nexus`），仅以只读方式挂载工具链目录（可通过 `NEXUS_SANDBOX_HOME_READONLY` 扩展），默认禁网（除非显式传入 `--sandbox-network`，`--yes` 不会开启网络），并在运行器退出时一并终止子命令。启用 `bwrap` 时，原生工作进程（`harness-core`）本身也在同一沙箱内运行（`--sandbox bwrap` 拒绝在沙箱外启动）。Docker 模式以当前用户 UID 运行摘要固定镜像，丢弃全部 Linux capabilities、挂载只读根文件系统且默认禁网；在 Linux 上工作进程同样运行于容器内。启用沙箱工作进程时，文件工具会由第二个仅文件工作进程处理，它拒绝执行命令且即使启用 `--sandbox-network` 也无网络权限。不使用 `--sandbox` 时，宿主机命令以当前用户权限运行；`--read-only` 在 `bwrap` 可用时会遮蔽 `$HOME`。
 - **清理后的命令环境：** `run_command` 不会继承模型密钥、令牌或 `config.env` 中的敏感值。如需透传指定环境变量，必须由操作者显式设置 `NEXUS_COMMAND_ENV_PASSTHROUGH`。
 - **外联审批：** 网络工具（`fetch_web`、`search_web`、`browser_*`）在首次访问每个来源（origin）时均会请求确认（除非传入 `--yes`）。Shell 命令的外联由沙箱网络策略限制。
 

@@ -262,3 +262,32 @@ test("candidate identity disables a repository-configured file-system monitor", 
     fs.rmSync(marker, { force: true });
   }
 });
+
+test("a workspace below the repository root has an identity that follows its own changed files", () => {
+  const repo = repoWith(["base.txt"]);
+  const workspace = path.join(repo, "packages", "app é");
+  try {
+    fs.mkdirSync(workspace, { recursive: true });
+    fs.writeFileSync(path.join(workspace, "kept.txt"), "one\n");
+    fs.writeFileSync(path.join(workspace, "old.txt"), "to be renamed\n");
+    git(repo, "add", "-A");
+    git(repo, "commit", "-qm", "package");
+    const clean = id(workspace);
+
+    fs.writeFileSync(path.join(workspace, "kept.txt"), "two\n");
+    fs.writeFileSync(path.join(workspace, "new.txt"), "new\n");
+    git(workspace, "mv", "old.txt", "renamed.txt");
+    const changed = computeCandidateIdentitySync(workspace, { baseRef: git(repo, "rev-parse", "HEAD~1").trim() });
+    assert.notEqual(changed.candidateId, clean);
+    assert.deepEqual(changed.trackedChanges.map((entry) => entry.path), ["kept.txt", "old.txt", "renamed.txt"]);
+    assert.deepEqual(changed.untrackedFiles.map((entry) => entry.path), ["new.txt"]);
+
+    const before = id(workspace);
+    fs.writeFileSync(path.join(repo, "base.txt"), "outside the workspace\n");
+    assert.equal(id(workspace), before);
+    fs.writeFileSync(path.join(workspace, "kept.txt"), "three\n");
+    assert.notEqual(id(workspace), before);
+  } finally {
+    fs.rmSync(repo, { recursive: true, force: true });
+  }
+});

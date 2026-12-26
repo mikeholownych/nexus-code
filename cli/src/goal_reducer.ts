@@ -292,6 +292,7 @@ export type GoalEvent =
   | { type: "record_check_result"; driverGeneration: number; planDigest: string; candidateId: string; outcome: "PASSED" | "FAILED" | "INCOMPLETE"; evidenceDigests: readonly string[]; failureKind?: string | null }
   | { type: "record_review"; driverGeneration: number; candidateId: string; verdict: "PASS" | "FAIL" | "INSUFFICIENT"; digest: string; decisionId?: string }
   | { type: "request_retry"; driverGeneration: number }
+  | { type: "rebaseline"; driverGeneration: number }
   | { type: "prepare_seal"; driverGeneration: number; intentId: string; manifestDigest: string }
   | { type: "commit_seal"; driverGeneration: number; intentId: string; receiptDigest: string }
   | { type: "pause"; driverGeneration: number; detail?: string }
@@ -1038,6 +1039,7 @@ function validateEventShape(event: unknown): event is GoalEvent {
     case "start_planning":
     case "dispatch_attempt":
     case "request_retry":
+    case "rebaseline":
     case "resume":
       return Object.keys(event).length === 2;
     case "reserve_attempt":
@@ -1280,6 +1282,21 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
         decisionId: null,
         revision: record.revision + 1,
       };
+      return accept(record, next);
+    }
+    case "rebaseline": {
+      if (!["ACTIVE", "PAUSED", "BLOCKED"].includes(record.status) || record.activeAttempt)
+        return reject(record, "REBASELINE_NOT_SAFE");
+      if (deadlineExpired(record)) return reject(record, "DEADLINE");
+      next.status = "ACTIVE";
+      next.phase = "IMPLEMENT";
+      next.pause = null;
+      next.wait = null;
+      next.pendingDecision = null;
+      next.candidate = null;
+      next.lastCheck = null;
+      next.review = { state: "NOT_STARTED", candidateId: null, verdictDigest: null, decisionId: null, revision: null };
+      next.seal = null;
       return accept(record, next);
     }
     case "request_retry": {

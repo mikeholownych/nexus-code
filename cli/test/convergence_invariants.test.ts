@@ -27,6 +27,10 @@ import { DurableStateManager } from "../src/core/state.js";
 import { exitCodeForTurn, turnSucceeded, type TurnResult } from "../src/core/turn.js";
 import { EXTENSION_HANDLERS } from "../src/slash/extension_commands.js";
 import type { HarnessConfig } from "../src/types.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const srcIndex = path.join(cliRoot, "src/index.ts");
@@ -626,7 +630,7 @@ const outputs: string[] = [];
 /** The real CLI in a child process: env files load exactly as in production, from `cwd`. */
 function cli(args: string[], o: { cwd: string; home: string; env?: Record<string, string> }): Promise<{ code: number | null; out: string }> {
   // XDG_CONFIG_HOME outranks HOME: without it the child reads the developer's real config directory.
-  const env: Record<string, string | undefined> = { ...process.env, HOME: o.home, XDG_CONFIG_HOME: path.join(o.home, ".config"), ...(o.env ?? {}) };
+  const env: Record<string, string | undefined> = { ...process.env, HOME: o.home, NEXUS_DISABLE_KEYCHAIN: "1", XDG_CONFIG_HOME: path.join(o.home, ".config"), XDG_STATE_HOME: path.join(o.home, ".local/state"), XDG_DATA_HOME: path.join(o.home, ".local/share"), XDG_CACHE_HOME: path.join(o.home, ".cache"), ...(o.env ?? {}) };
   for (const k of GATEWAY_KEYS) if (k !== "HOME" && !(o.env && k in o.env)) delete env[k];
   return new Promise((resolve) => {
     const child = spawn(process.execPath, ["--import", tsxLoader, srcIndex, ...args], { cwd: o.cwd, env, stdio: ["ignore", "pipe", "pipe"] });

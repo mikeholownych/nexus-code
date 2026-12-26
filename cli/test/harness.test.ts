@@ -37,6 +37,10 @@ import { SynthesizerEngine } from "../src/synthesizer.js";
 import { BrowserDriver } from "../src/browser.js";
 import { KnowledgeGraph } from "../src/knowledge.js";
 import { SecretsVault } from "../src/security.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 describe("Nexus Code Test Suite", () => {
   test("HARNESS_TOOLS definitions include all parity tools", () => {
