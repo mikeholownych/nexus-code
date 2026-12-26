@@ -13,4 +13,6 @@ test("the test suite runs under a throwaway HOME, never the operator's", () => {
   assert.notEqual(path.resolve(home), path.resolve(realHome));
   assert.ok(!defaultTaskStateDir().startsWith(path.resolve(realHome) + path.sep), "task state would land in the real home");
   assert.equal(process.env.XDG_CONFIG_HOME, path.join(home, ".config"));
+  // #1640: the session bus reaches the operator's keyring whatever HOME says.
+  assert.equal(process.env.DBUS_SESSION_BUS_ADDRESS, undefined);
 });

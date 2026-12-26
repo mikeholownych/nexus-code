@@ -8,9 +8,12 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import http from "node:http";
+import type { AddressInfo } from "node:net";
 import { AutonomousAgent } from "../src/agent.js";
 import { buildConfig } from "../src/config.js";
 import { LocalLlmClient } from "../src/client.js";
+import { readApiKey, setKeychainEnvironmentForTests, writeConfigEnvSecret } from "../src/keychain.js";
 import type { HarnessConfig } from "../src/types.js";
 import { startGateway, type Reply } from "./helpers/provider_fixture.js";
 
@@ -115,4 +118,25 @@ describe("provider credential boundary", () => {
       await foreign.close();
     }
   });
+});
+
+// #1640: a rejected request has to say that the keychain kept the key back, or the user only sees "401".
+test("an authentication failure names the keychain problem that left the key behind", async (t) => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-keychain-notice-"));
+  t.after(() => { setKeychainEnvironmentForTests(undefined); fs.rmSync(home, { recursive: true, force: true }); });
+  const server = http.createServer((_req, res) => { res.statusCode = 401; res.end('{"error":{"message":"missing key"}}'); });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const url = `http://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+
+  writeConfigEnvSecret("LOCAL_LLM_API_KEY", "sk-behind-a-locked-keychain", home);
+  setKeychainEnvironmentForTests({ platform: "darwin", env: {}, home, hasExecutable: () => true,
+    runner: () => ({ status: 36, stdout: "", stderr: "The keychain is locked." }) });
+  readApiKey("LOCAL_LLM_API_KEY", { home });
+
+  await assert.rejects(
+    new LocalLlmClient(buildConfig({ endpoint: url })).chatCompletion([{ role: "user", content: "hi" }], []),
+    (error: Error) => /HTTP 401/.test(error.message) && /LOCAL_LLM_API_KEY was not sent/.test(error.message)
+      && !error.message.includes("sk-behind"),
+  );
 });
