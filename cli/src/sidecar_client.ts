@@ -186,7 +186,7 @@ interface ClientEvents {
   /** Every well-formed event the sidecar writes, `hello` included. */
   event: [event: SidecarEvent];
   /** A line that was not a protocol event (not JSON, not an object with a `type`, another version, or over 16 MiB). It is dropped. */
-  "protocol-error": [message: string];
+  "protocol-error": [message: string, requestId?: string];
   exit: [exit: SidecarExit];
 }
 
@@ -208,6 +208,8 @@ export class SidecarClient {
     cancelled?: boolean;
     /** The turn's own result or error has been taken: it can no longer fail. */
     terminal?: boolean;
+    /** Why the turn failed here. Nothing the sidecar sends for it afterwards can turn it into a success. */
+    failure?: SidecarClientError;
     /** Rejects the caller of `prompt` at once, while the turn keeps the slot until the sidecar settles it. */
     fail(error: SidecarClientError): void;
   };
@@ -321,6 +323,16 @@ export class SidecarClient {
     };
     this.activePrompt = active;
     onTurnId?.(id);
+    // Subscribe to the early-failure path before writing. A fake child (or an unusually fast transport) can
+    // synchronously deliver a malformed frame and a terminal result from the write callback; attaching the
+    // race afterwards would let the already-settled result promise win by argument order.
+    let resolveSettled!: (value: EventOf<"turn.result">) => void;
+    let rejectSettled!: (error: unknown) => void;
+    const settled = new Promise<EventOf<"turn.result">>((resolve, reject) => {
+      resolveSettled = resolve;
+      rejectSettled = reject;
+    });
+    const outcome = Promise.race([settled, early]);
     const onAbort = (): void => { if (this.activePrompt === active) this.cancel(); };
     active.signal?.addEventListener("abort", onAbort, { once: true });
     const finish = (): void => {
@@ -332,9 +344,9 @@ export class SidecarClient {
       }
       if (this.activePrompt === active) this.activePrompt = undefined;
     };
-    const settled = this.request({ type: "prompt.submit", id, text }, id, "turn.result");
+    this.request({ type: "prompt.submit", id, text }, id, "turn.result").then(resolveSettled, rejectSettled);
     settled.then(finish, finish);
-    return Promise.race([settled, early]);
+    return outcome;
   }
 
   /** The evidence receipt of the last turn. */
@@ -483,6 +495,7 @@ export class SidecarClient {
       waiting.reject(error);
     }
     if (prompt && !prompt.terminal) {
+      prompt.failure ??= error;
       prompt.fail(error);
       this.cancel();
     }
@@ -493,12 +506,17 @@ export class SidecarClient {
     const prompt = this.activePrompt;
     if (typeof id === "string" && id.length > 0) {
       this.discarded = true;
-      this.emitter.emit("protocol-error", "a malformed turn.result event was dropped");
+      this.emitter.emit("protocol-error", "a malformed turn.result event was dropped", id);
       const waiting = this.pending.get(id);
       if (!waiting) return; // another turn's result, or one already settled: nothing of this client's is affected
-      if (prompt?.id === id) prompt.terminal = true;
+      const error = new SidecarClientError("PROTOCOL_ERROR", "the sidecar sent a malformed turn.result");
+      if (prompt?.id === id) {
+        prompt.terminal = true;
+        prompt.failure ??= error;
+        prompt.turnEnd.abort();
+      }
       this.pending.delete(id);
-      waiting.reject(new SidecarClientError("PROTOCOL_ERROR", "the sidecar sent a malformed turn.result"));
+      waiting.reject((prompt?.id === id && prompt.failure) || error);
       return;
     }
     // No id: whose turn ended cannot be told. A running turn would keep the slot for ever, so stop the sidecar.
@@ -531,7 +549,7 @@ export class SidecarClient {
     }
     if ((raw as { type?: unknown }).type === "approval.request" && !isApprovalRequest(raw as Record<string, unknown>)) {
       const malformed = raw as Record<string, unknown>;
-      this.emitter.emit("protocol-error", "a malformed approval.request event was dropped");
+      this.emitter.emit("protocol-error", "a malformed approval.request event was dropped", typeof malformed.turn_id === "string" && malformed.turn_id.length > 0 ? malformed.turn_id : undefined);
       if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
       else if (this.activePrompt) this.cancel();
       return;
@@ -561,7 +579,12 @@ export class SidecarClient {
         this.cancel();
       }
     }
-    else this.settle(event);
+    else {
+      const failed = this.activePrompt?.failure ? this.activePrompt.id : undefined;
+      this.settle(event);
+      // A failed turn's later frames still release its slot above, but reach no subscriber.
+      if (failed !== undefined && (("turn_id" in event && event.turn_id === failed) || (event.type === "error" && event.id === failed))) return;
+    }
     this.emitter.emit("event", event);
   }
 
@@ -570,7 +593,11 @@ export class SidecarClient {
     const waiting = typeof id === "string" ? this.pending.get(id) : undefined;
     if (!waiting || typeof id !== "string") return;
     if (this.activePrompt?.id === id && (event.type === "error" || event.type === waiting.answer)) this.activePrompt.terminal = true;
-    if (event.type === "error") {
+    const failure = this.activePrompt?.id === id ? this.activePrompt.failure : undefined;
+    if (failure && (event.type === "error" || event.type === waiting.answer)) {
+      this.pending.delete(id);
+      waiting.reject(failure);
+    } else if (event.type === "error") {
       this.pending.delete(id);
       waiting.reject(new SidecarClientError(event.code, String(event.message)));
     } else if (event.type === waiting.answer) {
@@ -600,14 +627,15 @@ export class SidecarClient {
     let onTurnEnd: (() => void) | undefined;
     let decision: unknown = "deny";
     try {
-      const handlerPromise = Promise.resolve().then(() => handler(request));
       decision = await new Promise<unknown>((resolve) => {
         const settleDeny = () => resolve("deny");
         onAbort = settleDeny;
         onTurnEnd = settleDeny;
         prompt.signal?.addEventListener("abort", onAbort, { once: true });
         prompt.turnEnd.signal.addEventListener("abort", onTurnEnd, { once: true });
-        handlerPromise.then(resolve, settleDeny);
+        // Called in the same step as the turn-lifetime check above: a deferred call could start user code for a turn
+        // cancelled in between. The listeners are already in place for a handler that cancels.
+        new Promise<unknown>((answer) => answer(handler(request))).then(resolve, settleDeny);
       });
     } catch {
       decision = "deny";
