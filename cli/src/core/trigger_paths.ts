@@ -40,17 +40,17 @@ export function globToRegExp(glob: string): RegExp {
     if (ch === "*") {
       if (glob[i + 1] === "*") {
         if (glob[i + 2] === "/") {
-          source += "(?:.*/)?";
+          source += "(?:[\\s\\S]*/)?";
           i += 2;
         } else {
-          source += ".*";
+          source += "[\\s\\S]*";
           i += 1;
         }
       } else source += "[^/]*";
     } else if (ch === "?") source += "[^/]";
     else source += ch.replace(/[.+^$|\\]/g, "\\$&");
   }
-  return new RegExp(`^${source}$`);
+  return new RegExp(`^${source}$(?![\\s\\S])`, "u");
 }
 
 /** The directories a glob needs watched, as the segments to start from and how deep to go below them. */

@@ -20,6 +20,7 @@ import {
   ProviderStreamError,
   stateDigest,
   textOf,
+  withSystemNotice,
   type NativeFinish,
   type NativeRequest,
   type NativeRequestInput,
@@ -70,7 +71,7 @@ export function buildGeminiRequest(input: NativeRequestInput): NativeRequest {
     if (m.role === "system") {
       const t = textOf(m.content);
       if (!seenNonSystem) systemParts.push(t);
-      else if (t) push("user", [{ text: `[System notice]\n${t}` }]);
+      else if (t) push("user", [{ text: withSystemNotice(t) }]);
       continue;
     }
     seenNonSystem = true;

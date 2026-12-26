@@ -79,3 +79,19 @@ test("a server that never ends its progress cannot hold the call past its timeou
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("progress distinguishes numeric, string and long tokens until all have ended", async () => {
+  const { open, publish } = await import("./helpers/lsp_scripted.js");
+  const tokens = [1, "1", "x".repeat(200) + "a", "x".repeat(200) + "b"];
+  const event = (token: unknown, kind: string) => ({ method: "$/progress", params: { token, value: { kind } } });
+  const s = open({ on: {
+    "textDocument/didOpen": [publish([]), ...tokens.map(t => event(t, "begin")), event(1, "end"), event("unknown", "end")],
+    "test/release": tokens.slice(1).map(t => event(t, "end")),
+  } }, { "a.ts": "x" }, { awaitProgress: true, timings: { coldStartMs: 0, quietMs: 20 } });
+  try {
+    assert.equal((await s.mgr.diagnostics("a.ts", 300)).status, "unavailable");
+    const client = await s.client();
+    await client.sendRequest("test/release", {});
+    assert.equal((await s.mgr.diagnostics("a.ts", 3000)).status, "ok");
+  } finally { await s.close(); }
+});

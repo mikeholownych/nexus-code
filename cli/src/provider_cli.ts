@@ -6,6 +6,7 @@ import type { Command } from "commander";
 import { randomUUID } from "node:crypto";
 import pc from "picocolors";
 import { InferenceError, LocalLlmClient, operatorSetting } from "./client.js";
+import { connectionOf } from "./model_catalog.js";
 import { buildConfig } from "./config.js";
 import { baseUrlSetting, allProviders, disclosureClass, providerDefinition, providerIds, providerSource } from "./providers.js";
 import { snapshotCacheDate, snapshotDate } from "./core/models_snapshot.js";
@@ -380,7 +381,8 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
         const baseUrl = configuredBase || def.baseUrl;
         const base = baseUrl ? safeOriginOf(baseUrl) ?? "(invalid endpoint)" : "(set --base-url or " + baseUrlSetting(def.id) + ")";
         const found = resolveCredential(def.id, def.credentialEnv);
-        const key = found ? pc.green(`connected via ${found.source}`) : pc.yellow(`not connected (${def.credentialEnv ? `$${def.credentialEnv} or ` : ""}nexus connect ${def.id})`);
+        const connection = connectionOf(def.id);
+        const key = connection.connected ? pc.green(`connected via ${connection.source ?? "configured endpoint"}`) : pc.yellow(`not connected (${def.credentialEnv ? `$${def.credentialEnv} or ` : ""}nexus connect ${def.id})`);
         console.log(`  ${pc.bold(def.id.padEnd(11))} ${def.protocol.padEnd(19)} ${base}${providerSource(def.id) === "providers.json" ? pc.dim("  · providers.json") : providerSource(def.id) === "catalog" ? pc.dim("  · catalog") : ""}`);
         console.log(`  ${"".padEnd(11)} ${key}${def.methods.some((m) => m.unofficial) ? pc.dim("  · unofficial sign-in") : ""}`);
       }

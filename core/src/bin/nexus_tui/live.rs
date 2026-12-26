@@ -150,16 +150,15 @@ fn resolve_spec(
                 tried.push(p);
             }
         }
-        if found.is_none() {
-            if let Some(ref exe) = exe {
-                if let Some(root) = exe.ancestors().nth(4) {
-                    let p = root.join("cli/dist/sidecar.js");
-                    if p.is_file() {
-                        found = Some(p);
-                    } else {
-                        tried.push(p);
-                    }
-                }
+        if found.is_none()
+            && let Some(ref exe) = exe
+            && let Some(root) = exe.ancestors().nth(4)
+        {
+            let p = root.join("cli/dist/sidecar.js");
+            if p.is_file() {
+                found = Some(p);
+            } else {
+                tried.push(p);
             }
         }
         match found {
@@ -205,24 +204,27 @@ pub struct LiveApp {
     spec: SidecarSpec,
     sidecar: Option<Sidecar>,
     messages: mpsc::Receiver<SidecarMsg>,
+    pending_failure: Option<String>,
 }
 
 impl LiveApp {
     pub fn start(spec: SidecarSpec) -> LiveApp {
-        let (_, messages) = mpsc::channel();
+        let (_, messages) = mpsc::sync_channel(crate::sidecar::EVENT_QUEUE_CAPACITY);
         let mut app = LiveApp {
             state: LiveState::new(),
             presentation: LivePresentation::default(),
             spec,
             sidecar: None,
             messages,
+            pending_failure: None,
         };
         app.spawn();
         app
     }
 
     fn spawn(&mut self) {
-        let (sender, messages) = mpsc::channel();
+        self.pending_failure = None;
+        let (sender, messages) = mpsc::sync_channel(crate::sidecar::EVENT_QUEUE_CAPACITY);
         self.messages = messages;
         match Sidecar::spawn(&self.spec, sender) {
             Ok(sidecar) => self.sidecar = Some(sidecar),
@@ -237,11 +239,25 @@ impl LiveApp {
         }
     }
 
-    /// Applies every pending sidecar message. Returns true when the screen needs a redraw.
+    /// Apply a bounded batch so input and cancellation are serviced between bursts.
     pub fn pump(&mut self) -> bool {
         let mut changed = false;
-        while self.sidecar.is_some() {
+        if let Some(sidecar) = &self.sidecar
+            && sidecar.io_failed()
+        {
+            sidecar.stop_reading();
+            self.pending_failure
+                .get_or_insert_with(|| "The agent sidecar input pipe failed.".into());
+        }
+        for _ in 0..64 {
+            if self.sidecar.is_none() {
+                break;
+            }
             let Ok(message) = self.messages.try_recv() else {
+                if let Some(reason) = self.pending_failure.take() {
+                    self.stop(&reason, Duration::ZERO);
+                    return true;
+                }
                 break;
             };
             changed = true;
@@ -314,12 +330,20 @@ impl LiveApp {
     pub fn handle(&mut self, action: Action) -> bool {
         match action {
             Action::Send(command) => {
+                if self.pending_failure.is_some() {
+                    return true;
+                }
                 if let Some(sidecar) = self.sidecar.as_mut() {
                     if matches!(command, Command::PromptSubmit { .. }) {
                         sidecar.forget_stderr();
                     }
-                    // A failed write means the child is gone; its Closed message reports that.
-                    let _ = sidecar.send(&command);
+                    if let Err(err) = sidecar.send(&command) {
+                        // Drain already received outcomes before ending the session.
+                        sidecar.stop_reading();
+                        self.pending_failure = Some(format!(
+                            "Could not send a command to the agent sidecar: {err}"
+                        ));
+                    }
                 }
                 true
             }
@@ -739,13 +763,13 @@ fn route_burst(
 ) -> Option<Action> {
     let paste = burst_text(keys);
     for (index, &key) in keys.iter().enumerate() {
-        if !presentation.inspector_owns_input(state) {
-            if let Some(text) = &paste {
-                // burst_text emits one scalar per key, including Tab and Enter.
-                let start = text.char_indices().nth(index)?.0;
-                state.on_paste(&text[start..]);
-                return None;
-            }
+        if !presentation.inspector_owns_input(state)
+            && let Some(text) = &paste
+        {
+            // burst_text emits one scalar per key, including Tab and Enter.
+            let start = text.char_indices().nth(index)?.0;
+            state.on_paste(&text[start..]);
+            return None;
         }
         if let Some(action) = route_key(presentation, state, width, key) {
             return Some(action);

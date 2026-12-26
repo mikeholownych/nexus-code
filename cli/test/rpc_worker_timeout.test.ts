@@ -40,6 +40,64 @@ process.on("SIGTERM", () => setTimeout(() => process.exit(0), 1000));
 
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 
+test("oversized UTF-8 requests are refused before reaching the worker", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const worker = path.join(root, "size-worker");
+  const received = path.join(root, "size-received");
+  fs.writeFileSync(worker, `#!/usr/bin/env node
+const fs = require("node:fs");
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const request = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(received)}, request.method + "\\n");
+  const result = request.method === "hello"
+    ? { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false }
+    : "ok";
+  process.stdout.write(JSON.stringify({ id: request.id, result }) + "\\n");
+});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", worker, false, false, false);
+  try {
+    await bridge.ensureHandshake((bridge as any).channels.primary);
+    const processBefore = (bridge as any).channels.primary.process;
+    const rejected = await (bridge as any).executeViaRpc("write_file", { path: "large.txt", content: "é".repeat(8 * 1024 * 1024) });
+    assert.equal(rejected.success, false);
+    assert.match(rejected.error, /not started.*byte limit/);
+    assert.notEqual(rejected.outcomeUnknown, true);
+    assert.equal((bridge as any).channels.primary.process, processBefore);
+    const next = await (bridge as any).executeViaRpc("read_file", { path: "small.txt" });
+    assert.equal(next.success, true);
+    assert.deepEqual(fs.readFileSync(received, "utf8").trim().split("\n"), ["hello", "read_file"]);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("overlapping background cleanup requests run a subsequent sweep", async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const worker = {};
+  Object.defineProperty(bridge, "rpcProcess", { get: () => worker });
+  const completions: Array<(value: unknown) => void> = [];
+  Object.defineProperty(bridge, "executeViaRpc", {
+    value: (method: string) => {
+      assert.equal(method, "end_background");
+      return new Promise((resolve) => completions.push(resolve));
+    },
+  });
+  const first = bridge.endBackground();
+  const second = bridge.endBackground();
+  const third = bridge.endBackground();
+  try {
+    assert.equal(completions.length, 1);
+    completions[0]({ success: true, output: '{"ended":1}' });
+    await Promise.resolve();
+    assert.equal(completions.length, 2);
+    completions[1]({ success: true, output: '{"ended":2}' });
+    assert.deepEqual(await Promise.all([first, second, third]), [3, 3, 3]);
+  } finally {
+    Reflect.deleteProperty(bridge, "rpcProcess");
+    await bridge.shutdown();
+  }
+});
+
 test("repeated stderr bursts cannot stall worker replies", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
   const noisy = path.join(root, "noisy-worker");
   fs.writeFileSync(noisy, `#!/usr/bin/env node
@@ -400,7 +458,7 @@ process.on("SIGTERM", () => {});
   }
 });
 
-test("a timed-out blocked filesystem RPC exits the Rust worker and permits a clean restart", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
+test("a FIFO filesystem RPC is refused without retiring its Rust worker", { skip: process.platform === "win32", timeout: 20_000 }, async () => {
   const fifo = path.join(workspace, "blocked.fifo");
   const created = spawnSync("mkfifo", [fifo], { encoding: "utf8" });
   assert.equal(created.status, 0, `mkfifo failed: ${created.stderr}`);
@@ -411,20 +469,64 @@ test("a timed-out blocked filesystem RPC exits the Rust worker and permits a cle
     const channel = (bridge as any).channels.primary;
     const result = await (bridge as any).executeViaRpc("read_file", { path: "blocked.fifo", timeout_secs: 1 });
     assert.equal(result.success, false);
-    assert.equal(result.timedOut, true);
-    assert.equal(result.outcomeUnknown, true);
-    const worker = channel.retiring;
-    assert.ok(worker, "the blocked Rust worker enters retirement on the bridge deadline");
-    const exited = once(worker, "exit");
-    await exited;
-    assert.equal(channel.process, null);
+    assert.match(result.error, /regular file/);
+    assert.notEqual(result.timedOut, true, "a FIFO is refused before the RPC deadline");
+    assert.notEqual(result.outcomeUnknown, true);
+    const worker = channel.process;
+    assert.ok(worker, "the worker remains running after refusing the FIFO");
+    assert.equal(channel.retiring, null);
     assert.equal(channel.pending.size, 0);
 
     const recovered = await (bridge as any).executeViaRpc("read_file", { path: "after.txt" });
     assert.equal(recovered.success, true, recovered.error);
-    assert.notEqual(channel.process, worker);
+    assert.equal(channel.process, worker, "the existing worker remains usable after FIFO refusal");
     assert.equal(JSON.parse(recovered.output).content, "    1 | ready\n");
   } finally {
     bridge.shutdown();
+  }
+});
+
+test("client admission bounds outstanding requests before sending more", { timeout: 15_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const pending: Promise<unknown>[] = [];
+  try {
+    for (let i = 0; i < 32; i++) {
+      pending.push((bridge as any).executeViaRpc("read_file", { path: "example" }, { ignoreTurnSignal: true }));
+    }
+    const channel = (bridge as any).channels.primary;
+    const deadline = Date.now() + 5000;
+    while (channel.pending.size < 32 && Date.now() < deadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.equal(channel.pending.size, 32);
+    const refused = await (bridge as any).executeViaRpc("read_file", { path: "example" }, { ignoreTurnSignal: true });
+    assert.equal(refused.success, false);
+    assert.match(refused.error, /not started|client busy/);
+    assert.equal(channel.pending.size, 32);
+  } finally {
+    bridge.shutdown();
+    await Promise.allSettled(pending);
+  }
+});
+
+test("shutdown does not restart a worker for a queued background sweep", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  try {
+    const channel = (bridge as any).channels.primary;
+    await bridge.ensureHandshake(channel);
+    const worker = channel.process;
+    const exited = once(worker, "exit");
+    const startsBefore = fs.readFileSync(starts, "utf8");
+    const first = bridge.endBackground();
+    const second = bridge.endBackground();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.equal(channel.pending.size, 1);
+    await bridge.shutdown();
+    assert.deepEqual(await Promise.all([first, second]), [0, 0]);
+    await exited;
+    assert.equal(channel.process, null);
+    assert.equal(fs.readFileSync(starts, "utf8"), startsBefore);
+  } finally {
+    await bridge.shutdown();
   }
 });

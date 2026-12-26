@@ -151,6 +151,13 @@ export async function readSse(
   }
 }
 
+/** Label prepended when a mid-conversation system message is projected as a user-role notice. */
+export const SYSTEM_NOTICE_PREFIX = "[System notice]\n";
+
+export function withSystemNotice(text: string): string {
+  return text.startsWith(SYSTEM_NOTICE_PREFIX) ? text : `${SYSTEM_NOTICE_PREFIX}${text}`;
+}
+
 export function stateDigest(items: unknown[]): string {
   return createHash("sha256").update(JSON.stringify(items)).digest("hex");
 }
@@ -187,7 +194,7 @@ export function argumentsObject(args: string | undefined): Record<string, unknow
 }
 
 export function num(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 }
 
 /**

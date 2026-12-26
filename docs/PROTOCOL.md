@@ -51,19 +51,25 @@ The sidecar sets no limit on the length of a line it reads. It does limit some c
 
 Commands may be sent at any time after `hello`, including while a turn runs. The sidecar handles them in the order received.
 
+### Child detail
+
+Send `child.subscribe` with a `key` containing `session`, `parent` and `child`. The sidecar returns a `child.snapshot` and then `child.detail` events for that key. Send `child.unsubscribe` with the same key to stop delivery. Subscribing again retrieves the current snapshot after a gap or reconnect.
+
+Each event has a sequence number increasing within its key. Snapshots contain up to 128 events and 64 KiB of serialized data, the latest decision fields, and a `lost` flag indicating omitted history. Text is sanitized and bounded before storage. History is session scoped and may be unavailable after eviction or a sidecar restart.
+
 ## Socket transport
 
 Experimental, and off by default. `sidecar.js --listen` binds a unix domain socket in addition to stdio. The process that started the sidecar keeps stdio and remains its owner: closing its stdin still shuts the sidecar down, and it keeps every command it has today. Other clients, as many as eight connections at once, attach to the same session through the socket. A sidecar started without `--listen` binds nothing and answers an `attach` line with `BAD_REQUEST`. `--listen` is refused (non-zero exit, nothing bound) when the session approves everything (`-y`, `--mode auto`) and when the socket directory lies inside the workspace, which the model can read.
 
 **Where.** After `hello` and `session.state`, the sidecar prints one stdout line, `{"v":1,"type":"listening","socket":"<path>","descriptor":"<path>","pid":N}`. It is a launcher line, not an event of the schema, and it never carries the token. The socket and a descriptor file sit in a private directory: `$XDG_RUNTIME_DIR/nexus` when that variable is an absolute path to a directory only this user can use, otherwise `/tmp/nexus-sockets-<uid>`. The directory is created with mode 0700 and refused, never repaired, when it is a symlink, owned by another user or open to group or others. The socket is mode 0600. The descriptor is a 0600 file, `{"format":"nexus-socket/1","socket":"<path>","token":"<64 hex>","pid":N,"started_at":"<ISO time>"}`, and the token (32 random bytes) is new for every start. A client reads it as the hub does: a regular file owned by this user, mode 0600, at most 4 KiB. Node cannot read the peer's uid from a unix socket, so the 0700 directory and the 0600 socket are the access boundary, and the token is checked on top of it.
 
-**Attach.** The first line of a connection must be `{"v":1,"type":"attach","id":"<id>","token":"<64 hex>","role":"control"|"observe"}` and must arrive within 2 seconds, in at most 4,096 bytes. At most 4 connections may be waiting to attach; another is told `BUSY` and closed. The sidecar compares the token in constant time and parses nothing else before it has matched. Every failure (a wrong, missing, malformed or differently cased token, a bad role, a first line that is not an attach, silence, a long line) gets the same single line, `{"v":1,"type":"error","code":"UNAUTHORIZED","message":"attach refused"}`, and the connection ends; the reason is never given. A success is answered `{"v":1,"type":"attached","id":"<id>","connection":"c<N>","role":"<role>"}`, followed by `hello` and the current `session.state` and, for the controller, the open `approval.request` again with its original id. Events from before the attach are not replayed. After that the stream is the same lines every client sees: every event the sidecar emits goes to stdio and to every attached socket client, and a response goes to all of them.
+**Attach.** The first line of a connection must be `{"v":1,"type":"attach","id":"<id>","token":"<64 hex>","role":"control"|"observe"}` and must arrive within 2 seconds, in at most 4,096 bytes. At most 4 connections may be waiting to attach; another is told `BUSY` and closed. The sidecar compares the token in constant time and parses nothing else before it has matched. Every failure (a wrong, missing, malformed or differently cased token, a bad role, a first line that is not an attach, silence, a long line) gets the same single line, `{"v":1,"type":"error","code":"UNAUTHORIZED","message":"attach refused"}`, and the connection ends; the reason is never given. A success is answered `{"v":1,"type":"attached","id":"<id>","connection":"c<N>","role":"<role>"}`, followed by `hello` and the current `session.state` and, for the controller, the open `approval.request` again with its original id. Events from before the attach are not replayed. After that, events go to stdio and attached clients. Child detail events and snapshots go only to the controller, keeping their contents private from observers.
 
 **Roles.**
 
 - At most one `control` client. A second one is told `BUSY` ("another client controls this session") and closed; it may attach once the first has gone. When the controller disconnects, the turn and a pending approval carry on; the next controller is shown the approval and may answer it.
 - Any number of `observe` clients. An observer may send `initialize` and nothing else: any other command gets `NOT_CONTROLLER` and is not run.
-- The controller may send `initialize`, `prompt.submit`, `steer`, `cancel`, `approve` (once only), `deny`, `receipt` and `tool.detail`: what it takes to drive a turn, give a person's yes or no to one approval, and read results. That is the complete list.
+- The controller may send `initialize`, `prompt.submit`, `steer`, `cancel`, `approve` (once only), `deny`, `receipt`, `tool.detail`, `child.subscribe` and `child.unsubscribe`: what it takes to drive a turn, give a person's yes or no to one approval, and read results. That is the complete list.
 - While the session approves everything, `prompt.submit` and `steer` get `NOT_PERMITTED` and are not run. This covers a session switched to auto, or given allow-always, from stdio after start: nothing would ask a person before the work ran. `cancel`, `deny`, `receipt` and `tool.detail` still work.
 - Everything that could raise the session's authority or change Nexus's configuration is `NOT_PERMITTED` for every socket client and is not run: `approve` with `always: true` (allow-always, which would also switch the session to auto approval), every `slash` command (so no `/mode auto`, no `!` shell, no `/cd`), `answer` and `checkpoint.choice` (a decision about a requirement, or to persist sensitive content in a checkpoint, belongs to the owner on stdio), `models.list`, `model.select`, `provider.connect`, `provider.cancel`, `provider.local-cancel`, `provider.disconnect` and `shutdown`. The refusal is explicit, and the approval stays open for an answer of "once". Managed policy and the approval mode are as the process started with them; the socket changes neither.
 - `initialize` is answered per connection by the socket layer and is never passed to the sidecar; a second one on a connection is `BAD_REQUEST`. Experimental features are not offered over the socket.
@@ -126,6 +132,8 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | `deny` | `id` | No to the pending `approval.request` with this `id`: the call does not run. `NO_PENDING_APPROVAL` when no such request is open. |
 | `answer` | `id`, `option`, `question` | The operator's decision (`option`: `approve` or `decline`) on the question a turn ended with (`question`: the 12-hex-character id in `turn.needsInput`). Recorded now, applied when the next turn reaches that decision; acknowledged with a `notice`. |
 | `checkpoint.choice` | `choice`, `id` | The answer to the pending `checkpoint.choice.request` with this `id`. `NOT_FOUND` when none is open; `BAD_REQUEST` when the choice is not offered. |
+| `child.subscribe` | `key` | Subscribe to one keyed child record; the server sends its current `child.snapshot` and subsequent `child.detail` events. |
+| `child.unsubscribe` | `key` | Stop receiving updates for this child key. |
 | `slash` | `args`, `command`, `id` | Run a command of the catalogue `hello.commands` (`command` is its name, with or without the leading slash; `args` as typed). Answered with `slash.result`. |
 | `tool.detail` | `evidence`, `id` | Ask for the full record of the tool call whose `tool.start` carried this `evidence`. Answered with the `tool.detail` event, or `NOT_FOUND`. |
 | `receipt` | `id` | Ask for the evidence receipt of the last turn. Answered with the `receipt` event. |
@@ -160,6 +168,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `detail_capped`, `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
 | `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
+| `child.detail` | `event` | One bounded event from a subscribed child, with its key, sequence, kind and text. |
+| `child.snapshot` | `snapshot` | Current bounded child history and decisions for a subscribed key. |
 | `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. Optional: `receipt_id`, `usage`. |
 | `slash.result` | `command`, `id`, `output`, `success` | Outcome of a `slash` command. Optional: `format`, `composer`, `clipboard`, `prompt` (the command started a turn whose events follow under the same id). |
 | `notice` | `text` | A message for the operator. A later notice with the same `key` replaces the earlier one. Optional: `key`, `detail`. |
@@ -202,6 +212,8 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 |---|---|
 | `answer` | `answer` |
 | `checkpoint.choice` | `checkpoint.choice`, the reply to `checkpoint.choice.request` |
+| `child.subscribe` | `child.subscribe`, answered with `child.snapshot` |
+| `child.unsubscribe` | `child.unsubscribe` |
 | `gate.status` | `gate.status` |
 | `model.select` | `model.select`, answered with `model.result` |
 | `models.list` | `models.list`, answered with `models.catalog` |
@@ -227,7 +239,7 @@ A real session, replayed by the test suite from `cli/test/fixtures/wire/turn.jso
 
 <!-- example: turn -->
 ```text
-S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
+S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","child.subscribe","child.unsubscribe","gate.status","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 C: {"v":1,"type":"prompt.submit","id":"t1","text":"what is here?"}
 S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}

@@ -356,6 +356,18 @@ test("the subject is found by its exact id only", () => {
   assert.equal(auditExitCode("usage"), 2);
 });
 
+test("audit export resolves a session alias to its unique physical envelope", () => {
+  const session = savedSubject({ store: "sessions", diff: false, state: { title: "alias session" } });
+  const file = path.join(session.storeDir, `${session.id}.json`);
+  const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  raw.sessionId = "logical-session-alias";
+  raw.id = "logical-session-alias";
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const exported = exportChecked(session.request({ id: "logical-session-alias", store: "sessions" }));
+  assert.equal(exported.written.manifest.subject.store, "sessions");
+  assert.equal(JSON.parse(bundleTexts(exported.written.dir)["session/export.json"]).id, "logical-session-alias");
+});
+
 test("an id that is not a persistence name is a usage error, and no path is built from it", () => {
   const subject = savedSubject();
   fs.writeFileSync(path.join(subject.root, "state", "x.json"), fs.readFileSync(path.join(subject.storeDir, `${subject.id}.json`)));

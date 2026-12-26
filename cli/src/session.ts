@@ -13,6 +13,7 @@ import {
   CorruptStateError,
   TaskStateReadError,
   UnsupportedSchemaVersionError,
+  isTaskStateRecordFile,
 } from "./core/state.js";
 import { readWorktreeDestination, type WorktreeDestination } from "./core/state_schema.js";
 import { withStateStoreGuard } from "./core/state_store_guard.js";
@@ -28,6 +29,10 @@ import { buildSessionContextInventory, isContextInventorySnapshot, isInferenceCo
 
 const MAX_SESSION_ARCHIVE_SCAN_ENTRIES = 100_000;
 
+function safeMtime(file: string): number | undefined {
+  try { return fs.statSync(file).mtimeMs; } catch { return undefined; }
+}
+
 // Re-export core state primitives
 export * from "./core/state.js";
 
@@ -41,6 +46,14 @@ export class AmbiguousSessionResumeError extends Error {
     this.candidates = candidates;
   }
 }
+
+export class SessionIdentityMismatchError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "SessionIdentityMismatchError";
+  }
+}
+
 
 /**
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
@@ -174,15 +187,14 @@ function retainedCompactions(committed: string[], read: ArchiveRead<ChatMessage>
 }
 
 export class SessionManager {
+  private static reservedPersistenceId(id: string): boolean {
+    const clean = id.replace(/\.json$/, "");
+    return clean === "index" || id.endsWith(".json") ||
+      clean.endsWith(".diff-ledger") || clean.endsWith(".review-snapshot") || clean.endsWith(".review-ledger");
+  }
+
   private static isSessionRecordFile(file: string): boolean {
-    return (
-      file.endsWith(".json")
-      && file !== "index.json"
-      && !file.startsWith(".corrupt-")
-      && !file.endsWith(".diff-ledger.json")
-      && !file.endsWith(".review-snapshot.json")
-      && !file.endsWith(".review-ledger.json")
-    );
+    return isTaskStateRecordFile(file);
   }
 
   private sessionsDir: string;
@@ -232,36 +244,46 @@ export class SessionManager {
     if (selectedWorkspace) this.stateManager.setWorkspacePaths([selectedWorkspace]);
     const taskId = session.taskId || session.id;
     const sessionId = session.sessionId || session.id;
+    if (SessionManager.reservedPersistenceId(session.id) || SessionManager.reservedPersistenceId(taskId)) {
+      throw new Error(`Session id '${session.id}' conflicts with a reserved state metadata file`);
+    }
     const workspace = session.workspace || session.workspacePath || process.cwd();
+    let previous: DurableTaskState | undefined;
+    if (this.stateManager.hasTaskState(taskId)) {
+      previous = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : undefined);
+    }
+    const now = new Date().toISOString();
 
     const fullState: SessionData = {
-      schemaVersion: session.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
+      ...(previous ?? {} as DurableTaskState),
+      ...session,
+      schemaVersion: session.schemaVersion || previous?.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
       taskId,
       sessionId,
       id: sessionId,
-      title: session.title || "Active Session",
+      title: session.title || previous?.title || "Active Session",
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
-      createdAt: session.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      status: session.status || "in_progress",
-      activePlan: session.activePlan || [],
-      milestones: session.milestones || [],
-      worktreeBinding: session.worktreeBinding || null,
-      candidateId: session.candidateId || null,
-      candidateIdentity: session.candidateIdentity || null,
-      validationReceipts: session.validationReceipts || [],
-      currentOperation: session.currentOperation || null,
-      ...(Array.isArray(session.unresolvedOperations) ? { unresolvedOperations: session.unresolvedOperations } : {}),
-      ...(Array.isArray(session.decisionHistory) ? { decisionHistory: session.decisionHistory } : {}),
-      ...(Array.isArray(session.operationHistory) ? { operationHistory: session.operationHistory } : {}),
+      createdAt: session.createdAt || previous?.createdAt || now,
+      updatedAt: now,
+      status: session.status || previous?.status || "in_progress",
+      activePlan: session.activePlan ?? previous?.activePlan ?? [],
+      milestones: session.milestones ?? previous?.milestones ?? [],
+      worktreeBinding: session.worktreeBinding !== undefined ? session.worktreeBinding : previous?.worktreeBinding ?? null,
+      candidateId: session.candidateId !== undefined ? session.candidateId : previous?.candidateId ?? null,
+      candidateIdentity: session.candidateIdentity !== undefined ? session.candidateIdentity : previous?.candidateIdentity ?? null,
+      validationReceipts: session.validationReceipts ?? previous?.validationReceipts ?? [],
+      currentOperation: session.currentOperation !== undefined ? session.currentOperation : previous?.currentOperation ?? null,
+      ...(session.unresolvedOperations !== undefined ? { unresolvedOperations: session.unresolvedOperations } : previous?.unresolvedOperations !== undefined ? { unresolvedOperations: previous.unresolvedOperations } : {}),
+      ...(session.decisionHistory !== undefined ? { decisionHistory: session.decisionHistory } : previous?.decisionHistory !== undefined ? { decisionHistory: previous.decisionHistory } : {}),
+      ...(session.operationHistory !== undefined ? { operationHistory: session.operationHistory } : previous?.operationHistory !== undefined ? { operationHistory: previous.operationHistory } : {}),
       // Present-or-absent, not defaulted: an explicit null is a recorded "none", and absence must not invent a value.
       ...(session.providerRecovery !== undefined ? { providerRecovery: session.providerRecovery } : {}),
       ...(session.operation !== undefined ? { operation: session.operation } : {}),
       ...(session.changeBaseline !== undefined ? { changeBaseline: session.changeBaseline } : {}),
-      messages: session.messages || [],
+      messages: session.messages ?? previous?.messages ?? [],
       contextInventory: isContextInventorySnapshot(session.contextInventory) &&
           (!session.contextInventory.sessionId || session.contextInventory.sessionId === sessionId) &&
           (!session.contextInventory.workspace || path.resolve(session.contextInventory.workspace) === path.resolve(workspace))
@@ -270,12 +292,12 @@ export class SessionManager {
       ...(Array.isArray(session.inferenceContextManifests)
         ? { inferenceContextManifests: session.inferenceContextManifests.filter(isInferenceContextManifest).slice(-24).map((manifest) => ({ ...manifest, sessionId })) }
         : {}),
-      ...(session.pinned !== undefined ? { pinned: session.pinned } : {}),
+      ...(session.pinned !== undefined ? { pinned: session.pinned } : previous?.pinned !== undefined ? { pinned: previous.pinned } : {}),
       ...(session.unverifiedChangesPending !== undefined ? { unverifiedChangesPending: session.unverifiedChangesPending } : {}),
-      durableNotes: session.durableNotes,
-      compactionProvenance: session.compactionProvenance,
-      cognitiveRouting: session.cognitiveRouting,
-      tokenStats: session.tokenStats,
+      durableNotes: session.durableNotes ?? previous?.durableNotes,
+      compactionProvenance: session.compactionProvenance ?? previous?.compactionProvenance,
+      cognitiveRouting: session.cognitiveRouting ?? previous?.cognitiveRouting,
+      tokenStats: session.tokenStats ?? previous?.tokenStats,
       ...(session.lastTurn !== undefined ? { lastTurn: session.lastTurn } : {}),
       ...(session.objective !== undefined ? { objective: session.objective } : {}),
       ...(session.findings !== undefined ? { findings: session.findings } : {}),
@@ -311,50 +333,37 @@ export class SessionManager {
   private resolveResumeIdLocked(prefix: string): string | null {
     const cleanId = prefix.replace(/\.json$/, "");
     if (!cleanId) return null;
-
-    // 1. Exact match check against session file on disk
-    const exactFilePath = path.join(this.sessionsDir, `${cleanId}.json`);
-    if (fs.existsSync(exactFilePath)) {
-      return cleanId;
-    }
+    if (SessionManager.reservedPersistenceId(cleanId)) return null;
 
     if (!fs.existsSync(this.sessionsDir)) return null;
 
-    // 2. Gather candidates for prefix matching
-    const candidates = new Set<string>();
-    const files = fs.readdirSync(this.sessionsDir);
-    for (const file of files) {
+    // Resolve aliases from live envelopes. One physical record gets one vote,
+    // even when its task, session and compatibility IDs all match the prefix.
+    const matches = new Map<string, boolean>();
+    for (const file of fs.readdirSync(this.sessionsDir)) {
       if (!SessionManager.isSessionRecordFile(file)) continue;
-      const id = file.replace(/\.json$/, "");
-      if (id === cleanId) {
-        return id;
-      }
-      if (id.startsWith(cleanId)) {
-        candidates.add(id);
-      }
-    }
-
-    // Also check index entries in case IDs differ
-    const indexPath = this.getIndexPath();
-    if (fs.existsSync(indexPath)) {
+      const physicalId = file.slice(0, -".json".length);
+      let raw: Record<string, unknown>;
       try {
-        const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-        if (raw && typeof raw.sessions === "object") {
-          for (const key of Object.keys(raw.sessions)) {
-            const entry = raw.sessions[key];
-            const sid = entry?.id || entry?.cleanId || key;
-            if (sid === cleanId || key === cleanId) {
-              return sid;
-            }
-            if (sid.startsWith(cleanId)) {
-              candidates.add(sid);
-            }
-          }
-        }
-      } catch {}
+        const parsed: unknown = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, file), "utf8"));
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+        raw = parsed as Record<string, unknown>;
+      } catch {
+        if (physicalId === cleanId || physicalId.startsWith(cleanId)) matches.set(physicalId, physicalId === cleanId);
+        continue;
+      }
+      if (!raw || typeof raw !== "object" || Array.isArray(raw)) continue;
+      const aliases = new Set([physicalId, raw.taskId, raw.sessionId, raw.id]
+        .filter((value): value is string => typeof value === "string" && value.length > 0)
+        .map(value => value.replace(/\.json$/, "")));
+      const exact = aliases.has(cleanId);
+      if (exact || [...aliases].some(alias => alias.startsWith(cleanId))) {
+        matches.set(physicalId, exact);
+      }
     }
-
-    const candidateList = Array.from(candidates).sort();
+    const exact = [...matches].filter(([, isExact]) => isExact).map(([physicalId]) => physicalId);
+    if (exact.length === 1) return exact[0];
+    const candidateList = [...matches.keys()].sort();
     if (candidateList.length === 1) {
       return candidateList[0];
     }
@@ -400,6 +409,7 @@ export class SessionManager {
         err instanceof CorruptStateError ||
         err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
+        err instanceof SessionIdentityMismatchError ||
         err instanceof AmbiguousSessionResumeError
       ) {
         throw err;
@@ -411,6 +421,20 @@ export class SessionManager {
   /**
    * Recovers a session, validating candidate state on disk and detecting interrupted operations.
    */
+  /** Recover the same identity that was loaded before any surface changes its active session. */
+  public recoverLoadedSession(session: SessionData, options: TaskRecoveryOptions): TaskRecoveryResult {
+    if (!Array.isArray(session.messages)) throw new Error(`Session ${session.id} is unreadable: it has no message list.`);
+    const recovery = this.recoverSession(session.id, options);
+    if (!recovery) throw new Error(`Session ${session.id} could not be recovered from its durable state.`);
+    if (recovery.state.sessionId !== session.id || recovery.state.taskId !== session.taskId) {
+      throw new SessionIdentityMismatchError("The recovered session identity differs from the loaded record.");
+    }
+    if (session.worktreeBinding && !recovery.state.worktreeBinding) {
+      throw new Error(`Session ${session.id} records a worktree binding that its durable state does not contain.`);
+    }
+    return recovery;
+  }
+
   public recoverSession(
     sessionId: string,
     options?: TaskRecoveryOptions
@@ -432,12 +456,14 @@ export class SessionManager {
       const workspacePath = this.workspacePathFromSessionFile(targetId);
       return this.stateManager.recoverTaskState(targetId, {
         ...options,
-        workspacePaths: workspacePath ? [workspacePath] : undefined,
+        workspacePaths: options?.workspacePaths ?? (workspacePath ? [workspacePath] : undefined),
       });
     } catch (err: any) {
       if (
         err instanceof CorruptStateError ||
+        err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
+        err instanceof SessionIdentityMismatchError ||
         err instanceof AmbiguousSessionResumeError
       ) {
         throw err;
@@ -635,9 +661,35 @@ export class SessionManager {
   }
 
   public getLatestSession(): SessionData | null {
-    const list = this.listSessions();
-    if (list.length === 0) return null;
-    return this.loadSession(list[0].id);
+    if (!fs.existsSync(this.sessionsDir)) return null;
+    const selected = this.currentSelectedWorkspace();
+    let previousIndex: SessionIndexData | undefined;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.getIndexPath(), "utf8"));
+      if (raw?.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)) previousIndex = raw;
+    } catch {}
+    const index = this.rebuildIndex();
+    const files = fs.readdirSync(this.sessionsDir)
+      .filter(SessionManager.isSessionRecordFile)
+      .map(file => ({ file, physicalId: file.slice(0, -".json".length), mtime: safeMtime(path.join(this.sessionsDir, file)) }))
+      .filter(entry => entry.mtime !== undefined)
+      .sort((a, b) => b.mtime! - a.mtime!);
+    for (const entry of files) {
+      let workspace: unknown;
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, entry.file), "utf8"));
+        workspace = raw?.workspacePath ?? raw?.workspace;
+      } catch {
+        workspace = index.sessions[entry.physicalId]?.workspace ?? previousIndex?.sessions?.[entry.physicalId]?.workspace;
+        if (!selected || (typeof workspace === "string" && selected.matches(workspace))) {
+          return this.loadSession(entry.physicalId);
+        }
+        continue;
+      }
+      if (selected && (typeof workspace !== "string" || !selected.matches(workspace))) continue;
+      return this.loadSession(entry.physicalId);
+    }
+    return null;
   }
 
   public getSessionsDir(): string {
@@ -783,7 +835,9 @@ export class SessionManager {
     if (fs.existsSync(indexPath)) {
       try {
         const raw = JSON.parse(fs.readFileSync(indexPath, "utf-8"));
-        if (raw && raw.version === 1 && typeof raw.sessions === "object") {
+        if (raw && raw.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions) &&
+            Object.values(raw.sessions as Record<string, unknown>).every((entry: unknown) => entry !== null && typeof entry === "object" &&
+              "id" in entry && typeof entry.id === "string" && "cleanId" in entry && typeof entry.cleanId === "string" && "mtime" in entry && Number.isFinite(entry.mtime))) {
           index = raw as SessionIndexData;
         }
       } catch {
@@ -817,7 +871,7 @@ export class SessionManager {
         const fullPath = path.join(this.sessionsDir, file);
         try {
           const stat = fs.statSync(fullPath);
-          if (!existing || stat.mtimeMs > existing.mtime) {
+          if (!existing || stat.mtimeMs !== existing.mtime) {
             const content = fs.readFileSync(fullPath, "utf-8");
             const data = JSON.parse(content);
             index.sessions[cleanId] = {
@@ -832,7 +886,12 @@ export class SessionManager {
             };
             dirty = true;
           }
-        } catch {}
+        } catch {
+          if (existing) {
+            delete index.sessions[cleanId];
+            dirty = true;
+          }
+        }
       }
 
       if (dirty) {
@@ -862,7 +921,7 @@ export class SessionManager {
       return selected;
     }
     const value = raw?.workspacePath || raw?.workspace;
-    if (typeof value !== "string") throw new Error("Session record has no workspace identity");
+    if (typeof value !== "string") throw new SessionIdentityMismatchError("Session record has no workspace identity");
     if (selected.matches(value) && (!raw?.workspacePath || raw.workspacePath === selected.value) &&
         (!raw?.workspace || raw.workspace === selected.value)) {
       this.stateManager.setWorkspacePaths([selected]);
@@ -883,7 +942,7 @@ export class SessionManager {
         return repository;
       }
     }
-    throw new Error("Session workspace does not match the application's selected workspace or a valid bound worktree in that repository");
+    throw new SessionIdentityMismatchError("Session workspace does not match the application's selected workspace or a valid bound worktree in that repository");
   }
 
   private currentSelectedWorkspace(): WorkspacePath | undefined {

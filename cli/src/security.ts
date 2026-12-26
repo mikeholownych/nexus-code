@@ -1,4 +1,5 @@
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { createHash } from "node:crypto";
 import { egressPolicyFromEnv, type EgressPolicy } from "./core/egress_policy.js";
@@ -265,6 +266,21 @@ function realSpelling(target: string): string {
   }
 }
 
+/**
+ * Memory stores are operator-controlled context: model file tools must not write project or operator memory
+ * (including when the operator home is inside the workspace or either root is reached through a symlink).
+ */
+function memoryRootPaths(workspace: string): string[] {
+  const ws = path.resolve(workspace);
+  const home = process.env.HOME ? path.resolve(process.env.HOME) : os.homedir();
+  const roots = [path.join(ws, ".nexus", "memory"), path.join(home, ".nexus", "memory")];
+  const expanded = roots.flatMap((root) => {
+    const real = realSpelling(root);
+    return real === root ? [root] : [root, real];
+  });
+  return [...new Set(expanded)];
+}
+
 function operatorPluginPaths(): string[] {
   const config = path.dirname(extensionTrustStorePath());
   // The home directory as the store's own path gives it (`~/.config/nexus`).
@@ -507,7 +523,10 @@ export class SecurityManager {
     return {
       blockedCommands: [...DEFAULT_BLOCKED_COMMANDS, ...loaded.project.blockedCommandPatterns],
       // PA-3: the task-state directory holds goal state, caps and stall counts; the agent must not edit its own limits.
-      protectedPaths: [...DEFAULT_PROTECTED_PATHS, runnerRoot(), ...taskStatePaths(), ...hookTrustFiles(), ...operatorPluginPaths(), ...effective.paths.protected.values],
+      protectedPaths: [...new Set([
+        ...DEFAULT_PROTECTED_PATHS, runnerRoot(), ...taskStatePaths(), ...hookTrustFiles(), ...operatorPluginPaths(),
+        ...memoryRootPaths(this.workspace), ...memoryRootPaths(workspace), ...effective.paths.protected.values,
+      ])],
       allowedDomains: projectDomains ? (projectDomains.length > 0 ? [...projectDomains] : [NO_HOST]) : undefined,
       verificationPaths: {
         mode: effectiveVerificationMode(effective).value,
