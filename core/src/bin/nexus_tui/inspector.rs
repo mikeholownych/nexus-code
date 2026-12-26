@@ -280,19 +280,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     }
 
     // Rules and memory take rows only while the sections below, the receipt and any waiver keep theirs.
-    let reserve = if data.waiver.is_some() { 9 } else { 6 };
+    let plan_rows = (data.plan.len() as u16
+        + if data.children.is_empty() {
+            1
+        } else {
+            2 + data.children.len() as u16
+        })
+    .clamp(2, 6);
+    let status_rows = if data.waiver.is_some() { 9 } else { 6 };
+    let reserve = plan_rows + 2 + status_rows;
     let mut lines = Vec::new();
     if let Some(rules) = data.rules
-        && inner.height >= reserve + 4
+        && inner.height > reserve
     {
         lines.push(rules_line(rules, inner.width));
     }
     if let Some(memory) = data.memory {
         let used = lines.len() as u16;
         let detail = memory_lines(memory, inner.width);
-        if inner.height >= reserve + 8 + used + detail.len() as u16 {
+        if inner.height >= reserve + used + detail.len() as u16 {
             lines.extend(detail);
-        } else if inner.height >= reserve + 4 + used {
+        } else if inner.height > reserve + used {
             lines.push(memory_line(memory, inner.width));
         }
     }
@@ -310,14 +318,6 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     // Unknown is not zero: an older sidecar or missing history reports no totals, and that must not read as "clean".
     let no_files = data.files.is_empty() && data.totals.is_none_or(|t| t.total == 0);
     let confirmed_empty = data.files.is_empty() && data.totals.is_some_and(|t| t.total == 0);
-    let plan_rows = (data.plan.len() as u16
-        + if data.children.is_empty() {
-            1
-        } else {
-            2 + data.children.len() as u16
-        })
-    .clamp(2, 6);
-    let status_rows = if data.waiver.is_some() { 9 } else { 6 };
     // The compact empty layout only when it leaves every section its rows; a short drawer keeps the original layout so
     // the receipt and any prior waiver are not squeezed.
     let compact = no_files && inner.height >= plan_rows + 2 + status_rows;
@@ -811,6 +811,62 @@ mod tests {
         assert!(!draw(34, 8, &rules("ok", 0)).contains("Rules 3"));
         assert_eq!(grouped(0), "0");
         assert_eq!(grouped(1_234_567), "1,234,567");
+    }
+
+    #[test]
+    fn a_full_plan_keeps_its_rows_before_rules_and_memory_get_any() {
+        let rules: crate::protocol::RulesSummary = serde_json::from_value(
+            serde_json::json!({"session":"s","sequence":1,"generation":"g","stage":"dev",
+            "active":3,"estimated_tokens":920,"warnings":0,"omitted":0,"budget":"ok"}),
+        )
+        .unwrap();
+        let slot = serde_json::json!({"used_tokens":1,"limit_tokens":2000,"omitted":0});
+        let memory: crate::protocol::MemorySummary = serde_json::from_value(serde_json::json!({
+            "session_id":"s","revision":1,"estimated":true,"total_tokens":3,"limit_tokens":6000,"total_bytes":3,
+            "warnings":0,"prefix":slot,"recall":slot,"working":slot,"subagent":null
+        }))
+        .unwrap();
+        let plan: Vec<PlanItem> = ["one", "two", "three", "four", "five"]
+            .map(|text| PlanItem {
+                text,
+                status: "pending",
+            })
+            .into();
+        let draw = |height: u16, summaries: bool| -> String {
+            let data = InspectorData {
+                plan: &plan,
+                rules: summaries.then_some(&rules),
+                memory: summaries.then_some(&memory),
+                ..sample()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(40, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    let area = Rect::new(0, 0, 40, height);
+                    render(frame, area, &data, &InspectorState::default())
+                })
+                .unwrap();
+            terminal.backend().to_string()
+        };
+        for height in 8..24 {
+            let (without, with) = (draw(height, false), draw(height, true));
+            for item in [
+                "one",
+                "two",
+                "three",
+                "four",
+                "five",
+                "Receipt",
+                "Modified Files",
+            ] {
+                assert_eq!(
+                    without.contains(item),
+                    with.contains(item),
+                    "{item} at {height} rows\n{without}\n{with}"
+                );
+            }
+        }
+        assert!(draw(23, true).contains("Rules 3") && draw(23, true).contains("Memory ~3/6,000"));
     }
 
     #[test]

@@ -172,10 +172,12 @@ impl MemorySummary {
                 .is_none_or(|child| !child.child_id.is_empty() && child.child_id.len() <= 160)
     }
 
-    /// Warnings plus everything left out for lack of room.
+    /// Warnings plus everything left out for lack of room, a running child's included.
     pub fn attention(&self) -> u64 {
+        let child = self.subagent.as_ref().map(|child| &child.slot);
         [&self.prefix, &self.recall, &self.working]
-            .iter()
+            .into_iter()
+            .chain(child)
             .fold(self.warnings, |sum, slot| sum.saturating_add(slot.omitted))
     }
 }
@@ -908,6 +910,22 @@ pub fn encode_command(command: &Command) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn memory_left_out_of_a_child_needs_attention_too() {
+        let slot = serde_json::json!({"used_tokens":1,"limit_tokens":2000,"omitted":0});
+        let memory = |child: serde_json::Value, warnings: u64| -> MemorySummary {
+            serde_json::from_value(serde_json::json!({
+                "session_id":"s","revision":1,"estimated":true,"total_tokens":3,"limit_tokens":6000,"total_bytes":3,
+                "warnings":warnings,"prefix":slot,"recall":slot,"working":slot,"subagent":child
+            }))
+            .unwrap()
+        };
+        let child = serde_json::json!({"child_id":"child-1","used_tokens":9,"limit_tokens":1000,"omitted":1});
+        assert_eq!(memory(serde_json::Value::Null, 0).attention(), 0);
+        assert_eq!(memory(child.clone(), 0).attention(), 1);
+        assert_eq!(memory(child, u64::MAX).attention(), u64::MAX);
+    }
 
     #[test]
     fn profile_to_show_hides_an_unconfined_profile_when_the_sandbox_text_is_off_or_none() {
