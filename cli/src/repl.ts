@@ -381,6 +381,7 @@ export class InteractiveRepl {
       activePlan: this.agent.getActivePlan(),
       objective: this.agent.getObjective() ?? null,
       findings: this.agent.getFindings(),
+      ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
       history: this.agent.getHistoryCompleteness(),
       providerRecovery: durableState.providerRecovery,
       operation: durableState.operation,

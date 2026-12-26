@@ -304,6 +304,7 @@ export class ApplicationCore extends EventEmitter {
       validationReceipts: durableState.validationReceipts,
       worktreeBinding: durableState.worktreeBinding,
       findings: durableState.findings,
+      ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
       providerRecovery: durableState.providerRecovery,
       operation: durableState.operation,
       changeBaseline: durableState.changeBaseline,

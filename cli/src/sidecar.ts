@@ -1659,6 +1659,7 @@ export class SidecarServer {
         validationReceipts: receipt ? [receipt] : [],
         objective: agent.getObjective() ?? null,
         findings: agent.getFindings(),
+        ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
         history: agent.getHistoryCompleteness(),
         providerRecovery: durableState.providerRecovery,
         operation: durableState.operation,

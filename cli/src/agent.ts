@@ -29,6 +29,7 @@ import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
 import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
+import { advanceWorkingSet, invariantId, publishWorkingMemory, restoreWorkingSet, toWorkingState, type WorkingBlocker, type WorkingSet } from "./core/working_set.js";
 import { projectMemory, type FrozenMemoryPrefix } from "./core/memory_admission.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
@@ -608,6 +609,16 @@ export class AutonomousAgent {
   private objective?: ObjectiveLedger;
   /** Context compactions committed since the conversation started (their originals are in the archive). */
   private compactions = 0;
+  /** M1: the session's recovery index, saved with the task state. */
+  private workingSet?: WorkingSet;
+  /** The index came from an earlier process, so the model is shown it even before a compaction. */
+  private workingSetRestored = false;
+  private lastRecordedFailureAt?: string;
+  private publishedWorkingRevision?: number;
+  /** This process wrote the workspace mirror, so the mirror is only a copy of `workingSet`. */
+  private workingMirrored = false;
+  /** Why the project-memory copy of the working state is out of date. */
+  private memoryMirrorProblem?: string;
   /** Mutating tool calls so far (edits, writes, shell commands): a verifier failure is reused only while this is unchanged. */
   private mutationSeq = 0;
   /** Set when a workspace state identity proved too costly this turn; see workspaceStateIdentity. */
@@ -1384,6 +1395,53 @@ export class AutonomousAgent {
     }
   }
 
+  /** The session the host saves this conversation under; a headless task is its own session. */
+  private workingSessionId(): string {
+    return this.approvalSink?.sessionId ?? this.currentTaskId;
+  }
+
+  /** Rebuilds the session's recovery index from what the agent already tracks; it adds no authority of its own. */
+  private refreshWorkingSet(): WorkingSet {
+    const evidence = this.verificationEvidence;
+    const failed = evidence && (evidence.status === "FAILED" || evidence.status === "TIMED_OUT") ? evidence : undefined;
+    const failedCheck = failed?.ruleChecks?.checks.find((check) => check.status !== "PASSED")?.command ?? failed?.command ?? "verifier";
+    const failure = failed ? `${failedCheck} ${failed.status === "TIMED_OUT" ? "timed out" : "failed"}` : undefined;
+    const blockers: WorkingBlocker[] = [
+      ...this.unresolvedOperations.map((operation) => ({ kind: "interrupted_effect" as const, detail: `${operation.toolName} has no recorded result` })),
+      ...(this.workingSet?.blockers.filter((item) => item.kind === "stale_proof" && evidence?.status !== "PASSED") ?? []),
+      ...(failure ? [{ kind: "failed_check" as const, detail: failure }] : []),
+    ];
+    const next = this.activePlan.find((phase) => phase.status === "in_progress") ?? this.activePlan.find((phase) => phase.status === "pending");
+    const tracker = this.getSessionDiffTracker();
+    const set = advanceWorkingSet(this.workingSet, {
+      sessionId: this.workingSessionId(),
+      branch: this.memoryBranchCache?.branch ?? this.workingSet?.branch ?? null,
+      stage: this.config.rulesStage ?? "dev",
+      outstandingRequirementIds: (this.objective?.requirements ?? []).filter((requirement) => requirement.status !== "verified").map((requirement) => requirement.id),
+      changedPaths: tracker.getTrackedPaths().map((file) => ({ file, at: tracker.getRecord(file)?.operations.at(-1)?.timestamp ?? "" })).sort((a, b) => (a.at < b.at ? 1 : a.at > b.at ? -1 : 0)).map((item) => item.file),
+      invariants: evidence?.status === "PASSED" && evidence.command && evidence.candidateId ? [{ id: invariantId(evidence.command), candidateId: evidence.candidateId }] : [],
+      blockers,
+      nextAction: next?.name ?? null,
+      ...(failure && failed!.at !== this.lastRecordedFailureAt ? { newFailure: failure } : {}),
+    });
+    this.lastRecordedFailureAt = failed?.at;
+    this.workingSet = set;
+    return set;
+  }
+
+  /** Refreshes the project-memory files derived from the saved working set. They are a convenience: a failure is reported, not fatal. */
+  private publishWorkingMemory(turn?: TurnResult): void {
+    if (!this.workingSet || this.depth > 0 || this.isolatedReviewer || this.config.dryRun || this.isReadOnly()) return;
+    if (!turn && this.publishedWorkingRevision === this.workingSet.revision || !isWorkspaceTrusted(this.config.workspace)) return;
+    this.publishedWorkingRevision = this.workingSet.revision;
+    const mirror = publishWorkingMemory({
+      workspace: this.config.workspace, homeDir: operatorConfigHome(), set: turn ? { ...this.workingSet, branch: this.memoryBranchContext() ?? null } : this.workingSet, goal: this.objective?.objective,
+      ...(turn ? { settled: { outcome: turn.outcome, now: new Date() } } : {}),
+    });
+    this.memoryMirrorProblem = mirror.problem;
+    this.workingMirrored ||= mirror.written;
+  }
+
   public getInitialStatePersistenceFailure(): string | undefined {
     return this.initialStatePersistenceFailure;
   }
@@ -1436,6 +1494,7 @@ export class AutonomousAgent {
       providerRecovery: this.activeProviderRecovery,
       objective: this.objective ?? null,
       findings: this.getFindings(),
+      ...(this.durable ? { workingSet: this.refreshWorkingSet() } : {}),
       history: this.getHistoryCompleteness(),
       changeBaseline: this.changeBaseline
         ? {
@@ -1491,6 +1550,7 @@ export class AutonomousAgent {
 
     if (!this.durable) return state;
     this.stateManager.saveTaskState(state);
+    this.publishWorkingMemory(turn);
     return state;
   }
 
@@ -1524,6 +1584,8 @@ export class AutonomousAgent {
     this.messages = withHarnessProvenance(state.messages || []);
     this.rehydratePersistedCompactionProvenance(state.compactionProvenance);
     this.restoreFindings(state.findings);
+    this.workingSet = restoreWorkingSet(state.workingSet, this.workingSessionId());
+    this.workingSetRestored = this.workingSet !== undefined;
     this.objective = state.objective ?? undefined;
     // A ledger written by an earlier version lacks newer tracking fields (recovery, coverage): complete it now, before
     // anything renders the pinned ledger or estimates a request.
@@ -2277,7 +2339,7 @@ export class AutonomousAgent {
     unverifiedChangesPending?: boolean,
     objective?: ObjectiveLedger | null,
     findings?: readonly string[] | null,
-    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests" | "compactionProvenance" | "currentOperation" | "unresolvedOperations" | "decisionHistory" | "operationHistory">,
+    recovery?: Pick<DurableTaskState, "providerRecovery" | "operation" | "changeBaseline" | "inferenceContextManifests" | "compactionProvenance" | "currentOperation" | "unresolvedOperations" | "decisionHistory" | "operationHistory" | "workingSet">,
   ): void {
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
@@ -2287,6 +2349,8 @@ export class AutonomousAgent {
     this.messages = withHarnessProvenance(msgs);
     this.rehydratePersistedCompactionProvenance(recovery?.compactionProvenance);
     this.restoreFindings(findings);
+    this.workingSet = restoreWorkingSet(recovery?.workingSet, this.workingSessionId());
+    this.workingSetRestored = this.workingSet !== undefined;
     this.objective = objective ?? undefined;
     this.typecheckBaseline.clear();
     this.typecheckBaselineUnavailableAfterResume = true;
@@ -2448,6 +2512,7 @@ export class AutonomousAgent {
         ...(progress.messages ? {
           messages: this.messages,
           findings: this.getFindings(),
+          workingSet: this.refreshWorkingSet(),
           objective: this.objective ?? null,
           unverifiedChangesPending: this.hasPendingModifications,
           changeBaseline: this.changeBaseline
@@ -2624,7 +2689,16 @@ export class AutonomousAgent {
     return toolName === "spawn_subagent" || !capability || changesWorkspace(capability);
   }
 
+  /** Why the workspace copy of the working memory is out of date, when it is. */
+  public getMemoryMirrorProblem(): string | undefined {
+    return this.memoryMirrorProblem;
+  }
+
   public resetConversation(): void {
+    this.workingSet = undefined;
+    this.workingSetRestored = false;
+    this.publishedWorkingRevision = undefined;
+    this.lastRecordedFailureAt = undefined;
     this.scopedRules.resetCandidate();
     this.ruleBaseline = undefined;
     this.settledTurns = 0;
@@ -3490,6 +3564,7 @@ export class AutonomousAgent {
       unresolvedOperations?: DurableTaskState["unresolvedOperations"];
       decisionHistory?: DurableTaskState["decisionHistory"];
       lastTurn?: TurnResult | null;
+      workingSet?: DurableTaskState["workingSet"];
       verificationConfigAttempts?: DurableTaskState["verificationConfigAttempts"];
       commandRuleDecisions?: DurableTaskState["commandRuleDecisions"];
       model?: string;
@@ -3795,6 +3870,7 @@ export class AutonomousAgent {
     const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages, sourceTurnStartIndex) : [];
     const sourceTurnStart = memoryEligible ? sourceTurnStartIndex : messages.length;
     let ledgerOffset = 0;
+    let ledgerPinned = false;
     const scopedRules = messages.length > 0 ? this.scopedRulesSection(messages, sourceTurnStartIndex) : null;
     if (scopedRules) memoryDigest = `${memoryDigest}|rules:${createHash("sha256").update(scopedRules).digest("hex")}`;
     const rulesDigest = memoryDigest;
@@ -3808,6 +3884,7 @@ export class AutonomousAgent {
         const recovery = { present: (id: string) => presentCalls.has(id), stagnationSteps: this.config.continuation?.stagnationSteps ?? DEFAULT_CONTINUATION.stagnationSteps, permits: this.toolPermitted() };
         messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
         ledgerOffset = 1;
+        ledgerPinned = true;
       }
     }
     if (scopedRules) {
@@ -3827,10 +3904,14 @@ export class AutonomousAgent {
         workspace: this.config.workspace,
         homeDir: operatorConfigHome(),
         trusted,
-        sessionId: this.currentTaskId,
+        sessionId: this.workingSessionId(),
         targets: memoryTargets,
         branch,
         frozenPrefix: this.memoryPrefixEpoch,
+        // Until something was condensed or restored, the conversation itself still shows all of this.
+        working: this.workingSet && (this.compactions > 0 || this.workingSetRestored)
+          ? { state: toWorkingState(this.workingSet, ledgerPinned ? undefined : ledger?.objective), mirrored: this.workingMirrored }
+          : this.workingMirrored ? null : undefined,
         memoryPolicy: {
           omitPrefix: this.memoryShedding.prefix,
           omitRecall: this.memoryShedding.recall,

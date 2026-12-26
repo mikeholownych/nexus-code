@@ -6,6 +6,7 @@
  * requiring revalidation, and ephemeral handles.
  */
 
+import type { WorkingSet } from "./working_set.js";
 import type { ProviderRecoveryRecord, TurnResult } from "./turn.js";
 import type { DurableOperationState } from "./operation.js";
 import * as fs from "node:fs";
@@ -288,6 +289,9 @@ export interface DurableTaskState {
 
   /** Bounded `/loop` controller state; child work remains in the existing operation records. */
   loop?: DurableLoopState | null;
+
+  /** The bounded recovery index of the session (core/working_set.ts); rebuilt at every save. */
+  workingSet?: WorkingSet;
 
   // Full text of the findings the model recorded from inspected output (core/findings.ts); the durable record in
   // `messages` may show them only condensed or by id.
@@ -1059,6 +1063,7 @@ export class DurableStateManager {
       messages?: ChatMessage[];
       findings?: string[];
       objective?: ObjectiveLedger | null;
+      workingSet?: WorkingSet;
       unverifiedChangesPending?: boolean;
       verificationConfigAttempts?: VerificationConfigAttempt[];
       commandRuleDecisions?: CommandRuleDecision[];
@@ -1075,6 +1080,7 @@ export class DurableStateManager {
           state.currentOperation = null;
         }
       }
+      if (progress.workingSet) state.workingSet = progress.workingSet;
       if (progress.findings) state.findings = progress.findings;
       if (progress.objective !== undefined) state.objective = progress.objective;
       if (progress.unverifiedChangesPending !== undefined) state.unverifiedChangesPending = progress.unverifiedChangesPending;

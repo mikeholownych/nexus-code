@@ -87,6 +87,11 @@ export interface MemoryAdmissionInput {
   readonly memoryPolicy?: MemorySheddingPolicy;
   /** Prefix-only loads omit working state and session digest I/O. */
   readonly prefixOnly?: boolean;
+  /**
+   * The caller's own current working state. Once `mirrored`, the workspace file is only a copy of it and is ignored;
+   * until then a state already stored for this session is kept. `null`: there is nothing to add.
+   */
+  readonly working?: { readonly state: WorkingState; readonly mirrored: boolean } | null;
   /** Test/integration seam: preloaded records avoid re-reading the stores. */
   readonly facts?: { readonly user: readonly MemoryFact[]; readonly project: readonly MemoryFact[]; readonly working: WorkingState | null; readonly digests: readonly SessionDigest[] };
 }
@@ -356,6 +361,7 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         ...(input.prefixOnly ? { prefixOnly: true } : {}),
       });
+  const workingState = input.working === null ? null : input.working?.mirrored ? input.working.state : load.working ?? input.working?.state ?? null;
   const nowMs = (input.now ?? new Date()).getTime();
   const targets = normalizedTargets(input.targets);
   const omissions: MemoryOmission[] = [];
@@ -383,7 +389,7 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
       bytes: Math.max(0, MEMORY_ADMISSION_LIMITS.totalBytes - bytesUsed - sep.bytes),
     };
   };
-  let working = selectWorking(input, load.working, availableForWorking().tokens, availableForWorking().bytes, omissions, tokenizer);
+  let working = selectWorking(input, workingState, availableForWorking().tokens, availableForWorking().bytes, omissions, tokenizer);
   if (working) {
     const sep = separatorCost();
     tokensUsed += sep.tokens + working.tokens;
@@ -423,7 +429,7 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
       for (const id of recall.factIds) omissions.push({ kind: "fact", id, tier: "project", reason: "total_budget" });
       for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
     }
-    if (working) omissions.push({ kind: "working", id: load.working?.session_id ?? "working", reason: "total_budget" });
+    if (working) omissions.push({ kind: "working", id: workingState?.session_id ?? "working", reason: "total_budget" });
     return finalize(prefix, omissions, warnings, tokenizer, frozenActive ? { tokens: frozenTokens, bytes: frozenBytes } : undefined);
   }
   const digest = createHash("sha256").update(JSON.stringify({
