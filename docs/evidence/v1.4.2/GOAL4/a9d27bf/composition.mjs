@@ -24,6 +24,8 @@ const { GoalOrchestrator } = await load("goal");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "goal-integration-"));
 try {
+  process.env.HOME = path.join(root, "home");
+  fs.mkdirSync(process.env.HOME);
   process.env.NEXUS_STATE_DIR = path.join(root, "state");
   const main = path.join(root, "main"), workspace = path.join(root, "linked");
   fs.mkdirSync(main);

@@ -40,6 +40,8 @@ export interface GoalResult {
   schedulerStatus?: DurableOperationState["status"];
   ledger?: ObjectiveLedger;
   reason?: string;
+  /** The goal completed earlier, but its receipt does not match the current worktree or key. */
+  receiptUnconfirmed?: true;
   usage?: GoalUsage;
   /** GOAL1 durable reducer journal for verified goals. */
   journal?: GoalRecord;
@@ -272,7 +274,7 @@ export class GoalOrchestrator {
     progressError?: string,
   ): GoalResult {
     const state = goalStatus(fresh, ledger);
-    let projected: { status: GoalStatus; reason?: string } = state;
+    let projected: { status: GoalStatus; reason?: string; receiptUnconfirmed?: boolean } = state;
     if (journalError) {
       projected = { status: "BLOCKED", reason: `GOAL1 journal is invalid: ${journalError}` };
     } else if (progressError) {
@@ -287,7 +289,7 @@ export class GoalOrchestrator {
       } else if (projection.goalStatus === "COMPLETE") {
         projected = state.status === "COMPLETE"
           ? currentGoalReceipt(this.config.workspace, journal, ledger) ? state
-            : { ...state, reason: "Historical completion is recorded; the current worktree receipt is unconfirmed." }
+            : { ...state, receiptUnconfirmed: true, reason: "Historical completion is recorded; the current worktree receipt is unconfirmed." }
           : { status: "BLOCKED", reason: state.reason ?? "GOAL1 journal is not accepted by the goal ledger." };
       } else if (fresh.status === "COMPLETE") {
         projected = { status: "BLOCKED", reason: `GOAL1 journal is ${journal.status}/${journal.phase} (${projection.goalStatus}); seal is incomplete.` };
@@ -308,6 +310,7 @@ export class GoalOrchestrator {
       ...(fresh.status !== projected.status ? { schedulerStatus: fresh.status } : {}),
       ...(ledger ? { ledger } : {}),
       ...(reason ? { reason } : {}),
+      ...(projected.receiptUnconfirmed ? { receiptUnconfirmed: true as const } : {}),
       ...(result.usage ? { usage: result.usage } : {}),
       ...(journal ? { journal } : {}),
       ...(progress ? { progress } : {}),

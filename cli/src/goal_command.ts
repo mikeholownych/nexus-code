@@ -94,7 +94,12 @@ async function startGoal(
   const applied = applyStartOptions(config, options);
   if (isResult(applied)) return applied;
   const result = await make(applied).start(objective, options);
-  return { success: result.status === "COMPLETE", output: renderGoal(result) };
+  return { success: goalVerified(result), output: renderGoal(result) };
+}
+
+/** A completed goal counts as success only while its receipt still matches the worktree it is asked about. */
+function goalVerified(result: GoalResult): boolean {
+  return result.status === "COMPLETE" && !result.receiptUnconfirmed;
 }
 
 /** Shared by REPL and sidecar so every terminal entry point drives the same durable goal records. */
@@ -121,7 +126,7 @@ async function runSubcommand(name: GoalSubcommandName, operands: readonly string
   if (first === "status" || first === "show" || first === "evidence") {
     const result = orchestrator.results(words[1]);
     if (first === "evidence") return { success: true, output: goalEvidenceRows(result.operation).join("\n") || "No goal evidence recorded." };
-    return { success: result.status === "COMPLETE", output: renderGoal(result, first === "show") };
+    return { success: goalVerified(result), output: renderGoal(result, first === "show") };
   }
   if (first === "requirements") {
     const action = words[1]?.toLowerCase();
@@ -149,7 +154,7 @@ async function runSubcommand(name: GoalSubcommandName, operands: readonly string
       ...(operands.includes("--retry") ? { retry: true } : {}),
       ...(operands.includes("--rebaseline") ? { rebaseline: true } : {}),
     }) : await orchestrator.cancel(words[1]);
-    return { success: result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED", output: renderGoal(result) };
+    return { success: goalVerified(result) || result.status === "CANCELLED" || result.status === "PAUSED", output: renderGoal(result) };
   }
   throw new Error(`unhandled goal subcommand ${first}`);
 }

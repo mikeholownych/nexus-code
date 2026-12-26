@@ -443,6 +443,10 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     const file = path.join(f.workspace, "base.txt");
     const exact = fs.readFileSync(file, "utf8");
     fs.writeFileSync(file, "changed after seal\n");
+    const status = () => executeGoalCommand(`status ${result.id}`, f.config, undefined, undefined, { createOrchestrator: () => orchestrator });
+    const drifted = await status();
+    assert.equal(drifted.success, false, "a completed goal whose receipt no longer matches is not reported as success");
+    assert.match(drifted.output, /Historical completion is recorded/);
     await orchestrator.resume(result.id);
     assert.equal(JSON.parse(fs.readFileSync(journalPath, "utf8")).qualifiedEpoch, undefined, "drift cannot qualify");
     fs.writeFileSync(file, exact);
@@ -450,6 +454,7 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     await orchestrator.resume(result.id);
     assert.equal(calls.length, callCount, "recovery must not redispatch");
     assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), true);
+    assert.equal((await status()).success, true);
   } finally {
     fs.rmSync(journalPath, { force: true });
     f.cleanup();
