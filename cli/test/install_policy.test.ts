@@ -371,7 +371,7 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     tool("sudo", 'exec "$@"');
     tool("apt-get", `echo "$*" >> '${base}/apt.log'; exit ${options.aptFails ? 1 : 0}`);
     // Stand-ins for the AppArmor commands. bwrap is refused until the profile is loaded.
-    tool("install", `echo "install $*" >> '${base}/profile.log'; for last; do :; done; echo shipped > "$last"`);
+    tool("install", `echo "install $*" >> '${base}/profile.log'; for last; do :; done; echo "profile bwrap flags=(attach_disconnected) {" > "$last"`);
     tool("apparmor_parser", `echo "apparmor_parser $*" >> '${base}/profile.log'; ${options.parserFails ? "exit 1" : `touch '${base}/loaded'`}`);
     if (options.bwrap) {
       const refusal = options.bwrap === "broken" ? "bwrap: unknown option" : "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
@@ -450,6 +450,7 @@ test("installer loads Ubuntu's profile for a blocked Bubblewrap only after an ex
   assert.equal(yes.status, 0, yes.output);
   assert.deepEqual(yes.apt, ["update", "install -y apparmor-profiles"]);
   assert.deepEqual(yes.commands, LOAD_PROFILE);
+  assert.equal(yes.profile, "profile bwrap flags=(attach_disconnected,mediate_deleted) {\n", "without this flag, programs under bwrap cannot link an unnamed file into place");
   assert.match(yes.output, /good: Bubblewrap can create sandboxes now[\s\S]*finished/);
   // Everything that will run, and what it affects, is on screen before the question.
   const before = yes.output.slice(0, yes.output.indexOf("[y/N]"));

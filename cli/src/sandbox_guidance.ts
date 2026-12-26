@@ -77,11 +77,14 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
     return {
       problem: `Bubblewrap (bwrap) is installed, but it was denied permission to create a sandbox, most likely by AppArmor (${facts.usernsError}).`,
       // The profile Ubuntu ships for exactly this; it lifts the restriction for bwrap only, not for the whole system.
+      // The `sed` adds the flag newer Ubuntu releases ship. Without it, a program under bwrap that writes an unnamed
+      // file and links it into place is refused (Launchpad 2072811), which breaks saving in some Flatpak apps.
       // A file that is already there is loaded, never replaced. install.sh offers the same steps.
       steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : [
         "sudo apt-get update",
         "sudo apt-get install -y apparmor-profiles",
         `sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ${APPARMOR_PROFILE}`,
+        `sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' ${APPARMOR_PROFILE}`,
         `sudo apparmor_parser -r ${APPARMOR_PROFILE}`,
       ],
     };

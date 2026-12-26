@@ -932,7 +932,7 @@ offer_sandbox_install() {
   fi
 }
 # Ubuntu 23.10 and newer let AppArmor refuse an installed bwrap. Offer the profile Ubuntu ships for it, with the steps
-# `nexus doctor` prints (cli/src/sandbox_guidance.ts). Any other failure is left to `nexus doctor`.
+# `nexus doctor` prints (cli/src/sandbox_guidance.ts, which explains the `sed`). Any other failure is left to `nexus doctor`.
 offer_sandbox_profile() {
   sandbox_bwrap=
   for d in /usr/bin /bin /usr/sbin /sbin; do
@@ -952,17 +952,18 @@ offer_sandbox_profile() {
     note "Its AppArmor profile is present but does not seem to be loaded. This command loads it:"
     sandbox_cmd="${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   elif command -v apt-get >/dev/null 2>&1; then
-    note "These commands load the AppArmor profile Ubuntu ships for it:"
+    note "These commands load the AppArmor profile Ubuntu ships for it, with one fix from newer Ubuntu releases:"
     sandbox_cmd="${sandbox_as_root}apt-get update
 ${sandbox_as_root}apt-get install -y apparmor-profiles
 ${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+${sandbox_as_root}sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/bwrap-userns-restrict
 ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   else return 0
   fi
   printf '%s\n' "$sandbox_cmd" | sed 's/^/    /' >&2
   note "The profile applies to every program that uses Bubblewrap, such as Flatpak. Other programs stay restricted as they are now."
   if ! sandbox_can_ask; then return 0; fi
-  if ! sandbox_confirm "Run them now?"; then note "Nothing was changed. 'nexus doctor' prints the steps again."; return 0; fi
+  if ! sandbox_confirm "Run this now?"; then note "Nothing was changed. 'nexus doctor' prints the steps again."; return 0; fi
   if sh -ec "$sandbox_cmd" </dev/tty >&2 && "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true >/dev/null 2>&1 </dev/null; then
     good "Bubblewrap can create sandboxes now"
   else warn "Bubblewrap is still blocked. Run 'nexus doctor' to see why and what to do."

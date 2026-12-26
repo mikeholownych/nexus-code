@@ -18,8 +18,11 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 sudo apt-get update
 sudo apt-get install -y apparmor-profiles
 sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/bwrap-userns-restrict
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
+
+The `sed` line adds a flag that newer Ubuntu releases already ship. Without it, Ubuntu 24.04's profile stops programs under `bwrap`, including some Flatpak apps, from saving files in one common way ([Launchpad 2072811](https://bugs.launchpad.net/ubuntu/noble/+source/apparmor/+bug/2072811)).
 
 The installer checks for this and offers to run these commands. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
 
