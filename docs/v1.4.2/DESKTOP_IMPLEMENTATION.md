@@ -1,5 +1,7 @@
 # Desktop implementation plan
 
+**Scope change · owner decision, 26 December 2026** — Nexus Desktop moves out of v1.4.2 to a later release. This document stays as the design for that release. Nothing in it gates v1.4.2.
+
 Use [SPEC.md](SPEC.md) for the acceptance subjects and [PLAN.md](PLAN.md) for sequencing with the audit. WP numbers describe independently testable outcomes. Split a package into separate PRs by adapter, platform or service where noted. Each PR carries its own failing test, implementation, docs and passing control. Use an isolated worktree and claim for each slice. All packages start pending.
 
 ## Repository and runtime boundaries
