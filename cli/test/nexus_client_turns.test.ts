@@ -613,6 +613,28 @@ test("streamTurns never yields a malformed turn.result", async (t) => {
   }
 });
 
+test("a malformed approval for a foreign turn does not fail the active stream", async () => {
+  const f = fixture();
+  const { iterator, first, turnId } = await activeStream(f);
+  await f.say({ type: "approval.request", id: "approval-foreign", turn_id: "lib-foreign", tool: "run_command", subject: "x", preview: "{}", review: {} });
+  assert.equal(cancelCount(f), 0);
+  await f.say(resultEvent(turnId));
+  assert.equal((await first).value?.type, "turn.result");
+  await iterator.return?.();
+  await f.client.close();
+});
+
+test("a malformed approval without a usable turn ID still fails the active stream", async () => {
+  const f = fixture();
+  const { iterator, first } = await activeStream(f);
+  const rejected = assert.rejects(first, isCode("PROTOCOL_ERROR"));
+  await f.say({ type: "approval.request", id: "approval-empty-turn", turn_id: "", tool: "run_command", subject: "x", preview: "{}", review: {} });
+  await rejected;
+  assert.equal(cancelCount(f), 1);
+  await iterator.return?.();
+  await f.client.close();
+});
+
 test("a valid turn.result with additive fields still resolves and is yielded", async () => {
   const f = fixture();
   await f.client.connect();
@@ -864,6 +886,24 @@ test("a malformed result for another turn fails neither the live task nor a conc
   await f.client.close();
 });
 
+test("streamTurns ignores an attributable malformed result for another turn", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await f.say({ ...goodResult("lib-99"), turn: {} });
+  await f.say(goodResult(prompt.id));
+  const result = await first;
+  assert.equal(result.done, false);
+  assert.equal(result.value.type, "turn.result");
+  assert.equal(result.value.turn_id, prompt.id);
+  assert.equal((await iterator.next()).done, true);
+  assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
 test("a malformed result for the active turn fails that turn only", async () => {
   const f = fixture({}, { capabilities: ["gate.status"] });
   await f.client.connect();
@@ -887,6 +927,17 @@ test("a valid result followed by a bad line in the same chunk is still the turn'
   f.raw(wire(goodResult(submitted(f).id)) + "not json\n");
   assert.equal((await running).execution, "COMPLETED");
   assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
+test("a bad line followed by a terminal result in the same chunk rejects the turn", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+  await tick();
+  f.raw("not json\n" + wire(goodResult(submitted(f).id)));
+  await rejected;
   await f.client.close();
 });
 
