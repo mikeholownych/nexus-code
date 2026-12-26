@@ -1887,7 +1887,7 @@ export class LocalLlmClient {
     try {
       await this.prepareCredential(ep, requestId);
       this.preflight(ep, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
-      body = this.outboundChatBody(ep, requestId, messages, tools);
+      body = this.outboundChatBody(ep, requestId, messages, tools).payload;
     } catch (err: any) {
       throw new TokenCountError("denied", boundedProviderText(String(err?.message ?? err)).slice(0, 200));
     }
@@ -2278,7 +2278,7 @@ export class LocalLlmClient {
    * (max_tokens on local endpoints) and streaming options. Inference and request counting both send this body, so a
    * count is of the request that is actually sent. Throws when the information-flow boundary denies the egress.
    */
-  private outboundChatBody(currentEp: string, requestId: string, messages: ChatMessage[], tools: ToolDefinition[], outputLimit?: { required: boolean; maxOutputTokens: number }): any {
+  private outboundChatBody(currentEp: string, requestId: string, messages: ChatMessage[], tools: ToolDefinition[], outputLimit?: { required: boolean; maxOutputTokens: number }): { payload: Record<string, unknown>; messages: ChatMessage[]; tools: ToolDefinition[] } {
     // 1. Egress Interception & Quarantine (DISC-001..003, CTX-006, FAIL-003)
     const egressEvaluation = this.boundary.evaluateEgress(
       messages,
@@ -2329,7 +2329,7 @@ export class LocalLlmClient {
     this.omitUnsupported(payload);
     if (outputLimit) this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
     this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
-    return payload;
+    return { payload, messages: outboundMessages, tools: outboundTools };
   }
 
   private async chatCompletionStreamOnce(
@@ -2355,7 +2355,8 @@ export class LocalLlmClient {
         await this.prepareCredential(currentEp, requestId);
         this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
 
-        const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
+        const outbound = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
+        const payload = outbound.payload;
 
         let watchdog: StreamWatchdog | undefined;
         let res: Response;
@@ -2365,7 +2366,7 @@ export class LocalLlmClient {
           this.countSubmission();
           // Do not charge the durable dispatch-marker write against the provider's response deadline.
           watchdog = this.createWatchdog(signal, currentEp, true);
-          const wirePayload = this.serializePrefix(payload, messages, tools, currentEp);
+          const wirePayload = this.serializePrefix(payload, outbound.messages, outbound.tools, currentEp);
           this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
@@ -2856,5 +2857,6 @@ export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole):
     apiKey: route.apiKey,
     credentialOrigin: route.credentialOrigin,
     fallbackEndpoints: undefined,
+    pinEndpoint: true,
   }, { role });
 }

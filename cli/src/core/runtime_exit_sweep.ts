@@ -14,6 +14,8 @@ export interface ExitWorktreeActivity {
   activeTurn: boolean;
   queuedFollowUp: boolean;
   operationId?: string;
+  /** Publishes the session's cleared binding just before removal; the returned function puts it back if the checkout stays. */
+  release?: () => () => void;
 }
 
 /** Tracks only checkouts created in this process. The caller supplies current session bindings at exit. */
@@ -48,7 +50,13 @@ export class OwnedWorktreeExitSweep {
             reason = "uncommitted changes";
           } else {
             // Git's non-forced removal also checks for changes made since status ran.
-            git(binding.repository, ["worktree", "remove", "--", checkout]);
+            const restore = session.release?.();
+            try {
+              git(binding.repository, ["worktree", "remove", "--", checkout]);
+            } catch (error) {
+              restore?.();
+              throw error;
+            }
             this.created.delete(binding.taskId);
           }
         } catch {

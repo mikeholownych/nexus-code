@@ -1214,7 +1214,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     await agent.captureChangeBaseline(onConfirm);
   }
   // A tool of a group not offered yet still runs (the model may know it from earlier); offer its group from now on.
-  const calledGroup = toolGroupOf(toolName);
+  const calledGroup = toolName.startsWith("mcp__") ? agent.groupOfTool(toolName) : toolGroupOf(toolName);
   if (calledGroup) agent.enabledToolGroups.add(calledGroup);
   const workspaceAvailableBeforeBytes = toolName === "run_command" && process.env.NEXUS_EVAL_TOOL_RECEIPTS === "1"
     ? agent.workspaceAvailableBytes()

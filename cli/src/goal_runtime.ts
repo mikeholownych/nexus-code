@@ -1,4 +1,4 @@
-import { hunkQualificationEpoch, hunkQualificationProblem, withHunkGoalSealGuard } from "./core/hunk_feedback.js";
+import { hunkQualificationEpoch, hunkQualificationProblem, hunkSealProblem, withHunkGoalSealGuard } from "./core/hunk_feedback.js";
 /** GOAL1 live runtime: frozen contract admission, durable journal transitions and deterministic verification wiring. */
 import { createHash, randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
@@ -480,7 +480,8 @@ function authenticatedGoalReceipt(workspace: string, record: GoalRecord, supplie
 
 /** Repair a crash after the seal was saved but before its hunk generation was qualified. */
 export function recoverGoalQualification(workspace: string, record: GoalRecord, ledger?: ObjectiveLedger): boolean {
-  if (!hunkQualificationProblem(workspace)) return false;
+  // An open rejection or an unknown edit is the operator's to settle; only a missing qualification is repaired here.
+  if (hunkSealProblem(workspace) || !hunkQualificationProblem(workspace)) return false;
   const result = withHunkGoalSealGuard(workspace, () => ({
     sealed: authenticatedGoalReceipt(workspace, record, ledger, true),
   }));
@@ -533,9 +534,10 @@ function finalizeVerifiedGoalUnderGuard(
   if (!prepared.accepted) return { sealed: false, reason: "prepare_seal refused" };
   const expected = { head: candidate.head, tree: candidate.tree, dirty: true };
   const verifier = `goal-v1:${manifestDigest}`;
-  const receiptDigest = record.seal
-    ? goalReceiptDigest(workspace, verifier, expected)
-    : recordGoalReceiptUnderSealGuard(workspace, verifier, expected, operatorConfigHome(), rules, goalProofEvidence(record, manifestDigest));
+  // A crash can leave a saved intent without its receipt. The manifest and candidate were checked again above, so the
+  // missing receipt is published under the same guard.
+  const receiptDigest = (record.seal ? goalReceiptDigest(workspace, verifier, expected) : undefined)
+    ?? recordGoalReceiptUnderSealGuard(workspace, verifier, expected, operatorConfigHome(), rules, goalProofEvidence(record, manifestDigest));
   if (!receiptDigest) return { sealed: false, reason: "GOAL_RECEIPT_UNAVAILABLE" };
   const committed = reduceGoalEvent(prepared.record, {
     type: "commit_seal",

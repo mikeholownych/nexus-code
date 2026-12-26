@@ -15,7 +15,6 @@ import { getGitInfo } from "../git.js";
 import { extractCompilerDiagnostics, formatDiagnosticHints } from "../diagnostics.js";
 import { calculateContextBudget, countTokens } from "../tokens.js";
 import { discoverVerifier } from "../tester.js";
-import { groupsTriggeredBy } from "./tool_groups.js";
 import { snapshotTests } from "./independent_check.js";
 import { InferenceError } from "../client.js";
 import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
@@ -36,7 +35,7 @@ import { safeOperatorText } from "../protocol.js";
 import { TurnEvidence, TurnReason } from "./turn.js";
 import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT, judgeRepeatedCalls, makeCallRecord, pushCall, repeatedCallHistory, type CallClass, type CallRecord } from "./repeated_calls.js";
 import pc from "picocolors";
-import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, withObservationDelivery, stepPosition, triggerNotification } from "./agent_support.js";
+import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldCommandResult, withObservationDelivery, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
 import { HookLifecycleDeniedError } from "./hooks.js";
 import { humanRequirementForEffect } from "./policy_runtime.js";
@@ -177,7 +176,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   }
   await this.joinExtensibility();
   const promptText = typeof taskPrompt === "string" ? taskPrompt : "[Multi-modal Vision Input]";
-  for (const group of groupsTriggeredBy(promptText)) this.enabledToolGroups.add(group);
+  for (const group of this.groupsRequestedBy(promptText)) this.enabledToolGroups.add(group);
   await this.pluginManager.notifyTurnStart(promptText, this.config.workspace);
 
   const turn: NonNullable<AutonomousAgent["activeTurn"]> = {
@@ -692,7 +691,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         // A recognised shell read (cat/head/sed) observes the workspace like read_file; its coverage counts only when
         // the model receives the output whole (run_command output is folded when long).
         const shellRead = name === "run_command" && readRequests(name, call.function.arguments, this.config.workspace) !== undefined;
-        const delivered = !shellRead || foldVoluminousOutput(receipt.output ?? "") === (receipt.output ?? "");
+        const delivered = !shellRead || foldCommandResult(receipt.output ?? "") === (receipt.output ?? "");
         const coverage = (receipt.success && delivered ? readCoverage(name, call.function.arguments, receipt.output ?? "", this.config.workspace) : undefined)
           ?.map((c) => ({ ...c, sig: fileSignature(this.config.workspace, c.path) }));
         const verdict = tracker.observe(cumulativeStep, {
@@ -1365,19 +1364,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           let content = item.receipt.success
             ? item.receipt.output
             : `Error executing ${item.toolName}: ${item.receipt.error || "Unknown error"}`;
+          let deliveryComplete = true;
+          if (item.toolName === "run_command" || item.toolName === "run_tests") {
+            const folded = foldCommandResult(content);
+            deliveryComplete = folded === content;
+            content = folded;
+          }
           if (item.toolName === "run_command") {
             const diags = extractCompilerDiagnostics((item.receipt.output || "") + "\n" + (item.receipt.error || ""));
             if (diags.length > 0) {
               content += formatDiagnosticHints(diags);
             }
           }
-          const displayed = item.toolName === "run_command" || item.toolName === "run_tests" ? foldVoluminousOutput(content) : content;
           this.messages.push(replayTool(withObservationDelivery({
             role: "tool",
             tool_call_id: item.call.id,
             name: item.toolName,
-            content: item.receipt.success ? this.toolResultContent(item.call, displayed, currentStep, maxTotalSteps) : displayed,
-          }, displayed === content), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
+            content: item.receipt.success ? this.toolResultContent(item.call, content, currentStep, maxTotalSteps) : content,
+          }, deliveryComplete), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
         }
         this.persistProgress({ messages: true });
         if (reservation.exhausted && !persistenceFailure) stopForToolBudget();
@@ -1487,12 +1491,12 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         if (toolName === "run_command" || toolName === "run_tests") {
           const combined = (receipt.output || "") + "\n" + (receipt.error || "");
           const diags = extractCompilerDiagnostics(combined);
+          const folded = foldCommandResult(finalContent);
+          deliveryComplete = deliveryComplete && folded === finalContent;
+          finalContent = folded;
           if (diags.length > 0) {
             finalContent += formatDiagnosticHints(diags);
           }
-          const folded = foldVoluminousOutput(finalContent);
-          deliveryComplete = deliveryComplete && folded === finalContent;
-          finalContent = folded;
         }
 
         this.messages.push(replayTool(withObservationDelivery({

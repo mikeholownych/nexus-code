@@ -102,7 +102,8 @@ export function serializePromptPrefix(
         if (firstItem?.role === "system") {
           searchable = JSON.stringify(firstItem);
           itemStart = value.indexOf(searchable);
-          if (itemStart >= 0) itemEnd = itemStart + searchable.length;
+          // Relative to the item, like the offsets found inside it; itemStart is added once below.
+          if (itemStart >= 0) itemEnd = searchable.length;
         } else {
           searchable = "";
         }

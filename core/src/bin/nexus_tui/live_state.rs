@@ -458,6 +458,9 @@ pub struct HunkReview {
     pub(super) comment: Option<(String, String)>,
     #[serde(skip)]
     pub(super) confirmation: Option<String>,
+    /// The row of the hunk chosen with `n`/`p`. A diff that fits the screen cannot scroll, so `top` cannot name it.
+    #[serde(skip)]
+    pub(super) cursor: Option<usize>,
 }
 
 #[derive(Clone, Debug, PartialEq, serde::Deserialize)]
@@ -472,6 +475,8 @@ pub(super) struct HunkAnchor {
 pub struct SessionReviewData {
     /// An inspector selection must still exist in the returned ledger.
     requested_path: Option<String>,
+    /// The file to show again after a hunk edit, which may have returned it to its baseline and off the list.
+    refresh_path: Option<String>,
     pub snapshot: diff_view::SessionDiffSnapshot,
     pub selected_file: usize,
     pub file_scroll: usize,
@@ -1313,6 +1318,7 @@ impl LiveState {
         );
         self.guard_queued_draft(|state| state.apply_event(event));
         self.promote_pending_approval();
+        self.release_hidden_child();
         if self.submit_when_ready && self.link == Link::Ready && !self.connecting() {
             self.submit_when_ready = false;
             if let Some(action) = self.submit() {
@@ -1352,6 +1358,16 @@ impl LiveState {
                 detail.steer_input = None;
             }
             return;
+        }
+        // Guidance the sidecar refused with an error goes back into the input, as a rejected acknowledgement does.
+        if let Event::Error { id: Some(id), .. } = &event
+            && let Some(detail) = &mut self.child_detail
+            && detail
+                .pending_steer
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == id)
+        {
+            detail.steer_input = detail.pending_steer.take().map(|(_, text)| text);
         }
         // The turn started: the prompt was accepted, so the copy of the draft (paste buffers included) is dropped.
         // No turn id is compared on purpose: `activity` carries none, and a submit is only possible when no turn is
@@ -1851,6 +1867,16 @@ impl LiveState {
                 timed_out,
                 denied,
             } => {
+                if let (Some(child), Some(Overlay::Detail(panel))) =
+                    (&self.child_detail, &self.overlay)
+                    && child.key.child == evidence
+                    && panel.evidence == evidence
+                {
+                    self.outbox.push(Action::Send(Command::ToolDetail {
+                        id: panel.request.clone(),
+                        evidence: evidence.clone(),
+                    }));
+                }
                 if tool == "spawn_subagent"
                     && matches!(outcome.as_deref(), Some("invalid" | "not_started"))
                     && !evidence.is_empty()
@@ -2006,10 +2032,6 @@ impl LiveState {
                 subject,
                 review,
             } => {
-                if let Some(child) = self.child_detail.take() {
-                    self.outbox
-                        .push(Action::Send(Command::ChildUnsubscribe { key: child.key }));
-                }
                 let lines = review_lines(review.as_ref().unwrap_or(&Review::Unknown));
                 let text: String = lines
                     .iter()
@@ -2700,7 +2722,21 @@ impl LiveState {
             }
             approval.rearm_guard(now);
         }
-        keys.into_iter().find_map(|key| self.on_key_at(key, now))
+        let action = keys.into_iter().find_map(|key| self.on_key_at(key, now));
+        self.release_hidden_child();
+        action
+    }
+
+    /// A child stays subscribed only while its own panel is open, however that panel was closed or replaced.
+    fn release_hidden_child(&mut self) {
+        let shown = match (&self.child_detail, &self.overlay) {
+            (Some(child), Some(Overlay::Detail(panel))) => panel.evidence == child.key.child,
+            _ => false,
+        };
+        if !shown && let Some(child) = self.child_detail.take() {
+            self.outbox
+                .push(Action::Send(Command::ChildUnsubscribe { key: child.key }));
+        }
     }
 
     fn close_approval(&mut self) {
@@ -2904,10 +2940,6 @@ impl LiveState {
         match key.code {
             KeyCode::Esc | KeyCode::Enter | KeyCode::Char('?' | 'q') => {
                 self.overlay = None;
-                if let Some(detail) = self.child_detail.take() {
-                    self.outbox
-                        .push(Action::Send(Command::ChildUnsubscribe { key: detail.key }));
-                }
             }
             code => self.scroll_overlay(code),
         }
@@ -2970,7 +3002,9 @@ impl LiveState {
     }
 
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Action> {
-        self.on_key_at(key, Instant::now())
+        let action = self.on_key_at(key, Instant::now());
+        self.release_hidden_child();
+        action
     }
 
     /// Mouse input, reported only while capture is on. The wheel scrolls whatever has the screen (the transcript, or
@@ -3114,7 +3148,7 @@ impl LiveState {
             return self.on_ctrl_c();
         }
         if let Some(detail) = &mut self.child_detail
-            && matches!(self.overlay, Some(Overlay::Detail(_)))
+            && matches!(&self.overlay, Some(Overlay::Detail(panel)) if panel.evidence == detail.key.child)
         {
             if let Some(input) = &mut detail.steer_input {
                 match key.code {
@@ -3151,6 +3185,7 @@ impl LiveState {
                 && !ctrl
                 && key.modifiers == KeyModifiers::NONE
                 && detail.pending_steer.is_none()
+                && detail.child_id.is_some()
             {
                 detail.steer_input = Some(String::new());
                 return None;
@@ -3824,6 +3859,7 @@ impl LiveState {
             compact_context,
             session: Some(Box::new(SessionReviewData {
                 requested_path,
+                refresh_path: None,
                 snapshot: diff_view::SessionDiffSnapshot {
                     version: 1,
                     scope: scope.as_arg().into(),
@@ -3890,7 +3926,8 @@ impl LiveState {
                 .session
                 .as_ref()
                 .and_then(|s| s.snapshot.files.get(s.selected_file))
-                .map(|f| f.path.clone());
+                .map(|f| f.path.clone())
+                .or_else(|| review.session.as_ref().and_then(|s| s.refresh_path.clone()));
             let prev_banner = review.session.as_ref().and_then(|s| s.banner.clone());
             let show_sidebar = review.session.as_ref().is_none_or(|s| s.show_sidebar);
             if !success && !output.trim_start().starts_with('{') {
@@ -3979,6 +4016,7 @@ impl LiveState {
                         .unwrap_or_default();
                     review.session = Some(Box::new(SessionReviewData {
                         requested_path: None,
+                        refresh_path: None,
                         snapshot,
                         selected_file,
                         file_scroll: 0,
@@ -4058,6 +4096,21 @@ impl LiveState {
                             && let Some(token) = value["confirmationId"].as_str()
                             && let Some(patch) = value["patch"].as_str()
                         {
+                            // The selection may have moved while the preview was prepared: show the previewed file.
+                            let path = value["path"].as_str().unwrap_or_default();
+                            let Some(index) =
+                                session.snapshot.files.iter().position(|f| f.path == path)
+                            else {
+                                session.banner = Some((
+                                    Tone::Caution,
+                                    "The previewed file is no longer listed. Refresh with [r]."
+                                        .into(),
+                                ));
+                                return true;
+                            };
+                            session.selected_file = index;
+                            session.focus = ReviewFocus::DiffPane;
+                            session.hunk.cursor = None;
                             session.hunk.confirmation = Some(token.to_string());
                             session.banner = Some((
                                 Tone::Caution,
@@ -4088,7 +4141,7 @@ impl LiveState {
                             if let Some(Overlay::Review(r)) = &mut self.overlay
                                 && let Some(s) = &mut r.session
                             {
-                                s.requested_path = path;
+                                s.refresh_path = path;
                             }
                             self.outbox.push(action);
                         }
@@ -4152,6 +4205,7 @@ impl LiveState {
         let clamped = next.min(session.snapshot.files.len() - 1);
         session.selected_file = clamped;
         session.pending_revert = None;
+        session.hunk.cursor = None;
         let entry = &session.snapshot.files[clamped];
         review.content = Loaded::Ready(ReviewContent::for_session_file(
             entry,
@@ -4279,7 +4333,33 @@ impl LiveState {
                         }
                         review.top = 0;
                     }
-                    _ => {}
+                    // A long or wide inverse patch has to be readable before it is approved.
+                    code => match code {
+                        KeyCode::Up | KeyCode::Char('k') => {
+                            review.top = review.top.saturating_sub(1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j') => {
+                            review.top = review.top.saturating_add(1);
+                        }
+                        KeyCode::PageUp => review.top = review.top.saturating_sub(page),
+                        KeyCode::PageDown | KeyCode::Char(' ') => {
+                            review.top = review.top.saturating_add(page);
+                        }
+                        KeyCode::Home | KeyCode::Char('g') => review.top = 0,
+                        KeyCode::End | KeyCode::Char('G') => review.top = usize::MAX,
+                        KeyCode::Left | KeyCode::Char('h') if !review.wrap => {
+                            review.left = review.left.saturating_sub(8);
+                        }
+                        KeyCode::Right | KeyCode::Char('l') if !review.wrap => {
+                            review.left = review.left.saturating_add(8);
+                        }
+                        KeyCode::Char('0') => review.left = 0,
+                        KeyCode::Char('w') => {
+                            review.wrap = !review.wrap;
+                            review.left = 0;
+                        }
+                        _ => {}
+                    },
                 }
                 return None;
             }
@@ -4341,9 +4421,10 @@ impl LiveState {
                                 })
                                 .collect()
                         };
+                        let chosen = session.hunk.cursor.unwrap_or(review.top);
                         gaps.iter()
                             .rev()
-                            .find(|(i, _)| *i <= review.top)
+                            .find(|(i, _)| *i <= chosen)
                             .or(gaps.first())
                             .map(|(_, h)| *h)?
                     }
@@ -4624,6 +4705,11 @@ impl LiveState {
             _ => Vec::new(),
         };
 
+        let chosen = review
+            .session
+            .as_mut()
+            .and_then(|session| session.hunk.cursor.take())
+            .unwrap_or(review.top);
         match key.code {
             KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
             KeyCode::Char('d') if ctrl => self.overlay = None,
@@ -4662,12 +4748,15 @@ impl LiveState {
             }
             KeyCode::Char('n' | 'p') => {
                 let next = if key.code == KeyCode::Char('n') {
-                    hunk_starts.iter().copied().find(|&i| i > review.top)
+                    hunk_starts.iter().copied().find(|&i| i > chosen)
                 } else {
-                    hunk_starts.iter().rev().copied().find(|&i| i < review.top)
+                    hunk_starts.iter().rev().copied().find(|&i| i < chosen)
                 };
                 if let Some(next) = next {
                     review.top = next;
+                }
+                if let Some(session) = &mut review.session {
+                    session.hunk.cursor = Some(next.unwrap_or(chosen));
                 }
             }
             KeyCode::Char(c @ ('[' | ']')) => match review.scope {
@@ -4777,8 +4866,9 @@ impl LiveState {
         }));
         if self.child_stream_supported
             && matches!(&self.overlay, Some(Overlay::Detail(d)) if d.tool == "spawn_subagent")
-            && let Some(Entry::Tool { call_id, .. }) =
-                self.selected.and_then(|i| self.transcript.get(i))
+            && let Some(Entry::Tool {
+                call_id, status, ..
+            }) = self.selected.and_then(|i| self.transcript.get(i))
             && let Some(session) = self.session.session_id.clone()
             && [session.as_str(), call_id.as_str(), evidence.as_str()]
                 .iter()
@@ -4787,7 +4877,7 @@ impl LiveState {
             let key = ChildKey {
                 session,
                 parent: call_id.clone(),
-                child: evidence,
+                child: evidence.clone(),
             };
             let mut detail = ChildDetail::new(key.clone());
             detail.child_id = self
@@ -4795,7 +4885,20 @@ impl LiveState {
                 .iter()
                 .find(|child| child.key == key)
                 .and_then(|child| child.child_id.clone());
-            self.child_detail = Some(detail);
+            // The stream carries decisions and tool events only: a settled delegate's report is in its record.
+            if *status != ToolStatus::Running {
+                self.outbox.push(Action::Send(Command::ToolDetail {
+                    id: request,
+                    evidence,
+                }));
+            }
+            if let Some(previous) = self.child_detail.replace(detail)
+                && previous.key != key
+            {
+                self.outbox.push(Action::Send(Command::ChildUnsubscribe {
+                    key: previous.key,
+                }));
+            }
             return Some(Action::Send(Command::ChildSubscribe { key }));
         }
         Some(Action::Send(Command::ToolDetail {
@@ -5422,6 +5525,28 @@ mod tests {
             state.child_detail.as_ref().unwrap().steer_input.as_deref(),
             Some("check this")
         );
+        // A request refused with an error returns the text the same way.
+        let Some(Action::Send(Command::ChildSteer { id, .. })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!("expected child steer")
+        };
+        state.apply(Event::Error {
+            id: Some(id),
+            code: "BAD_REQUEST".into(),
+            message: "refused".into(),
+        });
+        let detail = state.child_detail.as_mut().unwrap();
+        assert_eq!(detail.steer_input.as_deref(), Some("check this"));
+        assert!(detail.pending_steer.is_none());
+        // Without a stable identity the sidecar cannot address the delegate, so no input opens.
+        detail.steer_input = None;
+        let child_id = detail.child_id.take();
+        state.on_key(key(KeyCode::Char('s')));
+        let detail = state.child_detail.as_mut().unwrap();
+        assert!(detail.steer_input.is_none());
+        detail.child_id = child_id;
+        state.on_key(key(KeyCode::Char('s')));
+        assert!(state.child_detail.as_ref().unwrap().steer_input.is_some());
         state.on_key(key(KeyCode::Esc));
         state.on_key(key(KeyCode::Esc));
         assert_eq!(state.focus, Focus::Transcript);
@@ -5478,6 +5603,57 @@ mod tests {
         assert_eq!(state.scroll_back, 17);
         state.focus = Focus::Composer;
         assert!(state.composer.text().contains("draft"));
+    }
+
+    fn delegate_panel(settled: bool) -> (LiveState, Vec<Action>) {
+        let mut state = ready();
+        state.session.session_id = Some("s".into());
+        state.child_stream_supported = true;
+        state.apply(ev(r#"{"v":1,"type":"tool.start","turn_id":"t","call_id":"p","tool":"spawn_subagent","subject":"reviewer","evidence":"e1"}"#));
+        if settled {
+            state.apply(ev(r#"{"v":1,"type":"tool.end","turn_id":"t","call_id":"p","tool":"spawn_subagent","success":true,"summary":"done","lines":1,"evidence":"e1"}"#));
+        }
+        state.take_outbox();
+        state.focus = Focus::Transcript;
+        state.selected = Some(0);
+        assert!(matches!(
+            state.on_key(key(KeyCode::Enter)),
+            Some(Action::Send(Command::ChildSubscribe { .. }))
+        ));
+        let sent = state.take_outbox();
+        (state, sent)
+    }
+
+    #[test]
+    fn dx3_a_settled_delegate_also_requests_its_recorded_report() {
+        let is_report = |action: &Action| matches!(action, Action::Send(Command::ToolDetail { evidence, .. }) if evidence == "e1");
+        let (_, sent) = delegate_panel(true);
+        assert!(sent.iter().any(is_report));
+        let (mut state, sent) = delegate_panel(false);
+        assert!(!sent.iter().any(is_report));
+        state.apply(ev(r#"{"v":1,"type":"tool.end","turn_id":"t","call_id":"p","tool":"spawn_subagent","success":true,"summary":"done","lines":1,"evidence":"e1"}"#));
+        assert!(state.take_outbox().iter().any(is_report));
+    }
+
+    #[test]
+    fn dx3_a_panel_closed_by_ctrl_c_ends_its_subscription() {
+        let (mut state, _) = delegate_panel(false);
+        state.on_key(ctrl('c'));
+        assert!(state.overlay.is_none());
+        assert!(state.child_detail.is_none());
+        assert!(
+            state
+                .take_outbox()
+                .iter()
+                .any(|action| matches!(action, Action::Send(Command::ChildUnsubscribe { .. })))
+        );
+    }
+
+    #[test]
+    fn dx3_an_approval_leaves_the_open_delegate_panel_subscribed() {
+        let (mut state, _) = delegate_panel(false);
+        state.apply(ev(r#"{"v":1,"type":"approval.request","id":"a1","turn_id":"t","tool":"write_file","subject":"x","preview":"{}"}"#));
+        assert!(state.child_detail.is_some());
     }
 
     fn type_text(state: &mut LiveState, text: &str) {
@@ -9476,7 +9652,7 @@ mod tests {
         };
         assert_eq!(args, format!("hunk preview {id}"));
         state.apply(Event::SlashResult { id: request, command: "diff".into(), success: true,
-            output: r#"{"confirmationId":"preview-token","patch":"--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-new\n+old\n"}"#.into(),
+            output: r#"{"confirmationId":"preview-token","path":"src/app.ts","patch":"--- a/src/app.ts\n+++ b/src/app.ts\n@@ -1 +1 @@\n-new\n+old\n"}"#.into(),
             format: None, clipboard: None, composer: None, prompt: None });
         let Some(Action::Send(Command::Slash { args, .. })) = state.on_key(key(KeyCode::Char('y')))
         else {

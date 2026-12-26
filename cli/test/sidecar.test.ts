@@ -58,6 +58,27 @@ const readOnlyTurn = (n: number): Reply => n === 1
   : { kind: "text", content: "There is one file." };
 
 describe("SidecarServer: session and turns", () => {
+  test("a delegate's gate and inputs that arrive before it runs are kept in its detail history", async () => {
+    await withSidecar(readOnlyTurn, "auto", async ({ server }) => {
+      const state = server as any;
+      const observer = state.observerFor("turn_1");
+      const start = (dispatch: number) => {
+        observer.onToolStart({ dispatch, callId: `call-${dispatch}`, tool: "spawn_subagent", args: { profile: "researcher" }, child_id: `child-${dispatch}` });
+        const evidence = [...state.childTargets.entries()].find(([, target]: [string, number]) => target === dispatch)![0];
+        const [session, parent, child] = JSON.parse(evidence);
+        return { session, parent, child };
+      };
+      const started = start(1);
+      observer.onChildDetail({ dispatch: 1, kind: "gate", text: "allowed" });
+      observer.onChildDetail({ dispatch: 1, kind: "inputs", text: "2 inputs" });
+      observer.onChildDetail({ dispatch: 1, kind: "status", text: "running" });
+      assert.deepEqual(state.childStream.snapshot(started).decisions, { gate: "allowed", inputs: "2 inputs", status: "running" });
+      const refused = start(2);
+      observer.onToolEnd({ dispatch: 2, callId: "call-2", tool: "spawn_subagent", success: false, error: "invalid", delegate: { profile: "researcher", outcome: "invalid" } });
+      assert.equal(state.childStream.has(refused), false, "a call refused before it started leaves no history");
+    });
+  });
+
   test("start announces the protocol and an idle session", async () => {
     await withSidecar(readOnlyTurn, "auto", async ({ events, repo }) => {
       // The negotiation fields are covered in sidecar_initialize.test.ts; the fields a first-published client reads are these.

@@ -1033,7 +1033,7 @@ function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], w
     return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
   }
   const exec = `exec ${[canonicalWorkerPath, ...workerArgs].map(quoteForShell).join(" ")}`;
-  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
+  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, hideDirectories: options.hideDirectories, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) {
     const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
     return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
@@ -1053,6 +1053,7 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     mode: "bwrap",
     shell: "bash",
     network: options.network,
+    hideDirectories: options.hideDirectories,
     customBwrapArgs: ["--ro-bind", path.dirname(workerPath), path.dirname(workerPath)],
   }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) {
@@ -1246,7 +1247,7 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
     return refuse("The Docker daemon is not reachable, so the worker cannot run in a container.");
   }
   const placeholder = "true";
-  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network }, options.sandboxDependencies);
+  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network, hideDirectories: options.hideDirectories }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) {
     return refuse(wrapped.warning ?? "The Docker sandbox could not be built for the worker.", wrapped.denial);
   }

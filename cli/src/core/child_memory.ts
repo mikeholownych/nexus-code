@@ -232,10 +232,11 @@ export function childMemoryPrompt(workspace?: string): string | undefined {
 
 export interface DistilledFinding {
   child_id: string; attempt_id: string; snapshot_id: string;
-  category: "architecture" | "build_env" | "invariant" | "pitfall" | "user_correction";
+  category: "architecture" | "build_env" | "invariant" | "pitfall";
   scope_paths: string[]; statement: string; evidence_ref: string;
 }
-const categories = new Set(["architecture", "build_env", "invariant", "pitfall", "user_correction"]);
+/** What a child may propose. `user_correction` is the operator's own statement, so a child never offers one. */
+const categories = new Set(["architecture", "build_env", "invariant", "pitfall"]);
 /** Reject the entire response on malformed or excessive output; never slice JSON or evidence. */
 export function parseDistillation(raw: string, binding: { child: string; attempt: string; snapshot: string }): DistilledFinding[] {
   if (Buffer.byteLength(raw, "utf8") > 2048) throw new Error("Distillation exceeds 2 KiB");

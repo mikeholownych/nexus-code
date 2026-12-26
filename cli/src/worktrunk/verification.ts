@@ -350,7 +350,9 @@ function recordVerificationUnderGuard(workspace: string, verifier: string, expec
     const mac = receiptMac(key, body);
     updateRegistry(repo.commonDir, (reg) => {
       if (proof) writeProof(repo.commonDir, proof);
-      const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head));
+      // An ordinary verification of the same state replaces earlier ordinary ones, never a goal's own receipt.
+      const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head
+        && (item.verifier === body.verifier || !item.verifier.startsWith("goal-v1:"))));
       list.push({ ...body, mac });
       reg.verifications = list.slice(-MAX_RECORDS);
       if (proof) pruneProofs(repo.commonDir, reg);

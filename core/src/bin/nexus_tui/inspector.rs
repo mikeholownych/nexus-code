@@ -56,6 +56,8 @@ pub struct InspectorState {
     visibility_override: Option<bool>,
     selected_file: usize,
     selected_child: Option<usize>,
+    /// Down moved past the last task: the first file is selected, not the start of the list.
+    in_files: bool,
 }
 
 impl InspectorState {
@@ -119,15 +121,20 @@ impl InspectorState {
             return self.handle_key(key, width, files);
         }
         self.selected_child = self.selected_child.filter(|i| *i < children);
+        self.in_files &= files > 0;
         match key.code {
             KeyCode::Down | KeyCode::Char('j') => {
                 match self.selected_child {
                     Some(i) if i + 1 < children => self.selected_child = Some(i + 1),
-                    Some(_) => {
+                    Some(_) if files > 0 => {
                         self.selected_child = None;
                         self.selected_file = 0;
+                        self.in_files = true;
                     }
-                    None if self.selected_file == 0 => self.selected_child = Some(0),
+                    Some(_) => {}
+                    None if self.selected_file == 0 && !self.in_files => {
+                        self.selected_child = Some(0)
+                    }
                     None => {
                         self.selected_file = (self.selected_file + 1).min(files.saturating_sub(1));
                     }
@@ -137,7 +144,10 @@ impl InspectorState {
             KeyCode::Up | KeyCode::Char('k') => {
                 match self.selected_child {
                     Some(i) => self.selected_child = Some(i.saturating_sub(1)),
-                    None if self.selected_file == 0 => self.selected_child = Some(children - 1),
+                    None if self.selected_file == 0 => {
+                        self.selected_child = Some(children - 1);
+                        self.in_files = false;
+                    }
                     None => self.selected_file -= 1,
                 }
                 None
@@ -241,7 +251,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
                     .map(|line| line.split(" · ").next().unwrap_or(line));
                 vec![fit_line(
                     vec![Span::raw(pause.map(str::to_owned).unwrap_or_else(|| {
-                        format!("Goal {} · {}", turns, goal.status)
+                        format!(
+                            "Goal {} · {}{}",
+                            turns,
+                            goal.status,
+                            if data.goal_stale { " · stale" } else { "" }
+                        )
                     }))],
                     inner.width,
                 )]
@@ -347,13 +362,11 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     })];
     if !data.children.is_empty() {
         plan.push(Line::raw(" Parent session"));
-        for child in data
-            .children
-            .iter()
-            .enumerate()
-            .take(chunks[0].height.saturating_sub(2) as usize)
-        {
-            let (index, child) = child;
+        let rows = chunks[0].height.saturating_sub(2) as usize;
+        let first = state
+            .selected_child()
+            .map_or(0, |index| (index + 1).saturating_sub(rows));
+        for (index, child) in data.children.iter().enumerate().skip(first).take(rows) {
             let (mark, color, label) = crate::cards::delegate_state(&child.status);
             plan.push(fit_line(
                 vec![
@@ -879,6 +892,45 @@ mod tests {
     }
 
     #[test]
+    fn the_task_list_scrolls_to_the_selected_child() {
+        let children: Vec<crate::protocol::child_detail::ChildStatus> = (0..5)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "key": {"session": "s", "parent": "p", "child": format!("e{i}")},
+                    "profile": format!("worker{i}"), "status": "running"
+                }))
+                .unwrap()
+            })
+            .collect();
+        let data = InspectorData {
+            children: &children,
+            ..sample()
+        };
+        let mut state = InspectorState::default();
+        for _ in 0..5 {
+            state.handle_key_with_children(
+                KeyEvent::new(KeyCode::Down, KeyModifiers::NONE),
+                80,
+                2,
+                5,
+            );
+        }
+        assert_eq!(state.selected_child(), Some(4));
+        let mut terminal = Terminal::new(TestBackend::new(34, 24)).unwrap();
+        terminal
+            .draw(|frame| render(frame, Rect::new(0, 0, 34, 24), &data, &state))
+            .unwrap();
+        let text: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect();
+        assert!(text.contains("worker4") && !text.contains("worker0"));
+    }
+
+    #[test]
     fn rh_tasks_are_one_level_and_enter_selects_the_child_before_files() {
         let mut state = InspectorState::default();
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
@@ -896,11 +948,26 @@ mod tests {
             state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
             Some(Action::OpenChild(1))
         );
-        state.handle_key_with_children(key(KeyCode::Down), 80, 2, 2);
-        assert_eq!(
-            state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
-            Some(Action::JumpToDiff(0))
-        );
+        for (code, expected) in [
+            (KeyCode::Down, Action::JumpToDiff(0)),
+            (KeyCode::Down, Action::JumpToDiff(1)),
+            (KeyCode::Down, Action::JumpToDiff(1)),
+            (KeyCode::Up, Action::JumpToDiff(0)),
+            (KeyCode::Up, Action::OpenChild(1)),
+            (KeyCode::Down, Action::JumpToDiff(0)),
+        ] {
+            state.handle_key_with_children(key(code), 80, 2, 2);
+            assert_eq!(
+                state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
+                Some(expected)
+            );
+        }
+        // With no files, Down stays on the last task.
+        let mut state = InspectorState::default();
+        for _ in 0..4 {
+            state.handle_key_with_children(key(KeyCode::Down), 80, 0, 2);
+        }
+        assert_eq!(state.selected_child(), Some(1));
     }
 
     #[test]

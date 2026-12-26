@@ -2239,6 +2239,7 @@ export class InteractiveRepl {
                 this.agent.setWorkspace(newPath);
                 this.currentSessionId = this.sessionManager.generateSessionId();
                 this.config.workspace = newPath;
+                this.agent.bindSessionDiff(this.currentSessionId, this.sessionManager.getSessionsDir());
                 this.saveCurrentSession("Workspace changed");
               }
               console.log(pc.green(`✔ Workspace changed to ${newPath}\n`));

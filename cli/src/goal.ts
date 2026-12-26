@@ -1,5 +1,6 @@
 /** Durable engineering goals are existing team operations with a pinned ObjectiveLedger. */
 import { randomUUID } from "node:crypto";
+import { WorkspacePath } from "./core/workspace_path.js";
 import { SessionManager } from "./session.js";
 import { prepareGoalReceipt, readReceiptKey } from "./worktrunk/verification.js";
 import { operatorConfigHome } from "./config.js";
@@ -39,6 +40,8 @@ export interface GoalResult {
   schedulerStatus?: DurableOperationState["status"];
   ledger?: ObjectiveLedger;
   reason?: string;
+  /** The goal completed earlier, but its receipt does not match the current worktree or key. */
+  receiptUnconfirmed?: true;
   usage?: GoalUsage;
   /** GOAL1 durable reducer journal for verified goals. */
   journal?: GoalRecord;
@@ -238,8 +241,9 @@ export class GoalOrchestrator {
   /** A saved operation cannot authorize a destination or budget removed by the current operator policy. */
   private revalidateResumePolicy(operation: DurableOperationState, record: GoalRecord): void {
     const configured = this.options.resources ?? resourcesFromConfig(this.config);
+    // `account` is salted per operation so that operations cannot be linked: it never matches across two of them.
     const routeIdentity = (r: ResourceDescriptor) => JSON.stringify([
-      r.id, r.provider, r.providerId ?? null, r.endpoint, r.model, r.account ?? null, r.apiKeyEnv ?? null, r.taskClass ?? null,
+      r.id, r.provider, r.providerId ?? null, r.endpoint, r.model, r.apiKeyEnv ?? null, r.taskClass ?? null,
     ]);
     const allowed = new Set(configured.map(routeIdentity));
     if (operation.resources.some(resource => !allowed.has(routeIdentity(resource))))
@@ -270,7 +274,7 @@ export class GoalOrchestrator {
     progressError?: string,
   ): GoalResult {
     const state = goalStatus(fresh, ledger);
-    let projected: { status: GoalStatus; reason?: string } = state;
+    let projected: { status: GoalStatus; reason?: string; receiptUnconfirmed?: boolean } = state;
     if (journalError) {
       projected = { status: "BLOCKED", reason: `GOAL1 journal is invalid: ${journalError}` };
     } else if (progressError) {
@@ -285,7 +289,7 @@ export class GoalOrchestrator {
       } else if (projection.goalStatus === "COMPLETE") {
         projected = state.status === "COMPLETE"
           ? currentGoalReceipt(this.config.workspace, journal, ledger) ? state
-            : { ...state, reason: "Historical completion is recorded; the current worktree receipt is unconfirmed." }
+            : { ...state, receiptUnconfirmed: true, reason: "Historical completion is recorded; the current worktree receipt is unconfirmed." }
           : { status: "BLOCKED", reason: state.reason ?? "GOAL1 journal is not accepted by the goal ledger." };
       } else if (fresh.status === "COMPLETE") {
         projected = { status: "BLOCKED", reason: `GOAL1 journal is ${journal.status}/${journal.phase} (${projection.goalStatus}); seal is incomplete.` };
@@ -306,6 +310,7 @@ export class GoalOrchestrator {
       ...(fresh.status !== projected.status ? { schedulerStatus: fresh.status } : {}),
       ...(ledger ? { ledger } : {}),
       ...(reason ? { reason } : {}),
+      ...(projected.receiptUnconfirmed ? { receiptUnconfirmed: true as const } : {}),
       ...(result.usage ? { usage: result.usage } : {}),
       ...(journal ? { journal } : {}),
       ...(progress ? { progress } : {}),
@@ -604,7 +609,10 @@ export class GoalOrchestrator {
     let current = operation;
     for (let cycle = 0; cycle < 256; cycle++) {
       if (this.options.signal?.aborted) break;
-      if (current.status === "CANCELLED" || current.status === "COMPLETE" || current.status === "PAUSED") break;
+      // An explicit resume carries a `prepare` that releases the pause under the operation lock, so its first cycle must
+      // reach the driver. A pause raised while driving still ends the loop below.
+      const releasesPause = cycle === 0 && extras.prepare !== undefined;
+      if (current.status === "CANCELLED" || current.status === "COMPLETE" || (current.status === "PAUSED" && !releasesPause)) break;
       if (runtime) {
         const progress = this.loadProgress(operation.id);
         if (progress?.status === "ACTIVE" && progress.retryAuthorized) {
@@ -696,9 +704,12 @@ export class GoalOrchestrator {
           0,
         );
         const progressState = createGoalProgressState(id, record.contract, baseline, nowIso);
-        if (this.options.sessionId) new SessionManager().assertGoalWorkspace(this.options.sessionId, this.config.workspace);
+        // Naming the selected workspace lets a stored path that the entropy check finds uncertain load as this workspace.
+        const sessions = this.options.sessionId
+          ? new SessionManager(undefined, () => WorkspacePath.fromSelectedWorkspace(this.config.workspace)) : undefined;
+        if (this.options.sessionId) sessions?.assertGoalWorkspace(this.options.sessionId, this.config.workspace);
         this.store.save(operation, ledger, record, progressState);
-        if (this.options.sessionId) new SessionManager().linkGoal(this.options.sessionId, this.config.workspace, id);
+        if (this.options.sessionId) sessions?.linkGoal(this.options.sessionId, this.config.workspace, id);
         this.options.onProgress?.(record);
         runtime.require({ type: "start_planning" });
       } else {

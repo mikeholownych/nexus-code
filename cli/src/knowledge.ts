@@ -325,11 +325,12 @@ export class KnowledgeGraph {
       const suggestions = this.suggestions ?? new KnowledgeSuggestions(this.workspace, { readOnly: this.readOnly });
       return suggestions.list({ state: "promoted", persistInvalidations: !this.readOnly }).flatMap((item): KnowledgeEntry[] => {
         if (item.state !== "promoted" || item.freshness !== "current" || !item.proposal) return [];
-        const { key, value, category, sourceRefs } = item.proposal;
+        const { key, value, category, sourceRefs, paths } = item.proposal;
         return [{
           id: item.id, suggestionId: item.id, key, value, category, confidence: 0,
           createdAt: item.createdAt, updatedAt: item.updatedAt, scope: "repository",
           provenance: { source: "reviewed_suggestion", sourceRefs },
+          ...(paths?.length ? { tags: paths.map((scoped) => `path:${scoped}`) } : {}),
           validationStatus: "operator_reviewed_unverified",
           retention: { policy: "expires_at", expiresAt: item.expiresAt },
         }];

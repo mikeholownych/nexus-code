@@ -47,3 +47,37 @@ test("RH-WT only removes clean idle checkouts created by this process", () => {
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("RH-WT publishes the cleared binding before removal and restores it when the checkout stays", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rh-wt-release-"));
+  const repo = path.join(root, "repo");
+  fs.mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    git("init", "-q");
+    git("config", "user.name", "Test");
+    git("config", "user.email", "test@example.invalid");
+    fs.writeFileSync(path.join(repo, "file"), "base");
+    git("add", ".");
+    git("commit", "-qm", "base");
+    const sweep = new OwnedWorktreeExitSweep();
+    for (const taskId of ["removed", "changed", "unsaved"]) {
+      const binding = { taskId, worktreePath: path.join(root, taskId), branch: taskId, repository: repo };
+      git("worktree", "add", "-q", "-b", taskId, binding.worktreePath);
+      sweep.recordCreated(binding);
+      const events: string[] = [];
+      const notices = sweep.sweep([{ binding, activeTurn: false, queuedFollowUp: false, release: () => {
+        events.push(`cleared while ${fs.existsSync(binding.worktreePath) ? "present" : "missing"}`);
+        if (taskId === "unsaved") throw new Error("state write failed");
+        // Work that appears after the status check makes Git refuse the removal.
+        if (taskId === "changed") fs.writeFileSync(path.join(binding.worktreePath, "new"), "user work");
+        return () => { events.push("restored"); };
+      } }]);
+      assert.deepEqual(events, taskId === "changed" ? ["cleared while present", "restored"] : ["cleared while present"]);
+      assert.equal(fs.existsSync(binding.worktreePath), taskId !== "removed");
+      assert.deepEqual(notices, taskId === "removed" ? [] : [`Left worktree ${taskId}: worktree could not be safely removed.`]);
+    }
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
