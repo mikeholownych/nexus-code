@@ -1,0 +1,41 @@
+{
+  "name": "@nexus-code-ai/desktop",
+  "version": "1.4.2",
+  "private": true,
+  "type": "module",
+  "description": "Nexus Desktop workbench",
+  "main": "dist/main.cjs",
+  "license": "MIT",
+  "engines": {
+    "node": ">=22 <25"
+  },
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "lint": "eslint src test scripts",
+    "typecheck": "tsc --noEmit",
+    "test": "node --import tsx --test test/*.test.ts",
+    "start": "node scripts/start.mjs",
+    "package": "npm run build && node scripts/package.mjs",
+    "smoke": "node scripts/smoke.mjs",
+    "prepackage": "node scripts/check-staging.mjs",
+    "pretest": "npm run build",
+    "electron:install": "node scripts/install-electron.mjs"
+  },
+  "dependencies": {
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "zod": "4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "24.10.1",
+    "@types/react": "19.3.4",
+    "@types/react-dom": "19.3.0",
+    "electron": "45.8.2",
+    "electron-builder": "26.18.0",
+    "esbuild": "0.28.2",
+    "eslint": "9.39.1",
+    "tsx": "4.20.6",
+    "typescript": "5.9.3",
+    "typescript-eslint": "8.77.0"
+  }
+}

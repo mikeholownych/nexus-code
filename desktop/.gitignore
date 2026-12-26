@@ -1,0 +1,5 @@
+node_modules/
+dist/
+packaging/staged/
+out/
+packaging/ci-remote/
