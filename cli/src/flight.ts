@@ -61,6 +61,7 @@ export interface FlightManifest {
   taskPrompt?: string;
   status: "in_progress" | "completed" | "failed";
   summary?: string;
+  integrityWarning?: string;
 }
 
 /** Per-flight byte limit; aggregate state-store retention remains governed by retention GC. */
@@ -419,30 +420,59 @@ export function verifyFlightLog(logPath: string): ChainVerdict {
   return verifyChain(records);
 }
 
+function reconstructFlightManifest(records: Array<FlightEvent | null>, workspace: string, fileId: string, fallbackRecordedAt: string): FlightManifest {
+  const starts = records.map((record, index) => ({ record, index }))
+    .filter((entry): entry is { record: FlightEvent; index: number } => entry.record?.type === "session_start");
+  const latestStart = starts.at(-1);
+  const payload = latestStart?.record.payload;
+  const end = records.slice((latestStart?.index ?? -1) + 1).filter((record): record is FlightEvent => record?.type === "session_end").at(-1);
+  const validTimestamp = typeof payload?.recordedAt === "string" && !Number.isNaN(Date.parse(payload.recordedAt));
+  const status: FlightManifest["status"] = end
+    ? (end.payload?.success === true ? "completed" : "failed")
+    : "in_progress";
+  const warning = !latestStart
+    ? "flight log has no valid session_start event"
+    : (!validTimestamp || typeof payload?.flightId !== "string" || typeof payload?.model !== "string" || typeof payload?.workspace !== "string")
+      ? "flight manifest is incomplete"
+      : undefined;
+  return {
+    flightId: typeof payload?.flightId === "string" && payload.flightId ? payload.flightId : fileId,
+    recordedAt: validTimestamp ? payload.recordedAt : fallbackRecordedAt,
+    workspace: typeof payload?.workspace === "string" ? payload.workspace : path.resolve(workspace),
+    model: typeof payload?.model === "string" ? payload.model : "unknown",
+    endpoint: typeof payload?.endpoint === "string" ? payload.endpoint : "unknown",
+    ...(typeof payload?.initialCommit === "string" ? { initialCommit: payload.initialCommit } : {}),
+    ...(typeof payload?.initialBranch === "string" ? { initialBranch: payload.initialBranch } : {}),
+    ...(typeof payload?.taskPrompt === "string" ? { taskPrompt: payload.taskPrompt } : {}),
+    status,
+    ...(end && typeof end.payload?.summary === "string" ? { summary: end.payload.summary } : {}),
+    ...(warning ? { integrityWarning: warning } : {}),
+  };
+}
+
 /**
  * Replay player for deterministic flight logs.
  */
 export class FlightPlayer {
   public static listFlights(workspace: string): FlightManifest[] {
-    const flightsDir = path.join(path.resolve(workspace), ".nexus", "flights");
+    const root = path.resolve(workspace);
+    const flightsDir = path.join(root, ".nexus", "flights");
     if (!fs.existsSync(flightsDir)) return [];
-
-    const files = fs.readdirSync(flightsDir).filter((f) => f.endsWith(".flightlog"));
     const manifests: FlightManifest[] = [];
-
-    for (const file of files) {
+    for (const file of fs.readdirSync(flightsDir).filter((name) => name.endsWith(".flightlog"))) {
       const fullPath = path.join(flightsDir, file);
       try {
-        const firstLine = fs.readFileSync(fullPath, "utf-8").split("\n")[0];
-        if (firstLine) {
-          const parsed = JSON.parse(firstLine);
-          if (parsed.type === "session_start" && parsed.payload) {
-            manifests.push(parsed.payload as FlightManifest);
-          }
-        }
-      } catch {}
+        const stat = fs.lstatSync(fullPath);
+        if (!stat.isFile()) continue;
+        const records = parseFlightLines(fs.readFileSync(fullPath, "utf8"));
+        manifests.push(reconstructFlightManifest(records, root, path.basename(file, ".flightlog"), stat.mtime.toISOString()));
+      } catch {
+        // One unreadable or malformed log is represented as an incomplete entry
+        // so neighbouring recordings remain listable.
+        const recordedAt = (() => { try { return fs.statSync(fullPath).mtime.toISOString(); } catch { return new Date(0).toISOString(); } })();
+        manifests.push({ flightId: path.basename(file, ".flightlog"), recordedAt, workspace: root, model: "unknown", endpoint: "unknown", status: "in_progress", integrityWarning: "flight log could not be read" });
+      }
     }
-
     return manifests.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
   }
 
@@ -459,30 +489,14 @@ export class FlightPlayer {
 
     const records = parseFlightLines(fs.readFileSync(fullPath, "utf-8"));
     const events: FlightEvent[] = [];
-    let manifest: FlightManifest | undefined;
-
     for (const ev of records) {
       // An unreadable line is still left out of the replay, as before; the chain verdict reports it.
-      if (!ev) continue;
-      events.push(ev);
-      if (ev.type === "session_start" && !manifest) {
-        manifest = ev.payload as FlightManifest;
-      }
+      if (ev) events.push(ev);
     }
+    const manifest = reconstructFlightManifest(records, workspace, path.basename(fullPath, ".flightlog"), fs.statSync(fullPath).mtime.toISOString());
     const last = records[records.length - 1];
     const recordingSkipped = records.some((record) => record?.type === "recording_gap" && record.payload?.recordingSkipped === true);
     const integrity: FlightIntegrity = { chain: verifyChain(records), closed: Boolean(last && last.type === "session_end"), recordingSkipped };
-
-    if (!manifest) {
-      manifest = {
-        flightId: path.basename(fullPath, ".flightlog"),
-        recordedAt: new Date().toISOString(),
-        workspace,
-        model: "unknown",
-        endpoint: "unknown",
-        status: "completed",
-      };
-    }
 
     return { manifest, events, integrity };
   }

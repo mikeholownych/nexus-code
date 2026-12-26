@@ -5,13 +5,39 @@ import { visibleControls } from "./file_diff.js";
 import { formatDiagnosticForOutput, safeTerminal } from "./ui.js";
 import type { OperationEvent } from "./core/operation.js";
 import type { HarnessConfig } from "./types.js";
+import { mergeOperationPolicy } from "./config.js";
 
 export interface BatchCommandResult {
   success: boolean;
   output: string;
 }
 
-const PLAN_USAGE = "Usage: /batch plan <objective> | plan show|review <draft-id> | plan accept <draft-id> <digest> [review-digest] | plan import <file> [previous-draft-id]";
+const PLAN_USAGE = "Usage: /batch plan <objective> | plan show <draft-id> [page] | plan review <draft-id> | plan accept <draft-id> <digest> [review-digest] | plan import <file> [previous-draft-id]";
+const PLAN_PAGE_CHARS = 6_000;
+
+function pagePlanOutput(output: string, page: number, identity: string): string {
+  const lines = output.split("\n");
+  const chunks: string[] = [];
+  let current = "";
+  for (const line of lines) {
+    const parts = line.length <= PLAN_PAGE_CHARS ? [line] : Array.from(line).reduce<string[]>((rows, point) => {
+      if (!rows.length || rows.at(-1)!.length + point.length > PLAN_PAGE_CHARS) rows.push(point);
+      else rows[rows.length - 1] += point;
+      return rows;
+    }, []);
+    for (const part of parts) {
+      const next = current ? `${current}\n${part}` : part;
+      if (current && next.length > PLAN_PAGE_CHARS) {
+        chunks.push(current);
+        current = part;
+      } else current = next;
+    }
+  }
+  if (current || !chunks.length) chunks.push(current);
+  if (chunks.length === 1) return output;
+  if (page >= chunks.length) throw new Error(`plan page ${page} does not exist; available pages are 0-${chunks.length - 1}`);
+  return `Plan page ${page + 1} of ${chunks.length} for ${identity}. Use 'plan show <draft-id> <page>' to continue.\n${chunks[page]}`;
+}
 
 interface BatchPlanDependencies {
   propose?: typeof generateBatchPlanProposal;
@@ -41,14 +67,18 @@ async function executePlanCommand(
   onEvent: ((event: OperationEvent) => void) | undefined,
   dependencies: BatchPlanDependencies,
 ): Promise<BatchCommandResult> {
-  const action = words[0];
+  const action = words[0]?.toLowerCase();
   if ((action === "accept" && (words.length < 3 || words.length > 4)) ||
-      (["show", "review"].includes(action) && words.length !== 2) ||
+      (action === "show" && (words.length < 2 || words.length > 3)) ||
+      (action === "review" && words.length !== 2) ||
       (action === "import" && (words.length < 2 || words.length > 3))) {
     return { success: false, output: PLAN_USAGE };
   }
   try {
     const store = new BatchPlanStore(config.workspace);
+    if (action === "show" && words[2] !== undefined && (!/^(?:0|[1-9]\d{0,5})$/.test(words[2]))) {
+      throw new Error("plan page must be a non-negative integer");
+    }
     if (action === "accept") {
       if (config.readOnly || config.approvalMode === "read-only" || config.dryRun) {
         throw new Error("This mode cannot execute an approved plan.");
@@ -67,6 +97,9 @@ async function executePlanCommand(
       signal?.throwIfAborted();
       if (action === "review") {
         draft = store.read(words[1]);
+        if (store.readAcceptance(draft.id)) throw new Error("batch plan is already accepted");
+        const priorReview = store.readReview(draft.id);
+        if (priorReview?.findings.some((finding) => finding.blocking)) throw new Error("a blocking review requires a revised draft");
         const reviewPlan = dependencies.review ?? generateBatchPlanReview;
         const { review, provenance } = await reviewPlan(draft, config, signal);
         signal?.throwIfAborted();
@@ -95,7 +128,9 @@ async function executePlanCommand(
       .replace(/\\\\/g, "\\u005c")
       .split("\n").map(visibleControls).join("\n");
     const status = review ? "Advisory review recorded." : "Proposal saved for review.";
-    return { success: true, output: `${status}\n${normalized}` };
+    const output = `${status}\n${normalized}`;
+    const identity = `draft ${draft.id} (${draft.digest})${review ? `, review ${review.digest}` : ""}`;
+    return { success: true, output: pagePlanOutput(output, action === "show" ? Number(words[2] ?? 0) : 0, identity) };
   } catch (error) {
     return { success: false, output: formatDiagnosticForOutput(error) };
   }
@@ -147,6 +182,7 @@ export async function executeBatchCommand(
   if (!file || words.length !== expectedWords) return { success: false, output: USAGE };
   const spec = loadSpec(file, config);
   if (action === "validate") {
+    mergeOperationPolicy(config.operationPolicy, (spec as { policy?: import("./core/operation.js").OperationPolicy }).policy);
     const batch = spec as { objective: string; units: Array<{ id: string; dependsOn?: string[] }> };
     const rows = batch.units.map((unit) => `  ${unit.id}${unit.dependsOn?.length ? ` ← ${unit.dependsOn.join(", ")}` : ""}`);
     return { success: true, output: [`Batch specification is valid: ${batch.objective}`, ...rows].join("\n") };

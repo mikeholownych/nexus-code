@@ -1,3 +1,4 @@
+import { hunkQualificationEpoch, withHunkSealGuard } from "./hunk_feedback.js";
 /**
  * Candidate Identity, Validation Authority & Receipt Management
  * Nexus Issue #12 — WP-04 (INC-05, DEC-02, CAND-001..004, EVID-002, VER-001..005)
@@ -672,7 +673,7 @@ function computeGitCandidateIdentity(
     // is read exactly as stored (the default quoting turned café.ts into "caf\303\251.ts", a path naming no file).
     const statusTokens = decodeGitTokens(execFileSync(
       "git",
-      ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
       {
         cwd: workspacePath,
         stdio: ["ignore", "pipe", "ignore"],
@@ -847,7 +848,8 @@ function computeGitCandidateIdentity(
   const manifestContent =
     manifestLines.length > 0 ? manifestLines.join("\n") : "CLEAN_TREE_NO_CANDIDATE_CHANGES";
   const manifestHash = hashContent(manifestContent);
-  const candidateId = hashContent(`candidate-v1:git:${rootBaseSha}:${manifestHash}`);
+  const epoch = hunkQualificationEpoch(workspacePath);
+  const candidateId = hashContent(`candidate-v1:git:${rootBaseSha}:${manifestHash}` + (epoch ? `:${epoch}` : ""));
 
   return {
     candidateId,
@@ -951,7 +953,8 @@ function computeNonGitCandidateIdentity(
   const manifestContent =
     manifestLines.length > 0 ? manifestLines.join("\n") : "EMPTY_NON_GIT_WORKSPACE";
   const manifestHash = hashContent(manifestContent);
-  const candidateId = hashContent(`candidate-v1:nongit:${manifestHash}`);
+  const epoch = hunkQualificationEpoch(workspacePath);
+  const candidateId = hashContent(`candidate-v1:nongit:${manifestHash}` + (epoch ? `:${epoch}` : ""));
 
   return {
     candidateId,
@@ -1148,6 +1151,16 @@ export class CandidateTracker {
     workspacePath: string,
     receipt: ValidationReceipt,
     options: CandidateComputeOptions = {}
+  ): CandidateValidationDecision {
+    try {
+      return withHunkSealGuard(workspacePath, () => this.isCandidateValidForMergeUnderGuard(workspacePath, receipt, options));
+    } catch (err) {
+      return { valid: false, reason: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  private isCandidateValidForMergeUnderGuard(
+    workspacePath: string, receipt: ValidationReceipt, options: CandidateComputeOptions,
   ): CandidateValidationDecision {
     if (!receipt) {
       return {
