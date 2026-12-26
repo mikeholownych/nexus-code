@@ -281,8 +281,8 @@ export type SidecarEvent =
       command: string;
       success: boolean;
       output: string;
-      /** "diff": colour unified-diff lines. */
-      format?: "diff";
+      /** "diff": colour unified-diff lines. "diff_truncated": the same, cut at the output limit. */
+      format?: "diff" | "diff_truncated";
       /** Text for the client to put into the composer. */
       composer?: string;
       /** Text for the client to write to the terminal clipboard with OSC 52 (the client encodes it; at most OSC52_MAX_BYTES). */

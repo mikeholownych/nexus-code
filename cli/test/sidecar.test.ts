@@ -63,7 +63,7 @@ describe("SidecarServer: session and turns", () => {
       const state = server as any;
       const observer = state.observerFor("turn_1");
       const start = (dispatch: number) => {
-        observer.onToolStart({ dispatch, callId: `call-${dispatch}`, tool: "spawn_subagent", args: { profile: "researcher" }, childId: `child-${dispatch}` });
+        observer.onToolStart({ dispatch, callId: `call-${dispatch}`, tool: "spawn_subagent", args: { profile: "researcher" }, child_id: `child-${dispatch}` });
         const evidence = [...state.childTargets.entries()].find(([, target]: [string, number]) => target === dispatch)![0];
         const [session, parent, child] = JSON.parse(evidence);
         return { session, parent, child };

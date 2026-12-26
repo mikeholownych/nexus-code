@@ -153,5 +153,15 @@
     "protocol": 1,
     "schemaSha256": "c9c3e82b8187bd35543c37a296bd418e0155e3e05be0224d1a1527e54ca7ff40",
     "note": "Add attachment.store with attachment.stored, child.steer, child.status, and optional attachment, child, goal pause and settled-turn fields; additive protocol v1 change."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "5f9fd8e2ec9e57adf49181b328411e41b58afbe93ede374c4abe5aa03ee71a01",
+    "note": "slash.result.format gains the value diff_truncated: unified-diff output cut at the output limit. Additive, so the version stays 1: a client that does not know the value shows the output without diff colouring."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "eb9779deb443a34f4546336d089409e92f4afc244e7522693cc30399be3995fb",
+    "note": "Combine the additive attachment, child steering and settled-turn fields with the diff_truncated format; protocol remains v1."
   }
 ]

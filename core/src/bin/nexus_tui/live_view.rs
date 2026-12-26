@@ -4013,6 +4013,14 @@ fn quiet_block(
     out
 }
 
+/// Shown under transcript output that the sidecar cut at its limit.
+fn output_limit_notice() -> Line<'static> {
+    Line::from(Span::styled(
+        "  Output limit reached; inspect the workspace for the rest.",
+        Style::default().fg(theme::MUTED),
+    ))
+}
+
 /// Lines for one transcript entry. Entries that open with a blank separator drop it when they come first.
 fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
     let white = Style::default().fg(Color::Reset);
@@ -4059,14 +4067,18 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             success: true,
             text,
             diff: true,
+            truncated,
         } => {
-            if let Some(lines) = diff_view::workspace_lines(
+            if let Some(mut lines) = diff_view::workspace_lines(
                 text,
                 ctx.pal,
                 width,
                 ctx.selected.then_some(highlight),
                 ctx.review_hint,
             ) {
+                if *truncated {
+                    lines.push(output_limit_notice());
+                }
                 return lines;
             }
             lines.extend(text.split('\n').map(|row| {
@@ -4075,6 +4087,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                     line_style(diff_row_kind(row)),
                 ))
             }));
+            if *truncated {
+                lines.push(output_limit_notice());
+            }
         }
         Entry::User(text) => {
             lines.push(Line::default());
@@ -4441,6 +4456,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             success,
             text,
             diff,
+            truncated,
         } => {
             let base = if *success {
                 white
@@ -4455,6 +4471,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 };
                 Line::from(Span::styled(format!("  {}", expand_tabs(row)), style))
             }));
+            if *truncated {
+                lines.push(output_limit_notice());
+            }
         }
         Entry::Info(text) | Entry::Status { text, .. } => lines.push(Line::from(Span::styled(
             format!("  · {}", one_line(text)),
@@ -7015,6 +7034,45 @@ mod tests {
     }
 
     #[test]
+    fn clipped_output_shows_one_limit_notice_and_literal_markers_show_none() {
+        let notice = "Output limit reached; inspect the workspace for the rest.";
+        let shown = |text: &str, diff: bool, truncated: bool| {
+            let mut state = ready();
+            state.transcript = vec![Entry::Output {
+                success: true,
+                text: text.into(),
+                diff,
+                truncated,
+            }];
+            let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live(frame, &state);
+                })
+                .unwrap();
+            terminal.backend().to_string().matches(notice).count()
+        };
+        let diff = "diff --git a/x b/x\n@@ -0,0 +1,9 @@\n+one\n+two\n";
+        assert_eq!(shown(diff, true, true), 1, "clipped workspace diff");
+        assert_eq!(
+            shown("external tool text\n", true, true),
+            1,
+            "clipped diff without file headers"
+        );
+        assert_eq!(
+            shown("plain output", false, true),
+            1,
+            "clipped ordinary output"
+        );
+        let literal = "diff --git a/x b/x\n@@ -0,0 +1 @@\n+\u{2026}[truncated 42 chars]";
+        assert_eq!(
+            shown(literal, true, false),
+            0,
+            "a literal marker is not a cut"
+        );
+    }
+
+    #[test]
     fn commands_replies_and_info_render_in_the_transcript() {
         let mut state = ready();
         state.transcript = vec![
@@ -7023,11 +7081,13 @@ mod tests {
                 success: true,
                 text: "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new".into(),
                 diff: true,
+                truncated: false,
             },
             Entry::Output {
                 success: false,
                 text: "Commit failed: nothing staged".into(),
                 diff: false,
+                truncated: false,
             },
             Entry::Info("Resumed session a.".into()),
         ];
@@ -8894,6 +8954,7 @@ mod diff_tests {
             success: true,
             text: long.clone(),
             diff: true,
+            truncated: false,
         });
         let rows = screen(&draw(&mut state, 60, 16));
         let added = rows
@@ -10025,6 +10086,7 @@ mod surface_tests {
             success: true,
             text: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b".into(),
             diff: true,
+            truncated: false,
         });
         state.last_reviewable = Some(state.transcript.len() - 1);
         assert_eq!(

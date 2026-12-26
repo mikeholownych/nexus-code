@@ -17,8 +17,13 @@ const args = process.argv.slice(2);
 const rootIdx = args.indexOf("--root");
 const root = rootIdx >= 0 ? path.resolve(args[rootIdx + 1]) : path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const read = (rel) => fs.readFileSync(path.join(root, rel), "utf8");
-const parse = (v) => v.replace(/^v/, "").split("-")[0].split(".").map(Number);
-const cmp = (a, b) => { const x = parse(a), y = parse(b); for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i]; return 0; };
+const parse = (v) => v.replace(/^v/, "").split(/[-+]/)[0].split(".").map(Number);
+const cmp = (a, b) => {
+  const x = parse(a), y = parse(b);
+  for (let i = 0; i < 3; i++) if (x[i] !== y[i]) return x[i] - y[i];
+  const preA = a.split("+")[0].includes("-"), preB = b.split("+")[0].includes("-");
+  return Number(preB) - Number(preA);
+};
 
 const problems = [];
 const latest = read("docs/releases/LATEST").trim();
@@ -28,10 +33,13 @@ if (!/^v\d+\.\d+\.\d+$/.test(latest)) {
 }
 if (!fs.existsSync(path.join(root, "docs/releases", `${latest}.md`))) problems.push(`docs/releases/${latest}.md does not exist`);
 const pkg = JSON.parse(read("package.json")).version;
+if (typeof pkg !== "string" || !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/.test(pkg)) {
+  console.error("Invalid package version"); process.exit(1);
+}
 if (cmp(latest, pkg) > 0) problems.push(`LATEST ${latest} is newer than package.json version ${pkg}`);
 
 const readme = read("README.md");
-const statusLines = [...readme.matchAll(/latest stable release is \[?(v\d+\.\d+\.\d+)/g)];
+const statusLines = [...readme.matchAll(/latest stable release is \[?(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/g)];
 if (statusLines.length === 0) problems.push("README.md has no 'latest stable release is' status line");
 for (const m of statusLines) {
   if (m[1] !== latest) problems.push(`README.md names ${m[1]} as the latest stable release; LATEST is ${latest}`);
@@ -43,23 +51,28 @@ const pinFiles = ["README.md", "README.zh-CN.md", "quickstart.md"];
 const docsDir = path.join(root, "docs");
 if (fs.existsSync(docsDir)) for (const f of fs.readdirSync(docsDir)) if (f.endsWith(".md")) pinFiles.push(`docs/${f}`);
 const zh = fs.existsSync(path.join(root, "README.zh-CN.md")) ? read("README.zh-CN.md") : "";
-for (const m of zh.matchAll(/最新稳定版本为 \[?(v\d+\.\d+\.\d+)/g)) {
+for (const m of zh.matchAll(/最新稳定版本为 \[?(v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?)/g)) {
   if (m[1] !== latest) problems.push(`README.zh-CN.md names ${m[1]} as the latest stable release; LATEST is ${latest}`);
 }
 for (const rel of ["README.md", "README.zh-CN.md"]) {
   if (!fs.existsSync(path.join(root, rel))) continue;
-  for (const m of read(rel).matchAll(/action@(v\d+\.\d+\.\d+)(?![-\w.])/g)) {
+  for (const m of read(rel).matchAll(/(?:^|\/)action(?:\/verify)?@(v\d+\.\d+\.\d+)(?![-\w.])/gm)) {
     if (m[1] !== latest) problems.push(`${rel} action pin @${m[1]} is not the latest stable ${latest}`);
   }
 }
 for (const rel of pinFiles) {
   if (!fs.existsSync(path.join(root, rel))) continue;
-  for (const m of read(rel).matchAll(/NEXUS_VERSION=(v\d+\.\d+\.\d+)(?![-\w.])/g)) {
+  for (const m of read(rel).matchAll(/NEXUS_VERSION=["']?(v\d+\.\d+\.\d+)(?![-\w.])/g)) {
     if (m[1] !== latest) problems.push(`${rel} install pin NEXUS_VERSION=${m[1]} is not the latest stable ${latest}`);
   }
 }
 
-for (const m of read("CHANGELOG.md").matchAll(/^## \[(v\d+\.\d+\.\d+)\]\s*-\s*Unreleased/gm)) {
+const changelog = read("CHANGELOG.md");
+const published = [...changelog.matchAll(/^## \[(v\d+\.\d+\.\d+)\][ \t]*-[ \t]*(.*)$/gm)].filter(m => m[1] === latest);
+if (published.length !== 1 || !/^\d{4}-\d{2}-\d{2}\s*$/.test(published[0]?.[2] ?? "")) {
+  problems.push(`CHANGELOG.md must contain exactly one dated heading for ${latest}`);
+}
+for (const m of changelog.matchAll(/^## \[(v\d+\.\d+\.\d+)\][ \t]*-[ \t]*Unreleased/gm)) {
   if (cmp(m[1], latest) <= 0) problems.push(`CHANGELOG.md heading [${m[1]}] says Unreleased but ${latest} is released`);
 }
 

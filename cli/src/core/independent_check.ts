@@ -31,6 +31,11 @@ export interface ChangeBaseline {
    * node_modules tree). Memory-only: a recovered baseline is never trusted. Its pass is regression evidence at most.
    */
   verifierUnbindableReason?: string;
+  /**
+   * Bound files that only tests import, when the workspace had no product entry point to classify them by. Memory-only:
+   * without it (a recovered baseline) a change to them is refused like any other verifier change.
+   */
+  unclassifiedTestImports?: ReadonlySet<string>;
   /** Operator-declared product scope captured before candidate edits; absent scope cannot establish VERIFIED. */
   trustedDeliverables: string[];
   /** Exact verifier definition accepted after TDD RED; it is an allowlist for GREEN, never independent evidence. */
@@ -93,9 +98,10 @@ export function snapshotVerifierDefinitionWithReason(
   command: string,
   trustedDeliverables: readonly string[] = [],
   testSupportFiles?: Set<string>,
+  unclassifiedTestImports?: Set<string>,
 ): { verifier: Map<string, string> } | { verifier: null; reason: string } {
   const why: { reason?: string } = {};
-  const verifier = snapshotVerifierDefinition(workspace, command, trustedDeliverables, why, testSupportFiles);
+  const verifier = snapshotVerifierDefinition(workspace, command, trustedDeliverables, why, testSupportFiles, unclassifiedTestImports);
   return verifier ? { verifier } : { verifier: null, reason: why.reason ?? "it has too many or unsupported references" };
 }
 
@@ -267,6 +273,7 @@ export function snapshotVerifierDefinition(
   trustedDeliverables: readonly string[] = [],
   why?: { reason?: string },
   testSupportFiles?: Set<string>,
+  unclassifiedTestImports?: Set<string>,
 ): Map<string, string> | null {
   const root = path.resolve(workspace);
   const note = (reason: string): false => {
@@ -717,8 +724,12 @@ export function snapshotVerifierDefinition(
     note("the workspace test-file set could not be completely discovered");
     return null;
   }
+  const definitionFiles = new Set(files);
   for (const testFile of testDiscovery.files) {
     if (!addTestSupportDependencies(testFile)) return null;
+  }
+  if (baselineProductFiles.size === 0) {
+    for (const file of files) if (!definitionFiles.has(file)) unclassifiedTestImports?.add(file);
   }
 
   const snapshot = new Map<string, string>();
@@ -791,6 +802,63 @@ export function verifierDefinitionChangedSince(
     }
   }
   return false;
+}
+
+/** The bound workspace files (never the internal set markers) whose bytes differ from the baseline or are gone. */
+export function changedVerifierDefinitionFiles(workspace: string, baseline: ChangeBaseline): string[] {
+  const root = path.resolve(workspace);
+  return [...(baseline.verifier ?? [])]
+    .filter(([relative, content]) => {
+      if (relative.startsWith("\0")) return false;
+      try {
+        return fs.readFileSync(path.resolve(root, relative), "utf8") !== content;
+      } catch {
+        return true;
+      }
+    })
+    .map(([relative]) => relative.replace(/\\/g, "/"))
+    .sort();
+}
+
+/**
+ * The detail for a pass when the only verifier inputs that changed are files tests import in a workspace that names no
+ * product entry point. Nexus cannot tell the product from an assertion helper there, so the verifier may run but its
+ * pass is regression evidence at most (owner decision, 2026-12-26). Any other change returns undefined: refuse it.
+ */
+export function unclassifiedTestImportChange(workspace: string, baseline: ChangeBaseline): string | undefined {
+  const imports = baseline.unclassifiedTestImports;
+  if (!baseline.verifier || !imports?.size) return undefined;
+  const root = path.resolve(workspace);
+  const changed = changedVerifierDefinitionFiles(root, baseline);
+  if (!changed.length || !changed.every((file) => imports.has(file))) return undefined;
+  for (const file of changed) {
+    try {
+      const absolute = path.resolve(root, file);
+      if (!fs.lstatSync(absolute).isFile() || !fs.realpathSync(absolute).startsWith(`${fs.realpathSync(root)}${path.sep}`)) return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+  const rest = new Map([...baseline.verifier].filter(([relative]) => !imports.has(relative)));
+  if (verifierDefinitionChangedSince(root, { ...baseline, verifier: rest })) return undefined;
+  return `the tests import ${nameFiles(changed)}, which this change edits, and no package entry point shows whether that is the product or a test helper; declare the product with --deliverable-file`;
+}
+
+function nameFiles(files: readonly string[]): string {
+  return files.slice(0, 5).map((file) => JSON.stringify(file)).join(", ") + (files.length > 5 ? ` and ${files.length - 5} more` : "");
+}
+
+/**
+ * What to tell the operator when bound files changed. A test's import outside the package's entry points can be the
+ * product or an assertion helper; only the operator can say which, so the refusal names the files and the option.
+ */
+export function describeVerifierDefinitionChange(workspace: string, baseline: ChangeBaseline): string {
+  const changed = changedVerifierDefinitionFiles(workspace, baseline);
+  if (!changed.length) return "";
+  const sourcesOnly = changed.every((file) => /\.(?:[cm]?[jt]sx?|py)$/.test(file));
+  return ` Changed: ${nameFiles(changed)}.` + (sourcesOnly
+    ? " If these are the product under test, not test helpers or runner scripts, the operator can start the task again with --deliverable-file <path> for each."
+    : "");
 }
 
 /** Whether the current verifier definition exactly matches the snapshot validated at the TDD RED boundary. */

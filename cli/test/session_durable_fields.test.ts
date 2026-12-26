@@ -14,6 +14,7 @@ import { WorkspacePath } from "../src/core/workspace_path.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { InteractiveRepl } from "../src/repl.js";
 import { SidecarServer } from "../src/sidecar.js";
+import { planRetention } from "../src/core/retention.js";
 
 function fixture(prefix: string) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -148,4 +149,144 @@ test("ApplicationCore saves the complete durable recovery envelope", async () =>
     app.shutdown();
     f.cleanup();
   }
+});
+
+// DR99 (D198, D199): a progress write replaces the record, so it must keep the facts about the session it omits.
+function interactiveWriters(f: ReturnType<typeof fixture>) {
+  const messages = [{ role: "system", content: "system" }, { role: "user", content: "next turn" }];
+  const agent = { ...f.agent(f.durableState("unused")), getMessages: () => messages };
+  return {
+    repl(id: string) {
+      const repl = Object.create(InteractiveRepl.prototype) as Record<string, unknown> & { saveCurrentSession(title: string): void };
+      repl.app = { getTaskState: () => ({}) };
+      repl.agent = agent;
+      repl.sessionManager = f.manager;
+      repl.currentSessionId = id;
+      repl.config = { workspace: f.workspace, model: "m" };
+      repl.saveCurrentSession("progress");
+    },
+    sidecar(id: string) {
+      const sidecar = Object.create(SidecarServer.prototype) as Record<string, unknown> & { saveSession(title: string): void };
+      sidecar.app = {
+        getTaskState: () => ({}), getAgent: () => agent, getConfig: () => ({ workspace: f.workspace, model: "m" }),
+        getSessionManager: () => f.manager, getActiveValidationReceipt: () => null,
+      };
+      sidecar.sessionId = id;
+      sidecar.saveSession("progress");
+    },
+  };
+}
+
+test("interactive progress writes keep a session pinned until it is explicitly unpinned (D198)", () => {
+  const f = fixture("nexus-session-pin-");
+  try {
+    const home = path.join(f.root, "home");
+    const sessions = path.join(home, ".nexus", "sessions");
+    const manager = new SessionManager(sessions, () => WorkspacePath.fromSelectedWorkspace(f.workspace));
+    f.manager = manager;
+    const writers = interactiveWriters(f);
+    const reclaimable = (id: string) => planRetention({ home, maxSizeBytes: 0 }).reclaimableItems
+      .some((item) => path.basename(item.primaryFile) === `${id}.json`);
+    for (const surface of ["repl", "sidecar"] as const) {
+      const id = `${surface}-pinned`;
+      const plain = `${surface}-plain`;
+      manager.saveSession({ id, workspace: f.workspace, pinned: true, messages: [] });
+      manager.saveSession({ id: plain, workspace: f.workspace, messages: [] });
+      writers[surface](id);
+      writers[surface](plain);
+      assert.equal(manager.loadSession(id)!.pinned, true, surface);
+      assert.equal(reclaimable(id), false, surface);
+      assert.equal(Boolean(manager.loadSession(plain)!.pinned), false, surface);
+      assert.equal(reclaimable(plain), true, surface);
+
+      manager.saveSession({ ...manager.loadSession(id)!, pinned: false });
+      writers[surface](id);
+      assert.equal(manager.loadSession(id)!.pinned, false, surface);
+      assert.equal(reclaimable(id), true, surface);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("interactive progress writes keep creation time and fork lineage (D199)", () => {
+  const f = fixture("nexus-session-lineage-");
+  try {
+    const writers = interactiveWriters(f);
+    const createdAt = "2025-03-04T05:06:07.000Z";
+    f.manager.saveSession({
+      id: "source", workspace: f.workspace, createdAt,
+      messages: [{ role: "user", content: "one" }, { role: "assistant", content: "two" }, { role: "user", content: "three" }],
+    });
+    for (const surface of ["repl", "sidecar"] as const) {
+      const whole = f.manager.forkSession("source", { newId: `${surface}-whole` }).id;
+      const cut = f.manager.forkSession("source", { newId: `${surface}-cut`, atMessage: 2 }).id;
+      for (const id of [whole, cut, "source"]) {
+        const before = f.manager.loadSession(id)!;
+        writers[surface](id);
+        const after = f.manager.loadSession(id)!;
+        assert.equal(after.createdAt, before.createdAt, `${surface} ${id}`);
+        assert.deepEqual(after.forkedFrom, before.forkedFrom, `${surface} ${id}`);
+        assert.ok(after.updatedAt >= before.updatedAt, `${surface} ${id}`);
+      }
+      assert.equal(f.manager.loadSession(cut)!.forkedFrom?.atMessage, 2);
+    }
+    assert.equal(f.manager.loadSession("source")!.createdAt, createdAt);
+  } finally { f.cleanup(); }
+});
+
+function editStored(f: ReturnType<typeof fixture>, id: string, edit: (record: Record<string, unknown>) => void): void {
+  const file = f.manager.getStateManager().getStateFilePath(id);
+  const record = JSON.parse(fs.readFileSync(file, "utf8")) as Record<string, unknown>;
+  edit(record);
+  fs.writeFileSync(file, JSON.stringify(record));
+}
+
+test("a corrupt stored field never overrides what the writer supplies (D198, D199)", () => {
+  const f = fixture("nexus-session-corrupt-fields-");
+  try {
+    const good = "2025-03-04T05:06:07.000Z";
+    const lineage = { sessionId: "src", atMessage: 2, at: good };
+    const cases: Array<[string, unknown, unknown, unknown]> = [
+      ["garbage date", "garbage", "yes", "x"],
+      ["empty date", "", 1, { sessionId: "src" }],
+      ["numeric date", 12345, null, { sessionId: "src", atMessage: "2", at: good }],
+      ["object date", {}, [], null],
+      ["empty source id", good, "yes", { sessionId: "", atMessage: 2, at: good }],
+      ["fractional cut", good, "yes", { sessionId: "src", atMessage: 1.5, at: good }],
+      ["zero cut", good, "yes", { sessionId: "src", atMessage: 0, at: good }],
+      ["negative cut", good, "yes", { sessionId: "src", atMessage: -2, at: good }],
+      ["blank source id", good, "yes", { sessionId: "  ", atMessage: 2, at: good }],
+      ["unparseable fork time", good, "yes", { sessionId: "src", atMessage: 2, at: "zz" }],
+    ];
+    for (const [name, createdAt, pinned, forkedFrom] of cases) {
+      const id = `corrupt-${name.replace(/ /g, "-")}`;
+      f.manager.saveSession({ id, workspace: f.workspace, createdAt: good, messages: [] });
+      editStored(f, id, (r) => { r.createdAt = createdAt; r.pinned = pinned; r.forkedFrom = forkedFrom; });
+      f.manager.saveSession({ id, workspace: f.workspace, createdAt: good, forkedFrom: lineage, pinned: true, messages: [] });
+      const saved = f.manager.loadSession(id)!;
+      assert.equal(saved.createdAt, good, name);
+      assert.equal(saved.pinned, true, name);
+      assert.deepEqual(saved.forkedFrom, lineage, name);
+
+      // Writers that omit the fields get no corrupt value written back either.
+      editStored(f, id, (r) => { r.createdAt = createdAt; r.pinned = pinned; r.forkedFrom = forkedFrom; });
+      f.manager.saveSession({ id, workspace: f.workspace, createdAt: good, messages: [] });
+      const omitted = f.manager.loadSession(id)!;
+      assert.equal(omitted.createdAt, good, name);
+      assert.equal(Object.hasOwn(omitted, "pinned"), false, name);
+      assert.equal(Object.hasOwn(omitted, "forkedFrom"), false, name);
+      assert.equal(f.manager.listSessions().find((s) => s.id === id)?.pinned ?? false, false, name);
+    }
+  } finally { f.cleanup(); }
+});
+
+test("a writer's null pin falls back to the stored pin, and updatedAt strictly advances", () => {
+  const f = fixture("nexus-session-null-pin-");
+  try {
+    f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: true, messages: [] });
+    editStored(f, "np", (r) => { r.updatedAt = "2020-01-01T00:00:00.000Z"; });
+    f.manager.saveSession({ id: "np", workspace: f.workspace, pinned: null as unknown as boolean, messages: [] });
+    const saved = f.manager.loadSession("np")!;
+    assert.equal(saved.pinned, true);
+    assert.ok(Date.parse(saved.updatedAt) > Date.parse("2020-01-01T00:00:00.000Z"));
+  } finally { f.cleanup(); }
 });

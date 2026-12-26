@@ -815,7 +815,7 @@ describe("verified means a recorded passing verifier run on the current workspac
       n === 1
         ? { kind: "tools", calls: [{ name: "update_requirements", args: { requirements: [{ id: "R1", status: "verified", evidence: ["I checked it"] }] } }] }
         : n === 2
-          ? { kind: "tools", calls: [{ name: "write_file", args: { path: "importer.mjs", content: "export function imported() { return true; }\n", overwrite: true } }] }
+          ? { kind: "tools", calls: [{ name: "read_file", args: { path: "importer.mjs" } }, { name: "write_file", args: { path: "importer.mjs", content: "export function imported() { return true; }\n", overwrite: true } }] }
           : n === 3
             ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
             : n === 4
@@ -1227,4 +1227,22 @@ describe("durable state keeps tool-call relationships through redaction", () => 
       fs.rmSync(ws, { recursive: true, force: true });
     }
   });
+});
+
+test("Batch 2: rejected updates leave each entry unchanged while valid siblings commit", () => {
+  const l = createLedger("1. Preserve operator text\n2. Implement second feature");
+  const before = structuredClone(l.requirements[0]);
+  const changes = structuredClone(l.scopeChanges);
+  const result = applyRequirementUpdates(l, [
+    { id: "R1", text: "Changed operator text", status: "implemented", evidence: ["claim"] },
+    { text: "new blocker", status: "blocked" },
+    { id: "R2", status: "implemented", evidence: ["changed"] },
+  ]);
+  assert.equal(result.ok, false);
+  assert.deepEqual(l.requirements[0], before);
+  assert.equal(l.requirements.length, 2);
+  assert.deepEqual(l.scopeChanges, changes);
+  assert.equal(l.requirements[1].status, "implemented");
+  const restored: typeof l = JSON.parse(JSON.stringify(l));
+  assert.deepEqual(restored.requirements[0], before);
 });

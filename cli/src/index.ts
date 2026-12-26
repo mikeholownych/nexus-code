@@ -634,6 +634,7 @@ program
     // The event sink writes through the real stdout.write, captured before runTask intercepts stdout for machine output.
     const realStdoutWrite = process.stdout.write.bind(process.stdout);
     const emitEvent = isStream ? streamEventSink((chunk) => realStdoutWrite(chunk)) : undefined;
+    const live = emitEvent ? streamObserver(emitEvent) : undefined;
     const isJson = outputFormat !== "text";
 
     // Auto-detect loaded model if model is 'local-model' (not on a resume: the task record supplies it, or the first
@@ -721,7 +722,7 @@ program
       emitEvent?.("start", { model: config.model, ...(config.provider ? { provider: config.provider } : {}) });
       const result = await app.runTask(prompt, {
         json: isJson,
-        ...(emitEvent ? { observer: streamObserver(emitEvent) } : {}),
+        ...(live ? { observer: live } : {}),
         resumeTaskId,
         ...(answers?.decisions.size ? { answers: answers.decisions } : {}),
         ...(answers?.replies.size ? { replies: answers.replies } : {}),
@@ -740,9 +741,13 @@ program
 
       app.shutdown();
       exitAfterFlush(result.exitCode);
-    } catch (err: any) {
+    } catch (err) {
       if (emitEvent) {
-        emitEvent("error", { taskId: app.getTaskId(), message: redactDiagnosticForOutput(String(err?.message ?? err)) });
+        emitEvent("error", {
+          taskId: app.getTaskId(),
+          message: redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)),
+          ...(live?.incomplete() ? { partial: true } : {}),
+        });
       } else if (isJson) {
         console.log(JSON.stringify({
           schema_version: RUN_RESULT_SCHEMA_VERSION,
@@ -756,12 +761,12 @@ program
           validationReceipts: [],
           tokenStats: { prompt: 0, completion: 0, total: 0 },
           durationMs: 0,
-          error: redactDiagnosticForOutput(String(err?.message ?? err)),
+          error: redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)),
         }, null, 2));
       } else {
         console.error(pc.red(`\nTask failed: ${formatDiagnosticForOutput(err)}`));
       }
-      const exitCode = runExitCode((err instanceof TaskStateNotFoundError || err?.name === "TaskStateNotFoundError") ? "task_not_found" : "failed");
+      const exitCode = runExitCode((err instanceof Error && (err instanceof TaskStateNotFoundError || err.name === "TaskStateNotFoundError")) ? "task_not_found" : "failed");
       app.shutdown();
       exitAfterFlush(exitCode);
     }

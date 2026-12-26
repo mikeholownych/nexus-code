@@ -323,7 +323,7 @@ const DEFAULT_TREE_DEPTH = 3;
 /** The markers foldVoluminousOutput and foldCommandResult leave where they cut or folded an output. */
 const OUTPUT_CUT = "\n... [TRUNCATED]";
 // A marker inside a JSON command result has its line breaks escaped.
-const OUTPUT_FOLDED = /(?:\n|\\n)\.\.\. \[\d+ (?:lines|characters) folded for local context optimization[^\]\n]*\] \.\.\.(?:\n|\\n)/;
+const OUTPUT_FOLDED = /(?:\n|\\n)\.\.\. \[\d+ (?:or more )?(?:lines|characters) folded for local context optimization[^\]\n]*\] \.\.\.(?:\n|\\n)/;
 
 function parseJson(text: string): any {
   try {

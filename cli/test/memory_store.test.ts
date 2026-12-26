@@ -31,6 +31,10 @@ function digestOf(bytes: Buffer | null): string {
   return bytes === null ? "absent" : createHash("sha256").update(bytes).digest("hex");
 }
 
+function boundDigest(paths: ReturnType<typeof memoryPaths>, digest: SessionDigest): SessionDigest {
+  return { ...digest, store_id: storeDestinationIdentity(paths, "project") };
+}
+
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-memory-store-"));
   const home = path.join(root, "home");
@@ -86,12 +90,29 @@ test("supersede preserves pins, archives displaced records, and delete purges ma
     const paths = memoryPaths(f.workspace, f.home);
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
     assert.deepEqual(loaded.projectFacts.map((fact) => fact.id), [next.fact.id]);
-    assert.match(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(first.fact.id));
+    const archive = fs.readFileSync(paths.projectArchive);
+    assert.equal(archive[0], "{".charCodeAt(0), "the first supersession must not publish a leading blank JSONL record");
+    assert.deepEqual(archive.toString("utf8").trimEnd().split("\n").map((line) => JSON.parse(line).id), [first.fact.id]);
     const removed = deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: next.fact.id });
     assert.equal(removed.id, next.fact.id);
     assert.deepEqual(decodeMemory("project", fs.readFileSync(paths.projectFacts)), []);
     assert.doesNotMatch(fs.readFileSync(paths.projectArchive, "utf8"), new RegExp(next.fact.id));
     assert.throws(() => addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Replace missing", supersedes: "missing-id", now: NOW }), /MEMORY_SUPERSEDES_MISSING/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("archive deletion preserves every surviving byte and delimiter", () => {
+  const f = fixture();
+  try {
+    const added = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Archive byte preservation target", now: NOW });
+    const paths = memoryPaths(f.workspace, f.home);
+    const prefix = Buffer.concat([Buffer.from('{"id":"unrelated"}\r\n\n', "utf8"), Buffer.from([0xff, 0x0a])]);
+    fs.writeFileSync(paths.projectArchive, Buffer.concat([prefix, Buffer.from(JSON.stringify(added.fact), "utf8")]), { mode: 0o600 });
+
+    deleteMemoryFact({ workspace: f.workspace, homeDir: f.home, trusted: true, id: added.fact.id });
+    assert.deepEqual(fs.readFileSync(paths.projectArchive), prefix);
   } finally {
     f.cleanup();
   }
@@ -349,7 +370,7 @@ test("working state and session digests use the strict bounded codec and redacti
     saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest });
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true, sessionId: "session-a" });
     assert.deepEqual(loaded.working, working);
-    assert.deepEqual(loaded.digests, [digest]);
+    assert.deepEqual(loaded.digests, [boundDigest(memoryPaths(f.workspace, f.home), digest)]);
     assert.throws(() => saveWorkingState({ workspace: f.workspace, homeDir: f.home, trusted: true, state: { ...working, next_step: "Bearer abcdefghijklmnopqrstuvwxyz012345" } }), /MEMORY_SECRET/);
     assert.throws(() => saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: { ...digest, summary: "s".repeat(MEMORY_LIMITS.projectBytes + 1) } }), /memory|oversize|invalid/i);
     const paths = memoryPaths(f.workspace, f.home);
@@ -395,7 +416,7 @@ test("session directory containment is checked before enumeration and unresolved
       session_id: "outside-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main",
       summary: "OUTSIDE-SESSION-SECRET", touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 12,
     };
-    fs.writeFileSync(path.join(outside, "outside.json"), encodeMemory("digest", digest), { mode: 0o600 });
+    fs.writeFileSync(path.join(outside, "outside.json"), encodeMemory("digest", boundDigest(memoryPaths(f.workspace, f.home), digest)), { mode: 0o600 });
     fs.mkdirSync(path.dirname(paths.sessionsDir), { recursive: true });
     fs.symlinkSync(outside, paths.sessionsDir);
     const linked = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
@@ -417,6 +438,29 @@ test("session directory containment is checked before enumeration and unresolved
   }
 });
 
+test("a copied canonical session digest is not admitted by another trusted workspace", () => {
+  const source = fixture();
+  const target = fixture();
+  try {
+    const digest: SessionDigest = {
+      session_id: "copied-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main",
+      summary: "source workspace summary", touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 12,
+    };
+    saveSessionDigest({ workspace: source.workspace, homeDir: source.home, trusted: true, digest });
+    const sourcePath = path.join(memoryPaths(source.workspace, source.home).sessionsDir, "copied-session.json");
+    const targetPaths = memoryPaths(target.workspace, target.home);
+    fs.mkdirSync(targetPaths.sessionsDir, { recursive: true, mode: 0o700 });
+    fs.copyFileSync(sourcePath, path.join(targetPaths.sessionsDir, "copied-session.json"));
+
+    const loaded = loadMemoryState({ workspace: target.workspace, homeDir: target.home, trusted: true });
+    assert.deepEqual(loaded.digests, []);
+    assert.doesNotMatch(JSON.stringify(loaded), /source workspace summary/);
+  } finally {
+    source.cleanup();
+    target.cleanup();
+  }
+});
+
 test("session digest retention prioritizes timestamps rather than filenames and prunes on write", () => {
   const f = fixture();
   try {
@@ -427,14 +471,14 @@ test("session digest retention prioritizes timestamps rather than filenames and 
       touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
     });
     const backupPath = path.join(paths.sessionsDir, "backup-copy.json");
-    fs.writeFileSync(backupPath, encodeMemory("digest", makeDigest("backup-session", "2026-12-30T00:00:00.000Z")), { mode: 0o600 });
+    fs.writeFileSync(backupPath, encodeMemory("digest", boundDigest(paths, makeDigest("backup-session", "2026-12-30T00:00:00.000Z"))), { mode: 0o600 });
     const duplicateCopyPath = path.join(paths.sessionsDir, "copy-of-new.json");
-    fs.writeFileSync(duplicateCopyPath, encodeMemory("digest", makeDigest("zzzz-new-session", "2026-12-10T00:00:00.000Z")), { mode: 0o600 });
+    fs.writeFileSync(duplicateCopyPath, encodeMemory("digest", boundDigest(paths, makeDigest("zzzz-new-session", "2026-12-10T00:00:00.000Z"))), { mode: 0o600 });
     for (let i = 0; i < 11; i++) {
       const sessionId = i === 0 ? "aaaa-old-session" : i === 10 ? "zzzz-new-session" : `session-${String(i).padStart(2, "0")}`;
       const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString();
       const digest = makeDigest(sessionId, timestamp);
-      fs.writeFileSync(path.join(paths.sessionsDir, `${sessionId}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `${sessionId}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     // Newest timestamp has the lexically last canonical name; ascending filename retention would drop it.
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
@@ -462,7 +506,7 @@ test("saving a session digest refuses to overwrite a destination holding a diffe
     fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
     const destination = path.join(paths.sessionsDir, "incoming-session.json");
     const foreign = { session_id: "different-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main", summary: "FOREIGN", touched_paths: [], promoted_fact_ids: [], tokens: 5 };
-    const foreignBytes = encodeMemory("digest", foreign);
+    const foreignBytes = encodeMemory("digest", boundDigest(paths, foreign));
     fs.writeFileSync(destination, foreignBytes, { mode: 0o600 });
     assert.throws(() => saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
@@ -471,7 +515,7 @@ test("saving a session digest refuses to overwrite a destination holding a diffe
     assert.deepEqual(fs.readFileSync(destination), foreignBytes, "unrelated session digest bytes are preserved");
     // Replacing a destination that holds the same session ID remains allowed.
     const ownDestination = path.join(paths.sessionsDir, "same-session.json");
-    fs.writeFileSync(ownDestination, encodeMemory("digest", { session_id: "same-session", timestamp: "2026-12-19T12:00:00.000Z", branch: "main", summary: "OLD", touched_paths: [], promoted_fact_ids: [], tokens: 5 }), { mode: 0o600 });
+    fs.writeFileSync(ownDestination, encodeMemory("digest", boundDigest(paths, { session_id: "same-session", timestamp: "2026-12-19T12:00:00.000Z", branch: "main", summary: "OLD", touched_paths: [], promoted_fact_ids: [], tokens: 5 })), { mode: 0o600 });
     const updated = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
       digest: { session_id: "same-session", timestamp: "2026-12-20T12:00:00.000Z", branch: "main", summary: "UPDATED", touched_paths: [], promoted_fact_ids: [], tokens: 5 },
@@ -719,7 +763,7 @@ test("session digest reads and pruning use the same bounded scan and report over
     // 257 entries exceed the historical 256 cap; the newest timestamp lives in the final filename.
     for (let i = 0; i < 257; i++) {
       const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
-      fs.writeFileSync(path.join(paths.sessionsDir, `session-${String(i).padStart(3, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `session-${String(i).padStart(3, "0")}.json`), encodeMemory("digest", boundDigest(paths, make(i, timestamp))), { mode: 0o600 });
     }
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
     assert.equal(loaded.digests.length, 10);
@@ -740,7 +784,7 @@ test("session digest reads and pruning use the same bounded scan and report over
       fs.mkdirSync(overflowPaths.sessionsDir, { recursive: true, mode: 0o700 });
       for (let i = 0; i < 1026; i++) {
         const timestamp = new Date(Date.parse("2026-11-01T00:00:00.000Z") + i * 1000).toISOString();
-        fs.writeFileSync(path.join(overflowPaths.sessionsDir, `session-${String(i).padStart(4, "0")}.json`), encodeMemory("digest", make(i, timestamp)), { mode: 0o600 });
+        fs.writeFileSync(path.join(overflowPaths.sessionsDir, `session-${String(i).padStart(4, "0")}.json`), encodeMemory("digest", boundDigest(overflowPaths, make(i, timestamp))), { mode: 0o600 });
       }
       const truncated = loadMemoryState({ workspace: overflow.workspace, homeDir: overflow.home, trusted: true });
       assert.ok(truncated.diagnostics.some((item) => item.code === "MEMORY_SCAN_TRUNCATED"), "incomplete digest scan is visible in diagnostics");
@@ -768,7 +812,7 @@ test("saving a digest at exactly the 1,024-entry scan bound prunes and keeps lat
       branch: "main", summary: `bound-summary-${i}`, touched_paths: ["src/a.ts"], promoted_fact_ids: [], tokens: 10,
     });
     for (let i = 0; i < 1024; i++) {
-      fs.writeFileSync(path.join(paths.sessionsDir, `${make(i).session_id}.json`), encodeMemory("digest", make(i)), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `${make(i).session_id}.json`), encodeMemory("digest", boundDigest(paths, make(i))), { mode: 0o600 });
     }
     const loaded = loadMemoryState({ workspace: f.workspace, homeDir: f.home, trusted: true });
     assert.equal(loaded.digests.length, 10);
@@ -810,11 +854,11 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
     });
     for (let i = 0; i < 10; i++) {
       const digest = make(`owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
-      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     for (let i = 0; i < 1014; i++) {
       const digest = make(`owner-${String(i).padStart(4, "0")}`, "2026-11-01T00:00:00.000Z");
-      fs.writeFileSync(path.join(paths.sessionsDir, `alias-${String(i).padStart(4, "0")}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `alias-${String(i).padStart(4, "0")}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     const aliasFile = path.join(paths.sessionsDir, "alias-0000.json");
     const aliasBytes = fs.readFileSync(aliasFile);
@@ -913,6 +957,87 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
   }
 });
 
+test("a same-session save binds an unbound legacy digest at its canonical destination", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const legacy: SessionDigest = {
+      session_id: "legacy-session", timestamp: NOW.toISOString(), branch: "main", summary: "legacy",
+      touched_paths: [], promoted_fact_ids: [], tokens: 1,
+    };
+    const destination = path.join(paths.sessionsDir, "legacy-session.json");
+    fs.writeFileSync(destination, encodeMemory("digest", legacy), { mode: 0o600 });
+    const saved = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { ...legacy, summary: "regenerated" },
+    });
+    assert.equal(saved.incomplete, false);
+    const stored = decodeMemory("digest", fs.readFileSync(destination));
+    assert.equal(stored.summary, "regenerated");
+    assert.equal(stored.store_id, storeDestinationIdentity(paths, "project"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("an authorized legacy replacement fits at the full session scan boundary", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, summary: string): SessionDigest => ({
+      session_id: sessionId, timestamp: NOW.toISOString(), branch: "main", summary,
+      touched_paths: [], promoted_fact_ids: [], tokens: 1,
+    });
+    for (let i = 0; i < 1024; i++) {
+      const digest = make(i === 0 ? "legacy-target" : `legacy-${String(i).padStart(4, "0")}`, `legacy-${i}`);
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    const unrelated = path.join(paths.sessionsDir, "legacy-0001.json");
+    const before = fs.readFileSync(unrelated);
+    const saved = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { ...make("legacy-target", "regenerated"), timestamp: new Date(NOW.getTime() + 1).toISOString() },
+    });
+    assert.equal(saved.incomplete, false);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024);
+    assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "legacy-target.json"))).summary, "regenerated");
+    assert.deepEqual(fs.readFileSync(unrelated), before);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("an oversized bound digest is rejected before recovery prunes stale records", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, summary: string): SessionDigest => ({
+      session_id: sessionId, timestamp: "2026-11-01T00:00:00.000Z", branch: "main", summary,
+      touched_paths: [], promoted_fact_ids: [], tokens: 1,
+    });
+    let summary = "x".repeat(1300);
+    const serializedBoundLength = (value: SessionDigest): number => Buffer.byteLength(`${JSON.stringify(boundDigest(paths, value))}\n`);
+    while (serializedBoundLength(make("too-large", summary)) <= MEMORY_LIMITS.digestBytes) summary += "x";
+    const incoming = make("too-large", summary);
+    assert.ok(encodeMemory("digest", incoming).length <= MEMORY_LIMITS.digestBytes);
+    assert.ok(serializedBoundLength(incoming) > MEMORY_LIMITS.digestBytes);
+    for (let i = 0; i < 1025; i++) {
+      const digest = make(`stale-${String(i).padStart(4, "0")}`, `stale-${i}`);
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
+    }
+    const preserved = path.join(paths.sessionsDir, "stale-0000.json");
+    const before = fs.readFileSync(preserved);
+    assert.throws(() => saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: incoming }), /memory record/);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1025);
+    assert.deepEqual(fs.readFileSync(preserved), before);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("backdating a same-session digest update keeps the ten newer records", () => {
   const f = fixture();
   try {
@@ -924,7 +1049,7 @@ test("backdating a same-session digest update keeps the ten newer records", () =
     });
     for (let i = 0; i < 11; i++) {
       const digest = make(`dated-${String(i).padStart(2, "0")}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
-      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     const updated = saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
@@ -954,7 +1079,7 @@ test("saving a digest at the total scan bound evicts a canonical digest and refu
     fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
     for (let i = 0; i < 10; i++) {
       const digest = make(`entry-owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
-      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     for (let i = 0; i < 2037; i++) {
       fs.writeFileSync(path.join(paths.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
@@ -1041,7 +1166,7 @@ test("saving a digest at the total scan bound evicts a canonical digest and refu
     fs.mkdirSync(paths2.sessionsDir, { recursive: true, mode: 0o700 });
     for (let i = 0; i < 5; i++) {
       const digest = make(`small-owned-${i}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
-      fs.writeFileSync(path.join(paths2.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths2.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths2, digest)), { mode: 0o600 });
     }
     for (let i = 0; i < 2042; i++) {
       fs.writeFileSync(path.join(paths2.sessionsDir, `note-${String(i).padStart(4, "0")}.txt`), "unrelated\n", { mode: 0o600 });
@@ -1074,7 +1199,7 @@ test("refused digest saves preserve existing records before publication", () => 
     });
     for (let i = 0; i < 12; i++) {
       const digest = make(`keep-${String(i).padStart(2, "0")}`, new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 86_400_000).toISOString());
-      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     const snapshot = (): Record<string, string> => Object.fromEntries(
       fs.readdirSync(paths.sessionsDir).sort().map((name) => [name, fs.readFileSync(path.join(paths.sessionsDir, name), "utf8")]),
@@ -1087,7 +1212,7 @@ test("refused digest saves preserve existing records before publication", () => 
     assert.deepEqual(snapshot(), before, "invalid incoming record removes no existing digest");
 
     const conflictPath = path.join(paths.sessionsDir, "conflict-session.json");
-    fs.writeFileSync(conflictPath, encodeMemory("digest", make("different-session", "2026-12-20T00:00:00.000Z")), { mode: 0o600 });
+    fs.writeFileSync(conflictPath, encodeMemory("digest", boundDigest(paths, make("different-session", "2026-12-20T00:00:00.000Z"))), { mode: 0o600 });
     const withConflict = snapshot();
     assert.throws(() => saveSessionDigest({
       workspace: f.workspace, homeDir: f.home, trusted: true,
@@ -1665,6 +1790,53 @@ test("failed active or archive publish rolls back the two-file update and retrie
   }
 });
 
+test("a pin write that fails its post-rename directory sync rolls back and can be retried", () => {
+  const f = fixture();
+  const paths = memoryPaths(f.workspace, f.home);
+  const originalOpen = fs.openSync;
+  const originalFsync = fs.fsyncSync;
+  const originalRename = fs.renameSync;
+  try {
+    const fact = addMemoryFact({ workspace: f.workspace, homeDir: f.home, tier: "project", trusted: true, category: "invariant", statement: "Pin publication survives sync failure", now: NOW });
+    const before = fs.readFileSync(paths.projectFacts);
+    const fdPaths = new Map<number, string>();
+    let activeRenamed = false;
+    let failedSync = false;
+    mutableFs.openSync = ((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode): number => {
+      const fd = mode === undefined ? originalOpen(file, flags) : originalOpen(file, flags, mode);
+      if (typeof file === "string") fdPaths.set(fd, path.resolve(file));
+      return fd;
+    }) as typeof fs.openSync;
+    mutableFs.renameSync = ((from: fs.PathLike, to: fs.PathLike): void => {
+      originalRename(from, to);
+      if (to === paths.projectFacts) activeRenamed = true;
+    }) as typeof fs.renameSync;
+    mutableFs.fsyncSync = ((fd: number): void => {
+      if (activeRenamed && !failedSync && fdPaths.get(fd) === path.dirname(paths.projectFacts)) {
+        failedSync = true;
+        throw new Error("injected active directory sync failure after rename");
+      }
+      originalFsync(fd);
+    }) as typeof fs.fsyncSync;
+    syncBuiltinESMExports();
+    assert.throws(() => setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, pinned: true }), /MEMORY_ARCHIVE_FAILED/);
+    assert.deepEqual(fs.readFileSync(paths.projectFacts), before, "the visible post-image is reconciled to the original bytes");
+    assert.equal(fs.existsSync(paths.projectTransaction), false, "the transaction is settled after rollback");
+
+    mutableFs.openSync = originalOpen;
+    mutableFs.renameSync = originalRename;
+    mutableFs.fsyncSync = originalFsync;
+    syncBuiltinESMExports();
+    assert.equal(setMemoryPin({ workspace: f.workspace, homeDir: f.home, trusted: true, id: fact.fact.id, pinned: true }).pinned, true);
+  } finally {
+    mutableFs.openSync = originalOpen;
+    mutableFs.renameSync = originalRename;
+    mutableFs.fsyncSync = originalFsync;
+    syncBuiltinESMExports();
+    f.cleanup();
+  }
+});
+
 function writePendingAddJournal(
   paths: ReturnType<typeof memoryPaths>, oldActive: Buffer, newActive: Buffer, oldArchive: Buffer | null, newArchive: Buffer,
   tier: "global" | "project" = "project",
@@ -2018,7 +2190,7 @@ test("digest retention reports incomplete when a stale digest cannot be removed"
     for (let i = 0; i < 11; i++) {
       const timestamp = new Date(Date.parse("2026-12-01T00:00:00.000Z") + i * 1000).toISOString();
       const digest: SessionDigest = { session_id: `s-${i}`, timestamp, branch: "main", summary: `summary-${i}`, touched_paths: [], promoted_fact_ids: [], tokens: 1 };
-      fs.writeFileSync(path.join(paths.sessionsDir, `s-${i}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+      fs.writeFileSync(path.join(paths.sessionsDir, `s-${i}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
     }
     mutableFs.unlinkSync = (file: fs.PathLike) => {
       if (String(file).endsWith("s-0.json")) throw new Error("injected unlink denial");
@@ -2267,9 +2439,9 @@ test("archive deletion preserves blank lines and no trailing LF in surviving rec
     deleteMemoryFactDetailed({ ...options, id: fact1.fact.id, expectedRevision: deletePreview.revision });
 
     // The surviving record (fact2) must be byte-for-byte identical:
-    // blank line between records removed, record2 intact, NO trailing LF appended
+    // the surviving blank-line delimiter and record2 remain byte-identical, with no trailing LF appended
     const archiveAfter = fs.readFileSync(archivePath);
-    const expectedAfter = Buffer.from(record2, "utf8");
+    const expectedAfter = Buffer.from(`\n${record2}`, "utf8");
     assert.deepEqual(archiveAfter, expectedAfter, "surviving archive record must be byte-for-byte preserved");
   } finally {
     f.cleanup();
@@ -2374,9 +2546,9 @@ test("archive deletion preserves blank lines and no trailing LF in surviving rec
     deleteMemoryFactDetailed({ ...options, id: fact1.fact.id, expectedRevision: deletePreview.revision });
 
     // The surviving record (fact2) must be byte-for-byte identical:
-    // blank line between records removed, record2 intact, NO trailing LF appended
+    // the surviving blank-line delimiter and record2 remain byte-identical, with no trailing LF appended
     const archiveAfter = fs.readFileSync(archivePath);
-    const expectedAfter = Buffer.from(record2, "utf8");
+    const expectedAfter = Buffer.from(`\n${record2}`, "utf8");
     assert.deepEqual(archiveAfter, expectedAfter, "surviving archive record must be byte-for-byte preserved");
   } finally {
     f.cleanup();

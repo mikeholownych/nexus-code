@@ -169,7 +169,7 @@ describe("3-Tier Compaction Truth Gate (8 Release-Blocking Scenarios)", () => {
       if (n === 1) {
         return {
           kind: "tools",
-          calls: [{
+          calls: [{ name: "read_file", args: { path: "src/freight_rates.ts" } }, {
             name: "edit_file",
             args: {
               path: "src/freight_rates.ts",
@@ -229,7 +229,7 @@ describe("3-Tier Compaction Truth Gate (8 Release-Blocking Scenarios)", () => {
       if (n === 1) {
         return {
           kind: "tools",
-          calls: [{
+          calls: [{ name: "read_file", args: { path: "src/freight_rates.ts" } }, {
             name: "edit_file",
             args: {
               path: "src/freight_rates.ts",
@@ -308,6 +308,8 @@ describe("3-Tier Compaction Truth Gate (8 Release-Blocking Scenarios)", () => {
             name: "edit_file",
             args: {
               path: "src/freight_rates.ts",
+              // An explicit baseline, so step 2 stays the only earlier read of this file.
+              expected_sha256: sha256File(freightFile),
               old_content: "export const rateCents = 120;\n",
               new_content: "export const rateCents = 999;\n",
             },
@@ -329,7 +331,8 @@ describe("3-Tier Compaction Truth Gate (8 Release-Blocking Scenarios)", () => {
             },
             {
               name: "write_file",
-              args: { path: "src/surcharge_tiers.ts", content: paddedSurcharge, overwrite: true },
+              // An explicit baseline, so step 5 stays the only read of this file.
+              args: { path: "src/surcharge_tiers.ts", content: paddedSurcharge, overwrite: true, expected_sha256: sha256File(surchargeFile) },
             },
           ],
         };
@@ -718,6 +721,9 @@ describe("3-Tier Compaction Truth Gate (8 Release-Blocking Scenarios)", () => {
         return {
           kind: "tools",
           calls: [
+            { name: "read_file", args: { path: "src/confirmed_ledger.ts" } },
+            { name: "read_file", args: { path: "src/denied_ledger.ts" } },
+            { name: "read_file", args: { path: "src/uncertain_ledger.ts" } },
             {
               name: "edit_file",
               args: {

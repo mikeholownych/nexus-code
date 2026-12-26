@@ -821,15 +821,27 @@ const fs = require("node:fs");
 const [file, version, archive, platformKey, platformOs, platformArch] = process.argv.slice(2);
 const data = JSON.parse(fs.readFileSync(file, "utf8"));
 const asset = data.platforms?.[platformKey];
-const compatible = data.schemaVersion === 1 && data.product === "nexus-code" &&
+const identities = { "linux-x86_64": ["linux", "x86_64"], "linux-arm64": ["linux", "arm64"], "macos-arm64": ["darwin", "arm64"] };
+const platformsValid = data.platforms && typeof data.platforms === "object" &&
+  Object.keys(data.platforms).length > 0 && Object.entries(data.platforms).every(([key, entry]) => {
+    const identity = Object.hasOwn(identities, key) && identities[key];
+    return identity && entry && entry.os === identity[0] && entry.arch === identity[1] &&
+      [`nexus-${entry.os}-${entry.arch}-v${data.version}.tar.gz`, `nexus-code-v${data.version}-${key}.tar.gz`].includes(entry.archive) &&
+      (entry.libc === undefined || (typeof entry.libc === "string" && entry.libc.trim().length > 0)) &&
+      (entry.sha256 === undefined || (typeof entry.sha256 === "string" && /^[a-f0-9]{64}$/i.test(entry.sha256)));
+  });
+const compatible = data.schemaVersion === 1 && data.product === "nexus-code" && platformsValid &&
   data.version === version.replace(/^v/, "") &&
   typeof data.revision === "string" && /^[a-f0-9]{7,64}$/i.test(data.revision) &&
   typeof data.builtAt === "string" && !Number.isNaN(Date.parse(data.builtAt)) &&
   asset?.archive === archive && asset.os === platformOs && asset.arch === platformArch &&
+  (asset.libc === undefined || (typeof asset.libc === "string" && asset.libc.trim().length > 0)) &&
+  ["cli", "core", "tui", "harness"].every(name => data.components?.[name] === data.version) &&
   data.compatibility && Number.isSafeInteger(data.compatibility.configSchemaVersion) &&
   Number.isSafeInteger(data.compatibility.stateSchemaVersion) &&
   Number.isSafeInteger(data.compatibility.minSupportedConfigVersion) &&
   Number.isSafeInteger(data.compatibility.minSupportedStateVersion) &&
+  ["configSchemaVersion", "stateSchemaVersion", "minSupportedConfigVersion", "minSupportedStateVersion"].every(k => data.compatibility[k] >= 0) &&
   data.compatibility.minSupportedConfigVersion <= data.compatibility.configSchemaVersion &&
   data.compatibility.minSupportedStateVersion <= data.compatibility.stateSchemaVersion;
 if (!compatible) process.exit(1);

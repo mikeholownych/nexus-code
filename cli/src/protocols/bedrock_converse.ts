@@ -119,8 +119,9 @@ export function buildBedrockRequest(input: NativeRequestInput): NativeRequest {
 function finishOf(stop: string | undefined, hasTools: boolean): NativeFinish {
   if (stop === "max_tokens" || stop === "model_context_window_exceeded") return "length";
   if (stop === "guardrail_intervened" || stop === "content_filtered") return "refusal";
-  if (stop === "tool_use" || hasTools) return "tool_calls";
-  return "stop";
+  // Only an affirmative reason completes a reply; a missing or unlisted one is not evidence that it finished.
+  if (stop !== "end_turn" && stop !== "stop_sequence" && stop !== "tool_use") return "incomplete";
+  return stop === "tool_use" || hasTools ? "tool_calls" : "stop";
 }
 
 export function bedrockRefusal(name: string | undefined, data: unknown): boolean {

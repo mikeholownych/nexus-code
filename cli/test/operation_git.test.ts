@@ -509,9 +509,7 @@ test("a conflicting unit stops the operation with a MERGE_CONFLICT decision", as
   assert.ok(blocked);
   assert.equal(blocked!.blocked?.decision.cause, "MERGE_CONFLICT");
   assert.match(blocked!.blocked!.decision.question, /conflicts/);
-  // A unit branch that merged the integration branch cannot be frozen (#1573), so that recovery must not be advised.
-  assert.doesNotMatch(blocked!.blocked!.decision.question, /Merge .* into the unit's branch|resolve and commit/);
-  assert.match(blocked!.blocked!.decision.question, /revise the unit|stop the operation and rerun the unit from the current integration tip/);
+  assert.match(blocked!.blocked!.decision.question, /Merge \S+ into the unit's branch \(\S+\), resolve and commit it there, then retry/);
   assert.deepEqual(blocked!.blocked!.decision.options.map((option) => option.action.kind), ["retry", "revise", "cancel_operation"]);
   assert.equal(git(state.git!.integrationWorktree, ["status", "--porcelain"]), "", "the conflicting merge is aborted");
 });
@@ -2008,20 +2006,62 @@ test("DR225 D449: a unit whose commits net to nothing is integrated without a re
   assert.deepEqual(reviewed, []);
 });
 
-test("DR225 D449: a unit branch that merged the integration branch is not reviewed from its base, which would include other units' files", () => {
-  const { p, ops } = freshOps("dr225-merged-in");
+const AS_N = ["-c", "user.name=N", "-c", "user.email=n@l"];
+
+test("#1573: a resolved merge of the integration branch is frozen, reviewed as what integrating it changes, and integrated", async () => {
+  const { p, ops } = freshOps("i1573-resolved");
   const prep = ops.prepareUnit(unit("u1"));
-  fs.writeFileSync(path.join(p.integrationWorktree, "extra.txt"), "another unit\n");
-  git(p.integrationWorktree, ["add", "extra.txt"]);
-  git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "another unit"]);
-  commitIn(prep.workspace, "mine.txt", "mine\n");
-  git(prep.workspace, ["-c", "user.name=N", "-c", "user.email=n@l", "merge", "-q", "--no-edit", p.integrationBranch]);
-  fs.writeFileSync(path.join(prep.workspace, "pending.txt"), "pending\n");
+  commitIn(p.integrationWorktree, "shared.txt", "theirs\n");
+  commitIn(p.integrationWorktree, "extra.txt", "another unit\n");
+  commitIn(prep.workspace, "shared.txt", "mine\n");
+  assert.throws(() => git(prep.workspace, [...AS_N, "merge", "-q", "--no-edit", p.integrationBranch]));
+  commitIn(prep.workspace, "shared.txt", "theirs and mine\n");
+  const merged = ops.currentTip();
+
   const frozen = ops.freezeCandidate("u1");
-  assert.throws(() => ops.reviewCandidate(frozen), /merge commits.*another unit's work/);
+  const covered = ops.reviewCandidate(frozen);
+  assert.equal(covered.baseRevision, merged);
+  assert.deepEqual(covered.changedPaths, ["shared.txt"], "the other unit's files are not this unit's change");
+  assert.match(ops.qualityReviewDiff("u1", covered).text, /theirs and mine/);
+
+  const result = await ops.integrate(unit("u1"), completed(), { frozenCandidate: frozen });
+  assert.equal(result.kind, "integrated", JSON.stringify(result));
+  assert.deepEqual(ops.reviewCandidate(frozen), covered, "a replay after the merge names the same change");
 });
 
+test("#1573: uncommitted edits on top of a merge are reviewed without the merged-in files", () => {
+  const { p, ops } = freshOps("i1573-pending");
+  const prep = ops.prepareUnit(unit("u1"));
+  commitIn(p.integrationWorktree, "extra.txt", "another unit\n");
+  commitIn(prep.workspace, "mine.txt", "mine\n");
+  git(prep.workspace, [...AS_N, "merge", "-q", "--no-edit", p.integrationBranch]);
+  fs.writeFileSync(path.join(prep.workspace, "pending.txt"), "pending\n");
+  assert.deepEqual(ops.reviewCandidate(ops.freezeCandidate("u1")).changedPaths, ["mine.txt", "pending.txt"]);
+});
 
+test("#1573: undoing another unit's integrated work after merging its branch shows up in the review", () => {
+  const { p, ops } = freshOps("i1573-undo");
+  const first = ops.prepareUnit(unit("u1"));
+  const second = ops.prepareUnit(unit("u2"));
+  commitIn(first.workspace, "theirs.txt", "u1\n");
+  git(p.integrationWorktree, [...AS_N, "merge", "-q", "--no-ff", "--no-edit", first.branch]);
+  git(second.workspace, ["merge", "-q", "--ff-only", first.branch]);
+  git(second.workspace, ["rm", "-q", "theirs.txt"]);
+  git(second.workspace, [...AS_N, "commit", "-qm", "undo"]);
+  assert.deepEqual(ops.reviewCandidate(ops.freezeCandidate("u2")).changedPaths, ["theirs.txt"]);
+});
+
+test("#1573: a history with no single merge base is refused with the way forward", () => {
+  const { p, ops } = freshOps("i1573-crisscross");
+  const prep = ops.prepareUnit(unit("u1"));
+  commitIn(p.integrationWorktree, "a.txt", "a\n");
+  const theirs = ops.currentTip();
+  commitIn(prep.workspace, "b.txt", "b\n");
+  const mine = git(prep.workspace, ["rev-parse", "HEAD"]);
+  git(prep.workspace, [...AS_N, "merge", "-q", "--no-edit", theirs]);
+  git(p.integrationWorktree, [...AS_N, "merge", "-q", "--no-edit", mine]);
+  assert.throws(() => ops.freezeCandidate("u1"), /more than one common starting point.*rerun the unit from the current integration tip/);
+});
 test("DR221 D443: a checkout switched to another branch while integration is under way moves neither branch and returns no receipt", async () => {
   const { root, p, ops } = freshOps("dr221-late-switch");
   const prep = ops.prepareUnit(unit("u1"));
@@ -2247,4 +2287,37 @@ test("DR223 D446: the integration branch must reach exactly the prepared commit,
   assert.equal(result.kind, "failed");
   assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
   void before;
+});
+
+test("D459: a pre-existing registered attempt worktree and untracked note survive check setup refusal", async () => {
+  const root = repo();
+  const p = plan(root, "candidate-check-owned-path");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prepared = ops.prepareUnit(unit("u-check"));
+  fs.writeFileSync(path.join(prepared.workspace, "checked.txt"), "candidate\n");
+  const candidate = ops.freezeCandidate("u-check");
+  const runId = "7f79a1d2-0a39-4d3c-9b02-71b6dbb10db8";
+  const existing = path.join(p.baseDir, "quality-checks", runId);
+  fs.mkdirSync(path.dirname(existing), { recursive: true });
+  git(root, ["worktree", "add", "--detach", existing, p.baseCommit]);
+  fs.writeFileSync(path.join(existing, "operator-note.txt"), "preserve me\n");
+  const ref = git(root, ["rev-parse", "HEAD"]);
+  const registrations = git(root, ["worktree", "list", "--porcelain"]);
+  const pending: QualityCheckRun = {
+    runId, checkId: "candidate-file", required: true, applicability: "APPLICABLE",
+    command: "test -f checked.txt", workingDirectory: ".", configurationSha256: "a".repeat(64),
+    tool: "nexus-verifier-shell", toolVersion: process.version, startedAt: new Date().toISOString(), outcome: "PENDING",
+  };
+
+  const result = await ops.runFrozenCandidateCheck(pending, candidate, {
+    id: "candidate-file", purpose: "candidate is present", command: "test -f checked.txt", requirement: "required", cwd: ".", timeoutMs: 10_000,
+  });
+  assert.equal(result.outcome, "ERROR");
+  assert.match(result.failureReason ?? "", /path already exists/);
+  assert.equal(fs.readFileSync(path.join(existing, "operator-note.txt"), "utf8"), "preserve me\n");
+  assert.equal(git(existing, ["rev-parse", "HEAD"]), p.baseCommit);
+  assert.equal(git(root, ["rev-parse", "HEAD"]), ref);
+  assert.equal(git(root, ["worktree", "list", "--porcelain"]), registrations);
 });

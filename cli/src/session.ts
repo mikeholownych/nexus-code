@@ -189,6 +189,18 @@ function retainedCompactions(committed: string[], read: ArchiveRead<ChatMessage>
   });
 }
 
+/** The stored creation time, pin and lineage, each dropped when malformed so it never outranks a writer's good value. */
+function wellFormedIdentity(record: DurableTaskState): DurableTaskState {
+  const clean = { ...record } as SessionData;
+  const isDate = (value: unknown) => typeof value === "string" && !Number.isNaN(Date.parse(value));
+  if (!isDate(clean.createdAt)) delete (clean as Partial<SessionData>).createdAt;
+  if (typeof clean.pinned !== "boolean") delete clean.pinned;
+  const from = clean.forkedFrom;
+  if (!(from && typeof from === "object" && typeof from.sessionId === "string" && from.sessionId.trim() &&
+      Number.isSafeInteger(from.atMessage) && from.atMessage >= 1 && isDate(from.at))) delete clean.forkedFrom;
+  return clean;
+}
+
 export class SessionManager {
   private static reservedPersistenceId(id: string): boolean {
     const clean = id.replace(/\.json$/, "");
@@ -279,8 +291,11 @@ export class SessionManager {
     if (selectedWorkspace) this.stateManager.setWorkspacePaths(identities);
     let previous: DurableTaskState | undefined;
     if (this.stateManager.hasTaskState(taskId)) {
-      previous = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? identities : undefined);
+      previous = wellFormedIdentity(this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? identities : undefined));
     }
+    // Facts about the session itself outlive writers: a writer's new creation time or empty pin does not replace them.
+    const pinned = typeof session.pinned === "boolean" ? session.pinned : previous?.pinned;
+    const forkedFrom = session.forkedFrom ?? previous?.forkedFrom;
     const now = new Date().toISOString();
 
     const activeGoal = session.activeGoal ?? (previous as SessionData | undefined)?.activeGoal;
@@ -303,7 +318,7 @@ export class SessionManager {
         ).slice(0, 256),
       ) } : {}),
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
-      createdAt: session.createdAt || previous?.createdAt || now,
+      createdAt: previous?.createdAt || session.createdAt || now,
       updatedAt: now,
       status: session.status || previous?.status || "in_progress",
       activePlan: session.activePlan ?? previous?.activePlan ?? [],
@@ -329,7 +344,7 @@ export class SessionManager {
       ...(Array.isArray(session.inferenceContextManifests)
         ? { inferenceContextManifests: session.inferenceContextManifests.filter(isInferenceContextManifest).slice(-24).map((manifest) => ({ ...manifest, sessionId })) }
         : {}),
-      ...(session.pinned !== undefined ? { pinned: session.pinned } : previous?.pinned !== undefined ? { pinned: previous.pinned } : {}),
+      ...(pinned !== undefined ? { pinned } : {}),
       ...(session.unverifiedChangesPending !== undefined ? { unverifiedChangesPending: session.unverifiedChangesPending } : {}),
       durableNotes: session.durableNotes ?? previous?.durableNotes,
       compactionProvenance: session.compactionProvenance ?? previous?.compactionProvenance,
@@ -341,7 +356,7 @@ export class SessionManager {
       ...(session.verificationConfigAttempts !== undefined ? { verificationConfigAttempts: session.verificationConfigAttempts } : {}),
       ...(session.commandRuleDecisions !== undefined ? { commandRuleDecisions: session.commandRuleDecisions } : {}),
       ...(session.history !== undefined ? { history: session.history } : {}),
-      ...(session.forkedFrom !== undefined ? { forkedFrom: session.forkedFrom } : {}),
+      ...(forkedFrom !== undefined ? { forkedFrom } : {}),
     };
 
     this.stateManager.saveTaskState(fullState, identities);
