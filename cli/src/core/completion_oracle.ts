@@ -6,10 +6,15 @@ import { safeTerminal } from "../ui.js";
 import { workspaceChangedPaths } from "../git.js";
 import { buildNeedsInput } from "./needs_input.js";
 import { humanRequirementForEffect } from "./policy_runtime.js";
-import { runTestSuiteWithExecutor, discoverTypechecks, runTypecheck, typecheckMode, discoverVerifier, describeVerifier, hasExecutedTests } from "../tester.js";
+import { runTestSuiteWithExecutor, discoverTypechecks, runTypecheck, typecheckMode, discoverVerifier, describeVerifier, hasExecutedTests, type TestCommandExecutor } from "../tester.js";
 import { isInlineProgramVerifier, snapshotVerifierDefinitionWithReason, judgeWithoutCopy, prepareBaselineTestsCopy, snapshotTests, type ChangeBaseline, type Independence } from "./independent_check.js";
 import { TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
+import { captureRuleBaseline, planCandidateRuleChecks, runRuleCheckPlan, type RuleBaseline, type RuleCheckOutcome } from "./rule_checks.js";
+import type { ScopedRules } from "./scoped_rules.js";
+import type { HarnessConfig } from "../types.js";
+import { inferGoalCheckKind } from "../goal_runtime.js";
+import { operatorConfigHome } from "../config.js";
 import { failedCheckFrom, attemptEvidence, priorAttempt, recordAttempt } from "./objective.js";
 import { DEFAULT_VERIFIER_TIMEOUT_SECS, ConfirmHandler, foldVoluminousOutput } from "./agent_support.js";
 
@@ -207,6 +212,11 @@ export async function captureChangeBaselineImpl(this: any, confirmHandler?: Conf
       this.preTaskChanged = new Set(workspaceChangedPaths(this.config.workspace));
     } catch {}
   }
+  // The rules in effect before the first change, so the change cannot drop a check it owes. Not recorded over pending
+  // changes: they may already include an edited rule, and the plan then compares rule files with their commit.
+  if (!this.ruleBaseline && !this.hasPendingModifications && !this.config.rulesConfigError) {
+    this.ruleBaseline = captureRuleBaseline(this.config.workspace, operatorConfigHome(), this.config.rules);
+  }
   // A new conversation does not make candidate writes from an interrupted or
   // resumed task trustworthy. Do not establish a discovered-verifier baseline
   // from a workspace that still carries an unverified-change obligation.
@@ -335,4 +345,48 @@ export async function captureTypecheckBaselineImpl(this: any, confirmHandler: Co
       else if (run.status === "PREEXISTING") this.typecheckBaseline.set(check.command, new Set(run.signatures ?? []));
     }
   } catch {}
+}
+
+/** What the rule checks need from the agent that is completing. */
+interface RuleCheckHost {
+  config: HarnessConfig;
+  baseline: RuleBaseline | undefined;
+  touched: () => ReturnType<ScopedRules["candidateTargets"]>;
+  approve: (command: string, origin: string, binding: string) => Promise<boolean>;
+  identity: () => string | undefined;
+  onStart: (command: string) => void;
+  execute: (command: string, timeoutSecs: number) => ReturnType<TestCommandExecutor>;
+  onResult: (command: string, passed: boolean) => void;
+}
+
+/** Runs every check Markdown rules require for the current candidate; `verifierPass` is the verifier that just passed. */
+export async function runCandidateRuleChecks(host: RuleCheckHost, verifierPass?: { command: string; outputSha256: string }): Promise<RuleCheckOutcome> {
+  if (host.config.rulesConfigError) return { ok: false, error: `RULES_CONFIG_INVALID: ${host.config.rulesConfigError.source} (${host.config.rulesConfigError.field}): ${host.config.rulesConfigError.message}` };
+  const plan = () => planCandidateRuleChecks({
+    workspace: host.config.workspace,
+    homeDir: operatorConfigHome(),
+    stage: host.config.rulesStage === "release" ? "release" : "test",
+    baseline: host.baseline,
+    touched: host.touched(),
+    ...(host.config.rules ? { config: host.config.rules } : {}),
+  });
+  const deadlineSecs = host.config.verifierTimeoutSecs ?? DEFAULT_VERIFIER_TIMEOUT_SECS;
+  return runRuleCheckPlan(plan(), {
+    approve: host.approve,
+    alreadyPassed: (command) => command === verifierPass?.command ? verifierPass.outputSha256 : undefined,
+    identity: host.identity,
+    replan: plan,
+    run: async (command) => {
+      host.onStart(command);
+      const run = await runTestSuiteWithExecutor(host.config.workspace, (c) => host.execute(c, deadlineSecs), command);
+      const output = run.rawOutput || "";
+      host.onResult(command, run.success);
+      return {
+        success: run.success, output: run.success ? output : foldVoluminousOutput(output), exitCode: run.exitCode, timedOut: run.timedOut,
+        cancelled: run.cancelled, evidenceMissing: run.evidenceMissing,
+        complete: run.streams?.complete === true, ...(run.streams ? { outputSha256: run.streams.sha256 } : {}),
+        executed: inferGoalCheckKind(command) !== "test" || hasExecutedTests(output),
+      };
+    },
+  });
 }

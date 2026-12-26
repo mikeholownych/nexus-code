@@ -154,9 +154,10 @@ export function approvalHint(policy: LoadedPolicy): string | undefined {
  * `sandbox.forbid_network`. Returns the refusal (it names the policy source), or undefined. With no `--sandbox` verify
  * already confines every run and stops when no engine can, so `sandbox.required` has nothing to switch on.
  */
-export function verifyFlagRefusal(policy: EffectivePolicy, flags: { yes: boolean; sandboxNone: boolean; sandboxNetwork: boolean }): string | undefined {
+export function verifyFlagRefusal(policy: EffectivePolicy, flags: { yes: boolean; approveRuleChecks?: boolean; sandboxNone: boolean; sandboxNetwork: boolean }): string | undefined {
   const noYes = policy.approval.disable_yes;
   if (flags.yes && noYes.value) return `--yes is refused: managed policy disables it. ${describeSource(noYes.source)}`;
+  if (flags.approveRuleChecks && noYes.value) return `--approve-rule-checks is refused: managed policy disables blanket approval. ${describeSource(noYes.source)}`;
   const sandbox = clampSandbox(policy, flags.sandboxNone ? { mode: "none", origin: "--sandbox none" } : { mode: "auto" });
   if (!sandbox.allowed) return sandbox.message;
   const network = clampSandboxNetwork(policy, flags.sandboxNetwork, "--sandbox-network");

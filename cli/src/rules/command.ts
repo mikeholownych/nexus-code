@@ -5,6 +5,7 @@ import type { RuleFs } from "./discovery.js";
 import type { RulesConfig } from "./config.js";
 import type { WorkflowStage } from "./scope.js";
 import { resolveRules, type RulesEntry, type RulesResolution } from "./projection.js";
+import { proposedChecks } from "./init.js";
 import { redactSecrets } from "../ui.js";
 
 /** Single-line, terminal-safe display text: secrets redacted and control/line-separator characters escaped. */
@@ -131,6 +132,15 @@ function countsOf(resolution: RulesResolution) {
   };
 }
 
+/** Checks this project could require but does not; each can also be passed to a goal with --verify. */
+function proposalText(resolution: RulesResolution, workspace: string): string {
+  const required = new Set(resolution.entries.flatMap((entry) => entry.verify));
+  const proposals = proposedChecks(workspace).filter((check) => !required.has(check.command));
+  if (!proposals.length) return "";
+  return ["", "", "Proposed checks · not required (see /init --preview, or pass one to /goal --verify)",
+    ...proposals.map((check) => `  ${safeText(check.command)}  from ${safeText(check.sources.join(", "))}`)].join("\n");
+}
+
 function summaryText(resolution: RulesResolution, includeAll: boolean): string {
   const counts = countsOf(resolution);
   const lines = [
@@ -218,7 +228,7 @@ export function executeRulesCommand(args: string, options: RulesCommandOptions):
       }
       const resolution = resolveFor(options, [], "dev");
       const counts = countsOf(resolution);
-      return { success: true, output: json ? jsonReport(resolution, counts) : summaryText(resolution, command === "list") };
+      return { success: true, output: json ? jsonReport(resolution, counts) : summaryText(resolution, command === "list") + (command === "list" && options.trusted ? proposalText(resolution, options.workspace) : "") };
     }
     if (command === "show") {
       const id = tokens[1];

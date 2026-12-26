@@ -4,6 +4,7 @@ import * as readline from "node:readline";
 import { operatorConfigHome } from "./config.js";
 import { resolveRules } from "./rules/projection.js";
 import type { RulesConfig } from "./rules/config.js";
+import type { WorkflowStage } from "./rules/scope.js";
 import { isWorkspaceTrusted, setWorkspaceTrusted } from "./workspace_trust.js";
 
 export type WorkspaceTrustDecision = "trusted" | "untrusted" | "exit";
@@ -115,6 +116,7 @@ export interface TrustedProjectRulesOptions {
   readonly readOnly?: boolean;
   /** Remaining model input capacity; rules receive at most 20% of this after reserves. */
   readonly availableInputTokens?: number;
+  readonly stage?: WorkflowStage;
 }
 
 export interface TrustedProjectRulesResult {
@@ -123,6 +125,8 @@ export interface TrustedProjectRulesResult {
   readonly blocksCertification: boolean;
   readonly warnings: readonly string[];
   readonly generation: string;
+  /** Sources whose text is in `prompt`. */
+  readonly sourceIds: readonly string[];
 }
 
 export class RulesContextLimitError extends Error {
@@ -155,6 +159,7 @@ export function resolveTrustedProjectRules(
     trusted,
     ...(options.rules ? { config: options.rules } : {}),
     ...(options.availableInputTokens !== undefined ? { availableInputTokens: options.availableInputTokens } : {}),
+    ...(options.stage ? { stage: options.stage } : {}),
   });
   const suppressUntrustedNotice = !trusted && resolution.includeSourceIds.length === 0 && !resolution.contextLimitReached;
   return {
@@ -163,6 +168,7 @@ export function resolveTrustedProjectRules(
     blocksCertification: resolution.blocksCertification,
     warnings: resolution.warnings,
     generation: resolution.generation,
+    sourceIds: resolution.includeSourceIds,
   };
 }
 

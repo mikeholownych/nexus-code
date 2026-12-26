@@ -328,6 +328,52 @@ test("WS-B audit #1a: ValidationCommandManager.cancelCheck does not send SIGKILL
   assert.deepEqual(sigkills, [], `clean exit during grace period must not send SIGKILL, got ${JSON.stringify(sigkills)}`);
 });
 
+test("WS-B: a check that records its result and exits between the receipt read and the liveness read is not unknown", (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wsb-val-exit-race-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const ws = path.join(root, "ws");
+  const baseDir = path.join(root, "state", "validation-commands");
+  const checkDir = path.join(baseDir, "t-race", "chk-race");
+  const exitReceiptPath = path.join(checkDir, "exit.json");
+  fs.mkdirSync(ws, { recursive: true });
+  fs.mkdirSync(checkDir, { recursive: true });
+  fs.writeFileSync(path.join(checkDir, "output.log"), "");
+  const startedAt = new Date().toISOString();
+  fs.writeFileSync(path.join(checkDir, "record.json"), JSON.stringify({
+    checkId: "chk-race",
+    taskId: "t-race",
+    command: "true",
+    cwd: ws,
+    environmentProfile: "test",
+    startedAt,
+    outcome: "running",
+    required: true,
+    repositoryId: "repo-1",
+    worktreePath: ws,
+    diffFingerprint: "fp-1",
+    stale: false,
+    logRef: path.join(checkDir, "output.log"),
+    exitReceiptPath,
+    attemptNumber: 1,
+    processIdentity: { pid: 54321, startTicks: "1000", bootId: "boot-test-1" },
+  }));
+  // The liveness read is where the race shows: the supervisor has just written its receipt and gone.
+  const identityReader = {
+    bootId: () => "boot-test-1",
+    startTicks: () => {
+      fs.writeFileSync(exitReceiptPath, JSON.stringify({
+        version: 1, checkId: "chk-race", exitCode: 0, signal: null, timedOut: false, cancelled: false,
+        endedAt: startedAt, durationMs: 1, outputSha256: "0".repeat(64),
+      }));
+      return undefined;
+    },
+  };
+  const mgr = new ValidationCommandManager({ baseDir, identityReader });
+  const { record } = mgr.pollCheck("t-race", "chk-race", { workspace: ws });
+  assert.equal(record.outcome, "passed");
+  assert.equal(record.exitCode, 0);
+});
+
 test("WS-B audit #1b: ValidationCommandManager.cancelCheck never signals childPgid <= 1 or a reused child PID", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wsb-val-pgid-guard-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));

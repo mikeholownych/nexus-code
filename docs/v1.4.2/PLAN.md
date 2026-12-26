@@ -4,7 +4,35 @@
 
 Both Action fixtures initially failed on the parent. Examples and verify_action passed 16/19 per Node before installing the matching worker at the default path. Reruns passed 19/19 on each Node 22.24.0 and 24.11.1 with sandbox unchanged. CLI build exit 0. Combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. DONE records source verification only. CI, independent review and release qualification remain separate gates.
 
-**Planning only · 15 December 2026 · 0 of 513 defect contracts qualified here · Desktop unimplemented**
+**Implementation in progress · 26 December 2026 · Desktop moved to a later release · per-ID outcomes in [DEFECTS.csv](DEFECTS.csv)**
+
+### Status on 26 December 2026
+
+The owner moved Nexus Desktop (DSK01–18, WP00–15, T01–T08) out of v1.4.2 and kept every other planned item in. "Merged" and "built" mean source work with tests. Neither means installed qualification or independent acceptance, which stay open for every row of [READINESS.csv](READINESS.csv).
+
+| Item | Source status | Still open |
+|---|---|---|
+| GOAL1 | Merged: #1392–#1394, #1528, #1530, #1531 | G01–G04 evidence |
+| GOAL2 | Merged: #1539–#1541, #1546 | G05–G06 evidence |
+| GOAL3 | Merged: #1604 through #1609 | G07–G09 evidence |
+| GOAL4 | Merged: #1605 through #1609 | Installed G01–G10 |
+| RULES1 | Merged: #1388, #1390, #1391, #1558 | R01–R03 evidence |
+| RULES2, RULES3, RULES4 | Built in #1647 | Review, merge, R04–R10 evidence |
+| C1 | Built in #1647. Trimming starts near the context window. An earlier measurement did not support trimming every request | Review, merge, measurement on more models |
+| C2 | Local recovery merged | SSH recovery needs the Desktop host and moves with it. Installed qualification open |
+| C3, DX3, DX4 | Merged: #1598, #1600, #1596 | Acceptance cases |
+| M1, DM5, DX1, DX2 | Built in #1647 | Review, merge, installed terminal cases |
+| M2 | Core merged: #1565 | Usage folding and suggestion promotion |
+| M3, Q1, Q3 | Merged: #1599, #1601, #1597 | Acceptance cases |
+| Q2 | Built in #1647 | Review, merge. The GitHub action does not pass `--ci` yet |
+| DM1 | Merged: #1399, #1422, #1428–#1430, #1433 | Qualification |
+| DM2, DM4 | Merged with M2 and M3: #1565, #1599 | Exit checks at N−1, N and N+1 |
+| DM3 | Merged with C3: #1598. Working state built in #1647 | Review, merge, budget measurements |
+| Frontier TUI WP-1–WP-5 | Merged: #1501 | Manual visual check |
+| Unbounded execution | Merged: #1387, #1594 | Qualification |
+| Runtime hardening | Merged: #1591, #1609 | Qualification |
+| FIX01 | See [DEFECTS.csv](DEFECTS.csv) | Independent review and installed evidence |
+| REL01 | Not started | Owner decision after the rows above |
 
 **[DONE - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract. Implementation 87b0d1746, 9eb79afaf.
 
@@ -42,7 +70,7 @@ Security gates passed 11/11 on Node 22 and 24 including the real generator and f
 
 **[DONE - codex] [owner: codex] DR165 CI follow-up** Job 153594514398 failed at byte 506 of the second inventory. Bring the staged Cargo root reference normalization forward from DR166 a48cee704 into #1462 to keep the isolation change reproducible on its own. Keep production edge checks and serial generation in DR166. Scope `scripts/generate_sbom.sh`, `cli/test/security_gates.test.ts`, `docs/v1.4.2/PLAN.md`. Implementation 0e1a4dc95. Security gates passed 11/11 per Node 22.24.0 and 24.11.1. Two generated inventories validated 140 components each and compared byte-identically at epoch 1700000000. CLI builds and combined Rust tree 41c73c6e6 passed 691 workspace tests including 491 TUI tests and strict Clippy, exit 0. Hosted recheck pending.
 
-Start with [the release specification](SPEC.md). Ship one compatible Nexus release with an optional Desktop installation, a bundled multi-platform runtime, Linux SSH support and the complete December 15 remediation scope. The implementation backlog is [16 Desktop packages](DESKTOP_IMPLEMENTATION.md), [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities), [five Frontier TUI polish packages](#frontier-tui-polish) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
+Start with [the release specification](SPEC.md). Ship one compatible Nexus release with the complete December 15 remediation scope. The implementation backlog is [four goal phases](#goal-redesign), [four rules phases](#markdown-rules), [13 priority enhancements](#operator-priorities), [five Frontier TUI polish packages](#frontier-tui-polish) and [259 remediation slices](QUEUE.md). The slice count does not predict calendar duration or establish 259 confirmed fixes.
 
 **[IN_PROGRESS - codex] [owner: codex] DR79 · D156–157** from `b8f23fc22`. Scope `core/src/bin/nexus_tui/live_view.rs`, `cli/test/tui_surface_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR79 evidence. Integrate after #1402 and #1409. Restore pane focus when the inspector collapses and preserve global interrupts.
 
@@ -60,8 +88,8 @@ DR23–24 at 822e1b049 passed 36/36 runner and evaluator tests on each of Node 2
 
 | If you are working on… | Read first | Record results in |
 |---|---|---|
-| Desktop interaction and visual identity | [Workbench](WORKBENCH.md), [diagram](WORKSPACE.svg) | WP06–13 evidence and installed journeys |
-| Host, transport, process policy and packaging | [Contracts](CONTRACTS.md), [Desktop implementation](DESKTOP_IMPLEMENTATION.md) | WP01–05 and WP14 evidence |
+| Desktop interaction and visual identity (later release) | [Workbench](WORKBENCH.md), [diagram](WORKSPACE.svg) | WP06–13 evidence and installed journeys |
+| Host, transport, process policy and packaging (later release) | [Contracts](CONTRACTS.md), [Desktop implementation](DESKTOP_IMPLEMENTATION.md) | WP01–05 and WP14 evidence |
 | Bounded memory and subagent budgets | [Memory contract](../DURABLE_MEMORY_V1_4_2.md), [phases](#effective-durable-memory) | DM1–5 and M1–3/C3/Q1/DX1 evidence |
 | Goal lifecycle and verification | [Goal design](../GOAL_REDESIGN_V1_4_2.md), [phases](#goal-redesign) | GOAL1–4 and G01–G10 evidence |
 | Markdown rules and check obligations | [Rules specification](../RULES_SYSTEM_V1_4_2.md), [phases](#markdown-rules) | RULES1–4 and R01–R10 evidence |
@@ -79,7 +107,7 @@ DR23–24 at 822e1b049 passed 36/36 runner and evaluator tests on each of Node 2
 
 The stages describe when evidence becomes usable. Begin independent red fixtures and interface work early. Do not block a prototype on an unrelated issue. Keep integration prerequisites visible and never use a known unreliable path as its own oracle.
 
-| Stage | Desktop deliverable | Remediation in parallel | Exit decision |
+| Stage | Desktop deliverable (later release) | Remediation in parallel | Exit decision |
 |---|---|---|---|
 | 0 · Reconcile | WP00, resolve distribution and protocol choices, register platform custodians | Reconcile every D ID against selected head, compare the active audit, reserve DR01, DR237, DR221, DR56, DR62 and DR05 as capacity permits | Confirm target, trusted CI resources, failure oracles and exact baseline. No product edits in an active release lane without owner direction. |
 | 1 · First vertical slice | WP01–05, start WP06. Launch installed shell, verify a sandbox probe, open a fixture, run one read-only streamed turn and close on all local and SSH targets. | Start A/A2, B, C, D/D2, E, F2, G, J, K/K2. Give data safety, ownership, SDK lifecycle, test accounting and runtime integrity priority. | Capture per-platform results including blocked cases. No acceptance of the underlying behavior until its matching DR rows pass. |

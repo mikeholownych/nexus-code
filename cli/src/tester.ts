@@ -22,6 +22,8 @@ export interface TestRunResult {
   evidenceMissing?: boolean;
   /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
   cancelled?: boolean;
+  /** Digest and completeness of the whole output, when the executor captured it. `rawOutput` may be shortened. */
+  streams?: OutputStreams;
   rawOutput: string;
   failures: string[];
   diagnostics: Diagnostic[];
@@ -864,9 +866,24 @@ export interface ParsedExecution {
   cancelled?: boolean;
   /** The executor returned no usable execution evidence (malformed output, or an exit-less result that was neither a timeout nor a cancellation). */
   evidenceMissing?: boolean;
+  /** Present when the executor hashed the whole output itself; `complete` is false when it could not read all of it. */
+  streams?: OutputStreams;
   /** Undefined when the runner returned no execution envelope (the command's exit status is then unknown). */
   exitCode?: number | null;
   rawOutput: string;
+}
+
+/** Digest of both output streams as the process wrote them, whatever was cut for display. */
+export interface OutputStreams { sha256: string; complete: boolean }
+
+function outputStreams(streams: unknown): OutputStreams | undefined {
+  if (typeof streams !== "object" || streams === null) return undefined;
+  const parts = ["stdout", "stderr"].map((name) => (streams as Record<string, { sha256?: unknown; end?: unknown; capture_truncated?: unknown } | undefined>)[name]);
+  if (!parts.every((part) => typeof part?.sha256 === "string")) return undefined;
+  return {
+    sha256: createHash("sha256").update(JSON.stringify(parts.map((part) => part?.sha256))).digest("hex"),
+    complete: parts.every((part) => part?.end === "eof" && part.capture_truncated === false),
+  };
 }
 
 /**
@@ -878,6 +895,7 @@ export function parseExecution(result: { success: boolean; output: string; error
   let timedOut = result.timedOut === true;
   let cancelled = result.cancelled === true;
   let evidenceMissing = false;
+  let streams: OutputStreams | undefined;
   let exitCode: number | null | undefined;
   let rawOutput = [result.output, result.error].filter(Boolean).join("\n");
   if (result.success) {
@@ -896,6 +914,7 @@ export function parseExecution(result: { success: boolean; output: string; error
         succeeded = valid && exitCode === 0 && !timedOut && !cancelled;
         evidenceMissing = !timedOut && !cancelled && (!valid || exitCode === null || exitCode === undefined);
         rawOutput = [execution.stdout, execution.stderr, result.error].filter(Boolean).join("\n");
+        streams = outputStreams(execution.streams);
       }
     } catch {
       // Unknown executor output is not proof that the command exited successfully.
@@ -905,6 +924,7 @@ export function parseExecution(result: { success: boolean; output: string; error
     succeeded, timedOut, exitCode, rawOutput,
     ...(cancelled ? { cancelled } : {}),
     ...(evidenceMissing ? { evidenceMissing } : {}),
+    ...(streams ? { streams } : {}),
   };
 }
 
@@ -918,7 +938,7 @@ export async function runTestSuiteWithExecutor(
   if (command === "none") return summarizeTestRun("none", false, "no verifier: no verification command is configured or discovered in this workspace.");
   try {
     const result = await execute(command);
-    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, exitCode: parsedExit, rawOutput } = parseExecution(result);
+    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, streams, exitCode: parsedExit, rawOutput } = parseExecution(result);
     // A cancelled run's exit status describes the interrupted process, not the candidate: it is not carried.
     const exitCode = typeof parsedExit === "number" && !cancelled ? parsedExit : undefined;
     const summary = summarizeTestRun(command, commandSucceeded, rawOutput);
@@ -928,6 +948,7 @@ export async function runTestSuiteWithExecutor(
       ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
       ...(cancelled ? { cancelled: true } : {}),
       ...(evidenceMissing ? { evidenceMissing: true } : {}),
+      ...(streams ? { streams } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {

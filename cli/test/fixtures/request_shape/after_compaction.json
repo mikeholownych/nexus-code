@@ -131,6 +131,14 @@
         "content",
         "role"
       ]
+    },
+    {
+      "role": "user",
+      "kind": "user",
+      "keys": [
+        "content",
+        "role"
+      ]
     }
   ]
 }

@@ -31,7 +31,7 @@ export const MAX_CLIENT_FIELD = 100;
 /**
  * Stable features of this sidecar, announced in `hello` and `initialized`. Most names are command types a client
  * may send beyond the minimal set every sidecar handles (`prompt.submit`, `cancel`, `approve`, `deny`, `shutdown`).
- * `goal.progress` instead advertises the optional goal snapshot on `session.state`. Names are sorted; a name is
+ * `goal.progress`, `memory_v1` and `rules.summary` instead advertise optional snapshots on `session.state`. Names are sorted; a name is
  * never removed or given a new meaning within a protocol version.
  */
 export const SIDECAR_CAPABILITIES = [
@@ -48,6 +48,8 @@ export const SIDECAR_CAPABILITIES = [
   "gate.status",
   /** Optional negotiated goal snapshots on `session.state`; this is event data, not a client command. */
   "goal.progress",
+  /** Optional negotiated memory usage counts on `session.state`; event data, not a client command. */
+  "memory_v1",
   /** `model.select`: switch model between turns; answered with `model.result`. */
   "model.select",
   /** `models.list`: providers and models; answered with `models.catalog`. */
@@ -58,6 +60,8 @@ export const SIDECAR_CAPABILITIES = [
   "provider.disconnect",
   /** `receipt`: the evidence receipt of the last turn; answered with the `receipt` event. */
   "receipt",
+  /** Optional negotiated rules counts on `session.state`; event data, not a client command. */
+  "rules.summary",
   /** `slash`: run a command of the catalogue `hello` carries; answered with `slash.result`. */
   "slash",
   /** `steer`: guidance for the work in progress; answered with `steer.ack`. */
@@ -170,6 +174,10 @@ export type SidecarEvent =
       workspace_name: string;
       gate_status?: boolean;
       goal?: import("./goal_projection.js").GoalProgressSnapshot | null;
+      /** Counts for the rules in effect; null while they cannot be determined, which is not zero rules. */
+      rules?: import("./session_summaries.js").RulesSummary | null;
+      /** Memory carried by the last request; null before the first one or when it is unknown. */
+      memory?: import("./session_summaries.js").MemorySummary | null;
       settled_turns?: number;
       session_files?: {
         total: number; added: number | null; removed: number | null;

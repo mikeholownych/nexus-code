@@ -32,6 +32,8 @@ pub struct InspectorData<'a> {
     pub children: &'a [crate::protocol::child_detail::ChildStatus],
     pub goal: Option<&'a crate::protocol::GoalProgress>,
     pub goal_stale: bool,
+    pub rules: Option<&'a crate::protocol::RulesSummary>,
+    pub memory: Option<&'a crate::protocol::MemorySummary>,
     pub totals: Option<&'a crate::protocol::SessionFiles>,
     pub waiver: Option<&'a crate::protocol::Waiver>,
     pub plan: &'a [PlanItem<'a>],
@@ -277,6 +279,32 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
         }
     }
 
+    // Rules and memory take rows only while the sections below, the receipt and any waiver keep theirs.
+    let reserve = if data.waiver.is_some() { 9 } else { 6 };
+    let mut lines = Vec::new();
+    if let Some(rules) = data.rules
+        && inner.height >= reserve + 4
+    {
+        lines.push(rules_line(rules, inner.width));
+    }
+    if let Some(memory) = data.memory {
+        let used = lines.len() as u16;
+        let detail = memory_lines(memory, inner.width);
+        if inner.height >= reserve + 8 + used + detail.len() as u16 {
+            lines.extend(detail);
+        } else if inner.height >= reserve + 4 + used {
+            lines.push(memory_line(memory, inner.width));
+        }
+    }
+    if !lines.is_empty() {
+        let areas = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([Constraint::Length(lines.len() as u16), Constraint::Min(0)])
+            .split(inner);
+        frame.render_widget(Paragraph::new(lines), areas[0]);
+        inner = areas[1];
+    }
+
     // With nothing modified the section is a header and one line, and the receipt sits directly under it: a calm empty
     // state rather than a tall blank gap. The slack goes below the receipt.
     // Unknown is not zero: an older sidecar or missing history reports no totals, and that must not read as "clean".
@@ -502,6 +530,97 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     frame.render_widget(Paragraph::new(status), chunks[2]);
 }
 
+/// `1234567` as `1,234,567`.
+fn grouped(value: u64) -> String {
+    let digits = value.to_string();
+    let mut out = String::new();
+    for (at, digit) in digits.chars().enumerate() {
+        if at > 0 && (digits.len() - at).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+fn rules_line(rules: &crate::protocol::RulesSummary, width: u16) -> Line<'static> {
+    let count = format!("Rules {}", grouped(rules.active));
+    let tokens = format!(" · ~{} tok", grouped(rules.estimated_tokens));
+    let alert = match rules.budget.as_str() {
+        "ok" if rules.warnings == 0 => String::new(),
+        "ok" => format!(" · !{}", grouped(rules.warnings)),
+        _ => " · ! budget".to_string(),
+    };
+    let warning = Style::default().fg(theme::WARNING);
+    let whole = count.len() + tokens.chars().count() + alert.chars().count();
+    let mut spans = vec![Span::styled(count, Style::default().fg(theme::PROSE))];
+    if whole - 2 <= usize::from(width) {
+        spans.push(Span::raw(tokens));
+    }
+    spans.push(Span::styled(alert, warning));
+    fit_line(spans, width)
+}
+
+fn memory_head(memory: &crate::protocol::MemorySummary) -> Vec<Span<'static>> {
+    let about = if memory.estimated { "~" } else { "" };
+    let mut spans = vec![Span::styled(
+        format!(
+            "Memory {about}{}/{}",
+            grouped(memory.total_tokens),
+            grouped(memory.limit_tokens)
+        ),
+        Style::default().fg(theme::PROSE),
+    )];
+    if memory.attention() > 0 {
+        spans.push(Span::styled(
+            format!(" · !{}", grouped(memory.attention())),
+            Style::default().fg(theme::WARNING),
+        ));
+    }
+    spans
+}
+
+/// The one-row form: the total, what needs attention and where to look.
+fn memory_line(memory: &crate::protocol::MemorySummary, width: u16) -> Line<'static> {
+    let mut spans = memory_head(memory);
+    spans.push(Span::raw(" · /memory"));
+    fit_line(spans, width)
+}
+
+fn memory_lines(memory: &crate::protocol::MemorySummary, width: u16) -> Vec<Line<'static>> {
+    let slot = |name: &str, usage: &crate::protocol::MemorySlotUse| {
+        format!(
+            "{name} {}/{}",
+            grouped(usage.used_tokens),
+            grouped(usage.limit_tokens)
+        )
+    };
+    let mut slots = vec![
+        slot("Prefix", &memory.prefix),
+        slot("Recall", &memory.recall),
+        slot("Working", &memory.working),
+    ];
+    if let Some(child) = &memory.subagent {
+        slots.push(slot("Subagent", &child.slot));
+    }
+    let mut lines = vec![fit_line(memory_head(memory), width)];
+    // Two slots share a row where both fit.
+    if width >= 42 {
+        for pair in slots.chunks(2) {
+            let text = match pair {
+                [left, right] => format!("{left:<21}{right}"),
+                rest => rest.concat(),
+            };
+            lines.push(fit_line(vec![Span::raw(text)], width));
+        }
+    } else {
+        for text in slots {
+            lines.push(fit_line(vec![Span::raw(text)], width));
+        }
+    }
+    lines
+}
+
 fn fit_line<'a>(spans: Vec<Span<'a>>, width: u16) -> Line<'a> {
     let limit = usize::from(width);
     let mut used = 0;
@@ -536,6 +655,8 @@ mod tests {
             children: &[],
             goal: None,
             goal_stale: false,
+            rules: None,
+            memory: None,
             plan: &[
                 PlanItem {
                     text: "parse input",
@@ -592,6 +713,104 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn rules_and_memory_rows_give_way_to_the_receipt_and_show_only_what_fits() {
+        let rules = |budget: &str, warnings: u64| -> crate::protocol::RulesSummary {
+            serde_json::from_value(
+                serde_json::json!({"session":"s","sequence":1,"generation":"g","stage":"dev",
+                "active":3,"estimated_tokens":920,"warnings":warnings,"omitted":0,"budget":budget}),
+            )
+            .unwrap()
+        };
+        let memory: crate::protocol::MemorySummary = serde_json::from_value(serde_json::json!({
+            "session_id":"s","revision":1,"estimated":true,"total_tokens":3260,"limit_tokens":6000,"total_bytes":3260,"warnings":0,
+            "prefix":{"used_tokens":1200,"limit_tokens":2000,"omitted":0},"recall":{"used_tokens":1600,"limit_tokens":2500,"omitted":2},
+            "working":{"used_tokens":460,"limit_tokens":1500,"omitted":0},
+            "subagent":{"child_id":"child-1","used_tokens":780,"limit_tokens":1000,"omitted":0}
+        }))
+        .unwrap();
+        let draw = |width: u16, height: u16, rules: &crate::protocol::RulesSummary| -> String {
+            let data = InspectorData {
+                rules: Some(rules),
+                memory: Some(&memory),
+                ..sample()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, width, height),
+                        &data,
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            let buffer = terminal.backend().buffer().clone();
+            (0..height)
+                .map(|y| {
+                    (0..width)
+                        .map(|x| buffer[(x, y)].symbol())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect()
+        };
+        let plain = |width: u16, height: u16| -> String {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render(
+                        frame,
+                        Rect::new(0, 0, width, height),
+                        &sample(),
+                        &InspectorState::default(),
+                    )
+                })
+                .unwrap();
+            terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect()
+        };
+        let tall = draw(34, 40, &rules("ok", 1));
+        for want in [
+            "Rules 3 · ~920 tok · !1",
+            "Memory ~3,260/6,000 · !2",
+            "Prefix 1,200/2,000",
+            "Recall 1,600/2,500",
+            "Working 460/1,500",
+            "Subagent 780/1,000",
+        ] {
+            assert!(tall.contains(want), "{want}\n{tall}");
+        }
+        let wide = draw(60, 40, &rules("ok", 0));
+        assert!(
+            wide.contains("Prefix 1,200/2,000   Recall 1,600/2,500"),
+            "{wide}"
+        );
+        assert!(
+            wide.contains("Working 460/1,500    Subagent 780/1,000"),
+            "{wide}"
+        );
+        assert!(draw(22, 40, &rules("partial", 1)).contains("Rules 3 · ! budget"));
+        let short = draw(34, 14, &rules("ok", 0));
+        assert!(
+            short.contains("Memory ~3,260/6,000 · !2") && !short.contains("Prefix"),
+            "{short}"
+        );
+        // The receipt keeps every row it had without these lines.
+        assert!(
+            plain(34, 9).contains("Receipt") == draw(34, 9, &rules("ok", 0)).contains("Receipt")
+        );
+        assert!(!draw(34, 8, &rules("ok", 0)).contains("Rules 3"));
+        assert_eq!(grouped(0), "0");
+        assert_eq!(grouped(1_234_567), "1,234,567");
     }
 
     #[test]
@@ -967,6 +1186,8 @@ mod tests {
             children: &[],
             goal: None,
             goal_stale: false,
+            rules: None,
+            memory: None,
             plan: &[PlanItem {
                 text: "🧪🧪 é very long checklist entry",
                 status: "pending",

@@ -10,6 +10,9 @@ import { BatchOrchestrator, batchStatus, parseBatchWords, readBatchSpecFile } fr
 import { routeSlash } from "../src/slash/router.js";
 import { findSlash } from "../src/slash/catalog.js";
 import { replReadOnlyAllowed } from "../src/repl.js";
+import { SidecarServer } from "../src/sidecar.js";
+import { ApplicationCore } from "../src/core/app.js";
+import { buildConfig } from "../src/config.js";
 import { beginCurrentInferenceSubmission, markCurrentInferenceSubmissionDispatched, settleCurrentInferenceSubmission } from "../src/core/inference_admission.js";
 import { OperationExistsError, OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
@@ -579,6 +582,38 @@ test("isolated batch run does not leave an orphaned integration worktree when dr
     );
     const branches = execFileSync("git", ["branch", "--list", "nexus/batch-dup-isolated/*"], { cwd: fixture.workspace, encoding: "utf8" }).trim();
     assert.equal(branches, "", "no integration branch should be created when driveOperation admission fails");
+  } finally {
+    fixture.cleanup();
+  }
+});
+
+test("a read-only sidecar session inspects batches and never starts, resumes or cancels one", async () => {
+  const fixture = workspaceFixture();
+  try {
+    fs.writeFileSync(path.join(fixture.workspace, "spec.json"), JSON.stringify({ objective: "Inspect", units: [{ id: "read", prompt: "Inspect" }] }));
+    const events: any[] = [];
+    const server = new SidecarServer({
+      app: new ApplicationCore(buildConfig({ workspace: fixture.workspace, model: "test-model", endpoint: "http://127.0.0.1:1/v1", approvalMode: "read-only" })),
+      write: (line) => { for (const entry of line.split("\n").filter(Boolean)) events.push(JSON.parse(entry)); },
+      mode: "read-only",
+    });
+    const send = async (id: string, args: string) => {
+      await server.handleLine(JSON.stringify({ v: 1, type: "slash", id, command: "batch", args }));
+      for (let i = 0; i < 200; i++) {
+        const hit = events.find((event) => event.type === "slash.result" && event.id === id);
+        if (hit) return hit;
+        await new Promise((resolve) => setTimeout(resolve, 15));
+      }
+      throw new Error(`no result for /batch ${args}`);
+    };
+    assert.match((await send("s1", "validate spec.json")).output, /Batch specification is valid/);
+    assert.doesNotMatch((await send("s2", "list")).output, /disabled/);
+    for (const [index, args] of ["run spec.json", "resume batch-1", "cancel batch-1"].entries()) {
+      const refused = await send(`r${index}`, args);
+      assert.equal(refused.success, false);
+      assert.match(refused.output, /disabled while the session is in read-only mode/);
+    }
+    assert.deepEqual(new OperationStore(fixture.workspace).list(), []);
   } finally {
     fixture.cleanup();
   }

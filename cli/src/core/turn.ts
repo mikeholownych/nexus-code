@@ -228,7 +228,19 @@ export interface VerificationEvidence {
   candidateId?: string;
   /** Type-check run beside the verifier. A scoped fact about the named configuration, never about the code in general. */
   typecheck?: TypecheckEvidence;
+  /** The checks Markdown rules required for this candidate; absent when no rule requires one. */
+  ruleChecks?: RuleCheckEvidence;
   at: string;
+}
+
+export interface RuleCheckEvidence {
+  stage: "test" | "release";
+  status: "PASSED" | "FAILED" | "BLOCKED";
+  reason?: "RULE_PLAN_CHANGED" | "RULE_INVENTORY_INCOMPLETE" | "RULE_TARGETS_INCOMPLETE" | "RULE_CHECK_UNAPPROVED" | "RULE_CHECK_FAILED" | "RULE_CANDIDATE_CHANGED";
+  /** Digest of every rule that can require a check. */
+  inventorySha256: string;
+  /** `complete`: every output byte was read. `reused`: the verifier's own run on this candidate answers this check. */
+  checks: Array<{ checkId: string; command: string; status: "PASSED" | "FAILED" | "TIMED_OUT" | "UNAPPROVED" | "UNKNOWN"; exitCode?: number; outputSha256?: string; complete?: boolean; reused?: true }>;
 }
 
 export interface TypecheckEvidence {

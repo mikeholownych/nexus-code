@@ -5,7 +5,8 @@
  * (docs/protocol/verify-result-v4.schema.json) is generated from the types here by scripts/gen_verify_result_schema.mjs,
  * so they are plain data (no functions, no index signatures); test/verify_schema.test.ts fails when it falls behind.
  */
-import type { EngineeringOutcome, TypecheckEvidence, VerificationEvidence } from "./core/turn.js";
+import type { CompositeProof } from "./core/composite_proof.js";
+import type { EngineeringOutcome, RuleCheckEvidence, TypecheckEvidence, VerificationEvidence } from "./core/turn.js";
 import type { TypecheckBaselineRecord } from "./core/typecheck_evidence.js";
 import type { EvidenceOutcomeReason } from "./core/verification_outcome.js";
 import type { VerificationClass, VerificationMode } from "./security.js";
@@ -59,6 +60,18 @@ export type VerifyReason =
   | "SANDBOX_UNAVAILABLE"
   /** The independent reviewer found a contradiction in the evidence, so the pass cannot be promoted to VERIFIED. */
   | "REVIEW_REJECTED"
+  /** `--ci`: a check that a Markdown rule requires for this change failed, timed out, ran no test or gave incomplete output. */
+  | "RULE_CHECK_FAILED"
+  /** `--ci`: a Markdown rule requires a command the operator did not approve. */
+  | "RULE_CHECK_UNAPPROVED"
+  /** `--ci`: the change edits or removes a rule that covers it, so the checks it must pass are in dispute. */
+  | "RULE_PLAN_CHANGED"
+  /** `--ci`: the rules cannot be read completely, so the required checks are unknown. */
+  | "RULE_INVENTORY_INCOMPLETE"
+  /** `--ci`: the working tree or its rules changed while they were being verified, or a required check rewrote files. */
+  | "CANDIDATE_CHANGED"
+  /** `--ci`: an accepted review is mandatory and this machine holds no authenticated one for exactly this candidate. */
+  | "REVIEW_EVIDENCE_UNAVAILABLE"
   /** `nexus verify` itself failed; nothing was established. */
   | "INTERNAL_ERROR";
 
@@ -76,12 +89,12 @@ export interface VerifyExitCode {
  */
 export const VERIFY_EXIT_CODES = [
   { code: 0, name: "verified", when: "`VERIFIED`: the change is shown by evidence independent of it." },
-  { code: 1, name: "failed", when: "`UNVERIFIED` with outcome `NOT_ESTABLISHED`: the verifier failed or timed out on the head, an enforced type-check failed, timed out or could not be run, or the head changed the verifier's own definition so it was not run." },
+  { code: 1, name: "failed", when: "`UNVERIFIED` with outcome `NOT_ESTABLISHED`: the verifier failed or timed out on the head, an enforced type-check failed, timed out or could not be run, a check that a project rule requires failed (`--ci`), or the head changed the verifier's own definition so it was not run." },
   { code: 1, name: "error", when: "`UNVERIFIED` with reason `INTERNAL_ERROR`: `nexus verify` itself could not finish, so nothing was established." },
   { code: 1, name: "option_parse", when: "The command line could not be parsed: an unknown option or an option without its value (the option parser exits before the command runs; no JSON document)." },
   { code: 2, name: "unverified", when: "`REGRESSION_FREE` (the tests pass without showing the change), or `UNVERIFIED` because there is no verifier, no test executed, base and head are the same tree, or an enforced type-check project of the base has no counterpart in the head." },
   { code: 2, name: "usage", when: "A usage error: not a Git working tree, a base or head that does not name a commit, or an invalid option value or combination." },
-  { code: 3, name: "blocked", when: "`BLOCKED`: a person must decide. The discovered verifier is not approved, the change edits verification files or weakens a test without approval, the changed files could not all be classified, the checkout is not trusted, a tree exceeds the limits or holds something that is not materialised (a submodule), or the default/selected sandbox engine is not usable, or the independent reviewer rejected contradictory evidence." },
+  { code: 3, name: "blocked", when: "`BLOCKED`: a person must decide. The discovered verifier is not approved, the change edits verification files or weakens a test without approval, the changed files could not all be classified, the checkout is not trusted, a tree exceeds the limits or holds something that is not materialised (a submodule), or the default/selected sandbox engine is not usable, or the independent reviewer rejected contradictory evidence. With `--ci` also: a check that a project rule requires is not approved, the change edits a rule that covers it, the rules cannot be read completely, the candidate changed while it was verified, or a mandatory review has no authenticated evidence on this machine." },
   { code: 130, name: "interrupted", when: "Interrupted (SIGINT or SIGTERM). The signal is acted on when the running verifier process ends; a second signal exits at once and may leave no JSON document." },
 ] as const satisfies readonly VerifyExitCode[];
 
@@ -115,6 +128,12 @@ export const VERIFY_REASONS: Record<VerifyReason, { verdict: Exclude<VerifyVerdi
   UNSUPPORTED_TREE: { verdict: "BLOCKED", exit: "blocked" },
   SANDBOX_UNAVAILABLE: { verdict: "BLOCKED", exit: "blocked" },
   REVIEW_REJECTED: { verdict: "BLOCKED", exit: "blocked" },
+  RULE_CHECK_FAILED: { verdict: "UNVERIFIED", exit: "failed" },
+  RULE_CHECK_UNAPPROVED: { verdict: "BLOCKED", exit: "blocked" },
+  RULE_PLAN_CHANGED: { verdict: "BLOCKED", exit: "blocked" },
+  RULE_INVENTORY_INCOMPLETE: { verdict: "BLOCKED", exit: "blocked" },
+  CANDIDATE_CHANGED: { verdict: "BLOCKED", exit: "blocked" },
+  REVIEW_EVIDENCE_UNAVAILABLE: { verdict: "BLOCKED", exit: "blocked" },
 };
 
 /** The verdict for a reason; no reason is VERIFIED. */
@@ -285,6 +304,23 @@ export interface VerifyLimits {
 }
 
 /** Printed when verification reached a verdict, whatever the verdict. It is also the receipt. */
+/** What `--ci` adds: the whole interactive gate, run without a prompt, a model or a stored receipt. */
+export interface VerifyCi {
+  /** The rule stage the change was certified for. */
+  stage: "test" | "release";
+  /** `operator`: `--yes` or `--approve-rule-checks`. */
+  ruleApproval: "operator" | "none";
+  /** Whether an accepted review was mandatory, and whether an authenticated one covered this candidate. */
+  review: "NOT_REQUIRED" | "ACCEPTED" | "UNAVAILABLE";
+  /** The rule checks that ran; absent when no rule can require one, or a gate before them ended the run. */
+  ruleChecks?: RuleCheckEvidence;
+  /** The manifest an interactive receipt for this candidate would name; present only when every part passed. */
+  proof?: CompositeProof;
+  proofDigest?: string;
+  /** Equal for two runs that established the same thing about one candidate, whichever mode produced them. */
+  normalizedProofSha256?: string;
+}
+
 export interface VerifyJsonResult {
   /** Version of this document's schema. Always the first member. */
   schema_version: typeof VERIFY_RESULT_SCHEMA_VERSION;
@@ -319,6 +355,8 @@ export interface VerifyJsonResult {
   sandbox?: VerifySandbox;
   /** Sandbox refusals encountered in this run. Present only when one happened; a denial is evidence, never an approval. */
   sandboxEvents?: SandboxDenialEvent[];
+  /** Present only with `--ci`. */
+  ci?: VerifyCi;
   /** Dependency directories of the caller's checkout that were linked into both scratch trees. */
   linkedDependencyDirs: string[];
   limits: VerifyLimits;

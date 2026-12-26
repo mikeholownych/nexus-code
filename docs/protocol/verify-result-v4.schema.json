@@ -4,6 +4,258 @@
   "description": "Generated from VerifyJsonOutput in cli/src/verify_contract.ts by cli/scripts/gen_verify_result_schema.mjs. Do not edit by hand. The one JSON document `nexus verify --json` writes to stdout and `--receipt` writes to a file; `schema_version` is its first member.",
   "$ref": "#/$defs/VerifyJsonOutput",
   "$defs": {
+    "CompositeProof": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "In execution order.",
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProofCheck"
+          }
+        },
+        "goal": {
+          "description": "The goal manifest digest (goal_runtime.ts); null outside a goal.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "head": {
+          "type": "string"
+        },
+        "reviews": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ProofReview"
+          }
+        },
+        "rules": {
+          "description": "The rules statement (rules/check_plan.ts); null when no rule can require a check.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tree": {
+          "type": "string"
+        },
+        "version": {
+          "const": 1
+        },
+        "workspace": {
+          "description": "sha256 of the repository's common Git directory on this machine.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "checks",
+        "goal",
+        "head",
+        "reviews",
+        "rules",
+        "tree",
+        "version",
+        "workspace"
+      ]
+    },
+    "ProofCheck": {
+      "type": "object",
+      "properties": {
+        "command": {
+          "description": "With secrets redacted: the manifest is stored beside the repository.",
+          "type": "string"
+        },
+        "complete": {
+          "description": "Every byte the check wrote was read and hashed.",
+          "type": "boolean"
+        },
+        "evidenceSha256": {
+          "description": "Digest of the complete output, or of the check's recorded evidence.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "exitCode": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "id": {
+          "type": "string"
+        },
+        "obligations": {
+          "description": "Every obligation this one execution discharges: `verifier`, a goal check id, or a rule's check id.",
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "status": {
+          "enum": [
+            "FAILED",
+            "PASSED",
+            "TIMED_OUT",
+            "UNAPPROVED",
+            "UNKNOWN"
+          ]
+        }
+      },
+      "required": [
+        "command",
+        "complete",
+        "evidenceSha256",
+        "exitCode",
+        "id",
+        "obligations",
+        "status"
+      ]
+    },
+    "ProofReview": {
+      "type": "object",
+      "properties": {
+        "candidate": {
+          "description": "The candidate the reviewer was shown (`proofCandidate`).",
+          "type": "string"
+        },
+        "decisionId": {
+          "description": "The recorded human decision, when one settled the review.",
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "role": {
+          "type": "string"
+        },
+        "state": {
+          "enum": [
+            "FAILED",
+            "PASSED",
+            "PENDING",
+            "STALE"
+          ]
+        },
+        "verdictSha256": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "candidate",
+        "decisionId",
+        "role",
+        "state",
+        "verdictSha256"
+      ]
+    },
+    "RuleCheckEvidence": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "description": "`complete`: every output byte was read. `reused`: the verifier's own run on this candidate answers this check.",
+          "type": "array",
+          "items": {
+            "type": "object",
+            "properties": {
+              "checkId": {
+                "type": "string"
+              },
+              "command": {
+                "type": "string"
+              },
+              "complete": {
+                "type": "boolean"
+              },
+              "exitCode": {
+                "type": "number"
+              },
+              "outputSha256": {
+                "type": "string"
+              },
+              "reused": {
+                "const": true
+              },
+              "status": {
+                "enum": [
+                  "FAILED",
+                  "PASSED",
+                  "TIMED_OUT",
+                  "UNAPPROVED",
+                  "UNKNOWN"
+                ]
+              }
+            },
+            "required": [
+              "checkId",
+              "command",
+              "status"
+            ]
+          }
+        },
+        "inventorySha256": {
+          "description": "Digest of every rule that can require a check.",
+          "type": "string"
+        },
+        "reason": {
+          "enum": [
+            "RULE_CANDIDATE_CHANGED",
+            "RULE_CHECK_FAILED",
+            "RULE_CHECK_UNAPPROVED",
+            "RULE_INVENTORY_INCOMPLETE",
+            "RULE_PLAN_CHANGED",
+            "RULE_TARGETS_INCOMPLETE"
+          ]
+        },
+        "stage": {
+          "enum": [
+            "release",
+            "test"
+          ]
+        },
+        "status": {
+          "enum": [
+            "BLOCKED",
+            "FAILED",
+            "PASSED"
+          ]
+        }
+      },
+      "required": [
+        "checks",
+        "inventorySha256",
+        "stage",
+        "status"
+      ]
+    },
     "SandboxDenialEvent": {
       "type": "object",
       "properties": {
@@ -259,6 +511,10 @@
         "outputSha256": {
           "type": "string"
         },
+        "ruleChecks": {
+          "description": "The checks Markdown rules required for this candidate; absent when no rule requires one.",
+          "$ref": "#/$defs/RuleCheckEvidence"
+        },
         "source": {
           "enum": [
             "configured",
@@ -330,6 +586,54 @@
         "testFiles",
         "usable",
         "verifierDefinitionBound"
+      ]
+    },
+    "VerifyCi": {
+      "description": "What `--ci` adds: the whole interactive gate, run without a prompt, a model or a stored receipt.",
+      "type": "object",
+      "properties": {
+        "normalizedProofSha256": {
+          "description": "Equal for two runs that established the same thing about one candidate, whichever mode produced them.",
+          "type": "string"
+        },
+        "proof": {
+          "description": "The manifest an interactive receipt for this candidate would name; present only when every part passed.",
+          "$ref": "#/$defs/CompositeProof"
+        },
+        "proofDigest": {
+          "type": "string"
+        },
+        "review": {
+          "description": "Whether an accepted review was mandatory, and whether an authenticated one covered this candidate.",
+          "enum": [
+            "ACCEPTED",
+            "NOT_REQUIRED",
+            "UNAVAILABLE"
+          ]
+        },
+        "ruleApproval": {
+          "description": "`operator`: `--yes` or `--approve-rule-checks`.",
+          "enum": [
+            "none",
+            "operator"
+          ]
+        },
+        "ruleChecks": {
+          "description": "The rule checks that ran; absent when no rule can require one, or a gate before them ended the run.",
+          "$ref": "#/$defs/RuleCheckEvidence"
+        },
+        "stage": {
+          "description": "The rule stage the change was certified for.",
+          "enum": [
+            "release",
+            "test"
+          ]
+        }
+      },
+      "required": [
+        "review",
+        "ruleApproval",
+        "stage"
       ]
     },
     "VerifyGuard": {
@@ -465,7 +769,6 @@
       ]
     },
     "VerifyJsonResult": {
-      "description": "Printed when verification reached a verdict, whatever the verdict. It is also the receipt.",
       "type": "object",
       "properties": {
         "approvedVerificationEdits": {
@@ -491,6 +794,10 @@
           "items": {
             "type": "string"
           }
+        },
+        "ci": {
+          "description": "Present only with `--ci`.",
+          "$ref": "#/$defs/VerifyCi"
         },
         "deliverables": {
           "description": "The operator-declared deliverable files.",
@@ -634,13 +941,19 @@
     "VerifyReason": {
       "description": "Why the verdict is not VERIFIED: the outcome ladder's reasons, and the ones only `nexus verify` gives.",
       "enum": [
+        "CANDIDATE_CHANGED",
         "GUARD_INCOMPLETE",
         "INTERNAL_ERROR",
         "NOTHING_TO_VERIFY",
         "NO_APPLICABLE_VERIFIER",
         "NO_TESTS_EXECUTED",
         "REGRESSION_FREE",
+        "REVIEW_EVIDENCE_UNAVAILABLE",
         "REVIEW_REJECTED",
+        "RULE_CHECK_FAILED",
+        "RULE_CHECK_UNAPPROVED",
+        "RULE_INVENTORY_INCOMPLETE",
+        "RULE_PLAN_CHANGED",
         "SANDBOX_UNAVAILABLE",
         "TREE_LIMIT_EXCEEDED",
         "TYPECHECK_FAILED",

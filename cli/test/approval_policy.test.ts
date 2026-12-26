@@ -41,7 +41,7 @@ const EXPECTED: Record<string, EffectClass> = {
   fetch_web: "egress", search_web: "egress", browser_navigate: "egress", browser_screenshot: "write_workspace",
   browser_click: "egress", browser_type: "egress", browser_console_logs: "egress",
   spawn_subagent: "delegate", activate_skill: "context_inject",
-  task_completed: "internal", update_plan: "internal", update_requirements: "internal", read_objective: "internal",
+  task_completed: "internal", update_plan: "internal", update_requirements: "internal", read_objective: "internal", read_tool_output: "internal",
   read_findings: "internal", read_archive: "internal", enable_tools: "internal",
 };
 
@@ -78,13 +78,13 @@ describe("effect classes", () => {
     }
   });
 
-  test("read_tool_output is registered as internal only when output masking is enabled", () => {
+  test("read_tool_output is not registered when output masking is off", () => {
     const previous = process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
-    process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = "2000";
+    process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = "off";
     const repo = makeRepo();
     const agent = agentFor("http://127.0.0.1:9/v1", repo, fs.mkdtempSync(path.join(os.tmpdir(), "nexus-approval-state-")));
     try {
-      assert.equal(agent.capabilityRegistry.getByToolName("read_tool_output")?.effect, "internal");
+      assert.equal(agent.capabilityRegistry.getByToolName("read_tool_output"), undefined);
     } finally {
       agent.shutdown();
       fs.rmSync(repo, { recursive: true, force: true });

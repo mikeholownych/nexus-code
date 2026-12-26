@@ -747,6 +747,44 @@ test("explicit single-file Python verifier binds test, fixtures, and import guar
   assert.equal(verifierDefinitionChangedSince(root, baseline), true);
 });
 
+test("resume without an id continues waiting work and never releases a paused operation", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-operation-resume-select-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const workspace = path.join(root, "workspace");
+  fs.mkdirSync(workspace);
+  const stateDir = path.join(root, "state");
+  const store = new OperationStore(workspace, path.join(stateDir, "tasks"));
+  const save = (id: string, status: "WAITING" | "PAUSED", updatedAt: string) => {
+    const operation = newOperation(id, "Select one", [{ id: "one", prompt: "Wait." }], [], Date.now());
+    operation.status = status;
+    operation.updatedAt = updatedAt;
+    store.save(operation);
+  };
+  save("operator-paused", "PAUSED", "2026-02-02T00:00:00.000Z");
+  assert.equal(store.latestResumable(), undefined);
+  const refused = await new Promise<{ code: number | null; output: string }>((resolve, reject) => {
+    let output = "";
+    const child = spawn(process.execPath, [
+      "--import", "tsx", path.join(cliDir, "src/index.ts"), "operation", "resume", "--workspace", workspace,
+    ], {
+      cwd: cliDir,
+      env: { ...process.env, HOME: root, XDG_CONFIG_HOME: path.join(root, ".config"), NEXUS_STATE_DIR: stateDir, NO_COLOR: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    child.stdout.on("data", (chunk) => { output += chunk; });
+    child.stderr.on("data", (chunk) => { output += chunk; });
+    child.once("error", reject);
+    child.once("close", (code) => resolve({ code, output }));
+  });
+  assert.notEqual(refused.code, 0);
+  assert.match(refused.output, /operator-paused is paused; resume it with: nexus operation resume operator-paused/);
+  assert.equal(store.load("operator-paused").status, "PAUSED");
+
+  save("older-waiting", "WAITING", "2026-01-01T00:00:00.000Z");
+  save("operator-paused", "PAUSED", "2026-02-02T00:00:00.000Z");
+  assert.equal(store.latestResumable()?.id, "older-waiting");
+});
+
 test("operation status treats an ordinary operation whose id starts with goal- as an operation, not a goal", async (t) => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-op-goal-prefix-"));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));

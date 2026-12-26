@@ -1,5 +1,5 @@
 import { operatorConfigHome } from "../config.js";
-import { executeMemoryCommand } from "../memory_command.js";
+import { executeMemoryCommand, safeText } from "../memory_command.js";
 import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { reply, type SlashContext, type SlashOutcome } from "./catalog.js";
 
@@ -23,5 +23,7 @@ export function memory({ host, args }: SlashContext): SlashOutcome {
       // The next request rebuilds the memory projection from the stores regardless.
     }
   }
-  return reply("memory", result.output, result.success);
+  const problem = (host.app.getAgent() as { getMemoryMirrorProblem?: () => string | undefined } | undefined)?.getMemoryMirrorProblem?.();
+  const json = args.split(/\s+/).includes("--json");
+  return reply("memory", problem && !json ? `${result.output}\n! The working-memory file could not be updated (${safeText(problem)}). The saved session is unaffected.` : result.output, result.success);
 }

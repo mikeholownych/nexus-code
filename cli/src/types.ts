@@ -1,4 +1,5 @@
 import type { RulesConfig } from "./rules/config.js";
+import type { WorkflowStage } from "./rules/scope.js";
 import type { QualityChangeBinding } from "./core/operation.js";
 
 export interface FunctionCall {
@@ -186,6 +187,8 @@ export interface HarnessConfig {
   anthropicThinkingBudget?: number; // Anthropic extended-thinking budget tokens; enables signed thinking replay
   /** Effective Markdown rules settings (`[rules]` in operator/project nexus.toml plus explicit flags). */
   rules?: RulesConfig;
+  /** Workflow stage that selects stage-scoped Markdown rules (`--stage`); undefined is ordinary development. */
+  rulesStage?: WorkflowStage;
   /** Validated explicit `--rules-max-*` flags, retained so a workspace switch can reload project settings. */
   rulesFlags?: { readonly maxBytes?: number; readonly maxTokens?: number };
   /** A malformed or over-broad rules configuration; inspection stays available while affected execution is refused. */

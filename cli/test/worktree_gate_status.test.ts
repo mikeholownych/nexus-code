@@ -64,7 +64,7 @@ test("read-only gate-status agrees with merge and leaves home, registry and Git 
     }
     assert.deepEqual(snapshot(), before);
     const state = workingState(f.dir, dirty);
-    assert.equal(hasVerification(readRegistry(common).registry, "feat/r", state, f.home), reason === "match");
+    assert.equal(hasVerification(readRegistry(common).registry, "feat/r", state, f.home, f.dir), reason === "match");
   }
   check("absent");
   assert.ok(recordVerification(f.dir, "npm test", undefined, f.home));

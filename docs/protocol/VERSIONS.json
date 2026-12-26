@@ -151,7 +151,12 @@
   },
   {
     "protocol": 1,
-    "schemaSha256": "c9c3e82b8187bd35543c37a296bd418e0155e3e05be0224d1a1527e54ca7ff40",
+    "schemaSha256": "68ef3eb803dc5b6227aa784f783c4a5483f58fa80ed477a729f07ce80cf3dc21",
+    "note": "slash.result.format gains the value diff_truncated: unified-diff output cut at the output limit. Additive, so the version stays 1: a client that does not know the value shows the output without diff colouring."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "eb9779deb443a34f4546336d089409e92f4afc244e7522693cc30399be3995fb",
     "note": "Add attachment.store with attachment.stored, child.steer, child.status, and optional attachment, child, goal pause and settled-turn fields; additive protocol v1 change."
   },
   {
@@ -163,5 +168,10 @@
     "protocol": 1,
     "schemaSha256": "eb9779deb443a34f4546336d089409e92f4afc244e7522693cc30399be3995fb",
     "note": "Combine the additive attachment, child steering and settled-turn fields with the diff_truncated format; protocol remains v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "c76297916bff14ad9b863dd460d2a8b8122fef21edd2271940daca538c33be33",
+    "note": "Add the optional negotiated rules and memory counts on session.state (capabilities rules.summary and memory_v1) and the gate reasons hunk_feedback_open, rules_proof_missing, rules_stale and proof_invalid. Additive, so the version stays 1: a client treats a reason it does not know as not verified."
   }
 ]

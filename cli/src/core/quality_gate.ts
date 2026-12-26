@@ -108,12 +108,18 @@ export interface QualityGatePolicy {
   previouslyUsedInvocationIds?: ReadonlySet<string>;
 }
 
-/** Derive mandatory candidate checks only from the persisted, operator-authorized typed manifest. */
+/**
+ * Derive one unit's mandatory candidate checks only from the persisted, operator-authorized typed manifest. Another
+ * unit's checks do not apply to it. Final checks need the whole tree; they apply only when nothing else covers the unit.
+ */
 export function requiredQualityChecks(
   definitions: readonly OperationVerificationCheck[],
   changedPaths: readonly string[],
+  unitId: string,
 ): RequiredQualityCheck[] {
-  return definitions.filter((check) => check.requirement !== "advisory").map((check) => ({
+  const mandatory = definitions.filter((check) => check.requirement !== "advisory" && (!check.unitId || check.unitId === unitId));
+  const own = mandatory.filter((check) => !check.finalOnly);
+  return (own.length ? own : mandatory).map((check) => ({
     checkId: check.id,
     expectedConfigurationSha256: operationVerificationDefinitionDigest(check),
     allowNotApplicable: check.requirement === "conditional" && !operationVerificationApplies(check, changedPaths),

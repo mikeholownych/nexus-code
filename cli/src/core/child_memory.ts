@@ -42,6 +42,9 @@ export interface ChildMemorySnapshot {
   readonly revision: string;
   readonly entries: readonly ChildMemoryEntry[];
   readonly evidenceRefs: readonly string[];
+  /** What the admitted entries cost against `allowance.maxTokens`, and how many eligible ones did not fit. */
+  readonly usedTokens: number;
+  readonly omitted: number;
 }
 interface ParentMemory {
   readonly workspace: string;
@@ -195,7 +198,8 @@ export function captureChildMemory(workspace: string, role: string, batch?: obje
   }));
   const id = hash([parent.revision, role, allowance, entries]);
   return Object.freeze({ workspace, role, scope: parent.scope, revision: parent.revision, allowance, entries,
-    id, evidenceRefs: Object.freeze([...new Set(entries.flatMap(e => e.refs))]) });
+    id, evidenceRefs: Object.freeze([...new Set(entries.flatMap(e => e.refs))]),
+    usedTokens: entries.length ? usedBytes : 0, omitted: eligible.length - entries.length });
 }
 
 export function assertChildMemoryCurrent(snapshot: ChildMemorySnapshot): void {

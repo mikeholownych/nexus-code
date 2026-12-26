@@ -677,21 +677,19 @@ export function registerOperationCommands(program: Command): void {
       });
     }));
 
-  common(op.command("resume").argument("[id]", "Operation id (default: latest resumable operation in this workspace)"))
+  common(op.command("resume").argument("[id]", "Operation id (default: latest waiting or running operation in this workspace; a paused one must be named)"))
     .description("Resume an operation from durable state (after a restart, the wait continues or re-evaluates if overdue)")
     .action(operationAction(async (id: string | undefined, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
-      const state = id ? store.load(id) : store.list().find(candidate => {
-        if (isGoalOperation(candidate)) {
-          const journal = store.loadGoalJournal(candidate.id);
-          if (journal && !["ACTIVE", "WAITING", "PAUSED"].includes(journal.status)) return false;
-          return ["RUNNING", "WAITING", "PAUSED"].includes(withDerivedPause(candidate).status);
-        }
-        return ["RUNNING", "WAITING", "PAUSED"].includes(candidate.status);
-      });
-      if (!state) throw new Error("No resumable operation in this workspace.");
+      const state = id ? store.load(id) : store.latestResumable();
+      if (!state) {
+        const paused = store.list().find((candidate) => candidate.status === "PAUSED");
+        throw new Error(paused
+          ? `No waiting or running operation in this workspace. ${paused.id} is paused; resume it with: nexus operation resume ${paused.id}`
+          : "No resumable operation in this workspace.");
+      }
       if (isGoalOperation(state) || store.loadGoalJournal(state.id)) {
         const { GoalOrchestrator } = await import("./goal.js");
         const { renderGoal } = await import("./goal_command.js");
@@ -797,7 +795,10 @@ export function registerOperationCommands(program: Command): void {
           attemptId, checkId, commit, actor: userInfo().username, reason: options.reason ?? "",
         });
         store.save(state);
-        console.log(safeTerminal(`Recorded waiver for check ${checkId} on ${commit}. Use the existing retry decision for unit ${waiver.unitId} to continue.`));
+        const next = state.git?.verificationChecks?.find((check) => check.id === checkId)?.finalOnly
+          ? `Resume the operation to continue: nexus operation resume ${id}`
+          : `Use the existing retry decision for unit ${waiver.unitId} to continue.`;
+        console.log(safeTerminal(`Recorded waiver for check ${checkId} on ${commit}. ${next}`));
       } finally {
         release();
       }

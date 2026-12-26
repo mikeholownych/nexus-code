@@ -18,6 +18,7 @@ import { InformationFlowBoundary } from "../src/core/egress.js";
 import { staleDriver } from "../src/core/driver_identity.js";
 import { verificationMaterialDigest } from "../src/core/operation_verification_material.js";
 import { TeamOrchestrator } from "../src/team.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { createLedger } from "../src/core/objective.js";
 import { admitVerifiedGoal, captureGoalSnapshot, currentGoalReceipt } from "../src/goal_runtime.js";
 import {
@@ -515,6 +516,90 @@ test("verification material digest: path fallback matches Linux descriptor trave
     assert.match(descriptor, /^[0-9a-f]{64}$/);
   } finally {
     f.cleanup();
+  }
+});
+
+/** A committed rule in the goal's worktree that requires a check for base.txt, in a workspace whose rules are trusted. */
+function addGoalRule(workspace: string): string {
+  const file = path.join(workspace, ".nexus", "rules", "20-tests.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "---\npaths: [\"base.txt\"]\nstage: test\nverify: [\"npm run lint\"]\n---\nLint every change.\n");
+  execFileSync("git", ["add", "-f", "."], { cwd: workspace });
+  execFileSync("git", ["commit", "-qm", "rules"], { cwd: workspace });
+  setWorkspaceTrusted(workspace, true);
+  return file;
+}
+
+test("RULES3 goal: a rule's check runs after the operator's checks and its proof is signed into the seal", async () => {
+  const f = wiringFixture();
+  try {
+    const rule = addGoalRule(f.workspace);
+    const requests: string[] = [];
+    const { executor } = wiringExecutor(f.workspace);
+    const result = await new GoalOrchestrator({ ...f.config, approvalMode: "auto" }, orchestratorOptions(f, executor, async (request) => {
+      requests.push(request.command);
+      return commandResult(nodeReport(1), 0);
+    })).start("Change the base file", { verify: ["npm test"], maxTurns: 1 });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    assert.deepEqual(requests, ["npm test", "npm run lint"]);
+    const record = f.store.loadGoalJournal(result.id)!;
+    assert.match(record.lastCheck?.rules ?? "", /^rules-v1:test:/);
+    assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), true);
+    const forged = structuredClone(record);
+    delete forged.lastCheck!.rules;
+    assert.equal(currentGoalReceipt(f.workspace, forged, result.ledger), false, "the proof cannot be removed from the journal");
+    // An ignored local rule leaves the Git tree unchanged and still makes the proof out of date.
+    fs.appendFileSync(path.join(execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: f.workspace, encoding: "utf8" }).trim(), "info", "exclude"), "\n90-local.md\n");
+    const local = path.join(path.dirname(rule), "90-local.md");
+    fs.writeFileSync(local, "---\nverify: [\"npm run extra\"]\n---\nExtra.\n");
+    assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), false);
+    fs.rmSync(local);
+    assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), true);
+  } finally { f.cleanup(); }
+});
+
+test("RULES3 goal: a failing or unapproved rule check never reaches review or a seal", async () => {
+  for (const approvalMode of ["auto", "review"] as const) {
+    const f = wiringFixture();
+    try {
+      addGoalRule(f.workspace);
+      const requests: string[] = [];
+      const { calls, executor } = wiringExecutor(f.workspace);
+      const result = await new GoalOrchestrator({ ...f.config, approvalMode }, orchestratorOptions(f, executor, async (request) => {
+        requests.push(request.command);
+        return request.command === "npm test" ? commandResult(nodeReport(1), 0) : commandResult("lint error", 1);
+      })).start("Change the base file", { verify: ["npm test"] });
+      assert.notEqual(result.status, "COMPLETE");
+      assert.equal(calls.includes("review"), false);
+      const record = f.store.loadGoalJournal(result.id)!;
+      assert.equal(record.seal, null);
+      assert.equal(record.lastCheck?.outcome, approvalMode === "auto" ? "FAILED" : "INCOMPLETE");
+      assert.deepEqual(requests.slice(0, 2), approvalMode === "auto" ? ["npm test", "npm run lint"] : [], "an unapproved command never runs");
+      if (approvalMode === "review") assert.equal(record.lastCheck?.failureKind, "RULE_CHECK_UNAPPROVED");
+    } finally { f.cleanup(); }
+  }
+});
+
+test("RULES3 goal: naming the rule's command with --verify is the operator's approval, and removing the rule blocks", async () => {
+  for (const removeRule of [false, true]) {
+    const f = wiringFixture();
+    try {
+      const rule = addGoalRule(f.workspace);
+      const requests: string[] = [];
+      const { executor } = wiringExecutor(f.workspace, () => { if (removeRule) fs.rmSync(rule); });
+      const result = await new GoalOrchestrator({ ...f.config, approvalMode: "review" }, orchestratorOptions(f, executor, async (request) => {
+        requests.push(request.command);
+        return commandResult(nodeReport(1), 0);
+      })).start("Change the base file", { verify: ["npm test", "npm run lint"] });
+      if (removeRule) {
+        assert.notEqual(result.status, "COMPLETE");
+        assert.equal(f.store.loadGoalJournal(result.id)!.lastCheck?.failureKind, "RULE_PLAN_CHANGED");
+        assert.deepEqual(requests, []);
+      } else {
+        assert.equal(result.status, "COMPLETE", result.reason);
+        assert.deepEqual(requests, ["npm test", "npm run lint"], "one run answers both");
+      }
+    } finally { f.cleanup(); }
   }
 });
 

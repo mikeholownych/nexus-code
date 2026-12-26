@@ -129,7 +129,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "fork", usage: "/fork [message-count]", summary: "Continue in a copy of this session (optionally only its first N messages); the original stays as it is" },
   { name: "history", usage: "/history [query|run <n>]", summary: "Search earlier prompts or run one again", cancellable: true },
   { name: "export", usage: "/export [md|json]", summary: "Write the session transcript into the workspace" },
-  { name: "init", usage: "/init", summary: "Create a project rules file" },
+  { name: "init", usage: "/init [--preview | --rules]", summary: "Preview or create project rule files" },
   { name: "rules", usage: "/rules [list [--json] | show <id> | explain <path> [--stage dev|test|release] [--json]]", summary: "Inspect Markdown rules, scope matching, check obligations and budget" },
   { name: "memory", usage: "/memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--confirm <digest>] [--dry-run] [--json] | unpin <id> [--confirm <digest>] [--dry-run] [--json] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]", summary: "Inspect and control bounded durable memory facts, pins, working state and budgets" },
   { name: "onboard", usage: "/onboard", summary: "Scan the workspace and write a tailored AGENTS.md" },
@@ -161,6 +161,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
 
 export function secondaryWorkflowReadOnlyAllowed(name: string, args: string): boolean {
   if (name === "advisor" || name === "simplify" || name === "btw") return true;
+  if (name === "batch") return /^(?:status|list|validate|results|plan\s+show)(?:\s|$)/i.test(args.trim());
   return name === "poll" && /^(?:list|status(?:\s+\S+)?)$/i.test(args.trim());
 }
 

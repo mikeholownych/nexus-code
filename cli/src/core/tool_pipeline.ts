@@ -1514,7 +1514,11 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
   );
   const childId = toolName === "spawn_subagent" ? activeDelegate.get(agent)?.childId : undefined;
   agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: receipt.success, output: receipt.output, error: receipt.error, ...(childId ? { child_id: childId } : {}), ...(toolName === "spawn_subagent" ? { delegate: activeDelegate.get(agent)?.result } : {}) });
-  if (receipt.success) agent.turnRemovedObservations.delete(observationKey(toolName, call.function.arguments));
+  if (receipt.success) {
+    const key = observationKey(toolName, call.function.arguments);
+    agent.turnRemovedObservations.delete(key);
+    agent.maskedObservations?.delete(key);
+  }
 
   const shouldExit = toolName === "task_completed" && receipt.success;
   return { receipt, shouldExit };
