@@ -11,9 +11,9 @@ import assert from "node:assert/strict";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { pathToFileURL } from "node:url";
-import { LSP_MAX_DEFINITION_TARGETS } from "../src/lsp.js";
+import { LSP_MAX_DEFINITION_TARGETS, LSP_MAX_DIAGNOSTICS } from "../src/lsp.js";
 import { lspDefinitionCapability, lspDiagnosticsCapability, lspHoverCapability } from "../src/core/capability_definitions/lsp.js";
-import { hoverBody, open } from "./helpers/lsp_scripted.js";
+import { hoverBody, open, publish } from "./helpers/lsp_scripted.js";
 
 const POSITION_FORM = "line and character must be positive integers, counted from 1 (the first line is 1, the first character of a line is 1)";
 const PATH_FORM = "path must be a non-empty string naming a file inside the workspace.";
@@ -233,5 +233,28 @@ test("definition limits apply after normalizing URI aliases and ranges", async (
     assert.equal(result.omitted ?? 0, 0);
     assert.equal(result.locations?.length, 3);
     assert.deepEqual(new Set(result.locations?.map(t => t.file)), new Set(["a.ts", "b.ts"]));
+  } finally { await s.close(); }
+});
+
+test("diagnostic cap ranks malformed severities as errors and reports exact omissions", async () => {
+  const warnings = Array.from({ length: LSP_MAX_DIAGNOSTICS }, (_, i) => ({
+    range: range(0, 0, 1), severity: 3, message: `warning-${i}`,
+  }));
+  const malformed = [
+    { range: range(0, 0, 1), severity: 1.5, message: "fractional severity" },
+    { range: range(0, 0, 1), severity: "4", message: "string severity" },
+    { range: range(0, 0, 1), message: "missing severity" },
+  ];
+  const diagnostics = [...warnings, ...malformed];
+  const s = open({ on: { "textDocument/didOpen#a.ts": [publish(diagnostics)] } }, { "a.ts": "x\n" });
+  try {
+    const result = await s.mgr.diagnostics("a.ts");
+    assert.equal(result.status, "ok");
+    if (result.status !== "ok") return;
+    assert.equal(result.omitted, 3);
+    assert.equal(result.diagnostics.length, LSP_MAX_DIAGNOSTICS);
+    assert.deepEqual(result.diagnostics.slice(0, 3).map((item) => [item.message, item.severity]), [
+      ["fractional severity", "error"], ["string severity", "error"], ["missing severity", "error"],
+    ]);
   } finally { await s.close(); }
 });

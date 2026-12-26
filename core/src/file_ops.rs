@@ -4003,6 +4003,29 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn windows_descriptor_confinement_rejects_sibling_with_shared_prefix() {
+        let root = std::env::temp_dir().join(format!(
+            "nexus-confinement-{}-{}",
+            std::process::id(),
+            ATOMIC_WRITE_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let workspace = root.join("workspace");
+        let sibling = root.join("workspace-other");
+        fs::create_dir_all(&workspace).unwrap();
+        fs::create_dir_all(&sibling).unwrap();
+        fs::write(workspace.join("inside"), "inside").unwrap();
+        fs::write(sibling.join("outside"), "outside").unwrap();
+        let base = workspace.canonicalize().unwrap();
+        let inside = open_file_for_confinement(&workspace.join("inside")).unwrap();
+        let outside = open_file_for_confinement(&sibling.join("outside")).unwrap();
+        assert!(verify_descriptor_confinement(&inside, &base).is_ok());
+        assert!(verify_descriptor_confinement(&outside, &base).is_err());
+        drop((inside, outside));
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_reparse_points_are_rejected() {
         use std::os::windows::fs::symlink_file;
         let root = std::env::temp_dir().join(format!(
