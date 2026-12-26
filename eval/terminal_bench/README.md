@@ -31,7 +31,13 @@ interrupted run with the same settings.
 | Configuration | Tasks | Time limit per task | Use |
 |---|---|---|---|
 | `terminal-bench-2.1` | 89 | 10 minutes to 3.3 hours, median 15 minutes | The first comparison. Runs on one machine. No longer the current version; results stay comparable with published 2.1 scores. |
+| `terminal-bench-2.1-local` | 89 | As above | The same tasks on a self-hosted model, with no model cost. |
 | `terminal-bench-4.1` | 66 | 8 hours | The current version. Three tasks need a GPU and others up to 16 CPUs and 32 GB, so it needs a larger machine. |
+
+The local configuration takes the server's address from `LOCAL_LLM_ENDPOINT` and its key from `LOCAL_LLM_API_KEY`, and
+runs with `--budget-usd 0`. It names one model, not a routing alias, and pins the digest of its weights, which the
+server must report in its list of models. The run stops if the server starts to serve different weights. If the
+server uses a private certificate, set `NODE_EXTRA_CA_CERTS`. Its results are not comparable with published scores.
 
 Datasets, agents, Node and Harbor are pinned by digest or version.
 

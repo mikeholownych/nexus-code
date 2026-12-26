@@ -29,7 +29,7 @@ export function validateConfig(config) {
   need(config.dataset?.path || (config.dataset?.name && /^sha256:[0-9a-f]{64}$/.test(config.dataset.ref ?? "")), "dataset must be a local path, or a name with a sha256 ref");
   need(Number.isInteger(config.dataset?.tasks) && config.dataset.tasks > 0, "dataset.tasks must state how many tasks the dataset holds");
   const model = config.model ?? {};
-  need(model.id && model.upstream && model.apiKeyEnv, "model needs id, upstream and apiKeyEnv");
+  need(model.id && Boolean(model.upstream) !== Boolean(model.upstreamEnv) && model.apiKeyEnv, "model needs id, apiKeyEnv, and either upstream or upstreamEnv");
   need(Number.isInteger(model.limits?.context) && Number.isInteger(model.limits?.output), "model.limits needs context and output");
   need(model.prices?.input >= 0 && model.prices?.output >= 0, "model.prices needs input and output in dollars per million tokens");
   for (const key of ["samples", "concurrency", "maxTurns"]) need(Number.isInteger(config[key]) && config[key] > 0, `${key} must be a positive whole number`);
@@ -136,6 +136,15 @@ export function selectTasks({ dataset, tasks, oracle }) {
   return { tasks: working, excluded: wanted.filter((t) => !oracle.working.includes(t)) };
 }
 
+/** A self-hosted name can be pointed at other weights at any time. Fails unless only the pinned ones answer to it. */
+export async function checkArtifact({ upstream, authToken, model, sha256 }) {
+  const response = await fetch(`${upstream.replace(/\/$/, "")}/models`, { headers: { authorization: `Bearer ${authToken}` } });
+  if (!response.ok) throw new Error(`the model server's list of models answered HTTP ${response.status}`);
+  const serving = (await response.json()).data?.find((m) => m.id === model)?.serving ?? [];
+  const digests = [...new Set(serving.map((s) => s.artifact_digest))];
+  if (digests.length !== 1 || digests[0] !== `sha256:${sha256}`) throw new Error(`${model} is served by ${digests.join(", ") || "nothing"}, the configuration pins sha256:${sha256}`);
+}
+
 const writeJson = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
 const readJson = (file) => JSON.parse(fs.readFileSync(file, "utf8"));
 const sha256File = (file) => createHash("sha256").update(fs.readFileSync(file)).digest("hex");
@@ -187,9 +196,14 @@ async function main() {
   }
 
   const capUsd = args.scripted ? Number.MAX_SAFE_INTEGER : Number(args["budget-usd"]);
-  if (!(capUsd > 0)) throw new Error("--budget-usd must be a positive number of dollars");
+  if (!(capUsd >= 0)) throw new Error("--budget-usd must be a number of dollars; 0 works only for a model whose prices are 0");
   const apiKey = args.scripted ? null : process.env[config.model.apiKeyEnv];
   if (!args.scripted && !apiKey) throw new Error("the model key is missing: set the environment variable that model.apiKeyEnv names in the configuration");
+  const upstream = config.model.upstream ?? process.env[config.model.upstreamEnv];
+  if (!args.scripted && !upstream) throw new Error("the model server's address is missing: set the environment variable that model.upstreamEnv names in the configuration");
+  const verifyModel = async () => {
+    if (!args.scripted && config.model.artifactSha256) await checkArtifact({ upstream, authToken: apiKey, model: config.model.id, sha256: config.model.artifactSha256 });
+  };
   const harborVersion = checkHarbor();
   const bridge = capture("docker", ["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]);
 
@@ -241,8 +255,9 @@ async function main() {
       const name = `s${sample}-${agent}`;
       if (stopped) break;
       if (state.done.includes(name)) continue;
+      await verifyModel();
       // Harbor resumes a job from its saved configuration, so a resumed job must find the proxy where it left it.
-      const proxy = await startMeteredProxy({ host: bridge, port: state.port, upstream: scripted?.url ?? config.model.upstream, authToken: apiKey ?? undefined, clientToken: state.runToken, ledger, model: config.model.id, limits: config.model.limits, sampling: config.model.sampling, upstreamBody: config.model.upstreamBody, prices: config.model.prices });
+      const proxy = await startMeteredProxy({ host: bridge, port: state.port, upstream: scripted?.url ?? upstream, authToken: apiKey ?? undefined, clientToken: state.runToken, ledger, model: config.model.id, limits: config.model.limits, sampling: config.model.sampling, upstreamBody: config.model.upstreamBody, prices: config.model.prices });
       state.port ||= Number(new URL(proxy.origin).port);
       saveState();
       const jobDir = path.join(out, "jobs", name);
@@ -265,6 +280,7 @@ async function main() {
         await proxy.close();
       }
       if (stopped) break;
+      await verifyModel();
       const rows = collectJob(jobDir, { agent, sample, proxy: state.proxy[name] });
       if (code !== 0 || rows.length !== plan.tasks) throw new Error(`${name}: Harbor exited ${code} with ${rows.length} of ${plan.tasks} trials; see ${name}.log, then use --resume`);
       state.done.push(name);

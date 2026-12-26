@@ -5,7 +5,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { costOf, Ledger, normaliseRequest, startMeteredProxy } from "./terminal_bench/metered_proxy.mjs";
-import { estimate, harborJob, schedule, selectTasks, validateConfig } from "./terminal_bench/run.mjs";
+import { checkArtifact, estimate, harborJob, schedule, selectTasks, validateConfig } from "./terminal_bench/run.mjs";
 import { bootstrapMean, mergeProxyStats, renderMarkdown, summarise, trialRow } from "./terminal_bench/score.mjs";
 import { scriptedReply, startScriptedModel } from "./terminal_bench/scripted_model.mjs";
 
@@ -124,7 +124,7 @@ test("the proxy refuses to listen on every interface", async () => {
 });
 
 test("the committed configurations are valid, pinned and give both agents the same limits", () => {
-  for (const name of ["terminal-bench-2.1", "terminal-bench-4.1", "selftest"]) {
+  for (const name of ["terminal-bench-2.1", "terminal-bench-2.1-local", "terminal-bench-4.1", "selftest"]) {
     const c = validateConfig(config(name));
     const jobs = Object.fromEntries(["nexus", "goose"].map((agent) => [agent, harborJob({ config: c, agent, sample: 1, origin: "http://10.0.0.1:1", runToken: "tok", files: { nexus: "/n", node: "/d", goose: "/g" }, tasks: ["a"], jobsDir: "/j" })]));
     const { agents: [n], job_name: _a, ...nexusRest } = jobs.nexus;
@@ -137,6 +137,30 @@ test("the committed configurations are valid, pinned and give both agents the sa
   broken.dataset.ref = "latest";
   delete broken.agents.nexus.sandbox;
   assert.throws(() => validateConfig(broken), /sha256 ref[\s\S]*sandbox must be stated/);
+});
+
+test("a self-hosted model is refused unless exactly the pinned weights answer to its name", async (t) => {
+  let digests = ["sha256:aa"];
+  const server = http.createServer((req, res) => {
+    res.writeHead(req.headers.authorization === "Bearer k" ? 200 : 401, { "content-type": "application/json" });
+    res.end(JSON.stringify({ data: [{ id: "m", serving: digests.map((d) => ({ artifact_digest: d })) }] }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const check = (over = {}) => checkArtifact({ upstream: `http://127.0.0.1:${server.address().port}/v1`, authToken: "k", model: "m", sha256: "aa", ...over });
+  await check();
+  digests = ["sha256:aa", "sha256:aa"];
+  await check();
+  digests = ["sha256:aa", "sha256:bb"];
+  await assert.rejects(check(), /served by sha256:aa, sha256:bb/);
+  await assert.rejects(check({ model: "other" }), /served by nothing/);
+  await assert.rejects(check({ authToken: "x" }), /HTTP 401/);
+});
+
+test("a free model runs under a cap of zero and a priced one does not", () => {
+  const free = new Ledger({ capUsd: 0 });
+  assert.equal(free.reserve(costOf({ prompt_tokens: 9, completion_tokens: 9 }, { input: 0, output: 0 })), true);
+  assert.equal(new Ledger({ capUsd: 0 }).reserve(costOf({ prompt_tokens: 9, completion_tokens: 9 }, prices)), false);
 });
 
 test("the agents take turns going first, and the estimate covers both of them", () => {
