@@ -94,7 +94,7 @@ describe("ACC-SAFE-09: Verifier Gating", () => {
       const replies = [
         {
           kind: "tools" as const,
-          calls: [{ name: "edit_file", args: { path: "file.txt", old_content: "hello\n", new_content: "world\n" } }],
+          calls: [{ name: "read_file", args: { path: "file.txt" } }, { name: "edit_file", args: { path: "file.txt", old_content: "hello\n", new_content: "world\n" } }],
         },
         {
           kind: "tools" as const,
@@ -159,7 +159,7 @@ describe("ACC-SAFE-09: Verifier Gating", () => {
     const replies = [
       {
         kind: "tools" as const,
-        calls: [{ name: "edit_file", args: { path: "file.txt", old_content: "hello\n", new_content: "world\n" } }],
+        calls: [{ name: "read_file", args: { path: "file.txt" } }, { name: "edit_file", args: { path: "file.txt", old_content: "hello\n", new_content: "world\n" } }],
       },
       { kind: "text" as const, content: "Done." },
     ];
@@ -202,7 +202,7 @@ describe("ACC-SAFE-09: Verifier Gating", () => {
     const replies = [
       {
         kind: "tools" as const,
-        calls: [{ name: "edit_file", args: { path: "file.txt", old_content: "hello\n", new_content: "world\n" } }],
+        calls: [{ name: "read_file", args: { path: "file.txt" } }, { name: "edit_file", args: { path: "file.txt", old_content: "hello\n", new_content: "world\n" } }],
       },
       { kind: "text" as const, content: "Done." },
     ];

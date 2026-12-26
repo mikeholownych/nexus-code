@@ -69,7 +69,7 @@ function script(repo: string) {
           .replace("\tretries: number;\n}", "\tretries: number;\n\ttimeoutMs: number;\n}")
           .replace('retries: raw.retries ?? 3 };', "retries: raw.retries ?? 3, timeoutMs: raw.timeoutMs ?? 5000 };")
           .replace("\treturn `${config.name} (${config.retries} retries)`;", "\tconst tries = config.retries === 1 ? \"retry\" : \"retries\";\n\treturn `${config.name} (${config.retries} ${tries}, ${config.timeoutMs} ms)`;");
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/app.ts", content: next, overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/app.ts" } }, { name: "write_file", args: { path: "src/app.ts", content: next, overwrite: true } }], ...pace };
       }
       case 2:
         return { kind: "tools", calls: [{ name: "edit_file", args: { path: "src/app.ts", old_content: "\tconst raw = JSON.parse(text);\n", new_content: "\tconst raw = JSON.parse(text) as Partial<Config>;\n" } }], ...pace };
@@ -78,15 +78,15 @@ function script(repo: string) {
       case 4:
         return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/new_module.py", content: 'def greet(name: str) -> str:\n    """Say hello."""\n    return f"hello {name}"\n' } }], ...pace };
       case 5:
-        return { kind: "tools", calls: [{ name: "delete_file", args: { path: "legacy.txt" } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "legacy.txt" } }, { name: "delete_file", args: { path: "legacy.txt" } }], ...pace };
       case 6: {
         const next = read(LONG_PATH).replace('    "short"', `    "${"long banner text ".repeat(9)}— 設定ローダー ✓\tEND_OF_LONG_LINE"`);
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: LONG_PATH, content: next, overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: LONG_PATH } }, { name: "write_file", args: { path: LONG_PATH, content: next, overwrite: true } }], ...pace };
       }
       case 7:
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "nofinal.txt", content: "alpha\nbeta\ngamma", overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "nofinal.txt" } }, { name: "write_file", args: { path: "nofinal.txt", content: "alpha\nbeta\ngamma", overwrite: true } }], ...pace };
       case 8:
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "big.txt", content: BIG.replace(/value/g, "updated value"), overwrite: true } }], ...pace };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "big.txt" } }, { name: "write_file", args: { path: "big.txt", content: BIG.replace(/value/g, "updated value"), overwrite: true } }], ...pace };
       case 9:
         return { kind: "tools", calls: [{ name: "write_file", args: { path: "esc.txt", content: "title\n\u001b]52;c;SGVsbG8=\u0007copied\u001b[2J\r\nend\n" } }], ...pace };
       case 10:
@@ -95,7 +95,7 @@ function script(repo: string) {
         if (n % 2 === 1) {
           const small = read("small.txt");
           const next = small.includes("blue") ? small.replace("blue", "green") : small.replace("green", "blue");
-          return { kind: "tools", calls: [{ name: "write_file", args: { path: "small.txt", content: next, overwrite: true } }] };
+          return { kind: "tools", calls: [{ name: "read_file", args: { path: "small.txt" } }, { name: "write_file", args: { path: "small.txt", content: next, overwrite: true } }] };
         }
         return { kind: "text", content: "Done." };
     }
