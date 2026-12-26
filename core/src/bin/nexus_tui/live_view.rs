@@ -2595,10 +2595,18 @@ fn render_child_detail(
         Line::styled(
             if let Some(input) = &child.steer_input {
                 format!("Steer: {input}▏ · Enter sends · Esc closes")
-            } else if child.lost {
-                "s to steer · History gap".into()
             } else {
-                "s to steer · live delegate history".into()
+                let steer = if child.child_id.is_some() {
+                    "s to steer · "
+                } else {
+                    ""
+                };
+                let history = if child.lost {
+                    "History gap"
+                } else {
+                    "live delegate history"
+                };
+                format!("{steer}{history}")
             },
             muted,
         ),

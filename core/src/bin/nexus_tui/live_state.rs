@@ -1347,6 +1347,16 @@ impl LiveState {
             }
             return;
         }
+        // Guidance the sidecar refused with an error goes back into the input, as a rejected acknowledgement does.
+        if let Event::Error { id: Some(id), .. } = &event
+            && let Some(detail) = &mut self.child_detail
+            && detail
+                .pending_steer
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == id)
+        {
+            detail.steer_input = detail.pending_steer.take().map(|(_, text)| text);
+        }
         // The turn started: the prompt was accepted, so the copy of the draft (paste buffers included) is dropped.
         // No turn id is compared on purpose: `activity` carries none, and a submit is only possible when no turn is
         // pending (the previous `turn.result` cleared it), so the sidecar has nothing else to report until it has
@@ -3077,7 +3087,7 @@ impl LiveState {
             return self.on_ctrl_c();
         }
         if let Some(detail) = &mut self.child_detail
-            && matches!(self.overlay, Some(Overlay::Detail(_)))
+            && matches!(&self.overlay, Some(Overlay::Detail(panel)) if panel.evidence == detail.key.child)
         {
             if let Some(input) = &mut detail.steer_input {
                 match key.code {
@@ -3114,6 +3124,7 @@ impl LiveState {
                 && !ctrl
                 && key.modifiers == KeyModifiers::NONE
                 && detail.pending_steer.is_none()
+                && detail.child_id.is_some()
             {
                 detail.steer_input = Some(String::new());
                 return None;
@@ -5398,6 +5409,28 @@ mod tests {
             state.child_detail.as_ref().unwrap().steer_input.as_deref(),
             Some("check this")
         );
+        // A request refused with an error returns the text the same way.
+        let Some(Action::Send(Command::ChildSteer { id, .. })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!("expected child steer")
+        };
+        state.apply(Event::Error {
+            id: Some(id),
+            code: "BAD_REQUEST".into(),
+            message: "refused".into(),
+        });
+        let detail = state.child_detail.as_mut().unwrap();
+        assert_eq!(detail.steer_input.as_deref(), Some("check this"));
+        assert!(detail.pending_steer.is_none());
+        // Without a stable identity the sidecar cannot address the delegate, so no input opens.
+        detail.steer_input = None;
+        let child_id = detail.child_id.take();
+        state.on_key(key(KeyCode::Char('s')));
+        let detail = state.child_detail.as_mut().unwrap();
+        assert!(detail.steer_input.is_none());
+        detail.child_id = child_id;
+        state.on_key(key(KeyCode::Char('s')));
+        assert!(state.child_detail.as_ref().unwrap().steer_input.is_some());
         state.on_key(key(KeyCode::Esc));
         state.on_key(key(KeyCode::Esc));
         assert_eq!(state.focus, Focus::Transcript);
