@@ -266,9 +266,10 @@ export class GoalRuntime {
     if (!validated.ok) throw new Error(`Invalid sealed goal journal: ${validated.errors[0]?.message ?? "validation failed"}`);
     const saved = this.store.saveGoalSeal(this.goalId, validated.record, objective);
     this.recordValue = saved;
-    this.onChange?.(saved);
     return saved;
   }
+
+  publish(): void { this.onChange?.(this.recordValue); }
 
   /** A dispatched attempt with no durable outcome is never blindly repeated; pause for reconciliation. */
   recoverInterrupted(): boolean {
@@ -423,8 +424,12 @@ export function goalManifestDigest(record: GoalRecord, intentId: string, ledger:
 
 /** Historical settlement and current authenticated freshness are independent. */
 export function currentGoalReceipt(workspace: string, record: GoalRecord, suppliedLedger?: ObjectiveLedger): boolean {
+  return authenticatedGoalReceipt(workspace, record, suppliedLedger, false);
+}
+
+function authenticatedGoalReceipt(workspace: string, record: GoalRecord, suppliedLedger: ObjectiveLedger | undefined, underSealGuard: boolean): boolean {
   const seal = record.seal, candidate = record.candidate;
-  if (!seal?.receiptDigest || !candidate || record.status !== "SETTLED" || hunkQualificationProblem(workspace)) return false;
+  if (!seal?.receiptDigest || !candidate || record.status !== "SETTLED" || (!underSealGuard && hunkQualificationProblem(workspace))) return false;
   // Preparation increments the revision once and settlement increments it again.
   const preparedRevision = record.revision;
   try {
@@ -438,6 +443,15 @@ export function currentGoalReceipt(workspace: string, record: GoalRecord, suppli
   } catch { return false; }
 }
 
+/** Repair a crash after the seal was saved but before its hunk generation was qualified. */
+export function recoverGoalQualification(workspace: string, record: GoalRecord, ledger?: ObjectiveLedger): boolean {
+  if (!hunkQualificationProblem(workspace)) return false;
+  const result = withHunkGoalSealGuard(workspace, () => ({
+    sealed: authenticatedGoalReceipt(workspace, record, ledger, true),
+  }));
+  return result.sealed;
+}
+
 /** Mark covered requirements verified and seal only after coverage, authority, evidence and independent review pass. */
 export function finalizeVerifiedGoal(
   store: OperationStore,
@@ -447,7 +461,9 @@ export function finalizeVerifiedGoal(
   now: () => number = Date.now,
 ): { sealed: boolean; reason?: string } {
   try {
-    return withHunkGoalSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now));
+    const result = withHunkGoalSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now));
+    if (result.sealed) runtime.publish();
+    return result;
   } catch (error) {
     return { sealed: false, reason: error instanceof Error ? error.message : String(error) };
   }

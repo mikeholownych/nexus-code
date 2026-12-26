@@ -792,6 +792,7 @@ impl Gate {
 pub struct LiveState {
     pub goal: Option<crate::protocol::GoalProgress>,
     goal_supported: bool,
+    goal_negotiating: bool,
     pub child_detail: Option<ChildDetail>,
     child_stream_supported: bool,
     pub plan: Vec<crate::protocol::PlanPhase>,
@@ -889,6 +890,7 @@ impl LiveState {
         LiveState {
             goal: None,
             goal_supported: false,
+            goal_negotiating: false,
             child_detail: None,
             child_stream_supported: false,
             plan: Vec::new(),
@@ -1341,7 +1343,7 @@ impl LiveState {
         }
         match event {
             // Compatible by range overlap when the sidecar announces a range, by exact version when it is older.
-            // This view does not send `initialize`: a sidecar that leaves it out keeps protocol 1 as first published.
+            // Negotiate goal progress only with peers that advertise it.
             Event::Hello {
                 protocol,
                 commands,
@@ -1351,7 +1353,20 @@ impl LiveState {
                 ..
             } => match hello_mismatch(protocol, protocol_min, protocol_max) {
                 None => {
-                    self.goal_supported = capabilities.iter().any(|c| c == "goal.progress");
+                    self.goal_supported = false;
+                    self.goal_negotiating = capabilities.iter().any(|c| c == "goal.progress");
+                    if self.goal_negotiating {
+                        self.outbox.push(Action::Send(Command::Initialize {
+                            id: "tui-goal-initialize".into(),
+                            client: crate::protocol::ClientInfo {
+                                name: "nexus-tui".into(),
+                                version: env!("CARGO_PKG_VERSION").into(),
+                            },
+                            protocol_min: crate::protocol::PROTOCOL_MIN,
+                            protocol_max: crate::protocol::PROTOCOL_MAX,
+                            experimental: false,
+                        }));
+                    }
                     self.child_stream_supported =
                         capabilities.iter().any(|c| c == "child.subscribe");
                     self.commands = commands;
@@ -1359,8 +1374,18 @@ impl LiveState {
                 }
                 Some(reason) => self.fail(reason, None, Vec::new()),
             },
-            // Never requested (see above); a stray one changes nothing.
-            Event::Initialized { .. } => {}
+            Event::Initialized {
+                id,
+                protocol,
+                capabilities,
+                ..
+            } => {
+                if self.goal_negotiating && id == "tui-goal-initialize" {
+                    self.goal_negotiating = false;
+                    self.goal_supported = protocol == crate::protocol::PROTOCOL_VERSION
+                        && capabilities.iter().any(|c| c == "goal.progress");
+                }
+            }
             Event::ChildDetail { event } => {
                 if let Some(detail) = &mut self.child_detail
                     && detail.event(event)

@@ -141,3 +141,16 @@ test("GOAL3 restores the same owned goal through session and operation entry and
     assert.equal(store.loadGoalJournal(f.id)?.revision, 0);
   } finally { f.cleanup(); }
 });
+
+
+test("GOAL3 distinguishes ordinary goal-prefixed operations from durable goals", async () => {
+  const f = fixture();
+  try {
+    const store = new OperationStore(f.linked);
+    const op = new TeamOrchestrator(f.config, { id: "goal-fixture", independentReview: true }).plan("full", "Ordinary operation");
+    store.save(op, f.ledger);
+    const result = await driveOperation(op, { store, entry: "existing", signal: AbortSignal.abort(),
+      executor: { async run() { throw new Error("unexpected dispatch"); } } });
+    assert.equal(result.status, "CANCELLED");
+  } finally { f.cleanup(); }
+});

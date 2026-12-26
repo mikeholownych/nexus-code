@@ -145,9 +145,14 @@ describe("DR106 D214: the resumed session is protected before daily collection",
   test("nexus repl --continue (latest) protects the most recent session even when it is expired", { timeout: 180_000 }, () => {
     const fx = fixture();
     try {
-      fs.rmSync(fx.envelope("fresh-recent")); fs.rmSync(fx.journal("fresh-recent"));
-      cli(fx, ["repl", "--continue"], { NEXUS_GC: "auto" });
-      assert.ok(fs.existsSync(fx.envelope("old-resumed")), "the latest session is the resumed one");
+      const selected = fx.envelope("old-resumed");
+      const document = JSON.parse(fs.readFileSync(selected, "utf8"));
+      document.workspace = fx.home;
+      fs.writeFileSync(selected, JSON.stringify(document));
+      const age = new Date(Date.now() - 200 * DAY);
+      fs.utimesSync(selected, age, age);
+      cli(fx, ["repl", "--continue", "--workspace", fx.home], { NEXUS_GC: "auto" });
+      assert.ok(fs.existsSync(selected), "the selected workspace session is protected even when another is newer");
       assert.ok(fs.existsSync(fx.journal("old-resumed")));
       assert.equal(fs.existsSync(fx.envelope("old-unrelated")), false);
     } finally { fs.rmSync(fx.home, { recursive: true, force: true }); }

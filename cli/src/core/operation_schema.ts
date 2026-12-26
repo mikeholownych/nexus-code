@@ -326,9 +326,11 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
     migrated.policy = { ...policy };
     // Before v26 these were applied as defaults, so a stored value equal to one is indistinguishable from "unset" and
     // would cap a resumed operation at a limit nobody chose. A value that differs was set by an operator and stays.
-    for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULT_POLICY_CAPS)) {
-      const stored = migrated.policy as unknown as Record<string, unknown>;
-      if (stored[key] === legacyDefault) delete stored[key];
+    if (version < 26) {
+      for (const [key, legacyDefault] of Object.entries(LEGACY_DEFAULT_POLICY_CAPS)) {
+        const stored = migrated.policy as unknown as Record<string, unknown>;
+        if (stored[key] === legacyDefault) delete stored[key];
+      }
     }
     migrated.activeElapsedMs ??= 0;
     migrated.activeElapsedHistoryComplete ??= false;

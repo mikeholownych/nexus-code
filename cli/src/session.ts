@@ -13,6 +13,7 @@ import {
   CorruptStateError,
   TaskStateReadError,
   UnsupportedSchemaVersionError,
+  isTaskStateRecordFile,
 } from "./core/state.js";
 import { readWorktreeDestination, type WorktreeDestination } from "./core/state_schema.js";
 import { withStateStoreGuard } from "./core/state_store_guard.js";
@@ -27,6 +28,10 @@ import { WorktreeManager } from "./worktree.js";
 import { buildSessionContextInventory, isContextInventorySnapshot, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, markPersistedContextFreshnessUnknown } from "./core/context_inventory.js";
 
 const MAX_SESSION_ARCHIVE_SCAN_ENTRIES = 100_000;
+
+function safeMtime(file: string): number | undefined {
+  try { return fs.statSync(file).mtimeMs; } catch { return undefined; }
+}
 
 // Re-export core state primitives
 export * from "./core/state.js";
@@ -190,14 +195,7 @@ export class SessionManager {
   }
 
   private static isSessionRecordFile(file: string): boolean {
-    return (
-      file.endsWith(".json")
-      && file !== "index.json"
-      && !file.startsWith(".corrupt-")
-      && !file.endsWith(".diff-ledger.json")
-      && !file.endsWith(".review-snapshot.json")
-      && !file.endsWith(".review-ledger.json")
-    );
+    return isTaskStateRecordFile(file);
   }
 
   private sessionsDir: string;
@@ -235,6 +233,14 @@ export class SessionManager {
     return withStateStoreGuard(this.sessionsDir, () => this.saveSessionLocked(session, workspacePath));
   }
 
+  /** Check ownership before admitting a goal, so a mismatch cannot leave an orphan operation. */
+  public assertGoalWorkspace(id: string, workspace: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+    });
+  }
+
   /** Link an operation to its owning conversation. Forks deliberately omit this reference. */
   public linkGoal(id: string, workspace: string, goalId: string): void {
     withStateStoreGuard(this.sessionsDir, () => {
@@ -260,41 +266,48 @@ export class SessionManager {
     if (selectedWorkspace) this.stateManager.setWorkspacePaths([selectedWorkspace]);
     const taskId = session.taskId || session.id;
     const sessionId = session.sessionId || session.id;
+    if (SessionManager.reservedPersistenceId(session.id) || SessionManager.reservedPersistenceId(taskId)) {
+      throw new Error(`Session id '${session.id}' conflicts with a reserved state metadata file`);
+    }
     const workspace = session.workspace || session.workspacePath || process.cwd();
+    let previous: DurableTaskState | undefined;
+    if (this.stateManager.hasTaskState(taskId)) {
+      previous = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : undefined);
+    }
+    const now = new Date().toISOString();
 
-    const previous = this.stateManager.hasTaskState(taskId)
-      ? this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : []) as SessionData
-      : undefined;
-    const activeGoal = session.activeGoal ?? previous?.activeGoal;
+    const activeGoal = session.activeGoal ?? (previous as SessionData | undefined)?.activeGoal;
     const fullState: SessionData = {
-      ...(activeGoal?.version === 1 && /^goal-[a-f0-9-]+$/.test(activeGoal.id) ? { activeGoal } : {}),
-      schemaVersion: session.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
+      ...(previous ?? {} as DurableTaskState),
+      ...session,
+      activeGoal: activeGoal?.version === 1 && /^goal-[a-f0-9-]+$/.test(activeGoal.id) ? activeGoal : undefined,
+      schemaVersion: session.schemaVersion || previous?.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
       taskId,
       sessionId,
       id: sessionId,
-      title: session.title || "Active Session",
+      title: session.title || previous?.title || "Active Session",
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
-      createdAt: session.createdAt || new Date().toISOString(),
-      updatedAt: new Date().toISOString(),
-      status: session.status || "in_progress",
-      activePlan: session.activePlan || [],
-      milestones: session.milestones || [],
-      worktreeBinding: session.worktreeBinding || null,
-      candidateId: session.candidateId || null,
-      candidateIdentity: session.candidateIdentity || null,
-      validationReceipts: session.validationReceipts || [],
-      currentOperation: session.currentOperation || null,
-      ...(Array.isArray(session.unresolvedOperations) ? { unresolvedOperations: session.unresolvedOperations } : {}),
-      ...(Array.isArray(session.decisionHistory) ? { decisionHistory: session.decisionHistory } : {}),
-      ...(Array.isArray(session.operationHistory) ? { operationHistory: session.operationHistory } : {}),
+      createdAt: session.createdAt || previous?.createdAt || now,
+      updatedAt: now,
+      status: session.status || previous?.status || "in_progress",
+      activePlan: session.activePlan ?? previous?.activePlan ?? [],
+      milestones: session.milestones ?? previous?.milestones ?? [],
+      worktreeBinding: session.worktreeBinding !== undefined ? session.worktreeBinding : previous?.worktreeBinding ?? null,
+      candidateId: session.candidateId !== undefined ? session.candidateId : previous?.candidateId ?? null,
+      candidateIdentity: session.candidateIdentity !== undefined ? session.candidateIdentity : previous?.candidateIdentity ?? null,
+      validationReceipts: session.validationReceipts ?? previous?.validationReceipts ?? [],
+      currentOperation: session.currentOperation !== undefined ? session.currentOperation : previous?.currentOperation ?? null,
+      ...(session.unresolvedOperations !== undefined ? { unresolvedOperations: session.unresolvedOperations } : previous?.unresolvedOperations !== undefined ? { unresolvedOperations: previous.unresolvedOperations } : {}),
+      ...(session.decisionHistory !== undefined ? { decisionHistory: session.decisionHistory } : previous?.decisionHistory !== undefined ? { decisionHistory: previous.decisionHistory } : {}),
+      ...(session.operationHistory !== undefined ? { operationHistory: session.operationHistory } : previous?.operationHistory !== undefined ? { operationHistory: previous.operationHistory } : {}),
       // Present-or-absent, not defaulted: an explicit null is a recorded "none", and absence must not invent a value.
       ...(session.providerRecovery !== undefined ? { providerRecovery: session.providerRecovery } : {}),
       ...(session.operation !== undefined ? { operation: session.operation } : {}),
       ...(session.changeBaseline !== undefined ? { changeBaseline: session.changeBaseline } : {}),
-      messages: session.messages || [],
+      messages: session.messages ?? previous?.messages ?? [],
       contextInventory: isContextInventorySnapshot(session.contextInventory) &&
           (!session.contextInventory.sessionId || session.contextInventory.sessionId === sessionId) &&
           (!session.contextInventory.workspace || path.resolve(session.contextInventory.workspace) === path.resolve(workspace))
@@ -303,12 +316,12 @@ export class SessionManager {
       ...(Array.isArray(session.inferenceContextManifests)
         ? { inferenceContextManifests: session.inferenceContextManifests.filter(isInferenceContextManifest).slice(-24).map((manifest) => ({ ...manifest, sessionId })) }
         : {}),
-      ...(session.pinned !== undefined ? { pinned: session.pinned } : {}),
+      ...(session.pinned !== undefined ? { pinned: session.pinned } : previous?.pinned !== undefined ? { pinned: previous.pinned } : {}),
       ...(session.unverifiedChangesPending !== undefined ? { unverifiedChangesPending: session.unverifiedChangesPending } : {}),
-      durableNotes: session.durableNotes,
-      compactionProvenance: session.compactionProvenance,
-      cognitiveRouting: session.cognitiveRouting,
-      tokenStats: session.tokenStats,
+      durableNotes: session.durableNotes ?? previous?.durableNotes,
+      compactionProvenance: session.compactionProvenance ?? previous?.compactionProvenance,
+      cognitiveRouting: session.cognitiveRouting ?? previous?.cognitiveRouting,
+      tokenStats: session.tokenStats ?? previous?.tokenStats,
       ...(session.lastTurn !== undefined ? { lastTurn: session.lastTurn } : {}),
       ...(session.objective !== undefined ? { objective: session.objective } : {}),
       ...(session.findings !== undefined ? { findings: session.findings } : {}),
@@ -420,6 +433,7 @@ export class SessionManager {
         err instanceof CorruptStateError ||
         err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
+        err instanceof SessionIdentityMismatchError ||
         err instanceof AmbiguousSessionResumeError
       ) {
         throw err;
@@ -471,7 +485,9 @@ export class SessionManager {
     } catch (err: any) {
       if (
         err instanceof CorruptStateError ||
+        err instanceof TaskStateReadError ||
         err instanceof UnsupportedSchemaVersionError ||
+        err instanceof SessionIdentityMismatchError ||
         err instanceof AmbiguousSessionResumeError
       ) {
         throw err;
@@ -669,9 +685,35 @@ export class SessionManager {
   }
 
   public getLatestSession(): SessionData | null {
-    const list = this.listSessions();
-    if (list.length === 0) return null;
-    return this.loadSession(list[0].id);
+    if (!fs.existsSync(this.sessionsDir)) return null;
+    const selected = this.currentSelectedWorkspace();
+    let previousIndex: SessionIndexData | undefined;
+    try {
+      const raw = JSON.parse(fs.readFileSync(this.getIndexPath(), "utf8"));
+      if (raw?.version === 1 && raw.sessions && typeof raw.sessions === "object" && !Array.isArray(raw.sessions)) previousIndex = raw;
+    } catch {}
+    const index = this.rebuildIndex();
+    const files = fs.readdirSync(this.sessionsDir)
+      .filter(SessionManager.isSessionRecordFile)
+      .map(file => ({ file, physicalId: file.slice(0, -".json".length), mtime: safeMtime(path.join(this.sessionsDir, file)) }))
+      .filter(entry => entry.mtime !== undefined)
+      .sort((a, b) => b.mtime! - a.mtime!);
+    for (const entry of files) {
+      let workspace: unknown;
+      try {
+        const raw = JSON.parse(fs.readFileSync(path.join(this.sessionsDir, entry.file), "utf8"));
+        workspace = raw?.workspacePath ?? raw?.workspace;
+      } catch {
+        workspace = index.sessions[entry.physicalId]?.workspace ?? previousIndex?.sessions?.[entry.physicalId]?.workspace;
+        if (!selected || (typeof workspace === "string" && selected.matches(workspace))) {
+          return this.loadSession(entry.physicalId);
+        }
+        continue;
+      }
+      if (selected && (typeof workspace !== "string" || !selected.matches(workspace))) continue;
+      return this.loadSession(entry.physicalId);
+    }
+    return null;
   }
 
   public getSessionsDir(): string {
@@ -853,7 +895,7 @@ export class SessionManager {
         const fullPath = path.join(this.sessionsDir, file);
         try {
           const stat = fs.statSync(fullPath);
-          if (!existing || stat.mtimeMs > existing.mtime) {
+          if (!existing || stat.mtimeMs !== existing.mtime) {
             const content = fs.readFileSync(fullPath, "utf-8");
             const data = JSON.parse(content);
             index.sessions[cleanId] = {
@@ -868,7 +910,12 @@ export class SessionManager {
             };
             dirty = true;
           }
-        } catch {}
+        } catch {
+          if (existing) {
+            delete index.sessions[cleanId];
+            dirty = true;
+          }
+        }
       }
 
       if (dirty) {
@@ -898,7 +945,7 @@ export class SessionManager {
       return selected;
     }
     const value = raw?.workspacePath || raw?.workspace;
-    if (typeof value !== "string") throw new Error("Session record has no workspace identity");
+    if (typeof value !== "string") throw new SessionIdentityMismatchError("Session record has no workspace identity");
     if (selected.matches(value) && (!raw?.workspacePath || raw.workspacePath === selected.value) &&
         (!raw?.workspace || raw.workspace === selected.value)) {
       this.stateManager.setWorkspacePaths([selected]);
@@ -919,10 +966,15 @@ export class SessionManager {
         return repository;
       }
     }
-    throw new Error("Session workspace does not match the application's selected workspace or a valid bound worktree in that repository");
+    throw new SessionIdentityMismatchError("Session workspace does not match the application's selected workspace or a valid bound worktree in that repository");
   }
 
   private currentSelectedWorkspace(): WorkspacePath | undefined {
     return this.selectedWorkspace?.();
   }
+}
+
+/** Select the newest conversation belonging to the selected workspace. */
+export function latestWorkspaceSessionId(sessions: Pick<SessionManager, "listSessions">, workspace: string): string | undefined {
+  return sessions.listSessions().find(session => path.resolve(session.workspace) === path.resolve(workspace))?.id;
 }

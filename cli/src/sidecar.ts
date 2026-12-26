@@ -1,3 +1,4 @@
+import { latestWorkspaceSessionId } from "./session.js";
 import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
 import { sessionGoalAttachment } from "./goal.js";
 import type { GoalRecord } from "./goal_reducer.js";
@@ -144,7 +145,7 @@ import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
-import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
+import { AmbiguousSessionResumeError, SessionIdentityMismatchError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
 import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, sandboxStartupRefusal } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
@@ -199,7 +200,8 @@ export class SidecarServer {
   private goalSnapshot: GoalProgressSnapshot | null = null;
   private goalSequence = 0;
   private goalPublishTimer?: ReturnType<typeof setTimeout>;
-  private pendingGoalContinue?: string;
+  private pendingGoalContinue?: { id: string; session: string };
+  private goalRecord?: GoalRecord;
   /** When this session record was first created: fixed for the life of the id, so `updatedAt` alone advances on later saves. */
   private sessionCreatedAt?: string = new Date().toISOString();
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
@@ -282,8 +284,8 @@ export class SidecarServer {
     } catch (err) {
       resumed = { ok: false, message: `Could not resume ${this.resume ?? "latest"}: ${errorText(err)}` };
     }
-    // A resume that found nothing to restore is a fresh start: the model detection it skipped runs now.
-    if (this.resume && !resumed?.ok) void this.app.getAgent().detectPlaceholderModel();
+    // A failed requested resume remains blocked instead of silently creating a replacement conversation.
+    if (this.resume && !resumed?.ok) this.resumeRecoveryRequired = true;
     this.emitSessionState();
     if (resumed) this.emit({ type: "notice", text: resumed.message });
     if (isNexusDirPermissive()) {
@@ -781,6 +783,8 @@ export class SidecarServer {
         }
         this.emitSessionState();
         settle();
+        if (this.pendingGoalContinue && this.negotiated && !this.shutdownPromise)
+          queueMicrotask(() => this.continueAttachedGoal());
       });
   }
 
@@ -1380,13 +1384,22 @@ export class SidecarServer {
         this.childStream.clear();
         this.childSubscriptions.clear();
         this.sessionId = sessionId;
+        this.pendingGoalContinue = undefined;
+        this.goalRecord = undefined;
         this.goalSnapshot = null;
         // A new id is a new record: it is stamped when it is first saved.
         this.sessionCreatedAt = undefined;
         this.app.getAgent().bindSessionDiff(sessionId, this.app.getSessionManager().getSessionsDir());
       },
       checkpoints: () => this.app.getCheckpointManager(),
-      setWorkspace: (dir) => this.setWorkspace(dir),
+      setWorkspace: (dir) => {
+        if (path.resolve(dir) === path.resolve(this.app.getConfig().workspace)) return;
+        this.saveSession("Snapshot");
+        this.setWorkspace(dir);
+        this.sessionId = this.app.getSessionManager().generateSessionId();
+        this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
+        this.saveSession("Workspace changed");
+      },
       saveSession: (title) => this.saveSession(title),
       resumeSession: (sessionId) => this.resumeSession(sessionId),
       history: () => this.history,
@@ -1506,6 +1519,11 @@ export class SidecarServer {
   }
 
   private setWorkspace(dir: string): void {
+    if (path.resolve(dir) !== path.resolve(this.app.getConfig().workspace)) {
+      this.pendingGoalContinue = undefined;
+      this.goalRecord = undefined;
+      this.goalSnapshot = null;
+    }
     this.app.getAgent().setWorkspace(dir);
     this.app.getConfig().workspace = dir; // the app's checkpoint manager follows the workspace
   }
@@ -1616,12 +1634,14 @@ export class SidecarServer {
     this.childStream.clear();
     this.childSubscriptions.clear();
     this.sessionId = session.id;
+    this.pendingGoalContinue = undefined;
+    this.goalRecord = undefined;
     clearTimeout(this.goalPublishTimer);
     this.goalPublishTimer = undefined;
     this.goalSnapshot = null;
     try {
       const attached = sessionGoalAttachment(this.app.getConfig(), session);
-      this.pendingGoalContinue = attached.continueId;
+      this.pendingGoalContinue = attached.continueId ? { id: attached.continueId, session: session.id } : undefined;
       if (attached.record) this.publishGoalProgress(attached.record);
       if (attached.message) this.emit({ type: "notice", text: attached.message });
     } catch (error) { this.emit({ type: "notice", text: `Goal recovery: ${errorText(error)}` }); }
@@ -1677,6 +1697,8 @@ export class SidecarServer {
     } catch (err) {
       if (err instanceof AmbiguousSessionResumeError) {
         this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session id is ambiguous: ${sessionId}` });
+      } else if (err instanceof SessionIdentityMismatchError) {
+        this.emit({ type: "error", id: requestId, code: "NOT_PERMITTED", message: errorText(err) });
       } else {
         this.emit({ type: "error", id: requestId, code: "INTERNAL", message: `Could not read session ${sessionId}: ${errorText(err)}` });
       }
@@ -1856,14 +1878,17 @@ export class SidecarServer {
   }
 
   private continueAttachedGoal(): void {
-    const id = this.pendingGoalContinue;
+    if (this.activeTurn || this.shutdownPromise || !this.negotiated) return;
+    const pending = this.pendingGoalContinue;
     this.pendingGoalContinue = undefined;
-    if (!id || this.activeTurn || this.app.getAgent().getApprovalMode() === "read-only") return;
-    this.slash(`goal-recovery-${id}`, "goal", `resume ${id}`);
+    if (!pending || pending.session !== this.sessionId || this.app.getConfig().readOnly ||
+        this.app.getAgent().getApprovalMode() === "read-only") return;
+    this.slash(`goal-recovery-${pending.id}`, "goal", `resume ${pending.id}`);
   }
 
   private publishGoalProgress(record: GoalRecord): void {
     if (record.contract.sessionId !== this.sessionId) return;
+    this.goalRecord = record;
     this.goalSnapshot = projectGoalProgress(record, this.app.getConfig().workspace, this.sessionId, ++this.goalSequence);
     if (!this.negotiated) return;
     if (record.status !== "ACTIVE") {
@@ -1891,6 +1916,13 @@ export class SidecarServer {
     const trusted = isWorkspaceTrusted(config.workspace, Boolean(config.readOnly));
     // SB-1: the one describer, as /status and `nexus doctor` use it.
     const sandboxInput = sandboxPostureInputFromConfig(config);
+    if (this.goalRecord?.status === "SETTLED" && this.goalSnapshot) {
+      const refreshed = projectGoalProgress(this.goalRecord, config.workspace, this.sessionId, this.goalSequence + 1);
+      if (refreshed.gate !== this.goalSnapshot.gate) {
+        this.goalSequence++;
+        this.goalSnapshot = refreshed;
+      }
+    }
     return {
       type: "session.state",
       workspace: config.workspace,
@@ -2201,7 +2233,7 @@ async function main(argv: string[]): Promise<void> {
   const server = new SidecarServer({
     app,
     mode: config.approvalMode,
-    resume: options.continue ? (app.getSessionManager().listSessions().find(s => path.resolve(s.workspace) === path.resolve(config.workspace))?.id ?? "__no_workspace_session__") : typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
+    resume: options.continue ? (latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__") : typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
     write: (line, controllerOnly) => {
       protocolWrite(line);
       hub?.broadcast(line, controllerOnly);

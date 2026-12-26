@@ -1,3 +1,4 @@
+import { isGoalOperation } from "./goal_operation_identity.js";
 import { flushChildFindings } from "./child_memory.js";
 import { debuggerInputs } from "./specialist_inputs.js";
 import type { DelegateResult } from "./delegation_preflight.js";
@@ -2552,7 +2553,7 @@ function verifyPersistedOperationPolicy(
 }
 
 function assertGoalDriver(state: DurableOperationState, goalDriver?: boolean): void {
-  if (!goalDriver && (state.goalPayload || state.id.startsWith("goal-")))
+  if (!goalDriver && isGoalOperation(state))
     throw new Error("Goal operations must be resumed through the goal lifecycle");
 }
 

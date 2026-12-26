@@ -648,36 +648,34 @@ fn render_live_inner(
             layout.row_entries = drawn.row_entries;
         }
     }
-    if inspector_visible {
-        if let Some(presentation) = presentation.as_deref() {
-            let files = inspector_files(state);
-            let plan: Vec<_> = state
-                .plan
-                .iter()
-                .map(|item| PlanItem {
-                    text: &item.name,
-                    status: &item.status,
-                })
-                .collect();
-            let posture = format_posture_summary(state);
-            let data = InspectorData {
-                goal: state.goal.as_ref(),
-                goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
-                plan: &plan,
-                files: &files,
-                gate: &state.gate,
-                totals: state.session_files.as_ref(),
-                waiver: state.waiver.as_ref(),
-                busy: state.session.busy,
-                verdict: presentation.verdict.as_deref().unwrap_or_default(),
-                receipt_id: presentation.receipt_id.as_deref(),
-                posture_summary: (!posture.is_empty()).then_some(posture.as_str()),
-            };
-            if transcript_area.intersects(content[1]) {
-                frame.render_widget(Clear, content[1]);
-            }
-            inspector::render(frame, content[1], &data, &presentation.inspector);
+    if inspector_visible && let Some(presentation) = presentation.as_deref() {
+        let files = inspector_files(state);
+        let plan: Vec<_> = state
+            .plan
+            .iter()
+            .map(|item| PlanItem {
+                text: &item.name,
+                status: &item.status,
+            })
+            .collect();
+        let posture = format_posture_summary(state);
+        let data = InspectorData {
+            goal: state.goal.as_ref(),
+            goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
+            plan: &plan,
+            files: &files,
+            gate: &state.gate,
+            totals: state.session_files.as_ref(),
+            waiver: state.waiver.as_ref(),
+            busy: state.session.busy,
+            verdict: presentation.verdict.as_deref().unwrap_or_default(),
+            receipt_id: presentation.receipt_id.as_deref(),
+            posture_summary: (!posture.is_empty()).then_some(posture.as_str()),
+        };
+        if transcript_area.intersects(content[1]) {
+            frame.render_widget(Clear, content[1]);
         }
+        inspector::render(frame, content[1], &data, &presentation.inspector);
     }
     if expanded_chrome {
         if let Some(p) = presentation.as_deref() {

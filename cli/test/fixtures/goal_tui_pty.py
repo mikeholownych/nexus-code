@@ -28,7 +28,8 @@ with tempfile.TemporaryDirectory() as root:
     hello = dict(v=1, type="hello", protocol=1, protocol_min=1, protocol_max=1,
                  pid=1, commands=[], capabilities=["goal.progress"], experimental=[])
     state = dict(v=1, type="session.state", workspace=root, workspace_name="fixture",
-                 model="fixture", mode="auto", git=None, busy=False, session="session-fixture", goal=snapshot)
+                 model="fixture", mode="auto", git=None, busy=False, session="session-fixture")
+    negotiated_state = dict(state, goal=snapshot)
     with open(peer, "w", encoding="utf8") as file:
         file.write("const readline = require('node:readline');\n")
         file.write("const send = x => process.stdout.write(JSON.stringify(x)+'\\n');\n")
@@ -37,7 +38,7 @@ with tempfile.TemporaryDirectory() as root:
         file.write("readline.createInterface({input:process.stdin}).on('line', line => {"
                    "let m; try {m=JSON.parse(line)} catch {return};"
                    "if(m.type==='initialize'){send({v:1,type:'initialized',id:m.id,protocol:1,capabilities:['goal.progress'],experimental:[]});send("
-                   + json.dumps(state) + ")}"
+                   + json.dumps(negotiated_state) + ")}"
                    "if(m.type==='shutdown')process.exit(0);});\n")
     for width in [85, 119, 120, 140]:
         pid, fd = pty.fork()

@@ -162,7 +162,7 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `session.resumed` | `id`, `session` | A successful experimental `session.resume`, followed by the saved conversation as `history` and the current `session.state`. |
 | `gate.status.result` | `id`, `status` | Read-only gate status with validity, reason, branch, head, tree and time checked. Optional `status.receipt_digest` is SHA-256 of the validated HMAC bytes, only for a match. Optional `waiver` records an explicit prior branch and HEAD waiver with time and redacted reason. It has no tree binding and cannot change gate validity. |
 | `receipt.verify.result` | `id`, `verdict` | The `ChainVerdict` for this sidecar session's flight-recorder log: `intact`, `unchained`, or `broken`. An `intact` chain is internal link consistency only; it does not authenticate the log or detect a rewritten file or removed tail. |
-| `session.state` | `busy`, `git`, `mode`, `model`, `workspace`, `workspace_name` | Optional `gate_status` signals support for read-only checks and `plan` lists recorded phase names and statuses. The session as the client should show it: workspace, model, approval mode, git branch and dirty count (or `null`), and whether work is running. Sent at start-up and again when the state changes, for example when a turn starts and when it ends. Optional `session_files` reports the session ledger’s net totals and up to 100 paths. Null line counts indicate incomplete attribution. |
+| `session.state` | `busy`, `git`, `mode`, `model`, `workspace`, `workspace_name` | Optional `gate_status` signals support for read-only checks, `plan` lists recorded phase names and statuses, and negotiated `goal` carries the optional `goal.progress` snapshot. The session as the client should show it: workspace, model, approval mode, git branch and dirty count (or `null`), and whether work is running. Sent at start-up and again when the state changes, for example when a turn starts and when it ends. Optional `session_files` reports the session ledger’s net totals and up to 100 paths. Null line counts indicate incomplete attribution. |
 | `assistant.delta` | `text`, `turn_id` | A piece of the model's text for the running turn. Concatenate in order. |
 | `stream.stall` | `silent_secs`, `stalled`, `turn_id` | The provider's stream has been silent for `silent_secs` (`stalled: true`), or has resumed (`false`). |
 | `activity` | `phase`, `segment`, `step`, `turn_id` | What the running turn is doing now (`phase`, step and segment counters); sent on every phase change. |
@@ -172,8 +172,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `detail_capped`, `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
 | `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
-| `child.detail` | `event` | One bounded event from a subscribed child, with its key, sequence, kind and text. |
-| `child.snapshot` | `snapshot` | Current bounded child history and decisions for a subscribed key. |
+| `child.detail` | `event` | One bounded detail update for a delegated child selected by `child.subscribe`. |
+| `child.snapshot` | `snapshot` | Current bounded detail state for a delegated child selected by `child.subscribe`. |
 | `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. Optional: `receipt_id`, `usage`. |
 | `slash.result` | `command`, `id`, `output`, `success` | Outcome of a `slash` command. Optional: `format`, `composer`, `clipboard`, `prompt` (the command started a turn whose events follow under the same id). |
 | `notice` | `text` | A message for the operator. A later notice with the same `key` replaces the earlier one. Optional: `key`, `detail`. |
@@ -210,7 +210,7 @@ The `code` of an `error` event:
 
 ## Capabilities
 
-Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown`. Command capabilities in `hello.capabilities` identify further commands the sidecar accepts. Check the name before sending a command. `goal.progress` identifies the optional `session.state.goal` feature. Names are sorted. Within a protocol version a name is never removed or given a new meaning.
+Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown`. Most names in `hello.capabilities` are the `type` of a further command this sidecar accepts, so a client checks that the name is present before it sends that command. `goal.progress` advertises the optional goal snapshot on `session.state`. Names are sorted. Within a protocol version a name is never removed or given a new meaning.
 
 | Capability | The sidecar accepts |
 |---|---|
@@ -219,7 +219,7 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 | `child.subscribe` | `child.subscribe`, answered with `child.snapshot` |
 | `child.unsubscribe` | `child.unsubscribe` |
 | `gate.status` | `gate.status` |
-| `goal.progress` | Optional `goal` snapshot in `session.state` |
+| `goal.progress` | Optional goal snapshot on `session.state` after protocol initialization |
 | `model.select` | `model.select`, answered with `model.result` |
 | `models.list` | `models.list`, answered with `models.catalog` |
 | `provider.connect` | `provider.connect`, with `provider.cancel` and `provider.local-cancel` for the same request |
