@@ -15,6 +15,8 @@ import { UsageLedger } from "./usage.js";
 import { resolveCredential } from "./credentials.js";
 import { connectLocalEndpoint, connectWithKey, disconnect, startSignIn } from "./provider_connect.js";
 import { formatDiagnosticForOutput } from "./ui.js";
+import { completeEndpointManifestHandshake, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import { DEFAULT_GATEWAY_PROVIDER_ID, type TofuPromptContext } from "./provider/discovery.js";
 
 /** One line naming each role's selected destination and its disclosure class. */
 export function describeTarget(config: HarnessConfig): string {
@@ -287,12 +289,63 @@ export interface ProviderCliPrompts {
 export function registerProviderCommands(program: Command, prompts?: ProviderCliPrompts): void {
   const askText = prompts?.text ?? readText;
   const askSecret = prompts?.secret ?? readSecret;
+  const promptTofuCli = async (ctx: TofuPromptContext): Promise<boolean> => {
+    const answer = await askText(`${ctx.prompt} `);
+    return /^y(?:es)?$/i.test(answer.trim());
+  };
+
   program
     .command("connect")
-    .description("Connect a cloud provider or configure a local OpenAI-compatible endpoint")
-    .argument("<provider>", "local, openrouter, openai, anthropic, chatgpt, copilot, compatible")
+    .description("Connect a cloud provider or auto-discover / configure a local inference endpoint")
+    .argument("[provider]", "auto (default), local, homelab-ai-gateway, openrouter, openai, anthropic, chatgpt, copilot, compatible", "auto")
     .option("--method <id>", "api-key (default where offered), openrouter-oauth, chatgpt-oauth, copilot-device")
     .action(async (providerId: string, options: any) => {
+      if (providerId === "auto" || (providerId === DEFAULT_GATEWAY_PROVIDER_ID && !providerDefinition(providerId))) {
+        if (!prompts && !process.stdin.isTTY) {
+          console.error(pc.red("Provider auto-discovery setup requires an interactive terminal."));
+          process.exitCode = 2;
+          return;
+        }
+        const handshake = await runAutoDiscoveryHandshake({
+          ignoreSavedConfig: true,
+          persistPlainLocalhost: true,
+          callbacks: {
+            onPromptTrust: promptTofuCli,
+            onPromptApiKey: async (info) =>
+              askSecret(`${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `),
+          },
+        });
+        if (handshake.status === "configured") {
+          const origin = safeOriginOf(handshake.endpoint) ?? "local endpoint";
+          console.log(
+            pc.green(
+              `${formatDiagnosticForOutput(handshake.displayName)} connected (${origin} · ${safeModelId(handshake.model)}).`,
+            ),
+          );
+          process.exitCode = 0;
+          return;
+        }
+        if (handshake.status === "configured_localhost") {
+          const origin = safeOriginOf(handshake.local.endpoint) ?? "localhost";
+          const modelLabel = handshake.local.model ? ` · ${safeModelId(handshake.local.model)}` : "";
+          console.log(pc.green(`Discovered ${formatDiagnosticForOutput(handshake.local.displayName)} (${origin}${modelLabel}).`));
+          process.exitCode = 0;
+          return;
+        }
+        if (handshake.status === "pin_mismatch" || handshake.status === "untrusted_tls" || handshake.status === "auth_missing" || handshake.status === "error") {
+          const msg = "message" in handshake ? handshake.message : `TLS certificate at ${handshake.hostPort} was not trusted.`;
+          console.error(pc.red(formatDiagnosticForOutput(msg)));
+          process.exitCode = 1;
+          return;
+        }
+        console.log(
+          pc.yellow(
+            `No LAN (_nexus-llm._tcp.local.) or localhost (llama.cpp, Ollama) server responded. Connect a cloud provider with: nexus connect <${providerIds().join("|")}>`,
+          ),
+        );
+        process.exitCode = 1;
+        return;
+      }
       if (providerId === "local" || providerId === "appliance") {
         if (!prompts && !process.stdin.isTTY) {
           console.error(pc.red("Local endpoint setup requires an interactive terminal."));
@@ -309,8 +362,32 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
         }
         const endpointDisplay = safeOriginOf(base.endpoint) ?? "endpoint unavailable";
         const endpoint = await askText(`OpenAI-compatible endpoint URL [${endpointDisplay}]: `) || base.endpoint;
+        // Check /.well-known/nexus-provider.json first (including TOFU TLS pinning for LAN/local HTTPS gateways).
+        const manifestHandshake = await completeEndpointManifestHandshake(endpoint, {
+          callbacks: {
+            onPromptTrust: promptTofuCli,
+            onPromptApiKey: async (info) =>
+              askSecret(`${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `),
+          },
+        });
+        if (manifestHandshake.status === "configured") {
+          const origin = safeOriginOf(manifestHandshake.endpoint) ?? "local endpoint";
+          console.log(
+            pc.green(
+              `${formatDiagnosticForOutput(manifestHandshake.displayName)} connected via provider manifest (${origin} · ${safeModelId(manifestHandshake.model)}).`,
+            ),
+          );
+          process.exitCode = 0;
+          return;
+        }
+        if (manifestHandshake.status === "pin_mismatch" || manifestHandshake.status === "untrusted_tls" || manifestHandshake.status === "auth_missing") {
+          const msg = "message" in manifestHandshake ? manifestHandshake.message : `TLS certificate at ${manifestHandshake.hostPort} was not trusted.`;
+          console.error(pc.red(formatDiagnosticForOutput(msg)));
+          process.exitCode = 1;
+          return;
+        }
         const key = await askSecret("Optional endpoint API key (press Enter for none): ");
-        const discovered = await connectLocalEndpoint(base, endpoint, undefined, key);
+        const discovered = await connectLocalEndpoint(base, endpoint, undefined, key, promptTofuCli);
         if (discovered.models.length === 0) {
           console.error(pc.red(formatDiagnosticForOutput(discovered.message)));
           process.exitCode = 1;
@@ -325,7 +402,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           process.exitCode = 2;
           return;
         }
-        const result = await connectLocalEndpoint(base, endpoint, model, key);
+        const result = await connectLocalEndpoint(base, endpoint, model, key, promptTofuCli);
         const resultMessage = formatDiagnosticForOutput(result.message);
         console.log(result.ok ? pc.green(resultMessage) : pc.red(resultMessage));
         process.exitCode = result.ok ? 0 : 1;

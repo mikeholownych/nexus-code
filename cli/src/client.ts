@@ -5,7 +5,9 @@ import { randomUUID } from "node:crypto";
 import { parse as parseDotenv } from "dotenv";
 import { CONTENT_CALL_NOTE, isContentCallReply } from "./core/content_tool_call.js";
 import { acceptsToolChoice } from "./core/models_snapshot.js";
-import { parseAdmissionHeaders, parseAdvertisement, parseOllamaVersion, parseServerContext, parseTokenizeResponse, parseVllmVersion, serverKindOf, type AdmissionReport, type Advertisement, type RequestCount, type ServerKind } from "./core/provider_capabilities.js";
+import { parseAdmissionHeaders, parseAdvertisement, parseOllamaVersion, parseServerContext, parseTokenizeResponse, parseVllmVersion, manifestToAdvertisement, serverKindOf, type AdmissionReport, type Advertisement, type ManifestCapabilitySource, type RequestCount, type ServerKind } from "./core/provider_capabilities.js";
+import { hostPortKey, isTofuEligibleHost, lookupKnownHostPin, normalizeFingerprint256, pinnedHttpsFetch } from "./provider/known_hosts.js";
+import type { NexusProviderDurabilityHints } from "./provider/discovery.js";
 import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled, stableToolDefinitions } from "./core/tool_grammar_provider.js";
 import { PromptPrefixTracker, type PrefixEvidence, type PrefixMeasurement } from "./core/stable_prompt_prefix.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -893,6 +895,10 @@ export class LocalLlmClient {
     if (scope) scope.prefix = value;
   }
   private lastEffectiveModel?: string;
+  private durabilityHints: NexusProviderDurabilityHints = {};
+  private manifestAdvertisement?: Advertisement;
+  private readonly explicitTlsPins = new Map<string, string>();
+  private readonly idempotencyScope = new AsyncLocalStorage<{ key: string; externalRetryOwner: boolean }>();
 
   constructor(
     config: HarnessConfig,
@@ -964,9 +970,164 @@ export class LocalLlmClient {
     // Receipts go to <workspace>/.nexus; a --read-only session writes nothing into the workspace (USER_MANUAL).
     this.workspace = config.readOnly ? undefined : config.workspace;
     this.role = options?.role ?? (config.taskClass === "subagent" ? "subagent" : "main");
-    this.maxOutputTokens = config.completionReserveTokens ?? 8192;
+    this.maxOutputTokens = config.completionReserveTokens ?? config.manifestCapabilities?.maxOutputTokens ?? 8192;
     this.reasoningEffort = config.reasoningEffort;
     this.thinkingBudget = config.anthropicThinkingBudget;
+    if (config.durabilityHints) {
+      this.durabilityHints = { ...config.durabilityHints };
+    }
+    if (
+      config.manifestCapabilities &&
+      (config.manifestCapabilities.contextWindow !== undefined || config.manifestCapabilities.maxOutputTokens !== undefined)
+    ) {
+      this.manifestAdvertisement = {
+        via: "aihost_gateway",
+        serverKind: "gateway",
+        ...(config.manifestCapabilities.contextWindow !== undefined
+          ? { contextLength: config.manifestCapabilities.contextWindow }
+          : {}),
+        ...(config.manifestCapabilities.maxOutputTokens !== undefined
+          ? { maxCompletionTokens: config.manifestCapabilities.maxOutputTokens }
+          : {}),
+        tokenize: config.manifestCapabilities.tokenize !== false,
+      };
+    }
+    if (config.tlsPinnedFingerprint256) {
+      const normalizedPin = normalizeFingerprint256(config.tlsPinnedFingerprint256);
+      const pinKey = hostPortKey(this.endpoints[0]);
+      if (normalizedPin && pinKey) {
+        this.explicitTlsPins.set(pinKey, normalizedPin);
+      }
+    }
+  }
+
+  /** Configure or update durability hints (`firstTokenTimeoutMs`, `streamIdleTimeoutMs`, `supportsIdempotencyKey`). */
+  public setDurabilityHints(hints: NexusProviderDurabilityHints | undefined): void {
+    this.durabilityHints = hints ? { ...hints } : {};
+  }
+
+  public getDurabilityHints(): Readonly<NexusProviderDurabilityHints> {
+    return { ...this.durabilityHints };
+  }
+
+  /** Effective first-token and stream-idle watchdog timeouts in milliseconds. */
+  public getEffectiveTimeouts(): { firstTokenTimeoutMs: number; streamIdleTimeoutMs: number } {
+    const parseNum = (k: string) => {
+      const raw = process.env[k];
+      if (raw === undefined || raw === "") return undefined;
+      const v = Number(raw);
+      return Number.isFinite(v) && v >= 0 ? v : undefined;
+    };
+    return {
+      firstTokenTimeoutMs: parseNum("LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS") ?? this.durabilityHints.firstTokenTimeoutMs ?? 120_000,
+      streamIdleTimeoutMs: parseNum("LOCAL_LLM_IDLE_TIMEOUT_MS") ?? this.durabilityHints.streamIdleTimeoutMs ?? 120_000,
+    };
+  }
+
+  /** Pin an exact leaf certificate SHA-256 fingerprint for a local/LAN `<host>:<port>` on this client instance. */
+  public setPinnedTlsFingerprint(urlOrHostPort: string, fingerprint256: string): void {
+    const key = hostPortKey(urlOrHostPort);
+    const normalized = normalizeFingerprint256(fingerprint256);
+    if (!key || !normalized) throw new Error("Invalid host:port or SHA-256 fingerprint for TLS pin.");
+    this.explicitTlsPins.set(key, normalized);
+  }
+
+  /** Apply a parsed `/.well-known/nexus-provider.json` manifest to this live client instance. */
+  public applyProviderManifest(
+    manifest: ManifestCapabilitySource & { durabilityHints?: NexusProviderDurabilityHints },
+  ): Advertisement {
+    if (manifest.durabilityHints) {
+      this.setDurabilityHints(manifest.durabilityHints);
+    }
+    const ad = manifestToAdvertisement(manifest, this.model);
+    this.manifestAdvertisement = ad;
+    if (ad.maxCompletionTokens) {
+      this.setOutputAllowance(ad.maxCompletionTokens);
+    }
+    LocalLlmClient.serverKindCache.set(this.kindKey(), "gateway");
+    return ad;
+  }
+
+  /**
+   * Bind a single UUIDv4 `Idempotency-Key` across all inference attempts and transient retries
+   * belonging to one logical inference turn when `supportsIdempotencyKey === true`.
+   */
+  public withTurnIdempotencyKey<T>(
+    run: () => Promise<T>,
+    key: string = randomUUID(),
+    options?: { externalRetryOwner?: boolean },
+  ): Promise<T> {
+    const current = this.idempotencyScope.getStore();
+    if (current) {
+      if (options?.externalRetryOwner && !current.externalRetryOwner) {
+        return this.idempotencyScope.run({ key: current.key, externalRetryOwner: true }, run);
+      }
+      return run();
+    }
+    return this.idempotencyScope.run(
+      { key, externalRetryOwner: Boolean(options?.externalRetryOwner) },
+      run,
+    );
+  }
+
+  private idempotencyHeaders(): Record<string, string> {
+    if (this.durabilityHints.supportsIdempotencyKey !== true) return {};
+    const store = this.idempotencyScope.getStore();
+    return store?.key ? { "Idempotency-Key": store.key } : {};
+  }
+
+  private async withIdempotentTransientRetry<T>(
+    signal: AbortSignal | undefined,
+    run: () => Promise<T>,
+  ): Promise<T> {
+    return this.withTurnIdempotencyKey(async () => {
+      const store = this.idempotencyScope.getStore();
+      if (
+        this.durabilityHints.supportsIdempotencyKey !== true ||
+        store?.externalRetryOwner ||
+        currentInferenceOutputTokenLimitRequired()
+      ) {
+        return run();
+      }
+      try {
+        return await run();
+      } catch (err: unknown) {
+        if (signal?.aborted) throw err;
+        const isTransient =
+          err instanceof InferenceError &&
+          err.kind !== "aborted" &&
+          err.kind !== "policy_denied" &&
+          err.kind !== "configuration_error" &&
+          err.kind !== "output_truncated" &&
+          (err.kind === "stream_interrupted" ||
+            err.kind === "stream_incomplete" ||
+            err.kind === "timeout" ||
+            (err.condition !== undefined && TEMPORARY_CONDITIONS.has(err.condition)));
+        if (!isTransient) throw err;
+        return run();
+      }
+    });
+  }
+
+  /**
+   * Perform an HTTP(S) request using the host-scoped SHA-256 leaf fingerprint verifier when
+   * `url` targets a pinned local/LAN HTTPS host (either explicitly pinned on this client or in
+   * `~/.config/nexus/known_hosts.json`), falling back to standard verified `fetch` otherwise.
+   */
+  private async transportFetch(url: string, init: RequestInit): Promise<Response> {
+    if (url.startsWith("https://")) {
+      const key = hostPortKey(url);
+      const explicitPin = key ? this.explicitTlsPins.get(key) : undefined;
+      const storedPin =
+        !explicitPin && isTofuEligibleHost(url)
+          ? lookupKnownHostPin(url, credentialStorageHome())?.fingerprint256
+          : undefined;
+      const pin = explicitPin ?? storedPin;
+      if (pin) {
+        return pinnedHttpsFetch(url, init, pin);
+      }
+    }
+    return fetch(url, init);
   }
 
   /** Provider id of this connection; undefined on the legacy appliance/endpoint path. */
@@ -1141,7 +1302,7 @@ export class LocalLlmClient {
     const key = replaySafe && endpoint && `${endpoint} ${method}`;
     for (let resends = 0; ; resends++) {
       try {
-        const response = await fetch(url, init);
+        const response = await this.transportFetch(url, init);
         // Only an answer that is not a server error hands the budget back: a 5xx means the server was reached and unhealthy.
         if (key && resends === 0 && response.status < 500) this.staleResends.delete(key);
         return response;
@@ -1379,8 +1540,7 @@ export class LocalLlmClient {
       const v = Number(raw);
       return Number.isFinite(v) && v >= 0 ? v : undefined;
     };
-    const firstByteMs = parseNum("LOCAL_LLM_FIRST_BYTE_TIMEOUT_MS") ?? 120_000;
-    const idleMs = parseNum("LOCAL_LLM_IDLE_TIMEOUT_MS") ?? 120_000;
+    const { firstTokenTimeoutMs: firstByteMs, streamIdleTimeoutMs: idleMs } = this.getEffectiveTimeouts();
     // A zero or invalid setting cannot disable the whole-request deadline. Keep the first-byte and idle
     // watchdogs independent; clamp operator overrides below Node's maximum timer and the documented hard ceiling.
     const totalMs = inferenceTotalTimeoutMs();
@@ -1551,7 +1711,7 @@ export class LocalLlmClient {
       const query = this.conn.protocol === "anthropic-messages" ? "?limit=1000" : this.conn.protocol === "gemini-generate-content" ? "?pageSize=1000" : this.conn.providerId === "chatgpt" ? "?client_version=1.0.0" : "";
       const url = this.endpointUrl(currentEp, `/models${query}`);
       const reqSignal = metadataSignal(signal);
-      const res = await fetch(url, {
+      const res = await this.transportFetch(url, {
         headers: this.authorization(url),
         signal: reqSignal,
         ...this.fetchPolicy(),
@@ -1559,7 +1719,7 @@ export class LocalLlmClient {
 
       if (res.status === 401 && this.reloadAuthToken(url)) {
         const retrySignal = metadataSignal(signal);
-        const retryRes = await fetch(url, {
+        const retryRes = await this.transportFetch(url, {
           headers: this.authorization(url),
           signal: retrySignal,
           ...this.fetchPolicy(),
@@ -1580,7 +1740,7 @@ export class LocalLlmClient {
   async listModelCatalog(signal?: AbortSignal): Promise<Array<Record<string, any>>> {
     return this.executeWithFailover("listModelCatalog", async (currentEp) => {
       const reqSignal = metadataSignal(signal);
-      const res = await fetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: reqSignal, ...this.fetchPolicy() });
+      const res = await this.transportFetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: reqSignal, ...this.fetchPolicy() });
       if (!res.ok) {
         const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
@@ -1648,30 +1808,47 @@ export class LocalLlmClient {
       if (retained && kind === previousKind) return; // retained without new evidence: do not extend the TTL
       LocalLlmClient.serverKindCache.set(this.kindKey(ep), kind);
     };
-    if (this.conn.protocol !== "openai-chat") return { state: "unsupported", detail: `${this.conn.protocol} connection` };
+    if (this.conn.protocol !== "openai-chat") {
+      if (this.manifestAdvertisement) {
+        return { state: "supported", advertised: this.manifestAdvertisement };
+      }
+      return { state: "unsupported", detail: `${this.conn.protocol} connection` };
+    }
     const url = this.endpointUrl(ep, "/models");
     try {
       await this.prepareCredential(ep);
       const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(10_000)]) : AbortSignal.timeout(10_000);
-      const res = await fetch(url, {
+      const res = await this.transportFetch(url, {
         // Marked so providers (and their logs) can tell a capability read from an availability probe.
         headers: { ...this.authorization(url), "X-Nexus-Purpose": "capabilities" },
         signal: reqSignal,
         ...this.fetchPolicy(),
       });
       if (res.status === 404) {
+        if (this.manifestAdvertisement) {
+          remember("gateway");
+          return { state: "supported", advertised: this.manifestAdvertisement };
+        }
         // A catalog-less response does not contradict an identity verified earlier on this same endpoint.
         // A retained identity keeps its original expiry: silence is not re-verification.
         if (!retainedKind) LocalLlmClient.serverKindCache.set(this.kindKey(ep), "unknown"); // negative result, kept for the TTL
         return { state: "unsupported", detail: "no /models catalog" };
       }
       if (!res.ok) {
+        if (this.manifestAdvertisement) {
+          remember("gateway");
+          return { state: "supported", advertised: this.manifestAdvertisement };
+        }
         return { state: "unavailable", detail: `HTTP ${res.status}` };
       }
       const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
       const entry = Array.isArray(data?.data) ? data.data.find((e) => e?.id === this.model) : undefined;
       // A catalog that cannot identify this model provides no contradictory identity evidence.
       if (!entry) {
+        if (this.manifestAdvertisement) {
+          remember("gateway");
+          return { state: "supported", advertised: this.manifestAdvertisement };
+        }
         // A retained identity keeps its original expiry: silence is not re-verification.
         if (!retainedKind) LocalLlmClient.serverKindCache.set(this.kindKey(ep), "unknown"); // negative result, kept for the TTL
         return { state: "unsupported", detail: `model ${this.model} not listed` };
@@ -1710,6 +1887,10 @@ export class LocalLlmClient {
           return { state: "supported", advertised: local };
         }
         remember(entryKind);
+        if (this.manifestAdvertisement) {
+          remember("gateway");
+          return { state: "supported", advertised: this.manifestAdvertisement };
+        }
         return { state: "unsupported", advertised, detail: "catalog lists no limits" };
       }
       remember(entryKind);
@@ -1768,7 +1949,7 @@ export class LocalLlmClient {
     try {
       await this.prepareCredential(this.endpoint);
       const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
-      const res = await fetch(url, {
+      const res = await this.transportFetch(url, {
         headers: { ...this.authorization(url), "X-Nexus-Purpose": "capabilities" },
         signal: reqSignal,
         ...this.fetchPolicy(),
@@ -1789,14 +1970,14 @@ export class LocalLlmClient {
     try {
       await this.prepareCredential(this.endpoint);
       const versionSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
-      const versionResponse = await fetch(versionUrl, {
+      const versionResponse = await this.transportFetch(versionUrl, {
         headers: { ...this.authorization(versionUrl), "X-Nexus-Purpose": "capabilities" },
         signal: versionSignal,
         ...this.fetchPolicy(),
       });
       if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, () => versionResponse.json(), versionSignal))) return false;
       const showSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
-      const showResponse = await fetch(showUrl, {
+      const showResponse = await this.transportFetch(showUrl, {
         method: "POST",
         headers: { ...this.authorization(showUrl), "content-type": "application/json", "X-Nexus-Purpose": "capabilities" },
         body: JSON.stringify({ model: this.model }),
@@ -1842,7 +2023,7 @@ export class LocalLlmClient {
     for (const probe of probes) {
       try {
         const reqSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
-        const res = await fetch(probe.url, {
+        const res = await this.transportFetch(probe.url, {
           ...probe.init,
           headers: { ...(probe.init?.headers as Record<string, string> | undefined), ...this.authorization(probe.url), "X-Nexus-Purpose": "capabilities" },
           signal: reqSignal,
@@ -2003,8 +2184,12 @@ export class LocalLlmClient {
     purpose?: string,
   ): Promise<ChatMessage> {
     await this.reverifyExpiredKind(signal);
-    const response = await this.withReceipt(requestId, purpose, () =>
-      this.retryProviderRequestAfter401(this.endpoint, requestId, () => this.withParameterRetry(() => this.chatCompletionOnce(messages, tools, requestId, signal))),
+    const response = await this.withIdempotentTransientRetry(signal, () =>
+      this.withReceipt(requestId, purpose, () =>
+        this.retryProviderRequestAfter401(this.endpoint, requestId, () =>
+          this.withParameterRetry(() => this.chatCompletionOnce(messages, tools, requestId, signal)),
+        ),
+      ),
     );
     return this.askAgainForNativeCall(response, messages, tools, signal);
   }
@@ -2158,6 +2343,7 @@ export class LocalLlmClient {
               ...this.authorization(url),
               ...this.providerHeaders(messages),
               "X-Request-ID": requestId,
+              ...this.idempotencyHeaders(),
               ...this.routingHeaders(currentEp),
             },
             body: wirePayload,
@@ -2264,9 +2450,11 @@ export class LocalLlmClient {
     signal?: AbortSignal,
   ): Promise<ChatMessage> {
     await this.reverifyExpiredKind(signal);
-    const response = await this.withReceipt(requestId, undefined, () =>
-      this.retryProviderRequestAfter401(this.endpoint, requestId, () =>
-        this.withParameterRetry(() => this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal)),
+    const response = await this.withIdempotentTransientRetry(signal, () =>
+      this.withReceipt(requestId, undefined, () =>
+        this.retryProviderRequestAfter401(this.endpoint, requestId, () =>
+          this.withParameterRetry(() => this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal)),
+        ),
       ),
     );
     return this.askAgainForNativeCall(response, messages, tools, signal, onToken);
@@ -2375,6 +2563,7 @@ export class LocalLlmClient {
               ...this.authorization(url),
               ...this.providerHeaders(messages),
               "X-Request-ID": requestId,
+              ...this.idempotencyHeaders(),
               ...this.routingHeaders(currentEp),
             },
             body: wirePayload,
@@ -2615,7 +2804,13 @@ export class LocalLlmClient {
         let watchdog: StreamWatchdog | undefined;
         let res: Response;
         const payload = this.serializePrefix(req.body, outbound.messages, outbound.tools, currentEp);
-        const headers: Record<string, string> = { "Content-Type": "application/json", ...this.authorization(url), ...this.providerHeaders(outbound.messages), "X-Request-ID": requestId };
+        const headers: Record<string, string> = {
+          "Content-Type": "application/json",
+          ...this.authorization(url),
+          ...this.providerHeaders(outbound.messages),
+          "X-Request-ID": requestId,
+          ...this.idempotencyHeaders(),
+        };
         if (wire.sign) {
           try {
             Object.assign(headers, wire.sign({ url, method: "POST", headers, body: payload }, process.env));
@@ -2849,6 +3044,7 @@ export class LocalLlmClient {
 export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole): LocalLlmClient | undefined {
   const route = config.roleRoutes?.[role];
   if (!route) return undefined;
+  const sameOrigin = originOf(route.endpoint) !== undefined && originOf(route.endpoint) === originOf(config.endpoint);
   return new LocalLlmClient({
     ...config,
     provider: route.provider,
@@ -2858,5 +3054,12 @@ export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole):
     credentialOrigin: route.credentialOrigin,
     fallbackEndpoints: undefined,
     pinEndpoint: true,
+    ...(sameOrigin
+      ? {}
+      : {
+          durabilityHints: undefined,
+          manifestCapabilities: undefined,
+          tlsPinnedFingerprint256: undefined,
+        }),
   }, { role });
 }

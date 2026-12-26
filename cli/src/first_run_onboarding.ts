@@ -11,6 +11,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as readline from "node:readline";
 import { parse as parseDotenv } from "dotenv";
+import { checkExplicitProviderOverride, type DiscoveryWaterfallOptions, type TofuPromptContext } from "./provider/discovery.js";
+import { runAutoDiscoveryHandshake } from "./provider/handshake.js";
 
 export interface LocalProviderProbeSpec {
   id: string;
@@ -36,9 +38,20 @@ export interface DetectedCloudProvider {
   model?: string;
 }
 
-export type DetectedProvider = DetectedLocalProvider | DetectedCloudProvider;
+export interface DetectedGatewayProvider {
+  kind: "gateway";
+  id: string;
+  providerId: string;
+  label: string;
+  endpoint: string;
+  model: string;
+  fastModel?: string;
+}
+
+export type DetectedProvider = DetectedLocalProvider | DetectedCloudProvider | DetectedGatewayProvider;
 
 export const DEFAULT_LOCAL_CANDIDATES: readonly LocalProviderProbeSpec[] = Object.freeze([
+  { id: "llamacpp", label: "llama.cpp", endpoint: "http://127.0.0.1:8080/v1" },
   { id: "ollama", label: "Ollama", endpoint: "http://127.0.0.1:11434/v1" },
   { id: "lm-studio", label: "LM Studio", endpoint: "http://127.0.0.1:1234/v1" },
   { id: "vllm", label: "vLLM", endpoint: "http://127.0.0.1:8000/v1" },
@@ -233,10 +246,10 @@ export function writeOnboardingConfig(configPath: string, candidate: DetectedPro
     }
   } else {
     if (!isSafeSingleLine(candidate.providerId)) {
-      throw new Error("Cloud onboarding provider id must be a non-empty single-line identifier.");
+      throw new Error("Onboarding provider id must be a non-empty single-line identifier.");
     }
     if (candidate.model !== undefined && !isSafeSingleLine(candidate.model)) {
-      throw new Error("Cloud onboarding model must be a non-empty single-line identifier.");
+      throw new Error("Onboarding model must be a non-empty single-line identifier.");
     }
   }
 
@@ -265,6 +278,9 @@ export function writeOnboardingConfig(configPath: string, candidate: DetectedPro
       additions.push(`LOCAL_LLM_MODEL=${JSON.stringify(candidate.model)}`);
     }
     additions.push("LOCAL_LLM_API_KEY=local");
+  } else if (candidate.kind === "gateway") {
+    additions.push(`NEXUS_PROVIDER=${JSON.stringify(candidate.providerId)}`);
+    additions.push(`NEXUS_MODEL=${JSON.stringify(candidate.model)}`);
   } else {
     additions.push(`NEXUS_PROVIDER=${JSON.stringify(candidate.providerId)}`);
     if (candidate.model) {
@@ -317,13 +333,19 @@ export function defaultConfigEnvPath(homeDir: string = process.env.HOME || os.ho
 function hasExplicitProviderOrEndpointOverride(
   env: NodeJS.ProcessEnv,
   cliOptions?: Record<string, unknown>,
+  homeDir?: string,
 ): boolean {
   if (
+    env.NEXUS_BASE_URL?.trim() ||
+    env.OPENAI_BASE_URL?.trim() ||
     env.LOCAL_LLM_ENDPOINT?.trim() ||
     env.NEXUS_PROVIDER?.trim() ||
     env.PLANNER_LLM_ENDPOINT?.trim() ||
     env.CODER_LLM_ENDPOINT?.trim()
   ) {
+    return true;
+  }
+  if (checkExplicitProviderOverride({ homeDir, env, cliOptions })) {
     return true;
   }
   if (!cliOptions) return false;
@@ -354,9 +376,10 @@ export function shouldAutoRunFirstRunOnboarding(options: ShouldAutoRunOnboarding
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   if (!input.isTTY || !output.isTTY) return false;
-  const configPath = options.configPath ?? defaultConfigEnvPath(options.homeDir ?? env.HOME ?? os.homedir());
+  const homeDir = options.homeDir ?? env.HOME ?? os.homedir();
+  const configPath = options.configPath ?? defaultConfigEnvPath(homeDir);
   if (fs.existsSync(configPath)) return false;
-  if (hasExplicitProviderOrEndpointOverride(env, options.cliOptions)) return false;
+  if (hasExplicitProviderOrEndpointOverride(env, options.cliOptions, homeDir)) return false;
   return true;
 }
 
@@ -368,6 +391,8 @@ export interface RunFirstRunOnboardingOptions extends DetectProvidersOptions {
   cliOptions?: Record<string, unknown>;
   input?: OnboardingInputStream;
   output?: OnboardingOutputStream;
+  /** Optional discovery waterfall overrides (mDNS socket/options, disableMdns) for deterministic testing. */
+  discovery?: Pick<DiscoveryWaterfallOptions, "mdns" | "disableMdns" | "totalTimeoutMs" | "mdnsTimeoutMs" | "localhostTimeoutMs" | "fetchImpl">;
 }
 
 export type FirstRunOnboardingResult =
@@ -392,6 +417,9 @@ function formatCandidateLine(candidate: DetectedProvider, index: number): string
   if (candidate.kind === "local") {
     const modelLabel = candidate.model ? `model: ${candidate.model}` : "no model loaded yet";
     return `  ${index + 1}) ${candidate.label} (local) — ${candidate.endpoint} · ${modelLabel}${defaultSuffix}`;
+  }
+  if (candidate.kind === "gateway") {
+    return `  ${index + 1}) ${candidate.label} (LAN gateway) — ${candidate.endpoint} · model: ${candidate.model}${defaultSuffix}`;
   }
   return `  ${index + 1}) ${candidate.label} (cloud) — $${candidate.credentialEnv} detected in environment${defaultSuffix}`;
 }
@@ -458,7 +486,8 @@ export async function runFirstRunOnboarding(
   const input = options.input ?? process.stdin;
   const output = options.output ?? process.stdout;
   const explicit = Boolean(options.explicit);
-  const configPath = options.configPath ?? defaultConfigEnvPath(options.homeDir ?? env.HOME ?? os.homedir());
+  const homeDir = options.homeDir ?? env.HOME ?? os.homedir();
+  const configPath = options.configPath ?? defaultConfigEnvPath(homeDir);
 
   if (!explicit) {
     if (env.NEXUS_NO_AUTODETECT === "1") {
@@ -470,7 +499,7 @@ export async function runFirstRunOnboarding(
     if (!input.isTTY || !output.isTTY) {
       return { status: "skipped", reason: "non_tty", candidates: [] };
     }
-    if (fs.existsSync(configPath) || hasExplicitProviderOrEndpointOverride(env, options.cliOptions)) {
+    if (fs.existsSync(configPath) || hasExplicitProviderOrEndpointOverride(env, options.cliOptions, homeDir)) {
       return { status: "skipped", reason: "already_configured", candidates: [] };
     }
   } else {
@@ -480,9 +509,65 @@ export async function runFirstRunOnboarding(
     }
   }
 
+  // Run the bounded <=500ms zero-config mDNS / manifest waterfall first unless explicit loopback test candidates were supplied.
+  if (options.localCandidates === undefined) {
+    let readerForHandshake: ReturnType<typeof createLineReader> | undefined;
+    const ensureReader = () => {
+      readerForHandshake ??= createLineReader(input, output);
+      return readerForHandshake;
+    };
+    try {
+      const handshake = await runAutoDiscoveryHandshake({
+        homeDir,
+        env,
+        cliOptions: options.cliOptions,
+        ignoreSavedConfig: explicit,
+        ...(options.discovery ?? {}),
+        callbacks: {
+          onPromptTrust: async (ctx: TofuPromptContext) => {
+            const ans = await ensureReader().nextLine(`${ctx.prompt} `);
+            return ans !== null && /^y(?:es)?$/i.test(ans.trim());
+          },
+          onPromptApiKey: async (info) => {
+            const hint = info.envHint ? ` ($${info.envHint})` : "";
+            const ans = await ensureReader().nextLine(`${info.displayName} API key${hint}: `);
+            return ans ?? "";
+          },
+        },
+      });
+      if (handshake.status === "configured") {
+        const selected: DetectedGatewayProvider = {
+          kind: "gateway",
+          id: handshake.providerId,
+          providerId: handshake.providerId,
+          label: handshake.displayName,
+          endpoint: handshake.endpoint,
+          model: handshake.model,
+          ...(handshake.fastModel ? { fastModel: handshake.fastModel } : {}),
+        };
+        output.write(
+          `Discovered and configured ${handshake.displayName} (${handshake.endpoint} · ${handshake.model})\n`,
+        );
+        return {
+          status: "configured",
+          selected,
+          configPath: path.join(homeDir, ".config", "nexus", "config.json"),
+          candidates: [selected],
+        };
+      }
+      if (handshake.status === "pin_mismatch") {
+        output.write(`${handshake.message}\n`);
+      } else if (handshake.status === "untrusted_tls") {
+        output.write(`Skipped untrusted TLS endpoint ${handshake.hostPort}.\n`);
+      }
+    } finally {
+      readerForHandshake?.close();
+    }
+  }
+
   const candidates = await detectAvailableProviders({
     localCandidates: options.localCandidates,
-    timeoutMs: options.timeoutMs,
+    timeoutMs: options.timeoutMs ?? 250,
     env,
   });
 
@@ -522,6 +607,8 @@ export async function runFirstRunOnboarding(
         if (selected.kind === "local") {
           const modelPart = selected.model ? ` · ${selected.model}` : "";
           output.write(`Saved ${selected.label} (${selected.endpoint}${modelPart}) to ${configPath}\n`);
+        } else if (selected.kind === "gateway") {
+          output.write(`Saved ${selected.label} (${selected.endpoint} · ${selected.model}) to ${configPath}\n`);
         } else {
           output.write(`Saved ${selected.label} (using $${selected.credentialEnv}) to ${configPath}\n`);
         }

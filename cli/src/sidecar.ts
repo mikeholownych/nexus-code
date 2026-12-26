@@ -145,6 +145,8 @@ import { routeSlash } from "./slash/router.js";
 import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
 import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
+import { refreshSavedProviderManifestInBackground, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import type { TofuPromptContext } from "./provider/discovery.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
@@ -318,6 +320,9 @@ export class SidecarServer {
         if (problem.blocking) this.providerProblem = problem;
         this.emit({ type: "notice", ...noProviderNotice(problem) });
       }
+    }).catch(() => {});
+    void refreshSavedProviderManifestInBackground(this.app.getConfig(), {
+      agent: this.app.getAgent(),
     }).catch(() => {});
   }
 
@@ -592,16 +597,75 @@ export class SidecarServer {
     if (r.ok) this.emitSessionState();
   }
 
+  private async promptTofuInSidecar(id: string, ctx: TofuPromptContext): Promise<boolean> {
+    return this.openApproval(
+      `provider-tofu-${id}`,
+      this.startupProbeAbort.signal,
+      DELIBERATE_APPROVAL,
+      {
+        action: ctx.prompt,
+        host: ctx.hostPort,
+        fingerprint: `SHA256:${ctx.fingerprint256}`,
+      },
+      true,
+    );
+  }
+
   private async providerConnect(id: string, provider: string, method: string, key?: string, endpoint?: string): Promise<void> {
     const result = (success: boolean, message: string) =>
       this.emit({ type: "provider.result", id, provider: provider, success, message: message });
     try {
+      if (method === "auto-discover") {
+        const discovered = await runAutoDiscoveryHandshake({
+          ignoreSavedConfig: true,
+          persistPlainLocalhost: true,
+          callbacks: {
+            onPromptTrust: (ctx) => this.promptTofuInSidecar(id, ctx),
+            ...(key ? { onPromptApiKey: async () => key } : {}),
+          },
+        });
+        if (discovered.status === "configured") {
+          this.app.getAgent().setInferenceTarget({
+            provider: discovered.providerId,
+            endpoint: discovered.endpoint,
+            model: discovered.model,
+          });
+          this.emitSessionState();
+          result(true, `${discovered.displayName} connected (${discovered.model}).`);
+          return;
+        }
+        if (discovered.status === "configured_localhost") {
+          const model = discovered.local.model ?? "local-model";
+          this.app.getAgent().setInferenceTarget({
+            provider: undefined,
+            endpoint: discovered.local.endpoint,
+            model,
+          });
+          this.emitSessionState();
+          result(true, `${discovered.local.displayName} connected (${model}).`);
+          return;
+        }
+        const msg =
+          "message" in discovered
+            ? discovered.message
+            : discovered.status === "untrusted_tls"
+              ? `TLS certificate at ${discovered.hostPort} was not trusted.`
+              : "No LAN or localhost inference provider was discovered.";
+        result(false, msg);
+        return;
+      }
       if (provider === "appliance" && method === "local-endpoint") {
         if (!endpoint) {
           result(false, "An endpoint URL is required.");
           return;
         }
-        const prepared = await prepareLocalEndpoint(this.app.getConfig(), endpoint, key ?? "", id);
+        const prepared = await prepareLocalEndpoint(
+          this.app.getConfig(),
+          endpoint,
+          key ?? "",
+          id,
+          (ctx) => this.promptTofuInSidecar(id, ctx),
+        );
         if (!prepared.cancelled) result(prepared.ok, prepared.message);
         return;
       }

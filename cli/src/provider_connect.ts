@@ -3,7 +3,7 @@
  * A key is verified against the provider before it is saved; a sign-in is saved when the provider issues the
  * credential and then verified. Nothing here prints or returns a credential.
  */
-import { InferenceError, LocalLlmClient } from "./client.js";
+import { InferenceError, LocalLlmClient, credentialStorageHome } from "./client.js";
 import { commitLocalEndpointSetup, removeCredential, resolveCredential, saveCredential, type StoredCredential } from "./credentials.js";
 import { APPLIANCE, SESSION_ENDPOINT, applianceConfig, chatModel, connectionOf, providerConfig, recordRecent, type ModelRef } from "./model_catalog.js";
 import { openBrowser, startAuthFlow, type AuthPrompt } from "./oauth.js";
@@ -12,6 +12,8 @@ import { activateApplianceEndpoint, applianceEndpointSelection, pendingAppliance
 import type { HarnessConfig } from "./types.js";
 import type { AutonomousAgent } from "./agent.js";
 import { redactSecrets } from "./ui.js";
+import { formatTofuPrompt, isTofuRecoverableTlsError, lookupKnownHostPin, probeTlsLeafCertificate, saveKnownHostPin, TlsPinMismatchError } from "./provider/known_hosts.js";
+import type { TofuPromptContext } from "./provider/discovery.js";
 
 const describe = (err: unknown): string => {
   if (err instanceof InferenceError) {
@@ -116,8 +118,81 @@ function validatedKey(input: string): string | undefined {
   return /[\r\n\0]/.test(key) || (key && /\s/.test(key)) ? undefined : key;
 }
 
+async function listEndpointModelsWithTofu(
+  cfg: HarnessConfig,
+  endpoint: string,
+  onPromptTrust?: (ctx: TofuPromptContext) => Promise<boolean>,
+): Promise<
+  | { status: "ok"; models: string[] }
+  | { status: "untrusted_tls"; message: string }
+  | { status: "pin_mismatch"; message: string }
+  | { status: "error" }
+> {
+  try {
+    const models = await new LocalLlmClient(cfg, { allowCredentialReload: false }).listModels();
+    return { status: "ok", models };
+  } catch (err: unknown) {
+    const cause = err && typeof err === "object" && "cause" in err ? (err as { cause?: unknown }).cause ?? err : err;
+    const msg = err instanceof Error ? err.message : "";
+    if (cause instanceof TlsPinMismatchError || msg.includes("ERR_TLS_CERT_PIN_MISMATCH") || msg.includes("fingerprint mismatch")) {
+      return {
+        status: "pin_mismatch",
+        message: "TLS certificate fingerprint mismatch for this endpoint (known_hosts.json). Refusing connection.",
+      };
+    }
+    if (!isTofuRecoverableTlsError(err, endpoint)) {
+      return { status: "error" };
+    }
+  }
+
+  let probed;
+  try {
+    probed = await probeTlsLeafCertificate(endpoint, 1500);
+  } catch {
+    return { status: "error" };
+  }
+  const homeDir = credentialStorageHome();
+  const existingPin = lookupKnownHostPin(endpoint, homeDir);
+  if (existingPin && existingPin.fingerprint256 !== probed.fingerprint256) {
+    return {
+      status: "pin_mismatch",
+      message: `TLS certificate fingerprint mismatch for ${probed.hostPort}. Refusing connection.`,
+    };
+  }
+  if (!existingPin) {
+    const displayName = probed.subjectCN || new URL(endpoint).hostname;
+    const prompt = formatTofuPrompt(displayName, probed.hostPort, probed.fingerprint256);
+    if (!onPromptTrust) {
+      return { status: "untrusted_tls", message: `Untrusted self-signed TLS certificate. ${prompt}` };
+    }
+    const trusted = await onPromptTrust({
+      displayName,
+      hostPort: probed.hostPort,
+      fingerprint256: probed.fingerprint256,
+      prompt,
+    });
+    if (!trusted) {
+      return { status: "untrusted_tls", message: `TLS certificate at ${probed.hostPort} was not trusted.` };
+    }
+    saveKnownHostPin(endpoint, probed.fingerprint256, displayName, homeDir);
+  }
+
+  try {
+    const models = await new LocalLlmClient(cfg, { allowCredentialReload: false }).listModels();
+    return { status: "ok", models };
+  } catch {
+    return { status: "error" };
+  }
+}
+
 /** Verify a local endpoint and keep its endpoint and optional key provisional for the live model picker. */
-export async function prepareLocalEndpoint(base: HarnessConfig, endpointInput: string, keyInput = "", requestId?: string): Promise<LocalEndpointPreparation> {
+export async function prepareLocalEndpoint(
+  base: HarnessConfig,
+  endpointInput: string,
+  keyInput = "",
+  requestId?: string,
+  onPromptTrust?: (ctx: TofuPromptContext) => Promise<boolean>,
+): Promise<LocalEndpointPreparation> {
   if (requestId && verifiedSetupIds.has(requestId)) return { ok: false, message: "Start a new endpoint setup with a new request ID." };
   if (requestId) localSetupIds.add(requestId);
   const parsed = validatedEndpoint(endpointInput);
@@ -130,8 +205,19 @@ export async function prepareLocalEndpoint(base: HarnessConfig, endpointInput: s
   const request = { cancelled: false };
   if (requestId) localEndpointSetupRequests.set(requestId, request);
   try {
-    const models = await new LocalLlmClient(localEndpointConfig(base, parsed.endpoint, parsed.origin, key), { allowCredentialReload: false }).listModels();
+    const listed = await listEndpointModelsWithTofu(
+      localEndpointConfig(base, parsed.endpoint, parsed.origin, key),
+      parsed.endpoint,
+      onPromptTrust,
+    );
     if (request.cancelled || generation !== setupGeneration) return { ok: false, cancelled: true, message: "Local endpoint setup was cancelled." };
+    if (listed.status === "pin_mismatch" || listed.status === "untrusted_tls") {
+      return { ok: false, message: listed.message };
+    }
+    if (listed.status !== "ok") {
+      return { ok: false, message: "Could not list models from that endpoint. Check the URL and API key, then try again." };
+    }
+    const models = listed.models;
     const available = models.filter((model) => chatModel(APPLIANCE, model) && /^[A-Za-z0-9._:/@+-]{1,160}$/.test(model));
     if (available.length === 0) return { ok: false, message: "That endpoint returned no usable chat models." };
     activateApplianceEndpoint(parsed.endpoint, undefined, true, key || undefined);
@@ -159,6 +245,7 @@ export async function connectLocalEndpoint(
   endpointInput: string,
   modelInput?: string,
   keyInput = "",
+  onPromptTrust?: (ctx: TofuPromptContext) => Promise<boolean>,
 ): Promise<LocalEndpointConnection> {
   const parsed = validatedEndpoint(endpointInput);
   if (!parsed) {
@@ -170,12 +257,14 @@ export async function connectLocalEndpoint(
     return { ok: false, message: "The API key must be a single value without whitespace.", models: [] };
   }
   const config = localEndpointConfig(base, endpoint, origin, key);
-  let models: string[];
-  try {
-    models = await new LocalLlmClient(config, { allowCredentialReload: false }).listModels();
-  } catch {
+  const listed = await listEndpointModelsWithTofu(config, endpoint, onPromptTrust);
+  if (listed.status === "pin_mismatch" || listed.status === "untrusted_tls") {
+    return { ok: false, message: listed.message, models: [] };
+  }
+  if (listed.status !== "ok") {
     return { ok: false, message: "Could not list models from that endpoint. Check the URL and API key, then try again.", models: [] };
   }
+  const models = listed.models;
   const available = models.filter((model) => chatModel(APPLIANCE, model) && /^[A-Za-z0-9._:/@+-]{1,160}$/.test(model));
   if (!modelInput?.trim()) {
     return { ok: available.length > 0, message: available.length > 0 ? "Model discovery succeeded." : "That endpoint returned no usable chat models.", models: available };

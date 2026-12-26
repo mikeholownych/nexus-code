@@ -4831,6 +4831,36 @@ export class AutonomousAgent {
   }
 
   /**
+   * Apply a refreshed `/.well-known/nexus-provider.json` manifest to the live client and
+   * cached provider capabilities (updating compaction `contextLimit`, `outputAllowance`, and durability timeouts).
+   */
+  public applyProviderManifest(
+    manifest: import("./core/provider_capabilities.js").ManifestCapabilitySource & {
+      durabilityHints?: import("./provider/discovery.js").NexusProviderDurabilityHints;
+    },
+  ): void {
+    const advertised = this.client.applyProviderManifest?.(manifest);
+    if (!advertised) return;
+    const limits = resolveLimits(
+      advertised,
+      this.config.contextLimit,
+      this.config.completionReserveTokens,
+      this.referenceLimits(),
+    );
+    this.capabilities = {
+      model: this.client.getModel(),
+      observedAt: new Date().toISOString(),
+      discovery: "supported",
+      advertised,
+      tokenCounting: advertised.tokenize ? "supported" : "unsupported",
+      ...limits,
+    };
+    this.capabilitiesKey = `${this.client.getActiveEndpoint?.() ?? ""}|${this.client.getModel()}`;
+    this.capabilitiesCheckedAt = Date.now();
+    this.client.setOutputAllowance?.(limits.outputAllowance);
+  }
+
+  /**
    * Discovers (or refreshes) what the connection `client` advertises: context capacity, output allowance, limits
    * version, serving workers and request counting. Network only when nothing is known for this endpoint and model,
    * when `force` (model or routing changed, capacity rejected, a different worker or capacity was observed), or after
@@ -7592,7 +7622,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         let admittedTools = this.admittedSubmissionTools();
         dispatchedMessages = admittedMessages;
         dispatchedTools = admittedTools;
-        assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
+        const runSubagentRecovery = () => new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
@@ -7625,6 +7655,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           classify: (err) => (err instanceof InferenceError && err.kind !== "output_truncated" ? err.toFailure() : null),
           newRequestId: () => randomUUID(),
         }, signal);
+        assistantMessage = await (typeof activeClient.withTurnIdempotencyKey === "function"
+          ? activeClient.withTurnIdempotencyKey(runSubagentRecovery, undefined, { externalRetryOwner: true })
+          : runSubagentRecovery());
       } catch (err: any) {
         if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
         if (err instanceof InferenceError && err.kind === "output_truncated" && !previousReplyTruncated) {
