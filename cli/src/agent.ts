@@ -6989,6 +6989,16 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     return !this.runningAsSubagent && !nonMutatingTeamRole && Boolean(this.config.authoritativeVerifierCommand?.trim());
   }
 
+  /** Whether a plain-text ending would leave this turn's own edits unjudged although task_completed could run a verifier. */
+  private finalTextLeavesEditsUnchecked(): boolean {
+    return Boolean(this.config.continuation?.maxCompletionNudges) &&
+      this.hasPendingModifications && this.turnMutations > 0 &&
+      !this.runningAsSubagent && !this.isReadOnly() &&
+      !this.config.dryRun && !this.config.diagnosticRun && !this.config.operationVerificationOwned &&
+      !(this.objective && blockedRequirements(this.objective).length) &&
+      Boolean(this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace));
+  }
+
   /** Whether workspace content differs from how this turn found it (D-04); "unknown" when either state is unknown. */
   private turnWorkspaceChanged(): TurnEvidence["workspaceChanged"] {
     // A file-write tool that succeeded is a change whatever the identity could see (a gitignored target).
