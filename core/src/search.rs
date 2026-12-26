@@ -1,3 +1,4 @@
+use crate::file_ops::json_string_bytes;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -9,17 +10,6 @@ use std::path::Path;
 /// Maximum serialized result size for model-visible directory tools.
 const MAX_MODEL_RESULT_BYTES: usize = 32 * 1024;
 const MAX_LISTED_ENTRIES: usize = 512;
-
-fn json_string_bytes(value: &str) -> usize {
-    2 + value
-        .chars()
-        .map(|ch| match ch {
-            '"' | '\\' | '\u{0008}' | '\u{000c}' | '\n' | '\r' | '\t' => 2,
-            ch if ch <= '\u{001f}' => 6,
-            ch => ch.len_utf8(),
-        })
-        .sum::<usize>()
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ListDirArgs {

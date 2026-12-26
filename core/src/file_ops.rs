@@ -8,6 +8,11 @@ use std::path::Path;
 use std::os::unix::io::AsRawFd;
 
 pub const MAX_READ_BYTES: usize = 8 * 1024 * 1024; // 8 MB limit per REQ-SEC-107
+/// Largest result of a line read that names no end_line, as JSON: the limit search and diff results already have.
+/// Without it one read of a large source file overflows a local model's context window.
+const MAX_DEFAULT_READ_BYTES: usize = 32 * 1024;
+/// Part of that limit kept for the path, digest, bounds and notice around the content.
+const READ_METADATA_RESERVE_BYTES: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct ReadFileArgs {
@@ -28,6 +33,11 @@ pub struct ReadFileResult {
     pub byte_page: Option<BytePage>,
     pub start_line: usize,
     pub end_line: usize,
+    /// Where to continue when the default size limit ended the read before the end of the file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_start_line: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notice: Option<String>,
     pub content: String,
     /// Digest of the complete source bytes, before numbering or lossy conversion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -728,6 +738,18 @@ fn is_binary_file(path: &Path) -> io::Result<bool> {
     is_binary_file_descriptor(&file)
 }
 
+/// Size of `value` as a JSON string, quotes included.
+pub fn json_string_bytes(value: &str) -> usize {
+    2 + value
+        .chars()
+        .map(|ch| match ch {
+            '"' | '\\' | '\u{0008}' | '\u{000c}' | '\n' | '\r' | '\t' => 2,
+            ch if ch <= '\u{001f}' => 6,
+            ch => ch.len_utf8(),
+        })
+        .sum::<usize>()
+}
+
 /// Zero-based byte coordinates for a numbered page. Line numbers on a page
 /// are relative to its first (possibly partial) line, never file positions.
 #[derive(Debug, Serialize, Deserialize)]
@@ -887,6 +909,8 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             total_lines: None,
             start_line: usize::from(page.page_lines > 0),
             end_line: page.page_lines,
+            next_start_line: None,
+            notice: None,
             byte_page: Some(page),
             content,
             content_sha256: None,
@@ -899,7 +923,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
         let start = args.start_line.unwrap_or(1);
-        let end = args.end_line.unwrap_or(total).min(total);
+        let mut end = args.end_line.unwrap_or(total).min(total);
 
         if start > total && total > 0 {
             return Err(format!(
@@ -909,9 +933,27 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
 
         let mut numbered_content = String::new();
         if total > 0 && start <= end {
+            let budget = MAX_DEFAULT_READ_BYTES - READ_METADATA_RESERVE_BYTES;
+            let mut used = 0;
             for (idx, line) in lines[start - 1..end].iter().enumerate() {
                 let line_num = start + idx;
-                numbered_content.push_str(&format!("{line_num:>5} | {line}\n"));
+                let numbered = format!("{line_num:>5} | {line}\n");
+                used += json_string_bytes(&numbered);
+                if args.end_line.is_none() && used > budget {
+                    if idx == 0 {
+                        let offset: usize = bytes
+                            .split_inclusive(|&b| b == b'\n')
+                            .take(start - 1)
+                            .map(<[u8]>::len)
+                            .sum();
+                        return Err(format!(
+                            "Line {start} alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Read part of it by bytes, for example offset={offset} and length=8192, or pass end_line={start} to read all of it."
+                        ));
+                    }
+                    end = line_num - 1;
+                    break;
+                }
+                numbered_content.push_str(&numbered);
             }
         }
         (total, start, end, numbered_content)
@@ -919,12 +961,20 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         (0, 0, 0, String::new())
     };
 
+    let next_start_line = (args.end_line.is_none() && end < total).then_some(end + 1);
+    let notice = next_start_line.map(|next| {
+        format!(
+            "Showing lines {start}-{end} of {total}: a read without end_line stops at {MAX_DEFAULT_READ_BYTES} bytes. The rest was not shown. Continue with start_line={next}, or use outline_file or search_code to find the lines you need and read them with start_line and end_line."
+        )
+    });
     Ok(ReadFileResult {
         path: args.path,
         total_lines: Some(total),
         byte_page: None,
         start_line: start,
         end_line: end,
+        next_start_line,
+        notice,
         content: numbered_content,
         content_sha256: Some(sha256_hex(&bytes)),
     })
@@ -4915,6 +4965,98 @@ mod tests {
             assert_eq!((empty.start_line, empty.end_line), (0, 0));
             assert!(empty.content.is_empty());
         }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_line_read_is_bounded_and_says_how_to_continue() {
+        let dir = std::env::temp_dir().join(format!("test_default_read_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let read = |path: &str, start_line, end_line| {
+            read_file(
+                ReadFileArgs {
+                    path: path.into(),
+                    start_line,
+                    end_line,
+                    offset: None,
+                    length: None,
+                },
+                &dir,
+            )
+        };
+        // Quotes and tabs double in size once the result is JSON, so they must count against the limit as sent.
+        let source: String = (1..=5_000)
+            .map(|n| format!("\tlet name_{n} = \"value {n}\";\n"))
+            .collect();
+        fs::write(dir.join("large.rs"), &source).unwrap();
+
+        // Following next_start_line returns every line exactly once, within the limit each time.
+        let mut next = Some(1);
+        let mut seen = String::new();
+        let mut reads = 0;
+        while let Some(start) = next {
+            let page = read("large.rs", (start > 1).then_some(start), None).unwrap();
+            assert!(serde_json::to_vec(&page).unwrap().len() <= MAX_DEFAULT_READ_BYTES);
+            assert_eq!(page.start_line, start);
+            assert_eq!(page.total_lines, Some(5_000));
+            assert_eq!(
+                page.content.lines().count(),
+                page.end_line - page.start_line + 1
+            );
+            // The digest still identifies the whole file, so edits after a partial read keep their conflict check.
+            assert_eq!(page.content_sha256, Some(sha256_hex(source.as_bytes())));
+            match page.next_start_line {
+                Some(line) => {
+                    assert_eq!(line, page.end_line + 1);
+                    let notice = page.notice.as_deref().unwrap();
+                    assert!(
+                        notice.contains(&format!("start_line={line}")) && notice.contains("5000"),
+                        "{notice}"
+                    );
+                }
+                None => assert!(page.notice.is_none() && page.end_line == 5_000),
+            }
+            seen.push_str(&page.content);
+            next = page.next_start_line;
+            reads += 1;
+        }
+        assert!(reads > 1);
+        let whole = read("large.rs", None, Some(5_000)).unwrap();
+        assert_eq!(seen, whole.content);
+        // An explicit end_line is the caller's choice and is honoured in full.
+        assert_eq!((whole.end_line, whole.next_start_line), (5_000, None));
+        assert!(whole.notice.is_none());
+
+        // A file that fits is returned whole, without the new fields.
+        fs::write(dir.join("small.rs"), "one\ntwo\n").unwrap();
+        let small = serde_json::to_value(read("small.rs", None, None).unwrap()).unwrap();
+        assert_eq!(small["end_line"], 2);
+        assert!(small.get("next_start_line").is_none() && small.get("notice").is_none());
+
+        // One line over the limit cannot be shown in part: the error names the byte range that reads it.
+        let long = "x".repeat(MAX_DEFAULT_READ_BYTES * 2);
+        fs::write(dir.join("minified.js"), format!("head\r\n{long}\ntail\n")).unwrap();
+        let first = read("minified.js", None, None).unwrap();
+        assert_eq!((first.end_line, first.next_start_line), (1, Some(2)));
+        let err = read("minified.js", Some(2), None).unwrap_err();
+        assert!(
+            err.contains("Line 2") && err.contains("offset=6") && err.contains("length"),
+            "{err}"
+        );
+        let page = read_file(
+            ReadFileArgs {
+                path: "minified.js".into(),
+                start_line: None,
+                end_line: None,
+                offset: Some(6),
+                length: Some(100),
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(page.content, format!("    1 | {}\n", "x".repeat(100)));
+        assert_eq!(read("minified.js", Some(3), None).unwrap().end_line, 3);
         fs::remove_dir_all(dir).unwrap();
     }
 
