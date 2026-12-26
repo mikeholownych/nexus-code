@@ -2287,7 +2287,7 @@ export class OperationRunner {
     for (const entry of this.git?.preservedWorktrees(unitIds) ?? []) {
       this.scheduler.emit(
         "WORKTREE_RETAINED",
-        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.reason === "dirty" ? "uncommitted changes" : "ignored files only"}).`,
+        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.detail ?? (entry.reason === "dirty" ? "uncommitted changes" : "ignored files only")}).`,
         { unitId: entry.unitId, detail: { worktree: entry.worktree, reason: entry.reason } },
       );
     }
