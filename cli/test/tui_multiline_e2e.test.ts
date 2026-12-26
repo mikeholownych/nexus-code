@@ -222,7 +222,8 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     const checks = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "gate.status");
     const commandsInOrder = recordedLines().map(line => JSON.parse(line));
     const submitIndex = commandsInOrder.findIndex(c => c.type === "prompt.submit");
-    assert.ok(checks.length >= 2, "startup and completed-turn gate checks are required");
+    // Startup asks once for hello and once more for the session snapshot that follows initialization; the turn asks once.
+    assert.ok(checks.length >= 2 && checks.length <= 3, `expected startup and completed-turn gate checks only, got ${checks.length}`);
     assert.equal(new Set(checks.map(c => c.id)).size, checks.length, "gate request IDs are unique");
     assert.ok(commandsInOrder.some((c, i) => c.type === "gate.status" && i < submitIndex), "startup gate check");
     assert.ok(commandsInOrder.some((c, i) => c.type === "gate.status" && i > submitIndex), "completed-turn gate check");
