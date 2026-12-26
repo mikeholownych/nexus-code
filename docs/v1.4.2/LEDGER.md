@@ -23,8 +23,8 @@ Operational record for the release drive. It complements [PLAN.md](PLAN.md), [DE
 |---|---|---|---|---|---|
 | A | Global unbounded execution | Remove default time and turn ceilings; keep explicit limits, stall detection, safety controls | MERGED | #1387 | Follow-ups from the review: concurrency cap or opt-in bounds at trigger approval, log keys dropped by the v26 migration, accumulate task time regardless of the limit, heartbeat for over-long calls, ladder for subagents |
 | B | `/goal` redesign (current state: [PLAN.md](PLAN.md), "Status on 26 December 2026") | GOAL1–4 | MERGED | #1392–#1394, #1528, #1530, #1531, #1539–#1541, #1546, #1604, #1605, #1609 | G01–G10 evidence on an installed release candidate |
-| C | Rules system (current state: PLAN.md) | RULES1–4 | PR OPEN | #1388, #1390, #1391 | Merged pure modules: discovery, `@import` expansion, YAML scope and activation. Next: wire into `git.ts` and `config.ts` (trust, availability, host scope), RULES3 budgets and compaction, RULES4 inspection, TOML `[rules]` |
-| D | 13 operator priorities (current state: PLAN.md) | C1–3, M1–3, DX1–4, Q1–3 | PR OPEN | #1398, #1399, #1416 | DM1 merged. Native C1 and C2 remain open. M1 and Q2 identities remain to be agreed |
+| C | Rules system (current state: PLAN.md) | RULES1–4 | PR OPEN | #1388, #1390, #1391, #1558, #1647 | RULES1 merged; RULES2–4 built in #1647. Next: review and merge #1647, then R01–R10 evidence |
+| D | 13 operator priorities (current state: PLAN.md) | C1–3, M1–3, DX1–4, Q1–3 | PR OPEN | #1398, #1399, #1416, #1647 | C1, M1, DX1, DX2 and Q2 built in #1647. Next: review and merge #1647, then the acceptance cases of all 13 priorities |
 | E | Desktop client | WP00–WP15 | Moved out of v1.4.2 | #1616, #1617, #1618, #1620 | Later release (owner decision, 26 December 2026) |
 | F | Defect remediation | 513 contracts (199 High, 284 Medium, 30 Low), 259 slices, 131 batches | IMPLEMENTING | See DEFECTS.csv | Merge the open fixes, then qualify an installed release candidate |
 | G | Integration and qualification | Compatibility, docs, installed matrix, review | NOT STARTED | — | Tracks READINESS.csv |
