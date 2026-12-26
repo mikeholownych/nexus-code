@@ -13,5 +13,10 @@
     "schema_version": 2,
     "schemaSha256": "f14a20df575659b42b4ed945c066ccb78e469b873c557d04165661ae6b95b25d",
     "note": "v1.4.2 makes execution limits optional. Bump to v2 because consumers can no longer assume a numeric ceiling or derived deadline."
+  },
+  {
+    "schema_version": 2,
+    "schemaSha256": "efb2ffff9653f8eb600549c0bc7472d5ee6cc039413a418829e40e4f20049eaa",
+    "note": "DR45: a start request's job `origin` gains the optional `instanceId` (see JOB_VERSIONS.json). Version stays 2 for the same reason."
   }
 ]
