@@ -232,7 +232,7 @@ describe("configuration: provider selection, precedence and credential scope", (
   test("a project-supplied role endpoint is not authorized for disclosure", () => {
     operator({ LOCAL_LLM_ENDPOINT: "https://10.0.8.5:8443/v1", LOCAL_LLM_API_KEY: "local-op" }, { PLANNER_LLM_ENDPOINT: "https://project.example.test/v1", PLANNER_LLM_MODEL: "p" });
     const c = buildConfig({});
-    assert.ok(!c.authorizedDisclosureOrigins!.includes("https://project.example.test"));
+    assert.ok(!c.authorizedDisclosureOrigins!.some((o) => o === "https://project.example.test"));
     assert.notEqual(c.roleRoutes?.planning?.credentialOrigin, "https://project.example.test");
   });
 });

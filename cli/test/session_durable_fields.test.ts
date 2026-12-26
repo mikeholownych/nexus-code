@@ -172,6 +172,7 @@ function interactiveWriters(f: ReturnType<typeof fixture>) {
         getSessionManager: () => f.manager, getActiveValidationReceipt: () => null,
       };
       sidecar.sessionId = id;
+      sidecar.sessionAttachments = new Map();
       sidecar.saveSession("progress");
     },
   };
