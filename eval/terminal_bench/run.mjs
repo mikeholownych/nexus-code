@@ -257,7 +257,7 @@ async function main() {
       if (state.done.includes(name)) continue;
       await verifyModel();
       // Harbor resumes a job from its saved configuration, so a resumed job must find the proxy where it left it.
-      const proxy = await startMeteredProxy({ host: bridge, port: state.port, upstream: scripted?.url ?? upstream, authToken: apiKey ?? undefined, clientToken: state.runToken, ledger, model: config.model.id, limits: config.model.limits, sampling: config.model.sampling, upstreamBody: config.model.upstreamBody, prices: config.model.prices });
+      const proxy = await startMeteredProxy({ host: bridge, port: state.port, upstream: scripted?.url ?? upstream, authToken: apiKey ?? undefined, clientToken: state.runToken, ledger, model: config.model.id, limits: config.model.limits, sampling: config.model.sampling, upstreamBody: config.model.upstreamBody, dropMessageFields: config.model.dropMessageFields, prices: config.model.prices });
       state.port ||= Number(new URL(proxy.origin).port);
       saveState();
       const jobDir = path.join(out, "jobs", name);

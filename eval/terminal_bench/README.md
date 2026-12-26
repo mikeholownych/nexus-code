@@ -37,7 +37,8 @@ interrupted run with the same settings.
 The local configuration takes the server's address from `LOCAL_LLM_ENDPOINT` and its key from `LOCAL_LLM_API_KEY`, and
 runs with `--budget-usd 0`. It names one model, not a routing alias, and pins the digest of its weights, which the
 server must report in its list of models. The run stops if the server starts to serve different weights. If the
-server uses a private certificate, set `NODE_EXTRA_CA_CERTS`. Its results are not comparable with published scores.
+server uses a private certificate, set `NODE_EXTRA_CA_CERTS`. That server refuses requests that return the model's
+earlier reasoning, which Goose sends and Nexus does not, so the proxy drops that field from both agents' requests. Its results are not comparable with published scores.
 
 Datasets, agents, Node and Harbor are pinned by digest or version.
 

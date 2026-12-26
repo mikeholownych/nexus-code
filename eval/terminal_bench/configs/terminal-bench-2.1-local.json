@@ -23,6 +23,9 @@
       "seed": 30
     },
     "upstreamBody": {},
+    "dropMessageFields": [
+      "reasoning_content"
+    ],
     "prices": {
       "input": 0,
       "output": 0

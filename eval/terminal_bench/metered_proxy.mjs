@@ -20,7 +20,7 @@ const BYTES_PER_TOKEN = 3;
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** The request every agent's request becomes. Returns the body and the names of the fields that had to change. */
-export function normaliseRequest(input, { model, limits, sampling, upstreamBody }) {
+export function normaliseRequest(input, { model, limits, sampling, upstreamBody, dropMessageFields = [] }) {
   const forced = { model, max_tokens: limits.output, ...sampling, ...upstreamBody };
   const body = {};
   const changed = [];
@@ -31,6 +31,12 @@ export function normaliseRequest(input, { model, limits, sampling, upstreamBody 
   for (const [key, value] of Object.entries(forced)) {
     if (JSON.stringify(input[key]) !== JSON.stringify(value)) changed.push(key);
     body[key] = value;
+  }
+  // Some servers refuse a whole request over a message field that only some agents send back.
+  for (const field of dropMessageFields) {
+    if (!body.messages?.some((m) => field in m)) continue;
+    body.messages = body.messages.map(({ [field]: _, ...rest }) => rest);
+    changed.push(`messages.${field}`);
   }
   if (body.stream) body.stream_options = { include_usage: true };
   return { body, changed };
@@ -109,7 +115,7 @@ function usageReader(streamed) {
  * Starts the proxy. `host` must be an address containers can reach (Docker's bridge address), never a public one.
  * `trials` in stats() is keyed by the trial name each agent appended to its token.
  */
-export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream, authToken, clientToken, ledger, model, limits, sampling = {}, upstreamBody = {}, prices, retries = 4, retryBaseMs = 1_000 }) {
+export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream, authToken, clientToken, ledger, model, limits, sampling = {}, upstreamBody = {}, dropMessageFields = [], prices, retries = 4, retryBaseMs = 1_000 }) {
   if (!clientToken) throw new Error("the metered proxy needs a client token");
   if (host === "0.0.0.0" || host === "::") throw new Error("the metered proxy must not listen on every interface");
   const target = new URL(upstream);
@@ -175,7 +181,7 @@ export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream
 
     const stats = trialStats(trial);
     stats.requests++;
-    const { body, changed } = normaliseRequest(input, { model, limits, sampling, upstreamBody });
+    const { body, changed } = normaliseRequest(input, { model, limits, sampling, upstreamBody, dropMessageFields });
     for (const key of changed) stats.overwritten[key] = (stats.overwritten[key] ?? 0) + 1;
     const payload = Buffer.from(JSON.stringify(body));
     const estimatedInput = Math.ceil(payload.length / BYTES_PER_TOKEN);

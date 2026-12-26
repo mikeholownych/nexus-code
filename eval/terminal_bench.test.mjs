@@ -45,6 +45,16 @@ test("both agents' requests become the same request, and each overwritten field 
   assert.deepEqual(a.changed.sort(), ["max_completion_tokens", "max_tokens", "model", "provider", "seed", "temperature", "top_p"]);
 });
 
+test("a message field the server refuses is dropped for every agent and counted", () => {
+  const history = [{ role: "user", content: "hi" }, { role: "assistant", content: "a", reasoning_content: "why" }];
+  const on = { ...settings, dropMessageFields: ["reasoning_content"] };
+  const { body, changed } = normaliseRequest({ messages: history }, on);
+  assert.deepEqual(body.messages, [{ role: "user", content: "hi" }, { role: "assistant", content: "a" }]);
+  assert.ok(changed.includes("messages.reasoning_content"));
+  assert.ok(!normaliseRequest({ messages: history.slice(0, 1) }, on).changed.includes("messages.reasoning_content"));
+  assert.deepEqual(normaliseRequest({ messages: history }, settings).body.messages, history);
+});
+
 test("cost uses the upstream's figure, else the prices with cached input discounted", () => {
   assert.equal(costOf({ cost: 0.5, prompt_tokens: 1e6 }, prices), 0.5);
   assert.equal(costOf({ prompt_tokens: 1e6, prompt_tokens_details: { cached_tokens: 5e5 }, completion_tokens: 1e6 }, prices), 0.5 + 0.05 + 2);
