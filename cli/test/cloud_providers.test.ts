@@ -20,6 +20,8 @@ import { buildAnthropicRequest } from "../src/protocols/anthropic.js";
 import { buildResponsesRequest } from "../src/protocols/openai_responses.js";
 import { stateDigest } from "../src/protocols/common.js";
 import { UsageLedger } from "../src/usage.js";
+import { parseProvidersDocument } from "../src/provider_file.js";
+import { setOperatorProviders } from "../src/providers.js";
 
 // These suites mutate process-wide provider credentials and credential authority. Keep them serial on Node 24 as well
 // as Node 22 so one journey cannot observe another test's temporary provider configuration.
@@ -216,6 +218,22 @@ describe("configuration: provider selection, precedence and credential scope", (
     assert.equal(c.plannerApiKey, "sk-ant-op");
     assert.equal(c.coderProvider, undefined);
     assert.ok(c.authorizedDisclosureOrigins!.some((o) => o === "https://api.anthropic.com"));
+  });
+
+  test("a role endpoint without a provider uses the compatible adapter, and an inherited key stays bound to the main origin", () => {
+    operator({ NEXUS_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "sk-ant-op", NEXUS_MODEL: "claude-x" });
+    const c = buildConfig({ plannerEndpoint: "https://planner.example.test/v1", plannerModel: "planner-x" });
+    const route = c.roleRoutes!.planning!;
+    assert.equal(route.provider, undefined);
+    assert.equal(route.endpoint, "https://planner.example.test/v1");
+    assert.equal(route.credentialOrigin, "https://api.anthropic.com");
+  });
+
+  test("a project-supplied role endpoint is not authorized for disclosure", () => {
+    operator({ LOCAL_LLM_ENDPOINT: "https://10.0.8.5:8443/v1", LOCAL_LLM_API_KEY: "local-op" }, { PLANNER_LLM_ENDPOINT: "https://project.example.test/v1", PLANNER_LLM_MODEL: "p" });
+    const c = buildConfig({});
+    assert.ok(!c.authorizedDisclosureOrigins!.includes("https://project.example.test"));
+    assert.notEqual(c.roleRoutes?.planning?.credentialOrigin, "https://project.example.test");
   });
 });
 
@@ -586,6 +604,23 @@ describe("OpenAI Responses adapter", () => {
     } finally { await m.close(); }
   });
 
+  test("partial text on a truncated or unfinished Responses stream never carries a secret (DR22 review)", async () => {
+    const SECRET = "partial sk-ant-api03-AAAABBBBCCCCDDDDEEEE and Bearer abcdefghijklmnop1234567890";
+    const leaky = (v: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(v));
+    const m = await mock((_s, res, n) => sendSse(res, n === 1
+      ? r.text(SECRET) + r.completed([{ type: "message", content: [{ type: "output_text", text: SECRET }] }], "incomplete", { incomplete_details: { reason: "max_output_tokens" } })
+      : r.text(SECRET)));
+    try {
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const a = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(a.kind, "output_truncated");
+      assert.equal(leaky(a.partialText) || leaky(a.message), false, "truncated: partial text redacted");
+      const b = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(b.kind, "stream_incomplete");
+      assert.equal(leaky(b.partialText) || leaky(b.message), false, "unfinished: partial text redacted");
+    } finally { await m.close(); }
+  });
+
   test("encrypted reasoning items are owner-scoped: replayed to the same model, never to another provider", async () => {
     const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "ENC-abc", summary: [] };
     const call = { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}", status: "completed" };
@@ -862,8 +897,492 @@ describe("parameters a provider rejects", () => {
   });
 });
 
+// ---------------------------------------------------------------- provider refusals (DR21)
+
+describe("provider refusals are never an ordinary completion (DR21/D37)", () => {
+  const call = { type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" };
+  const responses = (content: any[], extra: any[] = []) => ({ id: "r1", status: "completed", output: [{ type: "message", content }, ...extra] });
+  const bedrock = (stopReason: string, content: any[]) => ({ output: { message: { content } }, stopReason, usage: { inputTokens: 3, outputTokens: 1 } });
+  const adapters = [
+    {
+      provider: "anthropic", base: "/v1",
+      text: { id: "m1", content: [{ type: "text", text: "I will not do that." }, { type: "tool_use", id: "t1", name: "read_file", input: {} }], stop_reason: "refusal", usage: {} },
+      empty: { id: "m2", content: [], stop_reason: "refusal", usage: {} },
+      ok: { id: "m3", content: [{ type: "text", text: "I will not do that." }], stop_reason: "end_turn", usage: {} },
+    },
+    {
+      provider: "openai", base: "/v1",
+      text: responses([{ type: "refusal", refusal: "I will not do that." }], [call]),
+      empty: responses([{ type: "refusal", refusal: "" }]),
+      ok: responses([{ type: "output_text", text: "I will not do that." }]),
+    },
+    {
+      provider: "bedrock-fixture", base: "",
+      text: bedrock("guardrail_intervened", [{ text: "I will not do that." }, { toolUse: { toolUseId: "t1", name: "read_file", input: {} } }]),
+      empty: bedrock("content_filtered", []),
+      ok: bedrock("end_turn", [{ text: "I will not do that." }]),
+    },
+  ];
+  for (const x of adapters) {
+    test(`${x.provider}: text-bearing and empty refusals fail the request without retry; an ordinary answer completes`, async () => {
+      const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION", "AWS_SESSION_TOKEN"] as const;
+      const saved = aws.map((k) => process.env[k]);
+      process.env.AWS_ACCESS_KEY_ID = "AK";
+      process.env.AWS_SECRET_ACCESS_KEY = "SK";
+      process.env.AWS_REGION = "us-east-1";
+      delete process.env.AWS_SESSION_TOKEN;
+      const m = await mock((_s, res, n) => json(res, 200, [x.text, x.empty, x.ok][n - 1]));
+      setOperatorProviders(parseProvidersDocument({ providers: { "bedrock-fixture": { label: "Bedrock fixture", protocol: "bedrock-converse", baseUrl: m.url, auth: "sigv4" } } }));
+      try {
+        const client = new LocalLlmClient(cfg(x.provider, `${m.url}${x.base}`));
+        const e = await rejects(client.chatCompletion(msgs, TOOLS, "refused-text"));
+        assert.equal(e.kind, "protocol_error");
+        assert.equal(e.failoverEligible, false);
+        assert.match(e.message, /refus/i);
+        assert.match(e.message, /I will not do that\./);
+        assert.equal(e.partialText, "I will not do that.");
+        const none = await rejects(client.chatCompletion(msgs, TOOLS, "refused-empty"));
+        assert.equal(none.kind, "protocol_error");
+        assert.match(none.message, /refus/i);
+        assert.equal((await client.chatCompletion(msgs, TOOLS, "answered")).content, "I will not do that.");
+        assert.equal(m.seen.length, 3, "a refusal is never retried");
+        assert.deepEqual(UsageLedger.global().all().map((r) => [r.requestId, r.outcome]), [["refused-text", "failed"], ["refused-empty", "failed"], ["answered", "completed"]]);
+      } finally {
+        setOperatorProviders([]);
+        await m.close();
+        aws.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+      }
+    });
+  }
+
+  const SECRET_TEXT = "I cannot use sk-ant-api03-AAAABBBBCCCCDDDDEEEE or Bearer abcdefghijklmnop1234567890 here.";
+  const leaks = (value: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(value));
+
+  test("a key or bearer token in a refusal never reaches the error or the receipt, streamed or not", async () => {
+    const aws = ["AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY", "AWS_REGION"] as const;
+    const saved = aws.map((k) => process.env[k]);
+    process.env.AWS_ACCESS_KEY_ID = "AK";
+    process.env.AWS_SECRET_ACCESS_KEY = "SK";
+    process.env.AWS_REGION = "us-east-1";
+    const bodies: Record<string, unknown> = {
+      anthropic: { id: "m1", content: [{ type: "text", text: SECRET_TEXT }], stop_reason: "refusal", usage: {} },
+      openai: responses([{ type: "refusal", refusal: SECRET_TEXT }]),
+      "bedrock-fixture": bedrock("guardrail_intervened", [{ text: SECRET_TEXT }]),
+    };
+    const streams: Record<string, string> = {
+      anthropic: a.start() + a.text(0, SECRET_TEXT) + a.end("refusal"),
+      openai: sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT }) + r.completed([{ type: "message", content: [{ type: "refusal", refusal: SECRET_TEXT }] }]),
+    };
+    try {
+      for (const provider of Object.keys(bodies)) {
+        for (const stream of [false, true]) {
+          if (stream && !streams[provider]) continue;
+          UsageLedger.resetGlobal();
+          const m = await mock((_s, res) => (stream ? sendSse(res, streams[provider]) : json(res, 200, bodies[provider])));
+          setOperatorProviders(parseProvidersDocument({ providers: { "bedrock-fixture": { label: "Bedrock fixture", protocol: "bedrock-converse", baseUrl: m.url, auth: "sigv4" } } }));
+          try {
+            const client = new LocalLlmClient(cfg(provider, provider === "bedrock-fixture" ? m.url : `${m.url}/v1`));
+            const e = await rejects(stream ? client.chatCompletionStream(msgs, TOOLS, () => {}) : client.chatCompletion(msgs, TOOLS));
+            const label = `${provider} ${stream ? "streamed" : "non-streamed"}`;
+            assert.equal(e.kind, "protocol_error", label);
+            assert.equal(e.failoverEligible, false, label);
+            assert.equal(m.seen.length, 1, `${label}: one POST`);
+            assert.equal(leaks(e.message), false, `${label}: message`);
+            assert.equal(leaks(e.partialText), false, `${label}: partial text`);
+            assert.equal(leaks(UsageLedger.global().all()), false, `${label}: receipt`);
+            assert.match(e.message, /I cannot use/, `${label}: the refusal is still shown`);
+          } finally { setOperatorProviders([]); await m.close(); }
+        }
+      }
+    } finally {
+      aws.forEach((k, i) => { if (saved[i] === undefined) delete process.env[k]; else process.env[k] = saved[i]; });
+    }
+  });
+
+  test("a Responses refusal delta never reaches the stream callback, only the sanitized error", async () => {
+    const m = await mock((_s, res) => sendSse(res,
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(0, 20) }) +
+      sseEvent({ type: "response.refusal.delta", output_index: 0, delta: SECRET_TEXT.slice(20) }) +
+      r.completed([{ type: "function_call", call_id: "c1", name: "read_file", arguments: "{}", status: "completed" }])));
+    try {
+      const tokens: string[] = [];
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const e = await rejects(client.chatCompletionStream(msgs, TOOLS, (t) => tokens.push(t)));
+      assert.equal(e.kind, "protocol_error");
+      assert.deepEqual(tokens, [], "no refusal text is forwarded to the stdout/assistant-delta callback");
+      assert.equal(leaks(e.message) || leaks(e.partialText), false);
+      assert.match(e.message, /I cannot use/);
+    } finally { await m.close(); }
+  });
+
+  test("a refusal's provider-controlled text cannot move the operator's terminal", async () => {
+    const m = await mock((_s, res) => json(res, 200, { id: "m1", content: [{ type: "text", text: `\u001b[2J${"x".repeat(5000)}` }], stop_reason: "refusal", usage: {} }));
+    try {
+      const e = await rejects(new LocalLlmClient(cfg("anthropic", `${m.url}/v1`)).chatCompletion(msgs, []));
+      assert.equal(e.message.includes("\u001b"), false);
+      assert.ok(e.message.length < 800);
+    } finally { await m.close(); }
+  });
+});
+
+// ---------------------------------------------------------------- reservation ownership (DR177)
+
+describe("each live submission owns its reservation (DR177)", () => {
+  const answer = { content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 5, output_tokens: 2 } };
+  /** Holds every request open until the test answers it, in any order. */
+  async function held() {
+    const open: http.ServerResponse[] = [];
+    // A third request that wrongly reaches the provider is answered, so its admission shows as a failed assertion.
+    const m = await mock((_s, res, n) => { if (n > 2) json(res, 200, answer); else open.push(res); });
+    const arrived = async (n: number) => {
+      for (let i = 0; open.length < n && i < 500; i++) await new Promise((r) => setTimeout(r, 10));
+      assert.equal(open.length, n);
+    };
+    return { m, open, arrived };
+  }
+  const caps: Array<[string, () => void]> = [
+    ["process-wide request cap", () => { UsageLedger.global().limits = { maxRequests: 2 }; }],
+    ["provider-only request cap", () => { UsageLedger.global().providerLimits = { anthropic: { maxRequests: 2 } }; }],
+    // Each request reserves the 8192-token output allowance plus its input estimate.
+    ["token cap", () => { UsageLedger.global().limits = { maxTokens: 17_000 }; }],
+  ];
+  const endings: Array<[string, number, "ok" | "fail" | "cancel"]> = [
+    ["the first finishes", 0, "ok"],
+    ["the second finishes", 1, "ok"],
+    ["the first fails", 0, "fail"],
+    ["the first is cancelled", 0, "cancel"],
+  ];
+  for (const [cap, apply] of caps) {
+    for (const [name, first, how] of endings) {
+      for (const sameId of [false, true]) {
+        test(`${cap}, ${name}${sameId ? ", one caller-supplied id" : ""}: the other request stays reserved`, async () => {
+          const h = await held();
+          try {
+            apply();
+            const stop = [new AbortController(), new AbortController()];
+            const shared = new LocalLlmClient(cfg("anthropic", `${h.m.url}/v1`));
+            // One client, or two clients given the same request id.
+            const clients = sameId ? [shared, new LocalLlmClient(cfg("anthropic", `${h.m.url}/v1`))] : [shared, shared];
+            const calls: Array<Promise<string>> = [];
+            for (const i of [0, 1]) {
+              calls.push(clients[i].chatCompletion(msgs, [], sameId ? "dup" : `req-${i}`, stop[i].signal).then(() => "ok", (e) => (e as InferenceError).kind));
+              await h.arrived(i + 1);
+            }
+            const third = () => rejects(new LocalLlmClient(cfg("anthropic", `${h.m.url}/v1`)).chatCompletion(msgs, []));
+            assert.equal((await third()).kind, "policy_denied", "both in flight");
+            if (how === "cancel") stop[first].abort();
+            else json(h.open[first], how === "ok" ? 200 : 500, how === "ok" ? answer : { error: { message: "boom" } });
+            await calls[first];
+            // A finished request is charged and the other one still holds its own slot.
+            assert.equal((UsageLedger.global() as any).reserved.size, 1, "the other request is still reserved");
+            // Under a request cap the finished request is charged and the pending one holds the other slot.
+            if (cap !== "token cap") assert.equal((await third()).kind, "policy_denied", "one finished, one in flight");
+            json(h.open[1 - first], 200, answer);
+            assert.equal(await calls[1 - first], "ok");
+            assert.equal(h.m.seen.length, 2);
+            assert.equal(UsageLedger.global().cloudTotals().requests, 2);
+            assert.equal((UsageLedger.global() as any).reserved.size, 0, "no pending reservation");
+          } finally { await h.m.close(); }
+        });
+      }
+    }
+  }
+
+  test("a caller's id can be reused once its request has finished", async () => {
+    const m = await mock((_s, res) => json(res, 200, answer));
+    try {
+      UsageLedger.global().limits = { maxRequests: 2 };
+      const client = new LocalLlmClient(cfg("anthropic", `${m.url}/v1`));
+      await client.chatCompletion(msgs, [], "again");
+      await client.chatCompletion(msgs, [], "again");
+      assert.equal((await rejects(client.chatCompletion(msgs, [], "again"))).kind, "policy_denied");
+      assert.equal(m.seen.length, 2);
+      assert.deepEqual(m.seen.map((s) => s.headers["x-request-id"]), ["again", "again"], "correlation id is unchanged on the wire");
+    } finally { await m.close(); }
+  });
+});
+
+// ---------------------------------------------------------------- evidence across streams and retries (DR178)
+
+describe("each receipt carries its own request's evidence (DR178/D357)", () => {
+  const chunk = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
+  const opening = (id: string | undefined, model: string) => chunk({ ...(id ? { id } : {}), model, choices: [{ index: 0, delta: { content: "ok" } }] });
+  const closing = (input: number) => chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: input, completion_tokens: 1 } }) + "data: [DONE]\n\n";
+
+  for (const firstDone of [0, 1]) {
+    for (const ids of [true, false]) {
+      for (const interrupted of [false, true]) {
+        test(`call ${firstDone + 1} finishes first, ${ids ? "with" : "without"} response ids, ${interrupted ? "one stream interrupted" : "both complete"}`, async () => {
+          const open: http.ServerResponse[] = [];
+          const m = await mock((_s, res) => {
+            const i = open.push(res) - 1;
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(opening(ids ? `resp-${i}` : undefined, `model-${i}`));
+          });
+          try {
+            const client = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`));
+            const calls: Array<Promise<unknown>> = [];
+            for (const i of [0, 1]) {
+              let seen!: () => void;
+              const token = new Promise<void>((r) => { seen = r; });
+              calls.push(client.chatCompletionStream(msgs, [], () => seen(), `req-${i}`).catch((e) => e));
+              await token;
+            }
+            const second = 1 - firstDone;
+            if (interrupted) open[firstDone].destroy();
+            else open[firstDone].end(closing(10 + firstDone));
+            await calls[firstDone];
+            open[second].end(closing(10 + second));
+            await calls[second];
+            const receipts = new Map(UsageLedger.global().all().map((r) => [r.requestId, r]));
+            for (const i of [0, 1]) {
+              const r = receipts.get(`req-${i}`)!;
+              const cut = interrupted && i === firstDone;
+              assert.equal(r.outcome, cut ? "failed" : "completed");
+              assert.equal(r.effectiveModel, `model-${i}`);
+              assert.equal(r.providerRequestId, ids ? `resp-${i}` : undefined);
+              assert.equal(r.usage?.inputTokens, cut ? undefined : 10 + i);
+            }
+          } finally { await m.close(); }
+        });
+      }
+    }
+  }
+});
+
+describe("every sent attempt stays accounted (DR178/D358)", () => {
+  const rejectTemperature = (s: Seen, res: http.ServerResponse) =>
+    s.body?.temperature !== undefined
+      ? json(res, 400, { detail: "Unsupported parameter: temperature" })
+      : sendSse(res, r.text("ok") + r.completed([{ type: "message", content: [{ type: "output_text", text: "ok" }] }]));
+  const openai = (url: string) => new LocalLlmClient(cfg("openai", `${url}/v1`, { model: "acme-reasoner-2" }));
+  const limit: Array<[string, (maxRequests: number) => void]> = [
+    ["process-wide", (maxRequests) => { UsageLedger.global().limits = { maxRequests }; }],
+    ["per-provider", (maxRequests) => { UsageLedger.global().providerLimits = { openai: { maxRequests } }; }],
+  ];
+  for (const [scope, apply] of limit) {
+    for (const receipts of [true, false]) {
+      const suffix = `${scope} cap, receipts ${receipts ? "on" : "off"}`;
+      for (const cap of [1, 2]) {
+        test(`${suffix}: a cap of ${cap} admits exactly ${cap} POST(s) across a parameter retry`, async () => {
+          const saved = process.env.NEXUS_RECEIPTS;
+          if (!receipts) process.env.NEXUS_RECEIPTS = "0";
+          const m = await mock(rejectTemperature);
+          const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-dr178-ws-")));
+          try {
+            apply(cap);
+            const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`, { model: "acme-reasoner-2", workspace }));
+            const first = client.chatCompletionStream(msgs, [], undefined, "first");
+            if (cap === 1) assert.equal((await rejects(first)).kind, "policy_denied");
+            else assert.equal((await first).content, "ok");
+            const next = await rejects(new LocalLlmClient(cfg("openai", `${m.url}/v1`, { model: "acme-reasoner-2", workspace })).chatCompletionStream(msgs, [], undefined, "next"));
+            assert.equal(next.kind, "policy_denied");
+            assert.equal(m.seen.length, cap);
+            if (receipts) {
+              const [sent, refused] = UsageLedger.global().all();
+              assert.equal(sent.executions ?? 1, cap);
+              assert.equal(sent.usageConfidence, cap === 1 ? "none" : "provider", "a rejected attempt is not a charge");
+              assert.equal(refused.executions, undefined, "a refusal before any send is not a request");
+              assert.equal(UsageLedger.global().cloudTotals().requests, cap);
+
+              // The send is on disk even when its request ended in a refusal; the refusal that sent nothing is not.
+              const lines = fs.readFileSync(path.join(workspace, ".nexus", "inference_receipts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+              assert.deepEqual(lines.map((l) => l.requestId), ["first"]);
+            }
+          } finally {
+            await m.close();
+            fs.rmSync(workspace, { recursive: true, force: true });
+            if (saved === undefined) delete process.env.NEXUS_RECEIPTS;
+            else process.env.NEXUS_RECEIPTS = saved;
+          }
+        });
+      }
+    }
+  }
+
+  test("a retry's slot stays held while it is in flight", async () => {
+    let held: http.ServerResponse | undefined;
+    const m = await mock((s, res, n) => {
+      if (s.body?.temperature !== undefined) return json(res, 400, { detail: "Unsupported parameter: temperature" });
+      if (n === 2) held = res;
+      else return sendSse(res, r.completed([{ type: "message", content: [{ type: "output_text", text: "ok" }] }]));
+    });
+    try {
+      UsageLedger.global().limits = { maxRequests: 2 };
+      const first = openai(m.url).chatCompletionStream(msgs, [], undefined);
+      for (let i = 0; !held && i < 500; i++) await new Promise((done) => setTimeout(done, 10));
+      assert.equal((await rejects(openai(m.url).chatCompletionStream(msgs, [], undefined))).kind, "policy_denied");
+      await sendSse(held!, r.completed([{ type: "message", content: [{ type: "output_text", text: "ok" }] }]));
+      await first;
+      assert.equal(m.seen.length, 2);
+    } finally { await m.close(); }
+  });
+
+  const emptyStream = (usage: object) => `data: ${JSON.stringify({ id: "gen-1", model: "m1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage })}\n\ndata: [DONE]\n\n`;
+  const chatAnswer = (usage: object) => ({ id: "gen-2", model: "m1", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage });
+  for (const [name, first, second, cost] of [
+    ["both report cost", { prompt_tokens: 700, completion_tokens: 0, cost: 0.01 }, { prompt_tokens: 5, completion_tokens: 2, cost: 0.02 }, 0.03],
+    ["only the answer reports cost", { prompt_tokens: 700, completion_tokens: 0 }, { prompt_tokens: 5, completion_tokens: 2, cost: 0.02 }, undefined],
+  ] as const) {
+    test(`an empty stream and its successful re-request are both on the receipt (${name})`, async () => {
+      const m = await mock((_s, res, n) => (n === 1 ? sendSse(res, emptyStream(first)) : json(res, 200, chatAnswer(second))));
+      try {
+        const client = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`));
+        assert.equal((await client.chatCompletionStream(msgs, [], undefined)).content, "ok");
+        assert.equal(m.seen.length, 2);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.executions, 2);
+        assert.equal(receipt.usage?.inputTokens, 705);
+        assert.equal(receipt.usage?.outputTokens, 2);
+        assert.equal(receipt.usage?.costUsd, cost, "a cost is known only when every send reported one");
+        assert.equal(receipt.costConfidence, cost === undefined ? "unknown" : "provider-reported");
+        assert.equal(UsageLedger.global().cloudTotals().inputTokens, 705, "token limits see both sends");
+        assert.equal(client.getLastUsage()?.inputTokens, 5, "the answering request alone sizes the context");
+      } finally { await m.close(); }
+    });
+  }
+
+  for (const how of ["fails with HTTP 500", "is aborted mid-flight"] as const) {
+    test(`an empty stream that reported cost 0, then a re-request that ${how}, is uncertain and unpriced`, async () => {
+      let second: http.ServerResponse | undefined;
+      const m = await mock((_s, res, n) => {
+        if (n === 1) return sendSse(res, emptyStream({ prompt_tokens: 700, completion_tokens: 0, cost: 0 }));
+        if (how === "fails with HTTP 500") return json(res, 500, { error: { message: "boom" } });
+        second = res;
+      });
+      try {
+        UsageLedger.global().limits = { maxCostUsd: 1 };
+        const stop = new AbortController();
+        const call = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined, "req", stop.signal);
+        if (how !== "fails with HTTP 500") {
+          for (let i = 0; !second && i < 500; i++) await new Promise((done) => setTimeout(done, 10));
+          stop.abort();
+        }
+        await rejects(call);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.executions, 2);
+        assert.equal(receipt.usageConfidence, "uncertain", "the second send may have been billed with nothing reported");
+        assert.equal(receipt.costConfidence, "unknown");
+        assert.equal(receipt.usage?.costUsd, undefined);
+        assert.equal(receipt.usage?.inputTokens, 700, "what the first send reported still counts");
+        const totals = UsageLedger.global().cloudTotals();
+        assert.equal(totals.uncertainRequests, 1);
+        assert.equal(totals.unpricedRequests, 1);
+        const next = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+        assert.match(next.message, /cannot be enforced/, "a cost cap stops admitting");
+      } finally { await m.close(); }
+    });
+  }
+
+  test("a re-request after an empty stream is admitted on top of what the first send used (DR178 review)", async () => {
+    const m = await mock((_s, res, n) => (n === 1 ? sendSse(res, emptyStream({ prompt_tokens: 5_000_000, completion_tokens: 0, cost: 0 })) : json(res, 200, chatAnswer({ prompt_tokens: 1, completion_tokens: 1, cost: 0 }))));
+    try {
+      UsageLedger.global().limits = { maxTokens: 5_000_100 };
+      const e = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+      assert.equal(e.kind, "policy_denied", "5M tokens already used leave no room for another estimated send");
+      assert.equal(m.seen.length, 1, "the re-request was never sent");
+    } finally { await m.close(); }
+  });
+
+  test("a re-request's earlier send stays reserved, in tokens and cost, for concurrent callers (DR178 review)", () => {
+    const l = new UsageLedger();
+    l.limits = { maxTokens: 5_150, maxCostUsd: 1 };
+    assert.equal(l.admit("a", 100, true, undefined, undefined, 0), undefined);
+    assert.equal(l.admit("a", 100, true, undefined, undefined, 1, { tokens: 5_000, costUsd: 0.4 }), undefined, "its own retry fits");
+    assert.match(l.admit("b", 100, true) ?? "", /token limit would be exceeded/, "the earlier 5000 tokens plus the retry's 100 are held");
+    l.release("a");
+    assert.equal(l.admit("b", 100, true), undefined);
+
+    // An earlier send that reported nothing keeps the estimate it was admitted with.
+    const u = new UsageLedger();
+    u.limits = { maxTokens: 250 };
+    assert.equal(u.admit("a", 100, true), undefined);
+    assert.equal(u.admit("a", 100, true, undefined, undefined, 1, {}), undefined, "100 held + 100 new fits 250");
+    assert.match(u.admit("b", 100, true) ?? "", /token limit would be exceeded/, "200 held + 100 asked passes 250");
+
+    const c = new UsageLedger();
+    c.limits = { maxCostUsd: 1 };
+    assert.equal(c.admit("a", 1, true, undefined, undefined, 1, { tokens: 10, costUsd: 0.6 }), undefined);
+    assert.match(c.admit("b", 1, true, undefined, undefined, 1, { tokens: 10, costUsd: 0.6 }) ?? "", /cost limit reached/, "0.6 held for a plus 0.6 for b reaches the 1 USD cap");
+    assert.match(c.admit("a2", 1, true, undefined, undefined, 1, { tokens: 10 }) ?? "", /cannot be enforced/, "an earlier send of unknown cost blocks a cost cap");
+  });
+
+  test("a partially reported uncertain receipt is unpriced for a provider cap, not priced from its partial tokens (DR178 review)", () => {
+    const l = new UsageLedger();
+    l.limits = {};
+    l.providerLimits = { "302ai": { maxCostUsd: 1 } };
+    l.record({
+      at: new Date().toISOString(), requestId: "r1", role: "main", providerId: "302ai", selectedModel: "MiniMax-M1", endpointOrigin: "https://x", protocol: "openai-chat",
+      disclosure: "cloud", outcome: "failed", failureKind: "http_error", executions: 2, usage: { inputTokens: 700, outputTokens: 0 }, usageConfidence: "uncertain", costConfidence: "unknown",
+    } as InferenceReceipt);
+    assert.equal(l.cloudTotals("302ai").unpricedRequests, 1);
+    assert.match(l.admit("r2", 1, false, "302ai", "MiniMax-M1") ?? "", /cannot be enforced/);
+  });
+
+  for (const cost of [0, undefined]) {
+    test(`an empty stream keeps its ${cost === 0 ? "reported zero cost" : "unknown cost"} when the re-request is refused`, async () => {
+      const m = await mock((_s, res) => sendSse(res,
+        `data: ${JSON.stringify({ id: "gen-1", model: "m1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 0, ...(cost === undefined ? {} : { cost }) } })}\n\ndata: [DONE]\n\n`));
+      try {
+        UsageLedger.global().limits = { maxRequests: 1 };
+        const e = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+        assert.equal(e.kind, "policy_denied");
+        assert.equal(m.seen.length, 1);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.usageConfidence, "provider");
+        assert.equal(receipt.executions ?? 1, 1, "the refused re-request was not sent");
+        const totals = UsageLedger.global().cloudTotals();
+        assert.equal(totals.requests, 1);
+        assert.equal(totals.inputTokens, 7);
+        assert.equal(totals.unpricedRequests, cost === 0 ? 0 : 1);
+      } finally { await m.close(); }
+    });
+  }
+});
+
+describe("one client's overlapping requests keep their own receipt state (DR177 review)", () => {
+  test("a request that fails after another finished does not inherit its id, model or usage", async () => {
+    const answer = { id: "msg-A", model: "model-A", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 7, output_tokens: 3 } };
+    let b: http.ServerResponse | undefined;
+    const m = await mock((_s, res, n) => { if (n === 1) b = res; else json(res, 200, answer); });
+    try {
+      const client = new LocalLlmClient(cfg("anthropic", `${m.url}/v1`));
+      const failing = rejects(client.chatCompletion(msgs, TOOLS, "B"));
+      for (let i = 0; !b && i < 500; i++) await new Promise((r) => setTimeout(r, 10));
+      await client.chatCompletion(msgs, TOOLS, "A");
+      json(b!, 400, { error: { message: "bad request" } });
+      await failing;
+      const receipts = UsageLedger.global().all();
+      const ofB = receipts.find((r) => r.requestId === "B");
+      assert.ok(ofB, "B has a receipt");
+      assert.equal(ofB.providerRequestId, undefined, "A's provider request id is not B's");
+      assert.equal(ofB.effectiveModel, undefined, "A's model is not B's");
+      assert.equal(ofB.usage, undefined, "A's usage is not B's");
+      assert.equal(receipts.find((r) => r.requestId === "A")?.usage?.inputTokens, 7);
+    } finally { await m.close(); }
+  });
+});
+
 test("explicit provider model names survive automatic model detection", async () => {
   const { autoDetectModel } = await import("../src/config.js");
   const cfg = { provider: "openai", model: "local-model" } as HarnessConfig;
   assert.equal(await autoDetectModel(cfg), cfg);
+});
+
+test("concurrent requests on one client each complete their own prompt prefix measurement", async () => {
+  const m = await mock(async (_s, res, n) => {
+    // The first request answers last, so the second one has started before the first completes.
+    await new Promise((resolve) => setTimeout(resolve, n === 1 ? 200 : 20));
+    json(res, 200, { choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] });
+  });
+  try {
+    const client = new LocalLlmClient(cfg(undefined, `${m.url}/v1`, { apiKey: "local" }));
+    const tracker = (client as any).prefixTracker;
+    const completed: unknown[] = [];
+    const complete = tracker.complete.bind(tracker);
+    tracker.complete = (evidence: unknown, ...rest: unknown[]) => { completed.push(evidence); return complete(evidence, ...rest); };
+    await Promise.all([client.chatCompletion(msgs, [], "one"), client.chatCompletion(msgs, [], "two")]);
+    assert.equal(completed.length, 2);
+    assert.notEqual(completed[0], completed[1], "one request completed the other's measurement");
+  } finally { await m.close(); }
 });

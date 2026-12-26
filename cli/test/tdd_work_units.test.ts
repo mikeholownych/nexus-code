@@ -12,6 +12,7 @@ import type { WorkUnit } from "../src/core/operation.js";
 import type { ChatMessage } from "../src/types.js";
 import type { TurnResult } from "../src/core/turn.js";
 import { CandidateTracker } from "../src/core/candidate.js";
+import { hasChildMemoryContext } from "../src/core/child_memory.js";
 import { startGateway, makeRepo, type Reply } from "./helpers/fixtures.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { judgeWithoutCopy, snapshotTests, snapshotVerifierDefinition, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot } from "../src/core/independent_check.js";
@@ -208,6 +209,24 @@ test("TDD work unit runs RED before GREEN and keeps RED evidence outside the con
   const saved = JSON.parse(fs.readFileSync(sidecar, "utf8"));
   assert.equal(saved.command, "npm test");
   assert.deepEqual(saved.tests, ["test/feature.test.ts"]);
+});
+
+test("both TDD phases run inside the unit's own memory snapshot, with the prompt rebuilt for it", async () => {
+  const ws = workspace();
+  const isolated: string[] = [];
+  const fake = fakeAgent({ ws, tasks: stateDir() });
+  const run = fake.agent.runTurn;
+  fake.agent.refreshMemoryPromptSection = () => { isolated.push(`refresh:${hasChildMemoryContext()}`); };
+  fake.agent.runTurn = (prompt: string) => { isolated.push(`turn:${hasChildMemoryContext()}`); return run(prompt); };
+  const executor = new AgentWorkUnitExecutor({
+    baseConfig: { sandbox: "auto", endpoint: "https://p1.test/v1", model: "m", workspace: ws, shell: "bash", maxSteps: 5, temperature: 0 } as any,
+    createAgent: () => fake.agent,
+    tdd: true,
+  });
+  assert.equal((await executor.run(unit(), resource, context())).kind, "completed");
+  assert.equal(isolated.filter((entry) => entry === "turn:true").length, 2);
+  assert.ok(isolated.every((entry) => entry.endsWith(":true")), isolated.join());
+  assert.equal(isolated[isolated.indexOf("turn:true") - 1], "refresh:true", "the RED prompt is rebuilt before its turn");
 });
 
 test("without the switch the unit runs exactly one ordinary turn", async () => {

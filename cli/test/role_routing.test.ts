@@ -1,4 +1,5 @@
 import { test } from "node:test";
+import "./helpers/leak_guard.js";
 import assert from "node:assert/strict";
 import http, { type AddressInfo } from "node:http";
 import os from "node:os";
@@ -132,6 +133,31 @@ test("capacity admission is recomputed per role route while explicit limits rema
     await (agent as any).refreshCapabilities(coding, "coding role", true);
     assert.equal((agent as any).effectiveLimits().contextLimit, 6_000, "coding route capacity replaces planning route capacity");
     assert.equal((agent as any).effectiveLimits().outputAllowance, 800, "route switch must not loosen the explicit output limit");
+  } finally {
+    agent.shutdown();
+  }
+});
+
+test("an auxiliary role's limits apply to its own request only, also when that request fails", async () => {
+  const config: HarnessConfig = {
+    endpoint: "http://127.0.0.1:1234/v1", model: "main",
+    roleRoutes: { search: { provider: "compatible", endpoint: "https://search.example.test/v1", model: "search-v1" } },
+    authorizedDisclosureOrigins: ["https://search.example.test"],
+    workspace: os.tmpdir(), shell: "bash", maxSteps: 1, temperature: 0.1,
+  };
+  const agent = new AutonomousAgent(config, 0, { durable: false }) as any;
+  try {
+    const search = agent.getRoleClient("search");
+    const advertise = (contextLength: number) => async () => ({ state: "supported", advertised: { via: "catalog", contextLength, maxCompletionTokens: 1_000, tokenize: false } });
+    agent.client.discoverAdvertisement = advertise(64_000);
+    search.discoverAdvertisement = advertise(8_000);
+    await agent.refreshCapabilities(agent.client, "main", true);
+    assert.equal(agent.effectiveLimits().contextLimit, 64_000);
+    const inside = await agent.withRoleCapabilities(search, "search role", undefined, async () => agent.effectiveLimits().contextLimit);
+    assert.equal(inside, 8_000);
+    assert.equal(agent.effectiveLimits().contextLimit, 64_000);
+    await assert.rejects(agent.withRoleCapabilities(search, "search role", undefined, async () => { throw new Error("route down"); }), /route down/);
+    assert.equal(agent.effectiveLimits().contextLimit, 64_000);
   } finally {
     agent.shutdown();
   }

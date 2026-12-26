@@ -250,7 +250,7 @@ pub fn render_tool_card(
     true
 }
 
-fn truncate_label(label: &str, width: usize) -> String {
+pub(crate) fn truncate_label(label: &str, width: usize) -> String {
     if UnicodeWidthStr::width(label) <= width {
         return label.to_owned();
     }

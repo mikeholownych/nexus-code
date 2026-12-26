@@ -4,7 +4,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import test from "node:test";
 import { getProjectRules } from "../src/git.js";
-import { MAX_IMPORT_DEPTH } from "../src/project_rules.js";
+import { expandImports, MAX_IMPORT_DEPTH } from "../src/project_rules.js";
 
 function ws(files: Record<string, string>, tempRoot = os.tmpdir()): { dir: string; outside: string } {
   const base = fs.mkdtempSync(path.join(tempRoot, "rules-"));
@@ -121,4 +121,14 @@ test("a long run of @ characters is handled in linear time", () => {
   const t = Date.now();
   getProjectRules(dir, { trusted: true });
   assert.ok(Date.now() - t < 2000);
+});
+
+test("trimming an @ reference stays linear over a long punctuation run", () => {
+  const { dir } = ws({ "AGENTS.md": "" });
+  const content = `@${".".repeat(400_000)}x`;
+  const started = Date.now();
+  const { text } = expandImports(path.join(dir, "AGENTS.md"), content, dir, true);
+  assert.equal(text, content);
+  // Linear takes milliseconds; the backtracking pattern took minutes at this length.
+  assert.ok(Date.now() - started < 5_000);
 });

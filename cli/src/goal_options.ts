@@ -26,7 +26,7 @@ export const GOAL_USAGE = [
   "Usage: /goal [--verify <command>]... [--max-turns N] [--max-tokens N] [--timeout 30m] [--check-timeout 5m] [--time-limit minutes] [--] <objective>",
   "       --check-timeout requires at least one --verify command; verified goals need a branch checkout in Git",
   "       /goal status [id] | list | show <id>",
-  "       /goal pause [id] | resume [id] | cancel [id]",
+  "       /goal pause [id] | resume [id] [--retry | --rebaseline] | cancel [id]",
   "       /goal requirements [goal-id [unit-id]] | evidence [id]",
   "       /goal requirements accept <goal-id> <requirement-id> [<unit-id>]",
   "       /goal requirements descope <goal-id> <requirement-id> <reason>",
@@ -248,6 +248,12 @@ function subcommandUsage(name: string, words: readonly string[]): string | undef
     return (name === "show" && words.length !== 2) || words.length > 2 ? `Usage: /goal ${name}${name === "show" ? " <id>" : " [id]"}` : undefined;
   }
   if (name === "requirements") return requirementsUsage(words);
+  if (name === "resume") {
+    // `--retry` allows one more attempt after a stall; `--rebaseline` adopts the reviewed workspace as the new baseline.
+    const flags = words.slice(1).filter((word) => word.startsWith("--"));
+    const known = flags.every((flag) => flag === "--retry" || flag === "--rebaseline");
+    return known && flags.length <= 1 && words.length - flags.length <= 2 ? undefined : "Usage: /goal resume [id] [--retry | --rebaseline]";
+  }
   return words.length > 2 ? `Usage: /goal ${name} [id]` : undefined;
 }
 

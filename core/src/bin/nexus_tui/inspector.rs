@@ -239,7 +239,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
                     .map(|line| line.split(" · ").next().unwrap_or(line));
                 vec![fit_line(
                     vec![Span::raw(pause.map(str::to_owned).unwrap_or_else(|| {
-                        format!("Goal {} · {}", turns, goal.status)
+                        format!(
+                            "Goal {} · {}{}",
+                            turns,
+                            goal.status,
+                            if data.goal_stale { " · stale" } else { "" }
+                        )
                     }))],
                     inner.width,
                 )]

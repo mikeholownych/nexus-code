@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Command } from "commander";
 import * as fs from "node:fs";
 import * as http from "node:http";
 import * as os from "node:os";
@@ -9,7 +10,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { OperationStore } from "../src/core/operation_runner.js";
 import { newOperation } from "../src/core/operation.js";
 import { STALE_PAUSE_PREFIX } from "../src/core/driver_identity.js";
-import { OperationSpecError, validateOperationSpec } from "../src/operation_cli.js";
+import { OperationSpecError, registerOperationCommands, validateOperationSpec } from "../src/operation_cli.js";
 import { RustCoreBridge } from "../src/tools.js";
 import {
   snapshotTests,
@@ -744,4 +745,26 @@ test("explicit single-file Python verifier binds test, fixtures, and import guar
 
   fs.writeFileSync(path.join(root, ".github", "labels.json"), "[{\"tampered\":true}]\n");
   assert.equal(verifierDefinitionChangedSince(root, baseline), true);
+});
+
+test("operation status treats an ordinary operation whose id starts with goal- as an operation, not a goal", async (t) => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-op-goal-prefix-"));
+  t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
+  const store = new OperationStore(workspace);
+  const state = newOperation("goal-fixture", "ordinary work", [{ id: "only", title: "only", prompt: "do it" }], [], Date.now());
+  state.status = "COMPLETE";
+  store.save(state);
+  for (const args of [["goal-fixture"], []]) {
+    const lines: string[] = [];
+    const log = console.log;
+    console.log = (...values: unknown[]) => { lines.push(values.join(" ")); };
+    try {
+      const program = new Command();
+      registerOperationCommands(program);
+      await program.parseAsync(["operation", "status", ...args, "--workspace", workspace, "--json"], { from: "user" });
+    } finally { console.log = log; }
+    const parsed = JSON.parse(lines.join("\n")) as unknown;
+    const shown = (Array.isArray(parsed) ? parsed[0] : parsed) as { status: string; goalReason?: string };
+    assert.equal(shown.status, "COMPLETE", JSON.stringify(shown).slice(0, 300));
+  }
 });

@@ -322,6 +322,23 @@ test("initialize is answered per connection and never forwarded; a second one is
   assert.deepEqual(r.session.forwarded, []);
 });
 
+test("goal progress reaches only the clients that negotiated, starting with the current state", async () => {
+  const r = await rig();
+  r.session.goalStateLine = () => '{"v":1,"type":"session.state","goal":{"id":"goal-1"}}\n';
+  const legacy = await attached(r, "observe");
+  assert.equal(r.server.hasNegotiatedClient(), false);
+  const modern = await attached(r, "observe");
+  modern.send(JSON.stringify({ v: 1, type: "initialize", id: "i1", client: { name: "t", version: "1" } }));
+  await modern.until(() => modern.parsed().some((e) => e.goal), "the goal state after initialize");
+  assert.equal(r.server.hasNegotiatedClient(), true);
+  const before = { legacy: legacy.lines.length, modern: modern.lines.length };
+  r.server.broadcast('{"v":1,"type":"session.state"}\n', false, '{"v":1,"type":"session.state","goal":{"id":"goal-1","sequence":2}}\n');
+  await legacy.until(() => legacy.lines.length > before.legacy, "the broadcast");
+  await modern.until(() => modern.lines.length > before.modern, "the broadcast");
+  assert.equal(modern.parsed().at(-1).goal.sequence, 2);
+  assert.ok(legacy.parsed().every((e) => e.goal === undefined), "a client that never negotiated sees no goal field");
+});
+
 test("a bad command line gets BAD_REQUEST to its sender alone", async () => {
   const r = await rig();
   const controller = await attached(r, "control");

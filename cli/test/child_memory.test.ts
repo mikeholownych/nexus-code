@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { execFileSync } from "node:child_process";
@@ -11,6 +12,8 @@ import { KnowledgeSuggestions } from "../src/knowledge_suggestions.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { acquireFileGuard } from "../src/core/file_guard.js";
 import { captureChildMemory, assertChildMemoryCurrent, parseDistillation, withChildMemory, childMemoryPrompt, mergeChildFindings, childMemoryAllowsWrite } from "../src/core/child_memory.js";
+import { AgentWorkUnitExecutor } from "../src/core/operation_runner.js";
+import { RustCoreBridge } from "../src/tools.js";
 import { createManageKnowledgeHandler } from "../src/core/spine_handlers.js";
 
 function fixture(t: TestContext) {
@@ -159,4 +162,59 @@ test("child memory tools expose only the inherited projection and reject direct 
   });
   assert.equal(new KnowledgeGraph(workspace).get("child-write"), undefined);
   assert.ok(new KnowledgeGraph(workspace).get("layout"));
+});
+
+test("a delegate's file tools refuse the workspace's .nexus directory under any spelling", async t => {
+  const { workspace } = fixture(t);
+  fs.symlinkSync(".nexus", path.join(workspace, "alias"));
+  const bridge = new RustCoreBridge(workspace);
+  t.after(() => bridge.shutdown());
+  const child = captureChildMemory(workspace, "researcher");
+  await withChildMemory(child, async () => {
+    for (const target of [".nexus/knowledge.json", "./src/../.nexus", ".NEXUS/knowledge.json", path.join(workspace, ".nexus"), "alias/knowledge.json"]) {
+      const result = await bridge.executeTool("read_file", { path: target });
+      assert.equal(result.success, false, target);
+      assert.match(result.error ?? "", /Child memory isolation/, target);
+    }
+    const batch = await bridge.executeTool("batch_read", { paths: ["file.txt", ".nexus/knowledge.json"] });
+    assert.match(batch.error ?? "", /Child memory isolation/);
+    const own = await bridge.executeTool("read_file", { path: "file.txt" });
+    assert.doesNotMatch(own.error ?? "", /Child memory isolation/);
+  });
+});
+
+test("a specialist reports findings beside its required result, not instead of it", async t => {
+  const { workspace } = fixture(t);
+  new KnowledgeGraph(workspace).set("scoped", "src holds the parser", "architecture", { tags: ["path:src"] });
+  const report = { specialistRole: "call_site_analyzer", status: "SUCCESS", summary: "two callers", findings: {}, evidence: [{ path: "src/b.ts", note: "calls foo" }], escalationRecommended: false };
+  let prompt = "";
+  const agent: any = {
+    durable: true, role: "call_site_analyzer", unitId: "u1", getTaskId: () => "task-findings", getMessages: () => [], setMessages: () => {},
+    checkpointDurableState: () => {}, setProviderRecoveryHooks: () => {}, getObjective: () => undefined,
+    getStateManager: () => ({ getBaseDir: () => path.join(path.dirname(workspace), "tasks") }),
+    getCandidateTracker: () => ({ computeCandidateIdentitySync: () => ({ trackedChanges: [], untrackedFiles: [] }) }),
+    getChangeBaseline: () => undefined,
+    estimateTurnAdmission: (submitted: string) => { estimated = submitted; return { estimatedPromptTokens: 2_000, contextLimit: 100_000, completionReserve: 8_192, toolResponseReserve: 4_096, admissible: true }; },
+    getCompletionSummary: () => ({ summary: JSON.stringify({ ...report, memory_findings: [{
+      child_id: "u1", attempt_id: "u1", snapshot_id: /snapshot_id "([^"]+)"/.exec(prompt)![1], category: "architecture",
+      scope_paths: ["src"], statement: "foo is called from src/b.ts", evidence_ref: "operation/op/unit/0" }] }) }),
+    runTurn: async (submitted: string) => { prompt = submitted; return {
+      execution: "COMPLETED", outcome: "NOT_REQUIRED", acceptance: "NOT_REQUESTED", modelStop: "TASK_COMPLETED", finalOutputComplete: true,
+      verification: null, interruption: null, inferenceFailure: null, steps: { used: 1, max: 5, limitReached: false },
+      unverifiedChangesPending: false, finishedAt: new Date().toISOString() }; },
+    shutdown: () => {},
+  };
+  let estimated = "";
+  const batch = {};
+  const outcome = await new AgentWorkUnitExecutor({ baseConfig: { endpoint: "https://api.test/v1", model: "m", workspace } as any, createAgent: () => agent }).run({
+    id: "u1", title: "Trace callers", role: "call_site_analyzer", prompt: "trace callers of foo", dependsOn: [], requires: {}, status: "RUNNABLE",
+    reroutes: [], runs: 0, unknownResumes: 0, modelsUsed: [], inputs: { symbol_name: "foo", defining_path: "src/a.ts" }, authorizedScope: ["src"],
+  } as any, { id: "primary", endpoint: "https://api.test/v1", provider: "https://api.test", model: "m", capabilities: ["tools"], rank: 0, contextLength: 100_000 }, {
+    objective: "Trace", dependencies: [], bindAgentTask: () => {}, observeFailure: () => null, observeSuccess: () => {}, shouldYield: () => false,
+    memoryWorkspace: workspace, memoryBatch: batch, memoryEvidenceRefs: ["operation/op/unit/0"],
+  });
+  assert.match(prompt, /"memory_findings" field/);
+  assert.equal(estimated, prompt, "the budget is checked on the prompt that is sent");
+  assert.equal(outcome.kind, "completed", JSON.stringify(outcome));
+  assert.doesNotMatch(JSON.stringify(outcome), /memory_findings/, "the result keeps only its own fields");
 });

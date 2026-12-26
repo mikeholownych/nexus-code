@@ -11,6 +11,7 @@ import { GOAL_USAGE, type GoalStartOptions } from "../src/goal_options.js";
 import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
+import type { InferenceFailure } from "../src/core/turn.js";
 import { projectGoal, type GoalContract, type GoalRecord } from "../src/goal_reducer.js";
 import { processStartTicks } from "../src/core/process_identity.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
@@ -196,6 +197,16 @@ test("subcommands dispatch with their operands", async () => {
   p = probe();
   await executeGoalCommand("CANCEL goal-2", baseConfig(), undefined, undefined, p.deps);
   assert.deepEqual(p.calls.map((c) => [c.method, c.args]), [["cancel", ["goal-2"]]]);
+  for (const [line, args] of [
+    ["resume goal-3", ["goal-3", {}]],
+    ["resume goal-3 --retry", ["goal-3", { retry: true }]],
+    ["resume --rebaseline goal-3", ["goal-3", { rebaseline: true }]],
+    ["resume --retry", [undefined, { retry: true }]],
+  ] as const) {
+    p = probe();
+    await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
+    assert.deepEqual(p.calls.map((c) => [c.method, c.args]), [["resume", args]], line);
+  }
 });
 
 test("flags before a subcommand error, and `--` makes the word an objective", async () => {
@@ -497,6 +508,35 @@ test("verification material digest: path fallback matches Linux descriptor trave
     const descriptor = verificationMaterialDigest(f.workspace, checks);
     assert.equal(verificationMaterialDigest(f.workspace, checks, { forcePathTraversal: true }), descriptor);
     assert.match(descriptor, /^[0-9a-f]{64}$/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: resuming an operator-paused verified goal dispatches the remaining work", async () => {
+  const f = wiringFixture();
+  const runCommand = async () => commandResult(nodeReport(1), 0);
+  // Every connection is down, so the goal parks before implementation and can be paused.
+  const offline: WorkUnitExecutor = {
+    async run(_unit, _resource, ctx) {
+      const failure: InferenceFailure = {
+        kind: "network_error", origin: "transport", message: "fetch failed (cause: ECONNREFUSED)", condition: "TEMPORARILY_UNAVAILABLE", execution: "NOT_EXECUTED",
+      };
+      const condition = ctx.observeFailure(failure);
+      assert.ok(condition);
+      return { kind: "resource_unavailable", failure, condition };
+    },
+  };
+  try {
+    const started = await new GoalOrchestrator(f.config, orchestratorOptions(f, offline, runCommand, { maxInProcessWaitMs: 0 }))
+      .start("Implement the verified feature", { verify: ["npm test"], checkTimeoutMs: 120_000 });
+    const paused = await new GoalOrchestrator(f.config, orchestratorOptions(f, offline, runCommand)).pause(started.id);
+    assert.equal(paused.status, "PAUSED", paused.reason);
+    assert.equal(f.store.load(started.id).status, "PAUSED");
+    const second = wiringExecutor(f.workspace);
+    const resumed = await new GoalOrchestrator(f.config, orchestratorOptions(f, second.executor, runCommand)).resume(started.id);
+    assert.notEqual(second.calls.length, 0, `nothing was dispatched: ${resumed.status} ${resumed.reason ?? ""}`);
+    assert.notEqual(resumed.operation.status, "PAUSED");
   } finally {
     f.cleanup();
   }
