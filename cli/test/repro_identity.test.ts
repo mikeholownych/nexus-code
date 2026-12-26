@@ -13,6 +13,7 @@ import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
+const SOURCE_VERSION = JSON.parse(fs.readFileSync(path.join(ROOT, "package.json"), "utf8")).version as string;
 const SCRIPT = path.join(ROOT, "scripts/repro-identity.mjs");
 const PACKAGE_SCRIPT = path.join(ROOT, "scripts/package-linux.sh");
 const MAKEFILE = path.join(ROOT, "Makefile");
@@ -170,7 +171,7 @@ test("Linux packaging rejects an omitted pinned builder unless host builds are e
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "package-builder-guard-"));
   const out = path.join(dir, "dist");
   try {
-    const result = spawnSync("bash", [PACKAGE_SCRIPT, "v1.0.0", out], {
+    const result = spawnSync("bash", [PACKAGE_SCRIPT, `v${SOURCE_VERSION}`, out], {
       cwd: ROOT,
       encoding: "utf8",
       env: { ...process.env, NEXUS_BUILD_CONTAINER_IMAGE: "", NEXUS_ALLOW_HOST_RUST_BUILD: "" },

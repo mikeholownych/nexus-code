@@ -76,14 +76,23 @@ export class TerminalDashboard {
 
     const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
     const packagedHome = process.env.NEXUS_HOME;
-    const binary = packagedHome
-      ? path.join(packagedHome, "lib", "core", process.platform === "win32" ? "nexus-tui.exe" : "nexus-tui")
-      : path.join(cliRoot, "core", "target", "release", process.platform === "win32" ? "nexus-tui.exe" : "nexus-tui");
-    if (!fs.existsSync(binary)) {
-      if (packagedHome) throw new Error(`The packaged TUI is missing: ${binary}. Reinstall Nexus Code.`);
+    const override = process.env.NEXUS_TUI_BIN;
+    const executable = process.platform === "win32" ? "nexus-tui.exe" : "nexus-tui";
+    const targetDir = process.env.CARGO_TARGET_DIR
+      ? path.resolve(cliRoot, process.env.CARGO_TARGET_DIR)
+      : path.join(cliRoot, "core", "target");
+    const binary = override ? path.resolve(override) : packagedHome
+      ? path.join(packagedHome, "lib", "core", executable)
+      : path.join(targetDir, "release", executable);
+    const usable = () => {
+      try { fs.accessSync(binary, fs.constants.X_OK); return fs.statSync(binary).isFile(); }
+      catch { return false; }
+    };
+    if (!usable()) {
+      if (override || packagedHome) throw new Error(`The TUI executable is missing: ${binary}. Reinstall Nexus Code or check the override.`);
       const build = spawnSync("cargo", ["build", "--release", "--manifest-path", path.join(cliRoot, "core/Cargo.toml"), "--bin", "nexus-tui"], { cwd: cliRoot, stdio: "inherit" });
-      if (build.error || build.status !== 0 || !fs.existsSync(binary)) {
-        throw new Error(`Unable to build the Ratatui client: ${build.error?.message ?? `cargo exited ${build.status}`}`);
+      if (build.error || build.status !== 0 || !usable()) {
+        throw new Error(`Unable to build the Ratatui client: ${build.error?.message ?? `cargo exited ${build.status}; expected ${binary}`}`);
       }
     }
 

@@ -310,7 +310,8 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
                 id: id.to_string(),
                 author: commit.author().name().unwrap_or("Unknown").to_string(),
                 summary: summary_str,
-                time_iso: format!("epoch_secs:{time_secs}"),
+                time_iso: harness_core::file_ops::format_utc_timestamp(time_secs)
+                    .unwrap_or_else(|| "unavailable".to_string()),
             });
         }
     }
@@ -323,6 +324,25 @@ pub fn git_log(args: GitLogArgs, base_dir: &Path) -> Result<GitLogResult, String
 
 #[cfg(test)]
 mod tests {
+    include!("../tests/support/utc.rs");
+    #[test]
+    fn git_log_formats_commit_time_as_utc_with_offset() {
+        let dir = std::env::temp_dir().join(format!("nexus-git-time-{}", std::process::id()));
+        let repo = git2::Repository::init(&dir).unwrap();
+        let tree_id = repo.index().unwrap().write_tree().unwrap();
+        let tree = repo.find_tree(tree_id).unwrap();
+        let signature =
+            git2::Signature::new("Test", "test@example.invalid", &git2::Time::new(0, -300))
+                .unwrap();
+        repo.commit(Some("HEAD"), &signature, &signature, "initial", &tree, &[])
+            .unwrap();
+        let result = super::git_log(super::GitLogArgs { max_commits: 1 }, &dir).unwrap();
+        assert_eq!(parse_utc_seconds(&result.commits[0].time_iso), Some(0));
+        drop(tree);
+        drop(repo);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     use super::*;
     use std::fs;
 

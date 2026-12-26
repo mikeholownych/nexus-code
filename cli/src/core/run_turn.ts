@@ -35,7 +35,7 @@ import { safeOperatorText } from "../protocol.js";
 import { TurnEvidence, TurnReason } from "./turn.js";
 import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT, judgeRepeatedCalls, makeCallRecord, pushCall, repeatedCallHistory, type CallClass, type CallRecord } from "./repeated_calls.js";
 import pc from "picocolors";
-import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldCommandResult, stepPosition, triggerNotification } from "./agent_support.js";
+import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldCommandResult, withObservationDelivery, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
 import { HookLifecycleDeniedError } from "./hooks.js";
 import { humanRequirementForEffect } from "./policy_runtime.js";
@@ -1346,18 +1346,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           let content = item.receipt.success
             ? item.receipt.output
             : `Error executing ${item.toolName}: ${item.receipt.error || "Unknown error"}`;
+          let deliveryComplete = true;
+          if (item.toolName === "run_command" || item.toolName === "run_tests") {
+            const folded = foldCommandResult(content);
+            deliveryComplete = folded === content;
+            content = folded;
+          }
           if (item.toolName === "run_command") {
             const diags = extractCompilerDiagnostics((item.receipt.output || "") + "\n" + (item.receipt.error || ""));
             if (diags.length > 0) {
               content += formatDiagnosticHints(diags);
             }
           }
-          this.messages.push(replayTool({
+          this.messages.push(replayTool(withObservationDelivery({
             role: "tool",
             tool_call_id: item.call.id,
             name: item.toolName,
             content: item.receipt.success ? this.toolResultContent(item.call, content, currentStep, maxTotalSteps) : content,
-          }, item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
+          }, deliveryComplete), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
         }
         this.persistProgress({ messages: true });
         if (reservation.exhausted && !persistenceFailure) stopForToolBudget();
@@ -1463,21 +1469,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           ? receipt.output
           : `Error executing ${toolName}: ${receipt.error || "Unknown error"}`;
 
+        let deliveryComplete = true;
         if (toolName === "run_command" || toolName === "run_tests") {
           const combined = (receipt.output || "") + "\n" + (receipt.error || "");
           const diags = extractCompilerDiagnostics(combined);
-          finalContent = foldCommandResult(finalContent);
+          const folded = foldCommandResult(finalContent);
+          deliveryComplete = deliveryComplete && folded === finalContent;
+          finalContent = folded;
           if (diags.length > 0) {
             finalContent += formatDiagnosticHints(diags);
           }
         }
 
-        this.messages.push(replayTool({
+        this.messages.push(replayTool(withObservationDelivery({
           role: "tool",
           tool_call_id: call.id,
           name: toolName,
           content: receipt.success ? this.toolResultContent(call, finalContent, currentStep, maxTotalSteps) : finalContent,
-        }, receipt.status === "DENIED" ? "denied" : receipt.success ? "completed" : "failed"));
+        }, deliveryComplete), receipt.status === "DENIED" ? "denied" : receipt.success ? "completed" : "failed"));
         this.persistProgress({ messages: true });
 
         if (this.objectiveBudgetPersistenceFailure) {

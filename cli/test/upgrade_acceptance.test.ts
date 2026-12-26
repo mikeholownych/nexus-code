@@ -16,6 +16,7 @@ import {
   PublishedRelease,
 } from "../src/upgrade.js";
 import { readJournal } from "../src/upgrade_journal.js";
+import { verifyInstalledRuntime } from "../src/upgrade_health.js";
 
 describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () => {
   let tmpPrefix: string;
@@ -35,7 +36,7 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
       schemaVersion: 1,
       product: "nexus-code",
       version: normalizedVersion,
-      revision: "commit-123456",
+      revision: "0123456789abcdef0123456789abcdef01234567",
       builtAt: "2026-10-18T12:00:00Z",
       minimumUpdaterVersion: "0.1.0-alpha.2",
       components: { cli: normalizedVersion, core: normalizedVersion, tui: normalizedVersion, harness: normalizedVersion },
@@ -542,6 +543,16 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
     assert.equal(fs.realpathSync(activeLink), fs.realpathSync(oldBin));
   });
 
+  it("rejects malformed detached metadata even when its error mentions HTTP 404", async () => {
+    const archiveDigest = crypto.createHash("sha256").update(createPackageArchive("v1.0.0", 1, CURRENT_STATE_SCHEMA_VERSION)).digest("hex");
+    compatibilityV1 = Buffer.from("HTTP 404");
+    sumsV1 = `${archiveDigest}  nexus-linux-x86_64-v1.0.0.tar.gz\n${crypto.createHash("sha256").update(compatibilityV1).digest("hex")}  compatibility.json\n`;
+    const oldDir = setupInstalledVersion(tmpPrefix, "v0.9.0");
+    const installed = detectInstallation({ nexusHome: oldDir, envPrefix: tmpPrefix });
+    const target = await resolveTargetRelease(undefined, { timeoutMs: 5000 });
+    await assert.rejects(performUpgrade(compareInstallationWithRelease(installed, target), { prefix: tmpPrefix, timeoutMs: 5000 }), /JSON|Unexpected token/);
+  });
+
   it("handles TUI deliberate approval flow for upgrades", async () => {
     const vOldDir = setupInstalledVersion(tmpPrefix, "v0.1.0");
     const binDir = path.join(tmpPrefix, "bin");
@@ -573,6 +584,62 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
     assert.equal(approved, true);
     assert.equal(approvalPayload.tool, "nexus_upgrade");
     assert.equal(approvalPayload.targetVersion, "v1.0.0");
+  });
+
+  it("forwards Volta home to an isolated package probe", () => {
+    const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
+    const volta = path.join(tmpPrefix, "volta");
+    const bin = path.join(volta, "bin");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "node"), '#!/bin/sh\n[ "$VOLTA_HOME" = "' + volta + '" ] || exit 1\necho "nexus v1.0.0"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "bin", "nexus"), '#!/bin/sh\nnode --version\n', { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    const oldVolta = process.env.VOLTA_HOME;
+    try {
+      process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+      process.env.VOLTA_HOME = volta;
+      assert.deepEqual(verifyInstalledRuntime(root, "v1.0.0"), { healthy: true });
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+      if (oldVolta === undefined) delete process.env.VOLTA_HOME; else process.env.VOLTA_HOME = oldVolta;
+    }
+  });
+
+  it("forwards a non-default asdf data directory to an isolated package probe", () => {
+    const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
+    const asdf = path.join(tmpPrefix, "asdf-data");
+    const bin = path.join(asdf, "shims");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "node"), '#!/bin/sh\n[ "$ASDF_DATA_DIR" = "' + asdf + '" ] || exit 1\necho "nexus v1.0.0"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "bin", "nexus"), '#!/bin/sh\nnode --version\n', { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    const oldAsdf = process.env.ASDF_DATA_DIR;
+    try {
+      process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+      process.env.ASDF_DATA_DIR = asdf;
+      assert.deepEqual(verifyInstalledRuntime(root, "v1.0.0"), { healthy: true });
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+      if (oldAsdf === undefined) delete process.env.ASDF_DATA_DIR; else process.env.ASDF_DATA_DIR = oldAsdf;
+    }
+  });
+
+  it("isolates package probes from caller worker settings", () => {
+    const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
+    const launcher = path.join(root, "bin", "nexus");
+    fs.writeFileSync(launcher, '#!/bin/sh\nif [ -n "${NEXUS_CORE_BIN:-}" ] || [ -n "${NODE_TEST_CONTEXT:-}" ]; then exit 1; fi\necho "nexus v1.0.0"\n', { mode: 0o755 });
+    const previousCore = process.env.NEXUS_CORE_BIN;
+    const previousWorker = process.env.NODE_TEST_CONTEXT;
+    try {
+      process.env.NEXUS_CORE_BIN = "/unrelated/worker";
+      process.env.NODE_TEST_CONTEXT = "child-v8";
+      assert.deepEqual(verifyInstalledRuntime(root, "v1.0.0"), { healthy: true });
+    } finally {
+      if (previousCore === undefined) delete process.env.NEXUS_CORE_BIN;
+      else process.env.NEXUS_CORE_BIN = previousCore;
+      if (previousWorker === undefined) delete process.env.NODE_TEST_CONTEXT;
+      else process.env.NODE_TEST_CONTEXT = previousWorker;
+    }
   });
 
   it("rolls back launcher symlink to previous working version when post-switch self-test fails", async () => {

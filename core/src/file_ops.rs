@@ -2196,7 +2196,7 @@ pub fn file_info(args: FileInfoArgs, base_dir: &Path) -> Result<FileInfoResult, 
 
     let modified = meta.modified().ok().and_then(|t| {
         let dur = t.duration_since(std::time::UNIX_EPOCH).ok()?;
-        Some(format!("epoch_secs:{}", dur.as_secs()))
+        format_utc_timestamp(i64::try_from(dur.as_secs()).ok()?)
     });
 
     Ok(FileInfoResult {
@@ -6041,5 +6041,83 @@ mod tests {
             "@@ -2,0 +2 @@\n+m\n@@ -1,2 +1 @@\n-a\n-b\n+X\n",
             b"X\nm\nc\n",
         );
+    }
+}
+
+/// Format Unix seconds as an ISO 8601 UTC timestamp. Reject years outside the
+/// four-digit range used by the wire contract.
+pub fn format_utc_timestamp(seconds: i64) -> Option<String> {
+    let days = seconds.div_euclid(86_400);
+    let daytime = seconds.rem_euclid(86_400);
+    let z = days.checked_add(719_468)?;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    let year = year + i64::from(month <= 2);
+    if !(0..=9999).contains(&year) {
+        return None;
+    }
+    Some(format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        daytime / 3600,
+        daytime / 60 % 60,
+        daytime % 60
+    ))
+}
+
+#[cfg(test)]
+mod timestamp_tests {
+    include!("../tests/support/utc.rs");
+    use super::format_utc_timestamp;
+    #[test]
+    fn utc_timestamp_handles_epoch_leap_and_negative_seconds() {
+        assert_eq!(
+            format_utc_timestamp(0).as_deref(),
+            Some("1970-01-01T00:00:00Z")
+        );
+        assert_eq!(
+            format_utc_timestamp(-1).as_deref(),
+            Some("1969-12-31T23:59:59Z")
+        );
+        assert_eq!(
+            format_utc_timestamp(951_782_400).as_deref(),
+            Some("2000-02-29T00:00:00Z")
+        );
+        assert_eq!(
+            format_utc_timestamp(253_402_300_799).as_deref(),
+            Some("9999-12-31T23:59:59Z")
+        );
+        assert!(format_utc_timestamp(253_402_300_800).is_none());
+        assert!(format_utc_timestamp(i64::MAX).is_none());
+    }
+
+    #[test]
+    fn public_file_info_reports_known_utc_time() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let dir = std::env::temp_dir().join(format!("nexus-file-time-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = std::fs::File::create(dir.join("sample.txt")).unwrap();
+        file.set_times(
+            std::fs::FileTimes::new().set_modified(UNIX_EPOCH + Duration::from_secs(951_782_400)),
+        )
+        .unwrap();
+        let result = super::file_info(
+            super::FileInfoArgs {
+                path: "sample.txt".into(),
+            },
+            &dir,
+        )
+        .unwrap();
+        assert_eq!(
+            result.modified_iso.as_deref().and_then(parse_utc_seconds),
+            Some(951_782_400)
+        );
+        drop(file);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

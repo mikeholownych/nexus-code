@@ -193,6 +193,18 @@ function numberedLines(content: string, start: number): string[] | undefined {
 }
 const linesDigest = (lines: string[]) => digest(lines.join("\n"));
 
+/** Whether every requested batch entry was delivered to the caller. */
+export function batchReadDelivered(rawArgs: unknown, output: string): boolean {
+  const args = parseArgs(rawArgs);
+  if (!args || !Array.isArray(args.paths) || args.paths.length === 0) return false;
+  const paths = args.paths;
+  try {
+    const files = JSON.parse(output)?.files;
+    return Array.isArray(files) && files.length === paths.length &&
+      files.every((file, index) => file?.path === paths[index] && file?.success === true && typeof file.content === "string");
+  } catch { return false; }
+}
+
 /** What a successful read actually returned, or undefined when the output cannot be attributed to line ranges. */
 export function readCoverage(name: string, rawArgs: unknown, output: string, workspace: string): ReadCoverage[] | undefined {
   const requests = readRequests(name, rawArgs, workspace);

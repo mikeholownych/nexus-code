@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
-import { execSync } from "node:child_process";
+import { execSync, execFileSync } from "node:child_process";
 
 import * as http from "node:http";
 import { HARNESS_TOOLS, isSafeOutboundUrl } from "../src/tools.js";
@@ -3132,6 +3132,7 @@ error[E0308]: mismatched types
   test("FlightRecorder and FlightPlayer record and replay deterministic session execution", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-flight-test-"));
     try {
+      execFileSync("git", ["init", "--quiet", tempDir]);
       const flightId = "flight-test-suite-01";
       const recorder = new FlightRecorder(tempDir, flightId);
       assert.strictEqual(recorder.getFlightId(), flightId);
@@ -3720,4 +3721,20 @@ Workspace path: /home/user/project.
     McpClientManager.shutdownAllGlobal();
     RustCoreBridge.shutdownAllGlobal();
   });
+});
+
+test("folded output respects both budgets and Unicode boundaries", () => {
+  for (const count of [60, 61]) {
+    const input = Array.from({ length: count }, (_, i) => (i === 30 ? "error " : "line ") + "🚀".repeat(500)).join("\n");
+    const output = foldVoluminousOutput(input, 60, 4000);
+    assert.ok(output.length <= 4000);
+    assert.ok(output.split("\n").length <= 60);
+    assert.equal(Buffer.from(output).toString(), output);
+  }
+  for (const limit of [3999, 4000, 4001]) {
+    const output = foldVoluminousOutput("a".repeat(3999) + "🚀more", 60, limit);
+    assert.ok(output.length <= limit);
+    assert.equal(Buffer.from(output).toString(), output);
+  }
+  assert.equal(foldVoluminousOutput("literal … [TRUNCATED]"), "literal … [TRUNCATED]");
 });

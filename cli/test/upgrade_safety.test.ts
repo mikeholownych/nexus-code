@@ -535,7 +535,7 @@ describe("Machine-Readable Compatibility & Downgrade State Rejection (REQ-REL-11
       schemaVersion: 1,
       product: "nexus-code",
       version: "0.0.9",
-      revision: "rev1",
+      revision: "0123456789abcdef0123456789abcdef01234567",
       builtAt: new Date().toISOString(),
       components: { cli: "0.0.9", core: "0.0.9", tui: "0.0.9", harness: "0.0.9" },
       compatibility: {
