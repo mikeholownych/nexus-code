@@ -10,7 +10,7 @@ On Linux x86-64 with glibc 2.35 or newer and Node.js 22 or newer:
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-By default, Nexus runs commands in a [Bubblewrap](https://github.com/containers/bubblewrap) sandbox, and a session does not start without it unless you choose another engine with `--sandbox docker`. If it is missing, the installer asks whether to install it with your package manager. It never asks in CI or without a terminal; it prints the command instead. To install it yourself:
+By default, Nexus runs commands in a [Bubblewrap](https://github.com/containers/bubblewrap) sandbox, and a session does not start without it unless you choose Docker with `--sandbox docker` or run commands unconfined with `--sandbox none`. If it is missing, the installer asks whether to install it with your package manager. It never asks in CI or without a terminal; it prints the command instead. To install it yourself:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y bubblewrap
