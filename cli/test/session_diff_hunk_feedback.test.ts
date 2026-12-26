@@ -13,7 +13,8 @@ import {
   previewHunkRejection, withHunkSealGuard,
 } from "../src/core/hunk_feedback.js";
 
-function fixture(t: { after: (fn: () => void) => void }) {
+function fixture(t: { after: (fn: () => void) => void }, content?: { name: string; before: string; after: string }) {
+  const name = content?.name ?? "example.txt";
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-hunk-test-"));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const repo = path.join(dir, "repo");
@@ -22,17 +23,17 @@ function fixture(t: { after: (fn: () => void) => void }) {
   git("init", "-q", "-b", "main");
   git("config", "user.name", "Test");
   git("config", "user.email", "test@example.invalid");
-  const file = path.join(repo, "example.txt");
-  const before = Array.from({ length: 40 }, (_, i) => `line ${i}\n`).join("");
-  const after = before.replace("line 5\n", "first change\n").replace("line 30\n", "second change\n");
+  const file = path.join(repo, name);
+  const before = content?.before ?? Array.from({ length: 40 }, (_, i) => `line ${i}\n`).join("");
+  const after = content?.after ?? before.replace("line 5\n", "first change\n").replace("line 30\n", "second change\n");
   fs.writeFileSync(file, before);
   git("add", ".");
   git("commit", "-qm", "baseline");
   fs.writeFileSync(file, after);
   const tracker = new SessionDiffTracker(repo, "session-test", path.join(dir, "sessions"));
-  tracker.recordEdit({ turnId: "turn-1", callId: "call-1", tool: "edit_file", filePath: "example.txt",
+  tracker.recordEdit({ turnId: "turn-1", callId: "call-1", tool: "edit_file", filePath: name,
     before: { state: "text", content: before }, after: { state: "text", content: after },
-    change: unifiedDiff("example.txt", before, after) });
+    change: unifiedDiff(name, before, after) });
   const index = () => fs.readFileSync(path.join(repo, ".git", "index"));
   const write = async (_: string, old: string, next: string) => {
     assert.equal(fs.readFileSync(file, "utf8"), old);
@@ -200,8 +201,8 @@ test("worktree gate requires a verifier started after mutation and undo", async 
   assert.equal(gateStatus(linked, undefined, home).valid, false);
 });
 
-test("sidecar confirms an inverse through the file editor and invalidates proof", async t => {
-  const f = fixture(t);
+/** A sidecar over the fixture's session edit, driven by /diff commands with every approval granted. */
+async function hunkSidecar(t: { after: (fn: () => void) => void }, f: ReturnType<typeof fixture>) {
   const { ApplicationCore } = await import("../src/core/app.js");
   const { buildConfig } = await import("../src/config.js");
   const { SidecarServer } = await import("../src/sidecar.js");
@@ -214,7 +215,7 @@ test("sidecar confirms an inverse through the file editor and invalidates proof"
   const before = { state: "text" as const, content: f.before };
   const after = { state: "text" as const, content: f.after };
   app.getAgent().recordSessionFileEdit({ callId: "edit", tool: "edit_file", filePath: f.file, before, after,
-    change: unifiedDiff("example.txt", f.before, f.after) });
+    change: unifiedDiff(path.basename(f.file), f.before, f.after) });
   const slash = async (args: string) => {
     const id = String(events.length) + "-" + Math.random();
     await server.handleLine(JSON.stringify({ v: 1, type: "slash", id, command: "diff", args }));
@@ -232,6 +233,12 @@ test("sidecar confirms an inverse through the file editor and invalidates proof"
     }
     throw new Error("Sidecar response timed out");
   };
+  return { app, slash };
+}
+
+test("sidecar confirms an inverse through the file editor and invalidates proof", async t => {
+  const f = fixture(t);
+  const { app, slash } = await hunkSidecar(t, f);
   const snapshot = await slash("--review-json session");
   const id = snapshot.hunkFeedback.anchors[0].id;
   await slash(`hunk comment ${id} Inspect this change`);
@@ -243,6 +250,18 @@ test("sidecar confirms an inverse through the file editor and invalidates proof"
   assert.equal(app.getAgent().hasUnverifiedChanges(), true);
   assert.equal(fs.readFileSync(f.file, "utf8"), f.after.replace("first change\n", "line 5\n"));
   await slash(`hunk undo ${preview.confirmationId}`);
+  assert.equal(fs.readFileSync(f.file, "utf8"), f.after);
+});
+
+test("sidecar writes the exact approved bytes to a CRLF verification file and undoes them", async t => {
+  const f = fixture(t, { name: "Makefile", before: "test:\n\ttrue\n", after: "test:\r\n\tfalse\r\n" });
+  const { slash } = await hunkSidecar(t, f);
+  const id = (await slash("--review-json session")).hunkFeedback.anchors[0].id;
+  await slash(`hunk reject ${id}`);
+  const { confirmationId } = await slash(`hunk preview ${id}`);
+  await slash(`hunk apply ${confirmationId}`);
+  assert.equal(fs.readFileSync(f.file, "utf8"), f.before);
+  await slash(`hunk undo ${confirmationId}`);
   assert.equal(fs.readFileSync(f.file, "utf8"), f.after);
 });
 
