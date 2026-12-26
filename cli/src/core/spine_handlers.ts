@@ -21,11 +21,11 @@ import { canonicalJson } from "./hash_chain.js";
 import { unmetObligationsMessage } from "./regression_obligations.js";
 import { RequirementUpdate, applyRequirementUpdates, invalidateVerified, isHardRequirement, readObjective, blockedRequirements, failedCheckFrom, attemptEvidence, describeAttemptEvidence, gatingRequirements, openRequirements, priorAttempt, convergenceSignal, convergenceHistory, recordAttempt } from "./objective.js";
 import { readArchive, readFindings } from "./findings.js";
-import { readToolOutput, resolveMaskedOutput } from "./tool_output_mask.js";
+import { maskedOutputId, readToolOutput, resolveMaskedOutput } from "./tool_output_mask.js";
 import { snapshot } from "../file_diff.js";
 import pc from "picocolors";
 import { collectMaterialDependencies } from "../material_deps.js";
-import { DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFingerprint, RESUMED_WINDOW_REASON } from "./agent_support.js";
+import { observationsWithOutput, DEFAULT_VERIFIER_TIMEOUT_SECS, foldVoluminousOutput, externalInputsFingerprint, RESUMED_WINDOW_REASON } from "./agent_support.js";
 import type { ConfirmHandler } from "./agent_support.js";
 import { refreshChildGate } from "./child_detail_gate.js";
 import type { AutonomousAgent } from "../agent.js";
@@ -1266,16 +1266,29 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
     };
   });
 
+  /** A masked result read back is in context again, so a completion may rest on it. */
+  const shownAgain = (output: string): void => {
+    const id = maskedOutputId(output);
+    for (const key of [...observationsWithOutput(this.messages, id), ...observationsWithOutput(this.archiveForReading, id)]) {
+      this.turnRemovedObservations.delete(key);
+      this.maskedObservations.delete(key);
+    }
+  };
+
   this.spine.registerHandler("read_archive", async (args: any) => {
     // CX-4: "tool-output:<id>" names a masked tool result; it resolves to the full output (live conversation, then archive).
     const masked = typeof args?.query === "string" ? resolveMaskedOutput(args.query, this.messages, this.archiveForReading) : undefined;
-    if (masked !== undefined) return { success: true, output: masked };
+    if (masked !== undefined) {
+      shownAgain(masked);
+      return { success: true, output: masked };
+    }
     const result = readArchive(this.archiveForReading, args ?? {});
     return result.ok ? { success: true, output: result.text } : { success: false, output: "", error: result.text };
   });
 
   this.spine.registerHandler("read_tool_output", async (args: any) => {
     const result = readToolOutput(args?.id, this.messages, this.archiveForReading);
+    if (result.ok) shownAgain(result.text);
     return result.ok ? { success: true, output: result.text } : { success: false, output: "", error: result.text };
   });
 

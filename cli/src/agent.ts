@@ -101,7 +101,7 @@ import { TurnEvidence, TurnReason } from "./core/turn.js";
 import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
-import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, withObservationDelivery, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
+import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, withObservationDelivery, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, newlyMaskedObservations, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
 import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
 import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
@@ -464,6 +464,9 @@ export class AutonomousAgent {
   private readonly maskPolicy = maskPolicyFromEnv();
   /** Results masked because the context window filled; their full text stays in the conversation or its archive. */
   private readonly trimmedOutputs = new Set<string>();
+  /** Observations masked out of the requests and not read again, and the results already counted as such. */
+  private readonly maskedObservations = new Set<string>();
+  private readonly countedMasks = new Set<string>();
   private stepNoticeStep = 0;
   /** A response of this step was cut off after running this long; its first tool result says so (see submitGuardingLength). */
   private cutResponse: { step: number; seconds: number } | undefined;
@@ -2726,6 +2729,8 @@ export class AutonomousAgent {
   }
 
   public resetConversation(): void {
+    this.maskedObservations.clear();
+    this.countedMasks.clear();
     this.workingSet = undefined;
     this.workingSetRestored = false;
     this.publishedWorkingRevision = undefined;
@@ -3857,7 +3862,7 @@ export class AutonomousAgent {
     const selected = selectOutputsToMask(this.messages, before - target, contextLimit, this.trimmedOutputs);
     if (!selected.length) return;
     for (const key of selected) this.trimmedOutputs.add(key);
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=outputs_trimmed trimmed=${selected.length} estimated_tokens_before=${before} estimated_tokens=${this.scaledBudget(this.messages, contextLimit).totalActiveTokens} limit=${contextLimit}`);
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=outputs_trimmed trimmed=${selected.length} estimated_tokens_before=${before} estimated_tokens=${this.scaledBudget(this.messages, contextLimit).totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
   }
 
   private rulesInput(): { workspace: string; homeDir: string; trusted: boolean; stage: WorkflowStage; config?: RulesConfig; availableInputTokens: number } {
@@ -5863,7 +5868,14 @@ export class AutonomousAgent {
     this.trimUnderPressure(step, requestId, contextLimit, reserves);
     // A result the request no longer shows may be read again, whichever rule masked it.
     const shown = this.maskOldOutputs(original);
-    if (shown !== original) this.duplicateReads?.release(new Set(original.flatMap((message, index) => shown[index] !== message && message.tool_call_id ? [message.tool_call_id] : [])));
+    if (shown !== original) {
+      this.duplicateReads?.release(new Set(original.flatMap((message, index) => shown[index] !== message && message.tool_call_id ? [message.tool_call_id] : [])));
+      // Like a compacted result, a masked one can only be recalled until it is read again.
+      for (const key of newlyMaskedObservations(original, shown, this.countedMasks)) {
+        this.maskedObservations.add(key);
+        this.turnRemovedObservations.add(key);
+      }
+    }
     let budget = this.scaledBudget(original, contextLimit);
     while (!fitsTarget(budget.totalActiveTokens) && this.shedNextMemoryStage(step, requestId, "full_request_overflow")) {
       budget = this.scaledBudget(this.messages, contextLimit);

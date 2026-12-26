@@ -1420,7 +1420,11 @@ error[E0308]: mismatched types
     assert.strictEqual(isContextAdmissible(-1, limit, 0, 0), false);
   });
 
-  test("pre-dispatch admission compacts accumulated multi-turn tool history", async () => {
+  test("pre-dispatch admission compacts accumulated multi-turn tool history", async (t) => {
+    // Trimming alone would make this history fit; the case under test is the compaction behind it.
+    const mask = process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
+    process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = "off";
+    t.after(() => { if (mask === undefined) delete process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS; else process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = mask; });
     const limit = 65_536;
     const completionReserve = 8_192;
     const toolResponseReserve = 4_096;

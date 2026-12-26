@@ -221,7 +221,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   this.turnVerifierRuns = [];
   this.turnStartState = undefined;
   // What compaction removed earlier in this conversation is still not in context, whichever way the turn began.
-  this.turnRemovedObservations = new Set([...this.carriedRemovedObservations, ...unreacquiredRemovals(this.messages)]);
+  this.turnRemovedObservations = new Set([...this.carriedRemovedObservations, ...this.maskedObservations, ...unreacquiredRemovals(this.messages)]);
   this.findingsOutgrown = false;
   this.stepNoticeStep = 0;
   this.cutResponse = undefined;
@@ -1911,7 +1911,7 @@ export function buildTurnResultImpl(this: any, input: {
     const lost = Array.from(this.turnRemovedObservations);
     return deepFreezeTurn(assertTurnResultInvariants({
       ...base, execution: "COMPLETED", outcome: "UNVERIFIED", reason: "CONTEXT_EVIDENCE_NOT_RETAINED",
-      detail: `${lost.length} tool output(s) removed by context compaction and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
+      detail: `${lost.length} tool output(s) no longer in context and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
     }));
   };
   // A diagnostic run works on a snapshot of a failing candidate and is never integrated: its report is the result, and
@@ -1994,7 +1994,7 @@ export function buildTurnResultImpl(this: any, input: {
         execution: "COMPLETED",
         outcome: "UNVERIFIED",
         reason: "CONTEXT_EVIDENCE_NOT_RETAINED",
-        detail: `${lost.length} tool output(s) removed by context compaction and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
+        detail: `${lost.length} tool output(s) no longer in context and not re-read: ${lost.slice(0, 3).join("; ")}`.slice(0, 300),
       }));
     }
     return deepFreezeTurn(assertTurnResultInvariants({

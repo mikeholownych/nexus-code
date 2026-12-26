@@ -70,7 +70,7 @@ const EXECUTION_TOOLS = new Set(["run_command", "run_tests"]);
 const FAILED_OUTPUT = /^\s*(?:Error\b|FAIL)|"exit_code"\s*:\s*(?!0\s*[,}])/;
 
 /** One result of one call: reading the same thing again is a new result, so it is not masked for the first one's sake. */
-const resultKey = (message: ChatMessage, text: string): string => `${message.tool_call_id ?? ""}:${maskedOutputId(text)}`;
+export const resultKey = (message: ChatMessage, text: string): string => `${message.tool_call_id ?? ""}:${maskedOutputId(text)}`;
 
 /** The results (see `resultKey`) to mask so that about `excessTokens` leave the request: oldest first, never a protected result. */
 export function selectOutputsToMask(messages: readonly ChatMessage[], excessTokens: number, contextLimit: number, already: ReadonlySet<string>): string[] {
