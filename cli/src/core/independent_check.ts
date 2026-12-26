@@ -793,6 +793,36 @@ export function verifierDefinitionChangedSince(
   return false;
 }
 
+/** The bound workspace files (never the internal set markers) whose bytes differ from the baseline or are gone. */
+export function changedVerifierDefinitionFiles(workspace: string, baseline: ChangeBaseline): string[] {
+  const root = path.resolve(workspace);
+  return [...(baseline.verifier ?? [])]
+    .filter(([relative, content]) => {
+      if (relative.startsWith("\0")) return false;
+      try {
+        return fs.readFileSync(path.resolve(root, relative), "utf8") !== content;
+      } catch {
+        return true;
+      }
+    })
+    .map(([relative]) => relative.replace(/\\/g, "/"))
+    .sort();
+}
+
+/**
+ * What to tell the operator when bound files changed. A test's import outside the package's entry points can be the
+ * product or an assertion helper; only the operator can say which, so the refusal names the files and the option.
+ */
+export function describeVerifierDefinitionChange(workspace: string, baseline: ChangeBaseline): string {
+  const changed = changedVerifierDefinitionFiles(workspace, baseline);
+  if (!changed.length) return "";
+  const named = changed.slice(0, 5).map((file) => JSON.stringify(file)).join(", ") + (changed.length > 5 ? ` and ${changed.length - 5} more` : "");
+  const sourcesOnly = changed.every((file) => /\.(?:[cm]?[jt]sx?|py)$/.test(file));
+  return ` Changed: ${named}.` + (sourcesOnly
+    ? " If these are the product under test, not test helpers or runner scripts, the operator can start the task again with --deliverable-file <path> for each."
+    : "");
+}
+
 /** Whether the current verifier definition exactly matches the snapshot validated at the TDD RED boundary. */
 export function verifierDefinitionMatchesSnapshot(
   workspace: string,
