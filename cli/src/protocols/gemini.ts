@@ -124,6 +124,7 @@ function finishOf(reason: string | undefined, hasTools: boolean): NativeFinish {
   if (!finished(reason)) return "incomplete";
   if (reason === "MAX_TOKENS") return "length";
   if (reason && REFUSALS.has(reason)) return "refusal";
+  if (reason !== "STOP") return "incomplete"; // OTHER, UNEXPECTED_TOOL_CALL and any unlisted reason
   return hasTools ? "tool_calls" : "stop";
 }
 
