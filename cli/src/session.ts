@@ -263,16 +263,21 @@ export class SessionManager {
     if (workspacePath && (!selectedWorkspace || !selectedWorkspace.matches(workspacePath.value))) {
       throw new Error("Session workspace identity is not selected by the application");
     }
-    if (selectedWorkspace) this.stateManager.setWorkspacePaths([selectedWorkspace]);
     const taskId = session.taskId || session.id;
     const sessionId = session.sessionId || session.id;
     if (SessionManager.reservedPersistenceId(session.id) || SessionManager.reservedPersistenceId(taskId)) {
       throw new Error(`Session id '${session.id}' conflicts with a reserved state metadata file`);
     }
     const workspace = session.workspace || session.workspacePath || process.cwd();
+    // The same identity rule as loading: a record may name the main checkout while its worktree binding points at
+    // the selected one. An unrelated checkout is refused here, before anything is read or written.
+    const recordWorkspace = forkWorkspaceIdentity ?? this.workspacePathFromSessionFile(taskId);
+    const identities = [selectedWorkspace, recordWorkspace].filter((identity, index, all): identity is WorkspacePath =>
+      identity !== undefined && all.indexOf(identity) === index);
+    if (selectedWorkspace) this.stateManager.setWorkspacePaths(identities);
     let previous: DurableTaskState | undefined;
     if (this.stateManager.hasTaskState(taskId)) {
-      previous = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : undefined);
+      previous = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? identities : undefined);
     }
     const now = new Date().toISOString();
 
@@ -331,8 +336,8 @@ export class SessionManager {
       ...(session.forkedFrom !== undefined ? { forkedFrom: session.forkedFrom } : {}),
     };
 
-    this.stateManager.saveTaskState(fullState, selectedWorkspace ? [selectedWorkspace] : []);
-    const committed = this.stateManager.loadTaskState(taskId, undefined, selectedWorkspace ? [selectedWorkspace] : []);
+    this.stateManager.saveTaskState(fullState, identities);
+    const committed = this.stateManager.loadTaskState(taskId, undefined, identities);
     this.updateIndexEntry({
       id: sessionId,
       cleanId: taskId.replace(/\.json$/, ""),

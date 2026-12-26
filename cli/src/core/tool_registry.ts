@@ -18,7 +18,7 @@ import {
   type CapabilityHandler,
 } from "./capabilities.js";
 import { isExtensionCapability } from "./extension_capabilities.js";
-import { TOOL_GROUPS, toolGroupOf } from "./tool_groups.js";
+import { TOOL_GROUPS, enableToolsDefinition, toolGroupOf } from "./tool_groups.js";
 
 /** How a call of a tool runs. */
 export type ToolBinding =
@@ -55,6 +55,8 @@ export interface OfferContext {
   maskOutput: boolean;
   /** Connected MCP tool definitions then plugin tool definitions: discovered live, offered after the registered tools. */
   extensions: readonly ToolDefinition[];
+  /** Tools of MCP groups that are not offered yet, by group (see tool_groups.ts). Their definitions are not in `extensions`. */
+  hiddenMcpGroups?: ReadonlyMap<string, readonly string[]>;
   /** Role allow and deny lists and a delegated allow-list, as one predicate over a tool name. */
   admits?: (name: string) => boolean;
 }
@@ -75,7 +77,7 @@ function offered(rule: OfferRule, name: string, ctx: OfferContext): boolean {
     case "always": return true;
     case "group": { const group = toolGroupOf(name); return !group || ctx.enabledGroups.has(group); }
     case "skills": return ctx.hasSkills;
-    case "until-all-groups": return !Object.keys(TOOL_GROUPS).every((group) => ctx.enabledGroups.has(group));
+    case "until-all-groups": return Boolean(ctx.hiddenMcpGroups?.size) || !Object.keys(TOOL_GROUPS).every((group) => ctx.enabledGroups.has(group));
     case "objective": return ctx.offerObjective;
     case "requirements": return ctx.offerRequirements;
     case "mask": return ctx.maskOutput;
@@ -132,7 +134,7 @@ export class ToolRegistry {
       .filter((tool) => tool.binding.kind !== "extension" && offered(tool.offer, tool.spec.modelToolName, ctx))
       .map((tool, index) => ({ tool, index }))
       .sort((a, b) => OFFER_RANK[a.tool.offer] - OFFER_RANK[b.tool.offer] || a.index - b.index)
-      .map(({ tool }) => tool.spec.toolDefinition);
+      .map(({ tool }) => tool.spec.modelToolName === "enable_tools" ? enableToolsDefinition(ctx.hiddenMcpGroups) : tool.spec.toolDefinition);
     // Extensions are offered only when this registry admitted them. Keep the first definition for each admitted name,
     // and never let an extension replace a built-in that is currently hidden by its offer rule.
     const availableExtensions = new Set(

@@ -18,5 +18,10 @@
     "schema_version": 3,
     "schemaSha256": "f3d45a7488802ae566400512d0e28b32581c157907befbb8613ba44f083a819f",
     "note": "v3 persists the first stop decision and its timestamp. The reader accepts v1 and v2 records without a stop decision, using the recorded update time for legacy STOPPING records."
+  },
+  {
+    "schema_version": 3,
+    "schemaSha256": "f49581e73c0dc957d3613b097076ab9acefadf2ae86a65c7faa0fc07c2d7f403",
+    "note": "DR45: a schedule job's `origin` gains the optional member `instanceId`, the durable identity of the schedule record that made it. An added optional member keeps v3, which is first published by the unreleased v1.4.2."
   }
 ]
