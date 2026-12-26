@@ -50,6 +50,76 @@ async function inferring(agent: AutonomousAgent, timeoutMs = 20_000): Promise<vo
 const userMessages = (body: any) => (body.messages as any[]).filter((m) => m.role === "user").map((m) => String(m.content));
 const systemText = (body: any) => (body.messages as any[]).filter((m) => m.role === "system").map((m) => String(m.content)).join("\n");
 
+describe("a plain-text ending that leaves edits unchecked", () => {
+  const pkg = JSON.stringify({ name: "demo", type: "module", main: "./add.js", scripts: { test: "env -u NODE_TEST_CONTEXT node --test" } });
+  const source = "export const add = (a, b) => a - b;\n";
+  const testFile = 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { add } from "./add.js";\ntest("adds", () => assert.equal(add(2, 3), 5));\n';
+  const rewrite = (content: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: "add.js", content, overwrite: true } }] });
+  const fix = rewrite(source.replace("a - b", "a + b"));
+  const complete: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "Fixed add." } }] };
+  const NOTE = "[Nexus: this turn changed the workspace and no verifier has checked the result";
+
+  async function run(replies: Reply[], files: Record<string, string>, o: Partial<HarnessConfig> = {}) {
+    const gw = await startGateway((n) => replies[Math.min(n, replies.length) - 1]);
+    const repo = makeRepo(files);
+    const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { continuation: { ...DEFAULT_CONTINUATION }, ...o })));
+    try {
+      const turn = await agent.runTurn("Fix add.");
+      const notes = userMessages(gw.requests[gw.requests.length - 1]).filter((m) => m.startsWith(NOTE)).length;
+      return { turn, notes, requests: gw.requests.length };
+    } finally {
+      agent.shutdown();
+      await gw.close();
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  }
+  const files = { "package.json": pkg, "add.js": source, "add.test.js": testFile };
+
+  for (const o of [{}, { authoritativeVerifierCommand: "npm test" }]) {
+    test(`the model is asked once and its completion runs the ${"authoritativeVerifierCommand" in o ? "configured" : "discovered"} verifier`, { timeout: 60_000 }, async () => {
+      const { turn, notes, requests } = await run([fix, text("Fixed add."), complete], files, o);
+      assert.equal(notes, 1);
+      assert.equal(requests, 3);
+      assert.equal(turn.modelStop, "TASK_COMPLETED_TOOL");
+      assert.equal(turn.verification?.status, "PASSED");
+      assert.equal(turn.verification?.command, "npm test");
+      assert.equal(turn.outcome, "REGRESSION_FREE");
+    });
+  }
+
+  test("a model that answers with text again is not asked twice and nothing is claimed", { timeout: 60_000 }, async () => {
+    const { turn, notes, requests } = await run([fix, text("Should I also fix sub?")], files);
+    assert.equal(notes, 1);
+    assert.equal(requests, 3);
+    assert.equal(turn.modelStop, "FINAL_TEXT");
+    assert.equal(turn.outcome, "UNVERIFIED");
+    assert.equal(turn.reason, "VERIFICATION_NOT_RUN");
+  });
+
+  test("a wrong fix is refused by the verifier and the refusal's text ending is final", { timeout: 60_000 }, async () => {
+    const { turn, notes, requests } = await run([rewrite(source.replace("a - b", "a * b")), text("Fixed add."), complete, text("The tests still fail.")], files);
+    assert.equal(notes, 1);
+    assert.equal(requests, 4);
+    assert.equal(turn.outcome, "NOT_ESTABLISHED");
+    assert.equal(turn.reason, "VERIFIER_FAILED");
+  });
+
+  for (const [name, replies, tree, o] of [
+    ["the turn changed nothing", [read("add.js"), text("It subtracts.")], files, {}],
+    ["no verifier exists", [fix, text("Fixed add.")], { "add.js": source }, {}],
+    ["task_completed was already refused", [rewrite("export const add = () => 0;\n"), complete, text("The tests still fail.")], files, {}],
+    ["the operator turned continuation notes off", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxCompletionNudges: 0 } }],
+    ["no step is left", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxTotalSteps: 2 } }],
+  ] as Array<[string, Reply[], Record<string, string>, Partial<HarnessConfig>]>) {
+    test(`the model is not asked when ${name}`, { timeout: 60_000 }, async () => {
+      const { notes, requests, turn } = await run(replies, tree, o);
+      assert.equal(notes, 0);
+      assert.equal(requests, replies.length);
+      assert.equal(turn.modelStop, "FINAL_TEXT");
+    });
+  }
+});
+
 describe("continuation beyond the per-segment step limit", () => {
   test("automatic continuation has no default step or invocation time ceilings", () => {
     assert.equal(DEFAULT_CONTINUATION.maxTotalSteps, undefined);

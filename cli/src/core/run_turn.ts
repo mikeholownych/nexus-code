@@ -519,6 +519,8 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       }, Math.max(0, turnDeadline - Date.now()));
     }
     let completionNudges = 0;
+    let completionRequested = false;
+    let verificationNudged = false;
     // Recovery state (notes, stage, refusals) lives in the tracker: in the ledger when durable, so compaction cannot
     // remove it and resume restores it.
     const allowedDenials = budget ? Math.max(1, budget.maxRecoveries) : 0;
@@ -1292,11 +1294,25 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           endStep();
           continue;
         }
+        // Edits the verifier has not judged: only task_completed runs it. Ask once, and leave the choice to the model,
+        // because plain text is also how it reports a blocker or asks a question.
+        if (replied && !completionRequested && !verificationNudged && currentStep < maxTotalSteps && this.finalTextLeavesEditsUnchecked()) {
+          verificationNudged = true;
+          this.messages.push(harnessNoteMessage(
+            `[Nexus: this turn changed the workspace and no verifier has checked the result; a command you ran yourself does not count. ` +
+            `If the task is done, call task_completed with a summary: it runs the project's verifier. ` +
+            `If it is not done, or you need the operator, do not call it: repeat your last message in full.]`,
+          ));
+          this.persistProgress({ messages: true });
+          endStep();
+          continue;
+        }
         modelStop = "FINAL_TEXT";
         finalOutputComplete = replied;
         break;
       }
       previousReplyEmpty = false;
+      completionRequested ||= parsed.toolCalls.some((call: any) => call.function.name === "task_completed");
 
       // Parallel execution optimization (F-04): only batch when every call is a pure read-only workspace tool
       // AND no injection/managed-policy human decision applies. Approval-gated tools (egress, lsp_*, writes, exec)
