@@ -52,6 +52,6 @@
   {
     "schema_version": 2,
     "schemaSha256": "b5daa07ee243bd9fd245190e3c674bc80ad65d0c93d256e8f92b6dcd8dc7fab5",
-    "note": "Add the optional composite proof to verification receipts. The field is additive and existing meanings are unchanged, so schema_version stays 2."
+    "note": "Add the optional VerificationEvidence.ruleChecks (RuleCheckEvidence): the stage, status and each check that project rules required of the verified change. The field is additive and existing meanings are unchanged, so schema_version stays 2."
   }
 ]
