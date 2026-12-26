@@ -7,6 +7,7 @@ import { operatorSetting } from "./client.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFlag } from "./sandbox_network.js";
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
+import { recordBubblewrapProbeError, sandboxHelp, sandboxRefusalText } from "./sandbox_guidance.js";
 import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
 import { fileURLToPath } from "node:url";
 
@@ -635,7 +636,7 @@ export function sandboxStartupRefusal(requested: SandboxMode | boolean | string,
     ? requested as SandboxMode
     : "auto";
   if (available ?? isSandboxAvailable(mode)) return undefined;
-  return `Cannot start a Nexus session: no enforcing sandbox engine is available for ${mode}. Install the platform sandbox or explicitly pass --sandbox none to run unconfined.`;
+  return sandboxRefusalText(sandboxHelp(mode));
 }
 
 /** `candidate` is `root` or below it. A first segment that merely starts with two dots (`..hid`) is inside. */
@@ -917,6 +918,7 @@ export function probeBwrapSandbox(dependencies: {
   if (!resolveTrustedBwrap() || !bwrapAvailable()) return false;
   let root: string | undefined;
   let probe: SandboxedCommandResult | undefined;
+  recordBubblewrapProbeError(undefined);
   try {
     const createProbeRoot = dependencies.createProbeRoot ?? (() => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-")));
     root = createProbeRoot();
@@ -927,10 +929,13 @@ export function probeBwrapSandbox(dependencies: {
     probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
     if (!probe.sandboxed) return false;
     if (!probe.argv?.length) return false;
-    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: probe.seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", probe.seccompFd], timeout: 5000 });
+    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: ["ignore", "ignore", "pipe", ...(probe.seccompFd === undefined ? [] : [probe.seccompFd])], timeout: 5000 });
     return fs.readFileSync(outside, "utf8") === "protected"
       && fs.readFileSync(path.join(workspace, "probe.txt"), "utf8") === "writable";
-  } catch {
+  } catch (error) {
+    // Kept for the operator: "the sandbox does not work" without bwrap's own reason cannot be acted on.
+    const { stderr, message } = error as Error & { stderr?: Buffer };
+    recordBubblewrapProbeError(String(stderr ?? "").trim() || message);
     return false;
   } finally {
     try { probe?.cleanup?.(); } catch { /* best-effort probe cleanup */ }

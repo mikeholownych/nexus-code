@@ -886,5 +886,22 @@ case ":$PATH:" in *":$BIN_DIR:"*) note "PATH already includes $BIN_DIR" ;; *) mo
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
-note "Run 'nexus --help' to get started."
+# Report a missing sandbox now rather than at the first session. The same system directories Nexus trusts are checked,
+# and nothing is installed: that needs root, which this installer never uses.
+if [ "$PLATFORM_OS" = linux ]; then
+  sandbox_tool=
+  for d in /usr/bin /bin /usr/sbin /sbin; do
+    if [ -x "$d/bwrap" ]; then sandbox_tool=$d/bwrap; break; fi
+  done
+  if [ -z "$sandbox_tool" ]; then
+    warn "Bubblewrap (bwrap) is not installed. Nexus runs commands inside it; v1.4.2 and later do not start without it."
+    if command -v apt-get >/dev/null 2>&1; then note "Install it: sudo apt-get update && sudo apt-get install -y bubblewrap"
+    elif command -v dnf >/dev/null 2>&1; then note "Install it: sudo dnf install -y bubblewrap"
+    elif command -v pacman >/dev/null 2>&1; then note "Install it: sudo pacman -S bubblewrap"
+    elif command -v zypper >/dev/null 2>&1; then note "Install it: sudo zypper install bubblewrap"
+    else note "Install the bubblewrap package with your package manager."
+    fi
+  fi
+fi
+note "Run 'nexus doctor' to check the setup, then 'nexus' to start."
 printf '%s\n' "$VERSION_OUTPUT"

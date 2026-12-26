@@ -317,3 +317,12 @@ for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
     assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
   });
 }
+
+test("installer reports a missing Bubblewrap on Linux and never installs it", () => {
+  const start = indexOf('if [ "$PLATFORM_OS" = linux ]; then');
+  const end = indexOf("note \"Run 'nexus doctor'");
+  assert.ok(start > indexOf('good "Installed Nexus Code $VERSION in $VERSION_DIR"'), "reported once the install has succeeded");
+  const notice = lines.slice(start, end);
+  assert.ok(notice.some((line) => line.startsWith("warn ") && line.includes("Bubblewrap (bwrap) is not installed")));
+  for (const line of notice.filter((entry) => entry.includes("sudo "))) assert.match(line, /; then note "|^note "/, "printed, not run");
+});

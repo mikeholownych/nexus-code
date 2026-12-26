@@ -10,6 +10,14 @@ On Linux x86-64 with glibc 2.35 or newer and Node.js 22 or newer:
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
+Nexus runs commands in a [Bubblewrap](https://github.com/containers/bubblewrap) sandbox, and a session does not start without it. Install it once:
+
+```sh
+sudo apt-get update && sudo apt-get install -y bubblewrap
+```
+
+If it is installed and a session still refuses to start, see [Linux sandbox setup](docs/SANDBOX_PROFILES.md#linux-setup).
+
 The installer downloads the matching versioned client archive and `SHA256SUMS` from this repository's GitHub Release, verifies the archive, and installs under `~/.local/lib/nexus`. It adds a `nexus` symlink in `~/.local/bin`; it does not edit shell startup files or use root. If `~/.local/bin` is not in `PATH`, add it yourself:
 
 ```sh

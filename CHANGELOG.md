@@ -14,6 +14,12 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 **Implemented, qualification pending** — The [`/goal` redesign](docs/GOAL_REDESIGN_V1_4_2.md) provides executable checks, budgets, stall detection and resumable progress. [Implementation phases](docs/v1.4.2/PLAN.md#goal-redesign) track remaining qualification.
 
+### First run on Linux
+
+- A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints the commands that fix it. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer reports a missing Bubblewrap. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).
+- Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
+- Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
+
 ## [Unreleased]
 
 Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).

@@ -4,6 +4,26 @@ A sandbox profile is a name for a bundle of confinement settings that already ex
 
 The source of truth is `cli/src/sandbox_profile.ts` (`PROFILE_SPECS` holds the table and the residual holes below; `describeSandboxPosture` is the one describer every surface uses). The sandbox itself is described in the [user manual](USER_MANUAL.md) (the `--sandbox` bullets under the security section).
 
+## Linux setup
+
+On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose another engine. If `bwrap` cannot confine commands, the session refuses to start and prints the cause with its fix. It never continues unconfined on its own.
+
+| What the refusal says | Fix |
+|---|---|
+| `bwrap` is not installed | `sudo apt-get install -y bubblewrap` (or your distribution's equivalent) |
+| AppArmor stops it from creating a sandbox | Ubuntu 23.10 and newer restrict unprivileged user namespaces. Load the profile Ubuntu ships for `bwrap` (below). |
+| the system does not let it create a sandbox | Allow unprivileged user namespaces. Inside a container, the container's own settings must allow them. |
+
+```sh
+sudo apt-get install -y apparmor-profiles
+sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
+```
+
+This lifts the restriction for `bwrap` only. Turning it off for the whole system with `sysctl` also works, but weakens every other program's protection.
+
+`nexus doctor` checks the result. `--sandbox none` runs without a sandbox: commands can then read and change everything your user can.
+
 ## The three profiles
 
 ```
