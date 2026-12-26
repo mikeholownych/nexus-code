@@ -54,9 +54,12 @@ function line(value: string): string | undefined {
 const lines = (values: readonly string[]): string[] => values.flatMap((value) => line(value) ?? []);
 const recent = (first: readonly string[], rest: readonly string[], max: number): string[] => [...new Set([...first, ...rest])].slice(0, max);
 
-/** An identifier the memory schema accepts for a check, readable enough to recognize its command. */
+/**
+ * An identifier the memory schema accepts for a check, readable enough to recognize its command. The command is
+ * classified before its separators go, because a secret such as `--token=…` is not recognizable afterwards.
+ */
 export function invariantId(command: string): string {
-  const name = command.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
+  const name = redactForPersistence(command) !== command ? "" : command.replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
   return `${name || "check"}-${createHash("sha256").update(command).digest("hex").slice(0, 8)}`;
 }
 

@@ -11,7 +11,7 @@ import { DEFAULT_CONTINUATION } from "../src/types.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { addMemoryFact, loadMemoryState } from "../src/core/memory_store.js";
 import { encodeMemory } from "../src/core/memory_schema.js";
-import { advanceWorkingSet, publishWorkingMemory, restoreWorkingSet, toSessionDigest, toWorkingState, type WorkingFacts } from "../src/core/working_set.js";
+import { advanceWorkingSet, invariantId, publishWorkingMemory, restoreWorkingSet, toSessionDigest, toWorkingState, type WorkingFacts } from "../src/core/working_set.js";
 import { memory } from "../src/slash/memory_commands.js";
 import { makeRepo, startGateway, type Reply } from "./helpers/fixtures.js";
 
@@ -143,4 +143,10 @@ test("a saved interactive session carries the index", () => {
     manager.saveSession({ id: "s1", workspace: "/workspace", messages: [{ role: "system", content: "x" }, { role: "user", content: "y" }], workingSet });
     assert.deepEqual(restoreWorkingSet(manager.loadSession("s1")?.workingSet, "s1")?.changedPaths, ["src/a.ts"]);
   } finally { f.restore(); }
+});
+
+test("a check's identifier names an ordinary command and never a secret in it", () => {
+  assert.match(invariantId("npm run test"), /^npm-run-test-[0-9a-f]{8}$/);
+  const secret = `ghp_${"a1B2".repeat(9)}`;
+  for (const command of [`npm test --token=${secret}`, `API_TOKEN=${secret} npm test`]) assert.match(invariantId(command), /^check-[0-9a-f]{8}$/, command);
 });

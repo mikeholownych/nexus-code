@@ -363,7 +363,9 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
         ...(input.sessionId ? { sessionId: input.sessionId } : {}),
         ...(input.prefixOnly ? { prefixOnly: true } : {}),
       });
-  const workingState = input.working === null ? null : input.working?.mirrored ? input.working.state : load.working ?? input.working?.state ?? null;
+  // Another session's stored record never stands in for the state the caller restored.
+  const stored = load.working && (!input.sessionId || load.working.session_id === input.sessionId) ? load.working : undefined;
+  const workingState = input.working === null ? null : input.working?.mirrored ? input.working.state : stored ?? input.working?.state ?? load.working ?? null;
   const nowMs = (input.now ?? new Date()).getTime();
   const targets = normalizedTargets(input.targets);
   const omissions: MemoryOmission[] = [];
