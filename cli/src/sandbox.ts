@@ -888,6 +888,24 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
   return npmNodePath;
 }
 
+/**
+ * The container engine's control sockets to mask, each by its real path and once. `/var/run` is a symlink to `/run` on
+ * current distributions, and bwrap cannot create a mount point through it, so masking both names made every sandboxed
+ * command fail while Docker was running. Masking the real path covers the symlinked name too.
+ */
+export function containerControlSockets(candidates: readonly string[] = ["/run/docker.sock", "/var/run/docker.sock"]): string[] {
+  const found = new Set<string>();
+  for (const candidate of candidates) {
+    try {
+      const real = fs.realpathSync(candidate);
+      if (fs.lstatSync(real).isSocket()) found.add(real);
+    } catch {
+      // Not present.
+    }
+  }
+  return [...found];
+}
+
 /** Exercise the actual mount boundary, not just the presence of a binary. */
 export function probeBwrapSandbox(dependencies: {
   resolveTrustedBwrap?: () => string | undefined;
@@ -1450,13 +1468,7 @@ export function wrapSandboxedCommand(
       if (typeof process.getuid === "function" && fs.existsSync(`/run/user/${process.getuid()}`)) {
         bwrapArgs.push("--tmpfs", `/run/user/${process.getuid()}`);
       }
-      for (const socket of ["/run/docker.sock", "/var/run/docker.sock"]) {
-        try {
-          if (fs.lstatSync(socket).isSocket()) bwrapArgs.push("--ro-bind", "/dev/null", socket);
-        } catch {
-          // Not present.
-        }
-      }
+      for (const socket of containerControlSockets()) bwrapArgs.push("--ro-bind", "/dev/null", socket);
       // HOME=/ means the host root remains visible read-only in this profile. If
       // Nexus credentials already exist there, mask them before binding a workspace.
       if (userHome === "/" && fs.existsSync("/.config/nexus")) bwrapArgs.push("--tmpfs", "/.config/nexus");
