@@ -2248,3 +2248,36 @@ test("DR223 D446: the integration branch must reach exactly the prepared commit,
   assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
   void before;
 });
+
+test("D459: a pre-existing registered attempt worktree and untracked note survive check setup refusal", async () => {
+  const root = repo();
+  const p = plan(root, "candidate-check-owned-path");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prepared = ops.prepareUnit(unit("u-check"));
+  fs.writeFileSync(path.join(prepared.workspace, "checked.txt"), "candidate\n");
+  const candidate = ops.freezeCandidate("u-check");
+  const runId = "7f79a1d2-0a39-4d3c-9b02-71b6dbb10db8";
+  const existing = path.join(p.baseDir, "quality-checks", runId);
+  fs.mkdirSync(path.dirname(existing), { recursive: true });
+  git(root, ["worktree", "add", "--detach", existing, p.baseCommit]);
+  fs.writeFileSync(path.join(existing, "operator-note.txt"), "preserve me\n");
+  const ref = git(root, ["rev-parse", "HEAD"]);
+  const registrations = git(root, ["worktree", "list", "--porcelain"]);
+  const pending: QualityCheckRun = {
+    runId, checkId: "candidate-file", required: true, applicability: "APPLICABLE",
+    command: "test -f checked.txt", workingDirectory: ".", configurationSha256: "a".repeat(64),
+    tool: "nexus-verifier-shell", toolVersion: process.version, startedAt: new Date().toISOString(), outcome: "PENDING",
+  };
+
+  const result = await ops.runFrozenCandidateCheck(pending, candidate, {
+    id: "candidate-file", purpose: "candidate is present", command: "test -f checked.txt", requirement: "required", cwd: ".", timeoutMs: 10_000,
+  });
+  assert.equal(result.outcome, "ERROR");
+  assert.match(result.failureReason ?? "", /path already exists/);
+  assert.equal(fs.readFileSync(path.join(existing, "operator-note.txt"), "utf8"), "preserve me\n");
+  assert.equal(git(existing, ["rev-parse", "HEAD"]), p.baseCommit);
+  assert.equal(git(root, ["rev-parse", "HEAD"]), ref);
+  assert.equal(git(root, ["worktree", "list", "--porcelain"]), registrations);
+});
