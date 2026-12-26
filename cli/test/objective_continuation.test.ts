@@ -60,13 +60,15 @@ describe("a plain-text ending that leaves edits unchecked", () => {
   const NOTE = "[Nexus: this turn changed the workspace and no verifier has checked the result";
 
   async function run(replies: Reply[], files: Record<string, string>, o: Partial<HarnessConfig> = {}) {
-    const gw = await startGateway((n) => replies[Math.min(n, replies.length) - 1]);
+    // An existing file must be read before it is changed, so every scenario starts with that read (not counted below).
+    const script = [read("add.js"), ...replies];
+    const gw = await startGateway((n) => script[Math.min(n, script.length) - 1]);
     const repo = makeRepo(files);
     const agent = quiet(new AutonomousAgent(cfg(gw.url, repo, { continuation: { ...DEFAULT_CONTINUATION }, ...o })));
     try {
       const turn = await agent.runTurn("Fix add.");
       const notes = userMessages(gw.requests[gw.requests.length - 1]).filter((m) => m.startsWith(NOTE)).length;
-      return { turn, notes, requests: gw.requests.length };
+      return { turn, notes, requests: gw.requests.length - 1 };
     } finally {
       agent.shutdown();
       await gw.close();
@@ -105,11 +107,11 @@ describe("a plain-text ending that leaves edits unchecked", () => {
   });
 
   for (const [name, replies, tree, o] of [
-    ["the turn changed nothing", [read("add.js"), text("It subtracts.")], files, {}],
+    ["the turn changed nothing", [read("add.test.js"), text("It subtracts.")], files, {}],
     ["no verifier exists", [fix, text("Fixed add.")], { "add.js": source }, {}],
     ["task_completed was already refused", [rewrite("export const add = () => 0;\n"), complete, text("The tests still fail.")], files, {}],
     ["the operator turned continuation notes off", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxCompletionNudges: 0 } }],
-    ["no step is left", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxTotalSteps: 2 } }],
+    ["no step is left", [fix, text("Fixed add.")], files, { continuation: { ...DEFAULT_CONTINUATION, maxTotalSteps: 3 } }],
   ] as Array<[string, Reply[], Record<string, string>, Partial<HarnessConfig>]>) {
     test(`the model is not asked when ${name}`, { timeout: 60_000 }, async () => {
       const { notes, requests, turn } = await run(replies, tree, o);
