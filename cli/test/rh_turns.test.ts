@@ -26,7 +26,8 @@ test("RH-TURNS persists settled counts without including prompt content", async 
   });
   await new Promise<void>((resolve) => provider.listen(0, "127.0.0.1", resolve));
   try {
-    const app = new ApplicationCore({ endpoint: `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`, model: "test", maxSteps: 1, temperature: 0, workspace, shell: "bash" } as any);
+    const core = () => new ApplicationCore({ endpoint: `http://127.0.0.1:${(provider.address() as AddressInfo).port}/v1`, model: "test", maxSteps: 1, temperature: 0, workspace, shell: "bash" } as any);
+    const app = core();
     const first = await app.runTask("private prompt", { quiet: true });
     const inventory = () => app.getSessionManager().loadSession(first.taskId)?.contextInventory;
     assert.equal(inventory()?.settledTurns, 1);
@@ -35,7 +36,8 @@ test("RH-TURNS persists settled counts without including prompt content", async 
     const signal = AbortSignal.abort();
     await app.runTask("never admitted", { quiet: true, signal, resumeTaskId: first.taskId });
     assert.equal(inventory()?.settledTurns, 1);
-    await app.runTask("second", { quiet: true, resumeTaskId: first.taskId });
+    // A resume in a new process has only the saved record to count from.
+    await core().runTask("second", { quiet: true, resumeTaskId: first.taskId });
     assert.equal(inventory()?.settledTurns, 2);
     // A run that does not resume starts a new conversation, and the saved count is that conversation's.
     await app.runTask("a new conversation", { quiet: true });
