@@ -340,6 +340,21 @@ describe("the control socket's directory is hidden from sandboxed commands (PF-3
     if (worker.sandboxed) assert.ok(masks(worker.args, fs.realpathSync(dir)), "the worker box hides it too");
   });
 
+  test("a worker launch masks the directories its caller hides", () => {
+    const { workspace } = throwawayHome();
+    const dir = path.join(workspace, ".nexus");
+    fs.mkdirSync(dir);
+    const worker = wrapSandboxedWorker(process.execPath, [], workspace, { engines: ["bwrap"], hideDirectories: [dir] });
+    if (worker.sandboxed) assert.ok(masks(worker.args, fs.realpathSync(dir)));
+    const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-hide-seatbelt-"));
+    const seatbelt = wrapSandboxedWorker(process.execPath, [], workspace, { engines: ["seatbelt"], hideDirectories: [dir],
+      sandboxDependencies: { seatbeltAvailable: () => true, createSeatbeltTempDirectory: () => temp } });
+    assert.equal(seatbelt.sandboxed, true, seatbelt.warning);
+    assert.ok(seatbelt.args![1].includes(`(deny file-read* (subpath "${fs.realpathSync(dir)}"))`));
+    seatbelt.cleanup?.();
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
+
   test("a sandboxed command cannot read the descriptor; the same command can without the mask", { skip: SKIP }, () => {
     const { workspace } = throwawayHome();
     const dir = socketDirectory("/var/tmp");
