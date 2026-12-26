@@ -1,4 +1,4 @@
-import { hunkSealProblem, hunkQualificationProblem } from "../core/hunk_feedback.js";
+import { hunkSealProblem, hunkQualificationProblem, withHunkSealGuard } from "../core/hunk_feedback.js";
 /**
  * `nexus worktree merge` and `prune` (WP-1312).
  *
@@ -220,6 +220,16 @@ export function resolveMergeContext(ctx: WorktreeContext, options: MergeOptions 
 
 export function mergeWorktree(ctx: WorktreeContext, options: MergeOptions = {}): CommandResult {
   const mctx = resolveMergeContext(ctx, options);
+  // The guard is held until the merge has finished: a rejection changes neither HEAD nor the tree, so no later Git
+  // check would see one that was recorded after the check in resolveMergeContext.
+  return withHunkSealGuard(mctx.source.path, () => {
+    const problem = hunkQualificationProblem(mctx.source.path);
+    if (problem) throw new WorktreeError(problem);
+    return mergeResolvedWorktree(ctx, options, mctx);
+  });
+}
+
+function mergeResolvedWorktree(ctx: WorktreeContext, options: MergeOptions, mctx: ReturnType<typeof resolveMergeContext>): CommandResult {
   const { repo, source, branch, targetName, targetEntry, targetSha, state, gateState, waiver, mergeBase, ahead } = mctx;
 
   if (options.expectedState && (options.expectedState.branch !== branch || options.expectedState.head !== gateState.head || options.expectedState.tree !== gateState.tree)) {

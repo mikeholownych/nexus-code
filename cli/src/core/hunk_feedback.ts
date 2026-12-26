@@ -31,15 +31,25 @@ interface Edit {
 interface Journal { version: 1; workspace: string; feedback: Feedback[]; edits: Edit[]; epoch?: string; qualifiedEpoch?: string }
 export interface HunkPreview { confirmationId: string; path: string; patch: string; before: string; after: string }
 
-function location(workspace: string) {
-  const root = fs.realpathSync(workspace);
+/** One journal per worktree: a session opened in a subdirectory shares the journal of the checkout that contains it. */
+function worktreeRoot(workspace: string): string {
+  for (let dir = workspace; ; dir = path.dirname(dir)) {
+    if (fs.existsSync(path.join(dir, ".git"))) return dir;
+    if (dir === path.dirname(dir)) return workspace;
+  }
+}
+function location(selected: string) {
+  // Tracked paths are relative to the selected workspace; the journal and its guard belong to the worktree root.
+  // Edits are recorded only where both are the same directory (see gitState).
+  const workspace = fs.realpathSync(selected);
+  const root = worktreeRoot(workspace);
   const dir = path.join(defaultSessionsDir(), "hunk-feedback");
   ensurePrivateDir(dir);
   const stat = fs.lstatSync(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink() || (stat.mode & 0o077) ||
       (typeof process.getuid === "function" && stat.uid !== process.getuid())) throw new Error("Unsafe hunk journal directory");
   const stem = path.join(dir, hash(root));
-  return { root, dir, journal: stem + ".json", lock: stem + ".lock" };
+  return { root, workspace, dir, journal: stem + ".json", lock: stem + ".lock" };
 }
 function errorCode(error: unknown): string | undefined {
   if (typeof error !== "object" || error === null || !("code" in error)) return undefined;
@@ -149,11 +159,11 @@ export function listHunkFeedback(workspace: string, tracker: SessionDiffTracker)
     reconcile(loc, j);
     syncLedger(loc, tracker, j);
     let candidateId: string | undefined;
-    try { candidateId = candidate(loc.root); } catch { /* Keep historical feedback visible when candidate capture fails. */ }
+    try { candidateId = candidate(loc.workspace); } catch { /* Keep historical feedback visible when candidate capture fails. */ }
     const anchors: HunkAnchor[] = [];
     for (const rel of candidateId ? tracker.getTrackedPaths() : []) {
       try {
-        const r = reconstruct(loc.root, tracker, rel);
+        const r = reconstruct(loc.workspace, tracker, rel);
         for (const [index, h] of r.hunks.entries()) {
           const base = { session: tracker.getSessionId(), candidate: candidateId!, path: rel, file: r.live.file,
             before: hash(r.before), after: hash(r.after), context: hash(h.patch), index, patch: h.patch };
@@ -189,7 +199,7 @@ export function addHunkFeedback(workspace: string, tracker: SessionDiffTracker, 
   if (typeof message !== "string" || message.length > 2000 || (kind === "comment" && !message.trim())) throw new Error("Invalid comment");
   return guarded(workspace, (loc, j) => {
     reconcile(loc, j);
-    const { anchor } = resolveAnchor(loc.root, tracker, id, j, true);
+    const { anchor } = resolveAnchor(loc.workspace, tracker, id, j, true);
     j.feedback.push({ anchor, kind, message, state: kind === "reject" ? "open" : "resolved", at: new Date().toISOString() });
     save(loc, j);
     return { ok: true, id: anchor.id, path: anchor.path, index: anchor.index, kind, message, state: kind === "reject" ? "open" : "resolved" };
@@ -212,14 +222,14 @@ export function previewHunkRejection(workspace: string, tracker: SessionDiffTrac
   return guarded(workspace, (loc, j) => {
     reconcile(loc, j);
     if (!j.feedback.some(f => f.anchor.id === id && f.kind === "reject" && f.state === "open")) throw new Error("No open rejection");
-    const { anchor, h, live } = resolveAnchor(loc.root, tracker, id, j, true);
+    const { anchor, h, live } = resolveAnchor(loc.workspace, tracker, id, j, true);
     const at = uniqueAt(live.text, h.next);
     const post = live.text.slice(0, at) + h.old + live.text.slice(at + h.next.length);
-    const ownedPre = reconstruct(loc.root, tracker, anchor.path).after;
+    const ownedPre = reconstruct(loc.workspace, tracker, anchor.path).after;
     const ownedAt = uniqueAt(ownedPre, h.next);
     const ownedPost = ownedPre.slice(0, ownedAt) + h.old + ownedPre.slice(ownedAt + h.next.length);
-    const state = gitState(loc.root, anchor.path);
-    const edit: Edit = { id: randomUUID(), anchor, candidate: candidate(loc.root), ...state,
+    const state = gitState(loc.workspace, anchor.path);
+    const edit: Edit = { id: randomUUID(), anchor, candidate: candidate(loc.workspace), ...state,
       pre: live.text, post, ownedPre, ownedPost, state: "prepared" };
     // A preview is never a write intent. The protected preimage is durable before confirmation.
     j.edits.push(edit);
@@ -259,13 +269,16 @@ function syncLedger(loc: ReturnType<typeof location>, tracker: SessionDiffTracke
       after: { state: "text", content: after }, change: unifiedDiff(edit.anchor.path, before, after) });
     changed = true;
   }
+  let currentCandidate: string | undefined;
+  const current = () => currentCandidate ??= candidate(loc.workspace);
   // Carry independent open requests to the new candidate only when the complete hunk body still matches uniquely.
   for (const f of j.feedback) {
     if (f.state !== "open" || f.anchor.session !== tracker.getSessionId()) continue;
     try {
-      const r = reconstruct(loc.root, tracker, f.anchor.path);
-      if (f.anchor.after === hash(r.after)) continue;
-      const lineage = j.edits.some(e => e.anchor.session === f.anchor.session && e.anchor.path === f.anchor.path &&
+      const r = reconstruct(loc.workspace, tracker, f.anchor.path);
+      const unchanged = f.anchor.after === hash(r.after);
+      if (unchanged && f.anchor.candidate === current()) continue;
+      const lineage = unchanged || j.edits.some(e => e.anchor.session === f.anchor.session && e.anchor.path === f.anchor.path &&
         ((e.state === "applied" && hash(e.ownedPre) === f.anchor.after && e.ownedPost === r.after) ||
          (e.state === "undone" && hash(e.ownedPost) === f.anchor.after && e.ownedPre === r.after)));
       if (!lineage) continue;
@@ -275,7 +288,7 @@ function syncLedger(loc: ReturnType<typeof location>, tracker: SessionDiffTracke
       if (matches.length !== 1) continue;
       uniqueAt(r.live.text, matches[0].h.next);
       const { h, index } = matches[0];
-      const base = { session: tracker.getSessionId(), candidate: candidate(loc.root), path: f.anchor.path,
+      const base = { session: tracker.getSessionId(), candidate: current(), path: f.anchor.path,
         file: r.live.file, before: hash(r.before), after: hash(r.after), context: hash(h.patch), index, patch: h.patch };
       f.anchor = { ...base, id: digest(base) };
       changed = true;
@@ -308,18 +321,18 @@ export async function applyHunkEdit(workspace: string, tracker: SessionDiffTrack
           record.lastAfter.state !== "text" || record.lastAfter.content !== edit.ownedPost)
         throw new Error("Undo requires the current session-owned hunk");
     }
-    if (!undo && !j.feedback.some(f => f.kind === "reject" && f.state === "open" && f.anchor.id === edit.anchor.id))
-      throw new Error("Hunk rejection is no longer open");
-    const beforeCandidate = candidate(loc.root);
-    const state = gitState(loc.root, edit.anchor.path);
+    const beforeCandidate = candidate(loc.workspace);
+    const state = gitState(loc.workspace, edit.anchor.path);
     if (state.index !== edit.index || state.head !== edit.head || state.branch !== edit.branch) throw new Error("Git index or HEAD changed");
-    const live = liveFile(loc.root, edit.anchor.path, undo ? edit.postFile : edit.anchor.file);
+    const live = liveFile(loc.workspace, edit.anchor.path, undo ? edit.postFile : edit.anchor.file);
     if (undo && !edit.postFile) throw new Error("Undo has no verified postimage identity");
     const from = undo ? edit.post : edit.pre, to = undo ? edit.pre : edit.post;
     if (hash(live.text) !== hash(from)) throw new Error(undo ? "Undo requires the exact postimage" : "File changed after preview");
     if (!undo) {
-      if (candidate(loc.root) !== edit.candidate) throw new Error("Candidate changed after preview");
-      const resolved = resolveAnchor(loc.root, tracker, edit.anchor.id, j, true);
+      if (candidate(loc.workspace) !== edit.candidate) throw new Error("Candidate changed after preview");
+      if (!j.feedback.some(f => f.kind === "reject" && f.state === "open" && f.anchor.id === edit.anchor.id))
+        throw new Error("Hunk rejection is no longer open");
+      const resolved = resolveAnchor(loc.workspace, tracker, edit.anchor.id, j, true);
       const at = uniqueAt(live.text, resolved.h.next);
       if (live.text.slice(0, at) + resolved.h.old + live.text.slice(at + resolved.h.next.length) !== to) throw new Error("Hunk context changed");
     }
@@ -332,7 +345,7 @@ export async function applyHunkEdit(workspace: string, tracker: SessionDiffTrack
     try { ok = await write(edit.anchor.path, from, to); }
     finally {
       afterMutation();
-      const post = liveFile(loc.root, edit.anchor.path);
+      const post = liveFile(loc.workspace, edit.anchor.path);
       if (hash(post.text) === hash(to)) {
         edit.state = undo ? "undone" : "applied";
         if (!undo) edit.postFile = post.file;
@@ -345,9 +358,9 @@ export async function applyHunkEdit(workspace: string, tracker: SessionDiffTrack
       }
     }
     if (!ok || edit.state !== (undo ? "undone" : "applied")) throw new Error("Hunk write failed or could not be verified");
-    const newCandidate = candidate(loc.root);
+    const newCandidate = candidate(loc.workspace);
     if (newCandidate === beforeCandidate) throw new Error("Candidate identity did not reflect hunk mutation");
-    const afterGit = gitState(loc.root, edit.anchor.path);
+    const afterGit = gitState(loc.workspace, edit.anchor.path);
     if (afterGit.index !== edit.index || afterGit.head !== edit.head || afterGit.branch !== edit.branch) throw new Error("Git state changed during hunk write; recheck required");
   } finally { releaseFileGuard(lock); }
 }
@@ -379,14 +392,16 @@ export function hunkSealProblem(workspace: string): string | undefined {
 
 /** A durable generation changes before every write, including undo and interrupted writes. */
 export function hunkQualificationEpoch(workspace: string): string | undefined {
-  const root = fs.realpathSync(workspace);
   const dir = path.join(defaultSessionsDir(), "hunk-feedback");
   try { fs.lstatSync(dir); } catch (error: unknown) { if (errorCode(error) === "ENOENT") return undefined; throw error; }
-  return readJournal(location(root)).epoch;
+  return readJournal(location(workspace)).epoch;
 }
+/** Read-only: an open rejection or an unknown edit leaves the candidate as unqualified as a newer hunk generation does. */
 export function hunkQualificationProblem(workspace: string): string | undefined {
   try {
     const j = readJournal(location(workspace));
+    if (j.feedback.some(f => f.kind === "reject" && f.state === "open") || j.edits.some(e => e.state === "unknown"))
+      return "Unresolved hunk rejection or edit";
     return j.epoch && j.qualifiedEpoch !== j.epoch ? "Fresh verification required after hunk editing" : undefined;
   } catch (e) { return e instanceof Error ? e.message : String(e); }
 }

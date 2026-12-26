@@ -286,3 +286,25 @@ test("ambiguous contexts and unknown ownership refuse reversal", t => {
   assert.throws(() => addHunkFeedback(f.repo, f.tracker, original.id, "comment", "stale"), /stale|unsupported/);
   assert.equal(fs.readFileSync(f.file, "utf8"), f.after + repeated);
 });
+
+test("a rejection at the worktree root also stops a commit started in a subdirectory", t => {
+  const f = fixture(t);
+  const sub = path.join(f.repo, "packages");
+  fs.mkdirSync(sub);
+  const [anchor] = listHunkFeedback(f.repo, f.tracker).anchors;
+  assert.equal(hunkSealProblem(sub), undefined);
+  addHunkFeedback(f.repo, f.tracker, anchor.id, "reject");
+  assert.match(hunkSealProblem(sub)!, /Unresolved/);
+  assert.equal(commitChanges(sub, "blocked").success, false);
+});
+
+test("an open rejection follows an unrelated change to the checkout", t => {
+  const f = fixture(t);
+  const [anchor] = listHunkFeedback(f.repo, f.tracker).anchors;
+  addHunkFeedback(f.repo, f.tracker, anchor.id, "reject");
+  fs.writeFileSync(path.join(f.repo, "other.txt"), "new file\n");
+  const listed = listHunkFeedback(f.repo, f.tracker);
+  assert.equal(listed.feedback[0].id, listed.anchors[0].id);
+  assert.notEqual(listed.feedback[0].id, anchor.id);
+  assert.match(previewHunkRejection(f.repo, f.tracker, listed.feedback[0].id).patch, /\+line 5/);
+});

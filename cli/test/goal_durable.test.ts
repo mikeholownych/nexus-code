@@ -53,6 +53,9 @@ test("GOAL3 authenticates the exact linked worktree receipt and fails closed on 
     })).digest;
     assert.ok(digest);
     assert.equal(goalReceiptDigest(f.linked, verifier, state, f.home), digest);
+    assert.equal(recordVerification(f.linked, "npm test", state, f.home), true);
+    assert.equal(recordVerification(f.linked, "npm run check", state, f.home), true);
+    assert.equal(goalReceiptDigest(f.linked, verifier, state, f.home), digest, "ordinary verification keeps the goal's receipt");
     assert.equal(goalReceiptDigest(f.main, verifier, state, f.home), undefined);
     assert.equal(goalReceiptDigest(f.linked, verifier + "0", state, f.home), undefined);
     fs.writeFileSync(path.join(f.linked, "file"), "changed\n");
