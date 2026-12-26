@@ -292,12 +292,13 @@ export function captureVerificationState(workspace: string): WorkingState | unde
  * an edit made while the verifier ran was not tested. Never throws.
  */
 export function recordVerification(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
+  if (verifier.startsWith("goal-v1:")) return false; // Reserved for authenticated goal manifests.
   try {
     return withHunkVerificationGuard(workspace, expected?.hunkEpoch, () => recordVerificationUnderGuard(workspace, verifier, expected, home));
   } catch { return false; }
 }
 
-function recordVerificationUnderGuard(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome()): boolean {
+function recordVerificationUnderGuard(workspace: string, verifier: string, expected?: WorkingState, home: string = operatorConfigHome(), requireExistingKey = false): boolean {
   try {
     const repo = openRepo(workspace);
     const entry = currentEntry(repo);
@@ -308,7 +309,9 @@ function recordVerificationUnderGuard(workspace: string, verifier: string, expec
     const branch = entry.branch;
     let key: Buffer;
     try {
-      key = ensureReceiptKey(home);
+      const selected = requireExistingKey ? readReceiptKey(home) : ensureReceiptKey(home);
+      if (!selected) return false;
+      key = selected;
     } catch {
       console.error("nexus: verification receipt was not recorded because receipt.key is invalid or unavailable; check ~/.config/nexus/receipt.key and retry verification.");
       return false;
@@ -322,7 +325,9 @@ function recordVerificationUnderGuard(workspace: string, verifier: string, expec
     };
     const mac = receiptMac(key, body);
     updateRegistry(repo.commonDir, (reg) => {
-      const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head));
+      // An ordinary verification of the same state replaces earlier ordinary ones, never a goal's own receipt.
+      const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head
+        && (item.verifier === body.verifier || !item.verifier.startsWith("goal-v1:"))));
       list.push({ ...body, mac });
       reg.verifications = list.slice(-MAX_RECORDS);
     });
@@ -330,6 +335,35 @@ function recordVerificationUnderGuard(workspace: string, verifier: string, expec
   } catch {
     return false;
   }
+}
+
+/** Admit a goal only in a certifiable linked checkout and initialize its operator key once. */
+export function prepareGoalReceipt(workspace: string, home = operatorConfigHome()): void {
+  if (!captureVerificationState(workspace)) throw new Error("Goal proof requires a certifiable linked worktree on a branch");
+  ensureReceiptKey(home);
+}
+
+/** Authenticate the exact goal manifest against the current registry record and working tree. */
+export function goalReceiptDigest(workspace: string, verifier: string, expected: WorkingState, home = operatorConfigHome()): string | undefined {
+  try {
+    const repo = openRepo(workspace);
+    const entry = currentEntry(repo);
+    const current = captureVerificationState(workspace);
+    if (!entry?.branch || entry.isMain || !current || current.head !== expected.head || current.tree !== expected.tree) return undefined;
+    const key = readReceiptKey(home);
+    const { registry, warning } = readRegistry(repo.commonDir);
+    if (!key || warning) return undefined;
+    const record = registry.verifications?.find(item => item.branch === entry.branch && item.head === current.head
+      && item.tree === current.tree && item.verifier === verifier && macMatches(key, item));
+    return record?.mac ? createHash("sha256").update(record.mac, "hex").digest("hex") : undefined;
+  } catch { return undefined; }
+}
+
+/** Called while the caller holds the hunk seal guard. Lost keys are never replaced during recovery. */
+export function recordGoalReceiptUnderSealGuard(workspace: string, verifier: string, expected: WorkingState, home = operatorConfigHome()): string | undefined {
+  if (!/^goal-v1:[0-9a-f]{64}$/.test(verifier)) return undefined;
+  if (!recordVerificationUnderGuard(workspace, verifier, expected, home, true)) return undefined;
+  return goalReceiptDigest(workspace, verifier, expected, home);
 }
 
 export interface RecordRequest {

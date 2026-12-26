@@ -136,7 +136,19 @@ impl LivePresentation {
                 }
                 return (true, None);
             } else {
-                let action = self.inspector.handle_key(key, width, file_count);
+                let action = self.inspector.handle_key_with_children(
+                    key,
+                    width,
+                    file_count,
+                    state.children.len(),
+                );
+                if let Some(InspectorAction::OpenChild(index)) = action {
+                    if let Some(child) = state.children.get(index) {
+                        let key = child.key.clone();
+                        return (true, state.open_inspector_child(&key));
+                    }
+                    return (true, None);
+                }
                 if let Some(InspectorAction::JumpToDiff(file_index)) = action {
                     if let Some(snapshot) = &state.session_files {
                         let path = snapshot.files[file_index].path.clone();
@@ -660,6 +672,11 @@ fn render_live_inner(
             .collect();
         let posture = format_posture_summary(state);
         let data = InspectorData {
+            settled_turns: state.session.settled_turns,
+            children: &state.children,
+            goal: state.goal.as_ref(),
+            // After a restart the retained goal belongs to the previous process until the first session snapshot.
+            goal_stale: state.connecting() || !matches!(state.link, crate::live_state::Link::Ready),
             plan: &plan,
             files: &files,
             gate: &state.gate,
@@ -906,6 +923,9 @@ fn render_checkpoint_choice(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     usize::from(inner.height)
 }
+
+/// Open requests and comments shown in the fixed heading of a session review.
+const MAX_FEEDBACK_ROWS: usize = 3;
 
 /// The complete diff of one operation (or the cumulative workspace diff), with hunk and file/edit navigation,
 /// vertical and horizontal scrolling and a wrap toggle. Returns the body rows, the largest useful `top` and the
@@ -1254,20 +1274,32 @@ fn render_review(
                         inner_width,
                     ));
                 }
-                for item in &session.hunk.feedback {
-                    if item["state"] == "open" || item["kind"] == "comment" {
-                        let msg = format!(
-                            "{} hunk {} {} {}",
-                            item["path"].as_str().unwrap_or(""),
-                            item["index"].as_u64().unwrap_or(0) + 1,
-                            item["kind"].as_str().unwrap_or(""),
-                            item["message"].as_str().unwrap_or("")
-                        );
-                        head.extend(wrap_line(
-                            Line::from(Span::styled(diff_view::safe_text(&msg), muted)),
-                            inner_width,
-                        ));
-                    }
+                // One row each and a few at most: the heading does not scroll, and the diff needs the space.
+                let shown: Vec<_> = session
+                    .hunk
+                    .feedback
+                    .iter()
+                    .filter(|item| item["state"] == "open" || item["kind"] == "comment")
+                    .collect();
+                let earlier = shown.len().saturating_sub(MAX_FEEDBACK_ROWS);
+                if earlier > 0 {
+                    head.push(Line::from(Span::styled(
+                        format!("{earlier} earlier · full text: /diff --json"),
+                        muted,
+                    )));
+                }
+                for item in &shown[earlier..] {
+                    let msg = format!(
+                        "{} hunk {} {} {}",
+                        item["path"].as_str().unwrap_or(""),
+                        item["index"].as_u64().unwrap_or(0) + 1,
+                        item["kind"].as_str().unwrap_or(""),
+                        item["message"].as_str().unwrap_or("")
+                    );
+                    head.push(Line::from(Span::styled(
+                        crate::cards::truncate_label(&diff_view::safe_text(&msg), inner_width),
+                        muted,
+                    )));
                 }
                 if let Some((tone, msg)) = &session.banner {
                     let tone_color = match tone {
@@ -2519,7 +2551,7 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// Draws a tool call's full record; returns the rows available to it and the largest useful scroll.
+/// Draws one delegate's live history and, once it has settled, its recorded report; returns the rows available to it and the largest useful scroll.
 fn render_child_detail(
     frame: &mut Frame,
     area: Rect,
@@ -2548,7 +2580,7 @@ fn render_child_detail(
             format!(
                 "Delegate · {} · {}",
                 diff_view::safe_text(&detail.subject),
-                diff_view::safe_text(decision("status"))
+                diff_view::safe_text(cards::delegate_state(decision("status")).2)
             ),
             Style::default().add_modifier(Modifier::BOLD),
         ),
@@ -2561,10 +2593,20 @@ fn render_child_detail(
             muted,
         ),
         Line::styled(
-            if child.lost {
-                "History gap · earlier events omitted"
+            if let Some(input) = &child.steer_input {
+                format!("Steer: {input}▏ · Enter sends · Esc closes")
             } else {
-                "Live delegate history"
+                let steer = if child.child_id.is_some() {
+                    "s to steer · "
+                } else {
+                    ""
+                };
+                let history = if child.lost {
+                    "History gap"
+                } else {
+                    "live delegate history"
+                };
+                format!("{steer}{history}")
             },
             muted,
         ),
@@ -2597,6 +2639,23 @@ fn render_child_detail(
                 diff_view::safe_text(&event.text)
             )));
         }
+    }
+    if let Loaded::Ready(record) = &detail.record {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            match record.status.as_str() {
+                "cancelled" | "deadline" => "Cancellation reason",
+                "failed" | "invalid" => "Failure reason",
+                _ => "Report",
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.extend(
+            record
+                .output
+                .lines()
+                .map(|row| Line::raw(diff_view::safe_text(row))),
+        );
     }
     scroll_body(frame, body, lines, detail.scroll)
 }
@@ -3131,6 +3190,12 @@ fn render_frontier_header(
     } else {
         "nexus".to_string()
     };
+    let left_label =
+        if !inspector_visible && state.goal.as_ref().is_some_and(|g| g.pause_line.is_some()) {
+            format!("{left_label} · Goal paused · /goal")
+        } else {
+            left_label
+        };
     let left_room = usize::from(cols[0].width.saturating_sub(3));
     let left_fit = suffix(&left_label, left_room);
     frame.render_widget(

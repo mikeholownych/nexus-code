@@ -10,6 +10,7 @@ const OUTPUT_LIMIT = 1024 * 1024;
 const here = fileURLToPath(import.meta.url);
 const probe = path.join(path.dirname(here), "gate_probe" + path.extname(here));
 const inFlight = new Map<string, Promise<Inspected>>();
+const queued = new Map<string, Promise<Inspected>>();
 
 /** Only the module loaders, so a child started under `tsx` can read TypeScript; test-runner flags stay behind. */
 function loaderArgs(): string[] {
@@ -26,12 +27,21 @@ function loaderArgs(): string[] {
 /**
  * `inspectGate` in a child process. Reading the verification state runs Git several times, and on a large or dirty
  * checkout that is seconds of synchronous work, which must not stall a sidecar that is streaming a turn. Requests for
- * the same checkout and branch that arrive while one runs share its answer.
+ * the same checkout and branch that arrive while one runs share its answer. A `fresh` request follows a change to the
+ * checkout, which the running probe may have read before: it shares one probe that starts after the running one ends.
  */
-export function inspectGateAsync(cwd: string, branch?: string): Promise<Inspected> {
+export function inspectGateAsync(cwd: string, branch?: string, options: { fresh?: boolean } = {}): Promise<Inspected> {
   const key = JSON.stringify([cwd, branch ?? null]);
   const running = inFlight.get(key);
-  if (running) return running;
+  if (running) {
+    if (!options.fresh) return running;
+    const waiting = queued.get(key);
+    if (waiting) return waiting;
+    const restart = () => { queued.delete(key); return inspectGateAsync(cwd, branch); };
+    const next = running.then(restart, restart);
+    queued.set(key, next);
+    return next;
+  }
   const started = new Promise<Inspected>((resolve, reject) => {
     execFile(process.execPath, [...loaderArgs(), probe, cwd, branch ?? ""], {
       timeout: TIMEOUT_MS, maxBuffer: OUTPUT_LIMIT, windowsHide: true, env: process.env,

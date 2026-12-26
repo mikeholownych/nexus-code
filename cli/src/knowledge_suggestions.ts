@@ -290,7 +290,9 @@ export class KnowledgeSuggestions {
         return { ref, source: resolved.source, revision: resolved.revision };
       });
       if (binding?.deduplicate) {
-        const duplicate = records.find(entry => entry.proposal?.category === proposal.category &&
+        // A record from another candidate or other evidence is a different claim: reusing it would drop the new evidence.
+        const duplicate = records.find(entry => sha256(entry.scope) === sha256(scope) && !entry.invalidation &&
+          sha256(entry.evidence ?? []) === sha256(evidence) && entry.proposal?.category === proposal.category &&
           entry.proposal.value === proposal.value && JSON.stringify(entry.proposal.paths ?? []) === JSON.stringify(proposal.paths ?? []));
         if (duplicate) return this.present(duplicate, scope, now);
       }

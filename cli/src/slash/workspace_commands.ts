@@ -143,9 +143,11 @@ async function diff(ctx: SlashContext): Promise<SlashOutcome> {
         const protection = agent.getSecurityManager().isPathProtected(path.resolve(cwd, rel));
         if (protection.protected) throw new Error(protection.reason || "Protected path");
         const expected_sha256 = createHash("sha256").update(before).digest("hex");
-        const result = before
-          ? await agent.getBridge().executeTool("edit_file", { path: rel, old_content: before, new_content: after, expected_sha256 })
-          : await agent.getBridge().executeTool("write_file", { path: rel, content: after, overwrite: true, expected_sha256 });
+        const approval = { operator: true, approved: { path: rel } };
+        // edit_file converts new text to a CRLF file's line endings; apply and undo need exactly the approved bytes.
+        const result = before && !before.includes("\r\n")
+          ? await agent.getBridge().executeTool("edit_file", { path: rel, old_content: before, new_content: after, expected_sha256 }, approval)
+          : await agent.getBridge().executeTool("write_file", { path: rel, content: after, overwrite: true, expected_sha256 }, approval);
         return result.success;
       }, () => agent.noteHunkMutation());
       return reply("diff", JSON.stringify({ ok: true, reverify: true }));
@@ -871,6 +873,7 @@ async function context({ host, args, signal }: SlashContext): Promise<SlashOutco
     maxItems,
     contextLimit,
     contextLimitSource: caps?.contextSource ?? (config.contextLimit ? "operator" : "client_default_or_unknown"),
+    settledTurns: agent.getSettledTurns(),
     ...(last ? { lastRequestTokens: last.promptTokens, lastRequestTokenSource: last.source } : {}),
   });
   snapshot.metrics.assemblyDurationMs = Math.round((performance.now() - assemblyStarted) * 100) / 100;

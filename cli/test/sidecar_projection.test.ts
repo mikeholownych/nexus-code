@@ -211,6 +211,8 @@ const FREE_TEXT: Record<string, readonly string[] | string> = {
   "tool.end": ["tool", "summary", "preview"],
   "approval.request": ["tool", "subject", "preview"],
   "checkpoint.choice.request": ["message"],
+  "attachment.stored": "structured: the ids the client sent, checked by parseCommand",
+  "child.status": "structured: child key and ids bounded to 160 bytes, a profile name and a status enum",
   "child.detail": "structured: child event text is UTF-8 bounded by ChildDetailStream",
   "child.snapshot": "structured: snapshot events reuse bounded ChildDetailStream records",
   "turn.result": ["heading", "line"],

@@ -7,9 +7,11 @@ import { stdin as input, stdout as output } from "node:process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import { AutonomousAgent } from "./agent.js";
+import type { AgentObserver } from "./core/agent_support.js";
 import { withDurableSync } from "./core/durable_file.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { LocalLlmClient } from "./client.js";
@@ -45,6 +47,7 @@ import { SensitivePersistenceError } from "./core/persistence_protection.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { executeBatchCommand } from "./batch_command.js";
 import { executeGoalCommand } from "./goal_command.js";
+import { sessionGoalAttachment } from "./goal.js";
 import { isKnowledgeSuggestionCommand } from "./knowledge_command.js";
 import { executeLoopCommand } from "./loop_command.js";
 import { routeSlash } from "./slash/router.js";
@@ -134,6 +137,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
 export class InteractiveRepl {
   private app: ApplicationCore;
   private agent: AutonomousAgent;
+  private activeTurnCheckpoint?: { id: string; turnId: string };
   private config: HarnessConfig;
   private rl: readline.Interface | null = null;
   private knownModels: string[] = [];
@@ -143,6 +147,7 @@ export class InteractiveRepl {
   private sessionManager: SessionManager;
   private currentSessionId: string;
   private resumeSessionId?: string;
+  private restoredGoalSession?: SessionData;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
   /** Cancels a running durable /team, /batch, or /goal operation (Ctrl-C). */
@@ -198,6 +203,7 @@ export class InteractiveRepl {
       this.agent.setWorkspace(session.workspace);
     }
     this.currentSessionId = session.id;
+    this.restoredGoalSession = session;
     this.agent.bindSessionDiff(session.id, this.sessionManager.getSessionsDir());
     const archiveNotice = this.agent.restoreConversation(session, (committed) => this.sessionManager.readArchivedHistory(session.id, committed));
     if (Array.isArray(session.activePlan)) this.agent.setActivePlan(session.activePlan);
@@ -233,12 +239,31 @@ export class InteractiveRepl {
   private async runInteractiveTurn(prompt: string | any[], titlePrompt?: string, options?: { step?: boolean; resume?: boolean }): Promise<TurnResult> {
     const label = titlePrompt ?? (typeof prompt === "string" && prompt ? prompt : "[step]");
     let result: TurnResult;
+    const previousObserver = this.agent.getObserver();
+    const checkpoint = this.activeTurnCheckpoint;
+    if (checkpoint) {
+      const priorFileChange = previousObserver?.onFileChange;
+      const observer: AgentObserver = {
+        ...previousObserver,
+        onFileChange: (event) => {
+          try {
+            this.app.getCheckpointManager().recordTurnPaths(checkpoint.id, checkpoint.turnId, [event.path]);
+          } catch (error) {
+            previousObserver?.onNotice?.(`Could not record the turn checkpoint path: ${formatDiagnosticForOutput(error)}`);
+          }
+          priorFileChange?.(event);
+        },
+      };
+      this.agent.setObserver(observer);
+    }
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     this.agent.setProgressListener(() => this.saveCurrentSession(label));
     try {
       result = await this.agent.runTurn(prompt, (tool, args, question, confirmOptions) => this.confirmAction(tool, args, question, confirmOptions), options);
     } finally {
       this.agent.setProgressListener(undefined);
+      if (checkpoint) this.agent.setObserver(previousObserver);
+      this.activeTurnCheckpoint = undefined;
       // Persist even if the turn threw, so the transcript of work done so far is not lost (synced: the turn ended).
       withDurableSync(() => this.saveCurrentSession(label, this.agent.getLastTurnResult()));
     }
@@ -256,7 +281,12 @@ export class InteractiveRepl {
     let allowSensitive = false;
     while (true) {
       try {
-        this.app.getCheckpointManager().createCheckpoint(name, allowSensitive ? { allowSensitive: true } : undefined);
+        const turnId = randomUUID();
+        const checkpoint = this.app.getCheckpointManager().createCheckpoint(
+          name,
+          { turnId, ...(allowSensitive ? { allowSensitive: true } : {}) },
+        );
+        this.activeTurnCheckpoint = { id: checkpoint.id, turnId };
         this.agent.setCheckpointReadOnlyFallback(false);
         return true;
       } catch (error) {
@@ -342,6 +372,7 @@ export class InteractiveRepl {
       workspace: this.config.workspace,
       model: this.config.model,
       endpoint: persistableEndpoint(this.config.endpoint),
+      settledTurns: this.agent.getSettledTurns(),
       messages,
       ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
@@ -738,6 +769,22 @@ export class InteractiveRepl {
       this.resumeSessionId = undefined;
     }
     this.printWelcome();
+    if (this.restoredGoalSession) {
+      try {
+        const attachment = sessionGoalAttachment(this.config, this.restoredGoalSession);
+        if (attachment.message) console.log(pc.yellow(formatDiagnosticForOutput(attachment.message)));
+        if (attachment.continueId && !this.config.readOnly && this.agent.getApprovalMode() !== "read-only") {
+          this.operationAbort = new AbortController();
+          const onSignal = () => this.operationAbort?.abort();
+          process.on("SIGINT", onSignal);
+          try {
+            const result = await executeGoalCommand(`resume ${attachment.continueId}`, this.config, this.operationAbort.signal, undefined, { sessionId: this.currentSessionId });
+            console.log(formatDiagnosticForOutput(result.output));
+          } finally { process.off("SIGINT", onSignal); this.operationAbort = undefined; }
+        }
+      } catch (error) { console.log(pc.yellow(formatDiagnosticForOutput(error))); }
+      this.restoredGoalSession = undefined;
+    }
     const startupWarning = await this.agent.probeStartupEndpoint();
     if (startupWarning) {
       console.log(pc.yellow(`⚠️  ${startupWarning}\n`));
@@ -1911,7 +1958,7 @@ export class InteractiveRepl {
               const events: Array<{ type: string; message: string }> = [];
               const result = await executeGoalCommand(arg, this.config, this.operationAbort.signal, (event) => {
                 if (events.length < 200) events.push(event);
-              });
+              }, { sessionId: this.currentSessionId });
               for (const event of events) {
                 const color = event.type.startsWith("RESOURCE_") ? pc.dim : pc.cyan;
                 console.log(color(`◆ ${formatDiagnosticForOutput(event.message)}`));
@@ -2183,8 +2230,14 @@ export class InteractiveRepl {
           } else if (cmd === "cd") {
             if (arg) {
               const newPath = path.resolve(this.config.workspace, arg);
-              this.config.workspace = newPath;
-              this.agent.setWorkspace(newPath);
+              if (path.resolve(newPath) !== path.resolve(this.config.workspace)) {
+                this.saveCurrentSession("Snapshot");
+                this.agent.setWorkspace(newPath);
+                this.currentSessionId = this.sessionManager.generateSessionId();
+                this.config.workspace = newPath;
+                this.agent.bindSessionDiff(this.currentSessionId, this.sessionManager.getSessionsDir());
+                this.saveCurrentSession("Workspace changed");
+              }
               console.log(pc.green(`✔ Workspace changed to ${newPath}\n`));
             } else {
               console.log(`Current workspace: ${pc.cyan(this.config.workspace)}\n`);

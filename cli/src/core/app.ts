@@ -8,6 +8,7 @@
 import { setDiagnosticLogCapture } from "../diagnostic_log.js";
 import { answerNote, replyNote, type NeedsInputOption } from "./needs_input.js";
 import { withDurableSync } from "./durable_file.js";
+import { buildSessionContextInventory } from "./context_inventory.js";
 import { EventEmitter } from "node:events";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -276,6 +277,8 @@ export class ApplicationCore extends EventEmitter {
 
     // Persist session envelope synchronously
     const messages = this.agent.getMessages();
+    // The agent counts settled turns itself, including the ones a restored session already had.
+    const settledTurns = this.agent.getSettledTurns();
     withDurableSync(() => this.sessionManager.saveSession({
       id: taskId,
       taskId,
@@ -289,6 +292,12 @@ export class ApplicationCore extends EventEmitter {
       status: lifecycleStatusForTurn(finalTurn),
       lastTurn: finalTurn,
       messages,
+      settledTurns,
+      contextInventory: buildSessionContextInventory({
+        id: taskId, sessionId: taskId, taskId, workspace: this.config.workspace, messages, settledTurns,
+        objective: this.agent.getObjective(), durableNotes: durableState.durableNotes,
+        activePlan: durableState.activePlan, lastTurn: finalTurn,
+      }, {}, new Date().toISOString(), false),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
       tokenStats: this.agent.getTokenStats(),
       activePlan: durableState.activePlan,
@@ -490,6 +499,8 @@ export class ApplicationCore extends EventEmitter {
    */
   public async recoverTask(taskId: string, options: TaskRecoveryOptions = {}): Promise<TaskRecoveryResult> {
     const recoveryResult = await this.agent.recoverFromTaskState(taskId, options);
+    // The count is kept in the session record, not in the task state.
+    this.agent.restoreSettledTurns(this.sessionManager.loadSession(recoveryResult.state.taskId));
     this.emit("task:recovered", recoveryResult);
     return recoveryResult;
   }

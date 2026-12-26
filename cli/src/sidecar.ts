@@ -1,8 +1,15 @@
+import { OperationStore } from "./core/operation_runner.js";
+import { latestWorkspaceSessionId } from "./session.js";
+import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
+import { sessionGoalAttachment } from "./goal.js";
+import type { GoalRecord } from "./goal_reducer.js";
+import type { GoalProgressState } from "./core/goal_progress.js";
 import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import { inspectGateAsync } from "./worktrunk/gate_async.js";
 import { forIntegrator } from "./core/context_admission.js";
@@ -151,7 +158,9 @@ export interface SidecarOptions {
   sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
-  write: (line: string, controllerOnly?: boolean) => void;
+  write: (line: string, controllerOnly?: boolean, negotiatedLine?: string) => void;
+  /** Whether a socket client that negotiated is attached: it receives goal progress even if the stdio parent never negotiates. */
+  goalClientAttached?: () => boolean;
   mode?: ApprovalMode;
   onShutdown?: () => void;
   /** Session to continue: an id, or "latest". */
@@ -167,7 +176,8 @@ export interface SidecarOptions {
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
 export class SidecarServer {
   private readonly app: ApplicationCore;
-  private readonly write: (line: string, controllerOnly?: boolean) => void;
+  private readonly write: (line: string, controllerOnly?: boolean, negotiatedLine?: string) => void;
+  private readonly goalClientAttached: () => boolean;
   private readonly onShutdown: () => void;
   private mode: ApprovalMode;
   private alwaysApprove = false;
@@ -193,6 +203,11 @@ export class SidecarServer {
   private readonly fullHistoryReplay: boolean;
   private readonly history: string[];
   private sessionId: string;
+  private goalSnapshot: GoalProgressSnapshot | null = null;
+  private goalSequence = 0;
+  private goalPublishTimer?: ReturnType<typeof setTimeout>;
+  private pendingGoalContinue?: { id: string; session: string };
+  private goalRecord?: GoalRecord;
   /** When this session record was first created: fixed for the life of the id, so `updatedAt` alone advances on later saves. */
   private sessionCreatedAt?: string = new Date().toISOString();
   /** The running slash command; undefined for prompt turns and for commands that became turns. */
@@ -200,6 +215,11 @@ export class SidecarServer {
   private readonly evidence = new EvidenceLedger();
   private readonly childStream = new ChildDetailStream();
   private readonly childSubscriptions = new Set<string>();
+  private readonly childTargets = new Map<string, number>();
+  private readonly childIds = new Map<string, number>();
+  private readonly childStableIds = new Map<number, string>();
+  private readonly sessionAttachments = new Map<string, string>();
+  private readonly steeringMessages = new Map<string, { text: string; attachment_ids?: string[] }>();
   /** Evidence id → the complete diff written for that call (outlives the in-memory record). */
   private readonly diffFiles = new Map<string, string>();
   /** Evidence id → callId for operator-denied calls (outlives in-memory EvidenceLedger eviction). */
@@ -208,7 +228,8 @@ export class SidecarServer {
   /** Steering ids already received: a resend is acknowledged, never applied twice. */
   private readonly steerSeen = new Set<string>();
   /** Steering that arrived as a turn was finishing: it starts a follow-up turn once that turn ends. */
-  private followUps: Array<{ id: string; text: string }> = [];
+  private followUps: Array<{ id: string; text: string; attachment_ids?: string[] }> = [];
+  private readonly turnCheckpoints = new Map<string, { id: string; turnId: string }>();
   /** /compact requests made while a command (not an agent turn) ran: run as their own job when it finishes. */
   private pendingCompactions: Array<{ ids: string[]; llm: boolean }> = [];
   /** Title of the session record (the latest turn's prompt), kept by saves made outside a turn. */
@@ -230,6 +251,7 @@ export class SidecarServer {
   constructor(options: SidecarOptions) {
     this.app = options.app;
     this.write = options.write;
+    this.goalClientAttached = options.goalClientAttached ?? (() => false);
     const config = this.app.getConfig();
     this.mode = options.mode ?? config.approvalMode ?? (config.readOnly ? "read-only" : config.fullAccess ? "auto" : "review");
     this.app.getAgent().setIntegratorSessionKind?.(options.sessionKind ?? "sidecar");
@@ -260,7 +282,8 @@ export class SidecarServer {
       const safe = event && formatSafeSidecarEvent(event);
       return safe ? [encodeEvent(safe)] : [];
     });
-    return { common: lines([this.helloEvent(), this.sessionStateEvent()]), controller: lines([this.pendingApproval?.event]) };
+    const state = this.sessionStateEvent();
+    return { common: lines([this.helloEvent(), state.type === "session.state" ? { ...state, goal: undefined } : state]), controller: lines([this.pendingApproval?.event]) };
   }
 
   socketMayDriveTurns(): boolean {
@@ -369,8 +392,30 @@ export class SidecarServer {
           this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
           return;
         }
-        this.steer(command.id, command.text);
+        this.steer(command.id, command.text, command.attachment_ids);
         return;
+      case "attachment.store":
+        if ((!this.sessionAttachments.has(command.attachment_id) && this.sessionAttachments.size >= 256) ||
+            (this.sessionAttachments.has(command.attachment_id) && this.sessionAttachments.get(command.attachment_id) !== command.text)) {
+          this.emit({ type: "error", id: command.id, code: "BAD_REQUEST", message: "Attachment store is full or the id already names different content." });
+          return;
+        }
+        this.sessionAttachments.set(command.attachment_id, command.text);
+        this.emit({ type: "attachment.stored", id: command.id, attachment_id: command.attachment_id });
+        return;
+      case "child.steer": {
+        const ids = command.attachment_ids;
+        const dispatch = command.child_id ? this.childIds.get(command.child_id)
+          : command.key?.session === this.sessionId ? this.childTargets.get(childKey(command.key)) : undefined;
+        const context = this.attachmentContext(ids);
+        const status = dispatch === undefined || context === undefined
+          ? "rejected" : this.app.getAgent().steerDelegatedChild(dispatch, command.id, command.text, context);
+        this.emit({ type: "steer.ack", id: command.id, status,
+          ...(command.child_id ? { child_id: command.child_id } : {}),
+          message: status === "rejected" ? "Child steering was not accepted; your message is back in the composer." : "Child steering " + status + ".",
+          ...(status === "rejected" ? { text: command.text, ...(ids?.length ? { attachment_ids: ids } : {}) } : {}) });
+        return;
+      }
       case "cancel":
         this.cancel();
         return;
@@ -493,6 +538,8 @@ export class SidecarServer {
     this.negotiated = { protocol, experimental: experimental ? this.experimentalOffered : [] };
     this.unsupportedProtocol = undefined;
     this.emit({ type: "initialized", id, protocol, capabilities: [...SIDECAR_CAPABILITIES], experimental: [...this.negotiated.experimental] });
+    this.emitSessionState();
+    this.continueAttachedGoal();
   }
 
   /**
@@ -580,8 +627,15 @@ export class SidecarServer {
     }
   }
 
-  private steerAck(id: string, status: SteerStatus, message: string, text?: string): void {
-    this.emit({ type: "steer.ack", id, status, message, ...(text !== undefined ? { text: text } : {}) });
+  private steerAck(id: string, status: SteerStatus, message: string, text?: string, attachment_ids?: string[]): void {
+    this.emit({ type: "steer.ack", id, status, message, ...(text !== undefined ? { text: text } : {}),
+      ...(attachment_ids?.length ? { attachment_ids } : {}) });
+  }
+
+  private attachmentContext(ids?: string[]): string | undefined {
+    if (!ids?.length) return "";
+    if (ids.some(id => !this.sessionAttachments.has(id))) return;
+    return ids.map(id => `\n\n[Attachment ${id}]\n${this.sessionAttachments.get(id)}`).join("");
   }
 
   /**
@@ -589,7 +643,12 @@ export class SidecarServer {
    * finishing it starts a follow-up turn; if nothing is running it starts a turn. Never applied twice, never dropped
    * without telling the client (which then gets the text back).
    */
-  private steer(id: string, text: string): void {
+  private steer(id: string, text: string, attachment_ids?: string[]): void {
+    const context = this.attachmentContext(attachment_ids);
+    if (context === undefined) {
+      this.steerAck(id, "rejected", "Unknown attachment; your message is back in the composer.", text, attachment_ids);
+      return;
+    }
     // Seen by this process, or recorded in the session's objective ledger (applied before a restart and resume).
     if (this.steerSeen.has(id) || this.app.getAgent().getObjective()?.steering.some((s) => s.id === id) || this.app.getAgent().getObjective()?.steeringConflicts?.some((c) => c.id === id)) {
       this.steerAck(id, "duplicate", "Already received; it is not applied again.");
@@ -597,33 +656,34 @@ export class SidecarServer {
     }
     this.steerSeen.add(id);
     if (this.shutdownPromise) {
-      this.steerAck(id, "rejected", "The sidecar is shutting down; your message was not applied.", text);
+      this.steerAck(id, "rejected", "The sidecar is shutting down; your message was not applied.", text, attachment_ids);
       return;
     }
     if (!this.activeTurn) {
       this.runJob(id, undefined, (signal) =>
-        this.gatedTurn(id, text, signal, {
+        this.gatedTurn(id, text + context, signal, {
           admitted: () => {
             this.history.push(text.trim());
             this.steerAck(id, "applied", "Nothing was running, so your message started a new turn.");
           },
-          refused: (message) => this.steerAck(id, "cancelled", `${message} Your message is back in the composer.`, text),
+          refused: (message) => this.steerAck(id, "cancelled", `${message} Your message is back in the composer.`, text, attachment_ids),
         }),
       );
       return;
     }
     if (this.activeSpec) {
       const name = this.activeSpec.name === "!" ? "!" : `/${this.activeSpec.name}`;
-      this.steerAck(id, "rejected", `${name} is running, and steering applies to agent turns; your message is back in the composer.`, text);
+      this.steerAck(id, "rejected", `${name} is running, and steering applies to agent turns; your message is back in the composer.`, text, attachment_ids);
       return;
     }
     // Messages already waiting for their own turn come first: a later one never overtakes them.
     if (this.followUps.length) {
-      this.followUps.push({ id, text });
+      this.followUps.push({ id, text, attachment_ids });
       this.steerAck(id, "deferred", "The turn is finishing; your message runs as its own follow-up turn once the turns before it have ended.");
       return;
     }
-    const queued = this.app.getAgent().queueSteering(id, text);
+    this.steeringMessages.set(id, { text, attachment_ids });
+    const queued = this.app.getAgent().queueSteering(id, text + context);
     if (queued.status === "queued") {
       this.history.push(text.trim());
       this.steerAck(id, "queued", "Steering queued; the agent applies it at its next step.");
@@ -636,11 +696,15 @@ export class SidecarServer {
     if (queued.status === "conflict") {
       const negates = (queued.requirements ?? []).join(", ");
       if (queued.held) this.steerAck(id, "held", `Held: this would drop ${negates}. Nothing changed; decide on the approval prompt.`);
-      else this.steerAck(id, "rejected", `This would drop ${negates}, which needs your decision, and none could be asked; the conflict is recorded and nothing changed. Your message is back in the composer.`, text);
+      else {
+        this.steeringMessages.delete(id);
+        this.steerAck(id, "rejected", `This would drop ${negates}, which needs your decision, and none could be asked; the conflict is recorded and nothing changed. Your message is back in the composer.`, text, attachment_ids);
+      }
       return;
     }
     if (queued.status === "no_active_turn") {
-      this.followUps.push({ id, text });
+      this.steeringMessages.delete(id);
+      this.followUps.push({ id, text, attachment_ids });
       this.steerAck(id, "deferred", "The turn is finishing; your message runs as its own follow-up turn once the turns before it have ended.");
       return;
     }
@@ -656,14 +720,14 @@ export class SidecarServer {
   private startFollowUp(): void {
     const next = this.followUps.shift()!;
     this.runJob(next.id, undefined, (signal) =>
-      this.gatedTurn(next.id, next.text, signal, {
+      this.gatedTurn(next.id, next.text + (this.attachmentContext(next.attachment_ids) ?? ""), signal, {
         admitted: () => {
           this.history.push(next.text.trim());
           this.steerAck(next.id, "applied", "Applied as a follow-up turn.");
         },
         refused: (message) => {
           // The messages behind it would be refused too: return them now, in order, rather than probing again for each.
-          for (const f of [next, ...this.followUps.splice(0)]) this.steerAck(f.id, "cancelled", `${message} Your message is back in the composer.`, f.text);
+          for (const f of [next, ...this.followUps.splice(0)]) this.steerAck(f.id, "cancelled", `${message} Your message is back in the composer.`, f.text, f.attachment_ids);
         },
       }),
     );
@@ -682,7 +746,7 @@ export class SidecarServer {
   }
 
   private returnFollowUps(): void {
-    for (const f of this.followUps.splice(0)) this.steerAck(f.id, "cancelled", "Cancelled before it could start; your message is back in the composer.", f.text);
+    for (const f of this.followUps.splice(0)) this.steerAck(f.id, "cancelled", "Cancelled before it could start; your message is back in the composer.", f.text, f.attachment_ids);
   }
 
   /** Reports BUSY for `id` when a turn or command is running or the sidecar is shutting down. */
@@ -772,6 +836,8 @@ export class SidecarServer {
         }
         this.emitSessionState();
         settle();
+        if (this.pendingGoalContinue && this.negotiated && !this.shutdownPromise)
+          queueMicrotask(() => this.continueAttachedGoal());
       });
   }
 
@@ -818,15 +884,20 @@ export class SidecarServer {
   private observerFor(turnId: string, durable = false): AgentObserver {
     const open = new Map<number, string>();
     const children = new Map<number, ChildKey>();
+    const childProfiles = new Map<number, string>();
     const refusals = new Set<number>();
     // The evidence ledger is a sink of its own, so its copy of the tool name is sanitized before it is stored; the events carry the raw name.
     return {
       onChildDetail: ({ dispatch, kind, text }) => {
         const key = children.get(dispatch);
-        if (key && key.session === this.sessionId) this.appendChildDetail(key, kind, text);
+        if (key && key.session === this.sessionId) {
+          this.appendChildDetail(key, kind, text);
+          if (kind === "status" && (text === "running" || text === "needs_input"))
+            this.emit({ type: "child.status", key, ...(this.childStableIds.get(dispatch) ? { child_id: this.childStableIds.get(dispatch) } : {}), profile: childProfiles.get(dispatch) ?? "delegate", status: text });
+        }
       },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
-      onToolStart: ({ dispatch, callId, tool: rawTool, args }) => {
+      onToolStart: ({ dispatch, callId, tool: rawTool, args, child_id: childId }) => {
         const tool = rawTool;
         const subject = toolSubject(args, rawTool);
         const detail = tool === "spawn_subagent" ? delegateInputLabels(subject, args.inputs, durable) : args;
@@ -834,9 +905,11 @@ export class SidecarServer {
         open.set(dispatch, evidence);
         if (tool === "spawn_subagent" && [this.sessionId, callId, evidence].every(v => v.length > 0 && Buffer.byteLength(v) <= 160)) {
           children.set(dispatch, { session: this.sessionId, parent: callId, child: evidence });
-          this.appendChildDetail(children.get(dispatch)!, "status", "running");
+          this.childTargets.set(childKey(children.get(dispatch)!), dispatch);
+          childProfiles.set(dispatch, subject);
+          if (childId) { this.childIds.set(childId, dispatch); this.childStableIds.set(dispatch, childId); }
         }
-        this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
+        this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(childId ? { child_id: childId } : {}), ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
       },
       onToolEnd: ({ dispatch, callId, tool: rawTool, success, output, error, denied, delegate }) => {
         const tool = rawTool;
@@ -848,7 +921,15 @@ export class SidecarServer {
         open.delete(dispatch);
         const child = children.get(dispatch);
         if (child) {
-          this.appendChildDetail(child, "status", delegate?.outcome ?? (denied ? "denied" : success ? "completed" : "failed"));
+          const stableChildId = this.childStableIds.get(dispatch);
+          this.childTargets.delete(childKey(child));
+          childProfiles.delete(dispatch);
+          for (const [id, target] of this.childIds) if (target === dispatch) this.childIds.delete(id);
+          this.childStableIds.delete(dispatch);
+          const outcome = delegate?.outcome ?? (success ? "completed" : "failed");
+          const status = outcome === "invalid" || outcome === "not_started" || outcome === "denied" ? "blocked" : outcome;
+          this.appendChildDetail(child, "status", status);
+          this.emit({ type: "child.status", key: child, ...(stableChildId ? { child_id: stableChildId } : {}), profile: delegate?.profile ?? "delegate", status });
           this.childStream.finish(child);
         }
         const declined = denied === true && this.operatorDeclined;
@@ -896,6 +977,11 @@ export class SidecarServer {
           ...(subject ? { subject: subject } : {}),
         }),
       onFileChange: ({ dispatch, callId, path: file, change }) => {
+        const checkpoint = this.turnCheckpoints.get(turnId);
+        if (checkpoint) {
+          try { this.app.getCheckpointManager().recordTurnPaths(checkpoint.id, checkpoint.turnId, [file]); }
+          catch (error) { this.emit({ type: "notice", text: `Could not record the turn checkpoint path: ${errorText(error)}` }); }
+        }
         const evidence = open.get(dispatch) ?? "";
         const safe = formatSafeSidecarText(change.diff);
         const fullPath = this.keepOperationDiff(evidence, callId, safe);
@@ -929,15 +1015,18 @@ export class SidecarServer {
       onNotice: (text) => this.emit({ type: "notice", text: text }),
       onCompaction: ({ id, ok, message }) => this.compactionResult([id], ok, message),
       onSteering: ({ id, status, step, text, reason }) => {
+        const original = this.steeringMessages.get(id);
+        this.steeringMessages.delete(id);
         if (status === "applied") this.steerAck(id, "applied", `Applied at step ${step}.`);
-        else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, text);
+        else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, original?.text ?? text, original?.attachment_ids);
       },
     };
   }
 
   private appendChildDetail(key: ChildKey, kind: ChildKind, text: string): void {
     if (key.session !== this.sessionId) return;
-    if (!this.childStream.has(key) && !(kind === "status" && text === "running")) return;
+    // The first gate and input details arrive before "running"; only a call refused before it started leaves no history.
+    if (!this.childStream.has(key) && kind === "status" && text !== "running" && text !== "needs_input") return;
     const event = this.childStream.append(key, kind, text);
     if (event && this.childSubscriptions.has(childKey(key))) this.emit({ type: "child.detail", event });
   }
@@ -991,10 +1080,12 @@ export class SidecarServer {
       let checkpointReady = false;
       while (!checkpointReady) {
         try {
-          this.app.getCheckpointManager().createCheckpoint(
+          const checkpointTurn = randomUUID();
+          const savedCheckpoint = this.app.getCheckpointManager().createCheckpoint(
             checkpoint,
-            allowSensitiveCheckpoint ? { allowSensitive: true } : undefined,
+            { turnId: checkpointTurn, ...(allowSensitiveCheckpoint ? { allowSensitive: true } : {}) },
           );
+          this.turnCheckpoints.set(turnId, { id: savedCheckpoint.id, turnId: checkpointTurn });
           const previousApprovalMode = agent.getApprovalMode();
           agent.setCheckpointReadOnlyFallback(false);
           if (agent.getApprovalMode() !== previousApprovalMode) this.emitSessionState();
@@ -1070,6 +1161,7 @@ export class SidecarServer {
       receipts = measured.receipts;
     } finally {
       agent.setObserver(undefined);
+      this.turnCheckpoints.delete(turnId);
       agent.setProgressListener(() => this.saveSession(this.sessionTitle));
     }
     let saved: boolean;
@@ -1337,6 +1429,7 @@ export class SidecarServer {
     const units = new Map<string,number>();
     let sequence = 0;
     return {
+      onGoalProgress: record => this.publishGoalProgress(record),
       onDelegate: ({unitId,profile,result,reason,detail}) => {
         if (detail) {
           const dispatch = units.get(unitId);
@@ -1365,15 +1458,27 @@ export class SidecarServer {
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
+        clearTimeout(this.goalPublishTimer);
+        this.goalPublishTimer = undefined;
         this.childStream.clear();
         this.childSubscriptions.clear();
         this.sessionId = sessionId;
+        this.pendingGoalContinue = undefined;
+        this.goalRecord = undefined;
+        this.goalSnapshot = null;
         // A new id is a new record: it is stamped when it is first saved.
         this.sessionCreatedAt = undefined;
         this.app.getAgent().bindSessionDiff(sessionId, this.app.getSessionManager().getSessionsDir());
       },
       checkpoints: () => this.app.getCheckpointManager(),
-      setWorkspace: (dir) => this.setWorkspace(dir),
+      setWorkspace: (dir) => {
+        if (path.resolve(dir) === path.resolve(this.app.getConfig().workspace)) return;
+        this.saveSession("Snapshot");
+        this.setWorkspace(dir);
+        this.sessionId = this.app.getSessionManager().generateSessionId();
+        this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
+        this.saveSession("Workspace changed");
+      },
       saveSession: (title) => this.saveSession(title),
       resumeSession: (sessionId) => this.resumeSession(sessionId),
       history: () => this.history,
@@ -1493,6 +1598,11 @@ export class SidecarServer {
   }
 
   private setWorkspace(dir: string): void {
+    if (path.resolve(dir) !== path.resolve(this.app.getConfig().workspace)) {
+      this.pendingGoalContinue = undefined;
+      this.goalRecord = undefined;
+      this.goalSnapshot = null;
+    }
     this.app.getAgent().setWorkspace(dir);
     this.app.getConfig().workspace = dir; // the app's checkpoint manager follows the workspace
   }
@@ -1543,6 +1653,8 @@ export class SidecarServer {
         model: config.model,
         endpoint: persistableEndpoint(config.endpoint),
         messages,
+        settledTurns: agent.getSettledTurns(),
+        sessionAttachments: Object.fromEntries(this.sessionAttachments),
         ...(typeof agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: agent.getInferenceContextManifests() } : {}),
         unverifiedChangesPending: agent.hasUnverifiedChanges(),
         tokenStats: agent.getTokenStats(),
@@ -1602,7 +1714,26 @@ export class SidecarServer {
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.childStream.clear();
     this.childSubscriptions.clear();
+    this.childTargets.clear();
+    this.childIds.clear();
+    this.childStableIds.clear();
+    this.sessionAttachments.clear();
+    for (const [id, text] of Object.entries(session.sessionAttachments ?? {})) {
+      if (/^[A-Za-z0-9_-]{1,128}$/.test(id) && typeof text === "string" && Buffer.byteLength(text) <= 65536 && this.sessionAttachments.size < 256)
+        this.sessionAttachments.set(id, text);
+    }
     this.sessionId = session.id;
+    this.pendingGoalContinue = undefined;
+    this.goalRecord = undefined;
+    clearTimeout(this.goalPublishTimer);
+    this.goalPublishTimer = undefined;
+    this.goalSnapshot = null;
+    try {
+      const attached = sessionGoalAttachment(this.app.getConfig(), session);
+      this.pendingGoalContinue = attached.continueId ? { id: attached.continueId, session: session.id } : undefined;
+      if (attached.record) this.publishGoalProgress(attached.record);
+      if (attached.message) this.emit({ type: "notice", text: attached.message });
+    } catch (error) { this.emit({ type: "notice", text: `Goal recovery: ${errorText(error)}` }); }
     this.sessionCreatedAt = typeof session.createdAt === "string" && !Number.isNaN(Date.parse(session.createdAt)) ? session.createdAt : undefined;
     this.app.getAgent().bindSessionDiff(session.id, manager.getSessionsDir());
     // What compaction replaced stays searchable after a resume (read_archive): only compactions this record committed.
@@ -1677,6 +1808,7 @@ export class SidecarServer {
         return;
       }
       this.resumeRecoveryRequired = false;
+      if (this.negotiated) queueMicrotask(() => this.continueAttachedGoal());
       this.emitSessionState();
     } catch (err) {
       this.resumeRecoveryRequired = true;
@@ -1820,16 +1952,58 @@ export class SidecarServer {
     this.signIns.clear();
     for (const list of this.modelLists.values()) list.abort();
     this.shutdownPromise ??= (async () => {
+      clearTimeout(this.goalPublishTimer);
+      this.goalPublishTimer = undefined;
       this.startupProbeAbort.abort();
+      if (this.activeTurn || this.followUps.length) {
+        for (const text of this.app.getAgent().sweepWorktreesOnExit(Boolean(this.activeTurn), this.followUps.length > 0))
+          this.emit({ type: "notice", text });
+      }
       this.returnFollowUps();
       this.dropPendingCompactions("the sidecar is shutting down");
       this.sideQuestionAbort?.abort(new Error("sidecar shutdown"));
       this.turnAbort?.abort(new Error("sidecar shutdown"));
       await this.idle();
+      for (const text of this.app.getAgent().sweepWorktreesOnExit())
+        this.emit({ type: "notice", text });
       this.app.shutdown();
       this.onShutdown();
     })();
     return this.shutdownPromise;
+  }
+
+  private continueAttachedGoal(): void {
+    if (this.activeTurn || this.shutdownPromise || !this.negotiated) return;
+    const pending = this.pendingGoalContinue;
+    this.pendingGoalContinue = undefined;
+    if (!pending || pending.session !== this.sessionId || this.app.getConfig().readOnly ||
+        this.app.getAgent().getApprovalMode() === "read-only") return;
+    this.slash(`goal-recovery-${pending.id}`, "goal", `resume ${pending.id}`);
+  }
+
+  private projectGoal(record: GoalRecord, sequence: number): GoalProgressSnapshot {
+    const workspace = this.app.getConfig().workspace;
+    let progress: GoalProgressState | undefined;
+    // The snapshot is still valid without the progress details, so an unreadable progress record only omits them.
+    try { progress = new OperationStore(workspace).loadGoalProgress(record.contract.goalId); } catch {}
+    return projectGoalProgress(record, workspace, this.sessionId, sequence, progress);
+  }
+
+  private publishGoalProgress(record: GoalRecord): void {
+    if (record.contract.sessionId !== this.sessionId) return;
+    this.goalRecord = record;
+    this.goalSnapshot = this.projectGoal(record, ++this.goalSequence);
+    if (!this.negotiated && !this.goalClientAttached()) return;
+    if (record.status !== "ACTIVE") {
+      clearTimeout(this.goalPublishTimer);
+      this.goalPublishTimer = undefined;
+      this.emitSessionState();
+    } else if (!this.goalPublishTimer) {
+      this.goalPublishTimer = setTimeout(() => {
+        this.goalPublishTimer = undefined;
+        this.emitSessionState();
+      }, 100);
+    }
   }
 
   private emitSessionState(): void {
@@ -1845,11 +2019,20 @@ export class SidecarServer {
     const trusted = isWorkspaceTrusted(config.workspace, Boolean(config.readOnly));
     // SB-1: the one describer, as /status and `nexus doctor` use it.
     const sandboxInput = sandboxPostureInputFromConfig(config);
+    if (this.goalRecord?.status === "SETTLED" && this.goalSnapshot) {
+      const refreshed = this.projectGoal(this.goalRecord, this.goalSequence + 1);
+      if (refreshed.gate !== this.goalSnapshot.gate) {
+        this.goalSequence++;
+        this.goalSnapshot = refreshed;
+      }
+    }
     return {
       type: "session.state",
+      settled_turns: agent.getSettledTurns(),
       workspace: config.workspace,
       workspace_name: path.basename(config.workspace),
       gate_status: true,
+      ...(this.goalSnapshot ? { goal: this.goalSnapshot } : {}),
       ...(changes ? {session_files: {...changes, files: changes.files.map(file => ({
         ...file, path: redactThenCap(file.path, 512),
       }))}} : {}),
@@ -1876,9 +2059,17 @@ export class SidecarServer {
   }
 
   private emit(event: SidecarEvent): void {
-    const safe = formatSafeSidecarEvent(event);
+    // `goal` goes only to a client that negotiated: the stdio parent and each socket client negotiate separately.
+    const withGoal = event.type === "session.state" && event.goal && !this.negotiated ? formatSafeSidecarEvent(event) : undefined;
+    const safe = formatSafeSidecarEvent(withGoal && event.type === "session.state" ? { ...event, goal: undefined } : event);
     if (safe) this.write(encodeEvent(safe), event.type === "child.detail" || event.type === "child.snapshot" ||
-      (event.type === "error" && event.id?.startsWith("child:") === true));
+      (event.type === "error" && event.id?.startsWith("child:") === true), withGoal && encodeEvent(withGoal));
+  }
+
+  /** The current state with its attached goal, for a socket client that has just negotiated. */
+  goalStateLine(): string | undefined {
+    const safe = this.goalSnapshot && formatSafeSidecarEvent(this.sessionStateEvent());
+    return safe ? encodeEvent(safe) : undefined;
   }
 }
 
@@ -2147,6 +2338,7 @@ async function main(argv: string[]): Promise<void> {
   const configLoadError = operatorConfigLoadError();
   if (configLoadError) throw new Error(`Configuration error: ${configLoadError.message}`);
   const options = program.opts();
+  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
   const configured = buildConfig(options);
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
@@ -2159,11 +2351,12 @@ async function main(argv: string[]): Promise<void> {
   const server = new SidecarServer({
     app,
     mode: config.approvalMode,
-    resume: typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
-    write: (line, controllerOnly) => {
+    resume: options.continue ? (latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__") : typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
+    write: (line, controllerOnly, negotiatedLine) => {
       protocolWrite(line);
-      hub?.broadcast(line, controllerOnly);
+      hub?.broadcast(line, controllerOnly, negotiatedLine);
     },
+    goalClientAttached: () => hub?.hasNegotiatedClient() ?? false,
     onShutdown: () => {
       hub?.closeSync();
       process.exit(0);

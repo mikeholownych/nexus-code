@@ -58,6 +58,27 @@ const readOnlyTurn = (n: number): Reply => n === 1
   : { kind: "text", content: "There is one file." };
 
 describe("SidecarServer: session and turns", () => {
+  test("a delegate's gate and inputs that arrive before it runs are kept in its detail history", async () => {
+    await withSidecar(readOnlyTurn, "auto", async ({ server }) => {
+      const state = server as any;
+      const observer = state.observerFor("turn_1");
+      const start = (dispatch: number) => {
+        observer.onToolStart({ dispatch, callId: `call-${dispatch}`, tool: "spawn_subagent", args: { profile: "researcher" }, child_id: `child-${dispatch}` });
+        const evidence = [...state.childTargets.entries()].find(([, target]: [string, number]) => target === dispatch)![0];
+        const [session, parent, child] = JSON.parse(evidence);
+        return { session, parent, child };
+      };
+      const started = start(1);
+      observer.onChildDetail({ dispatch: 1, kind: "gate", text: "allowed" });
+      observer.onChildDetail({ dispatch: 1, kind: "inputs", text: "2 inputs" });
+      observer.onChildDetail({ dispatch: 1, kind: "status", text: "running" });
+      assert.deepEqual(state.childStream.snapshot(started).decisions, { gate: "allowed", inputs: "2 inputs", status: "running" });
+      const refused = start(2);
+      observer.onToolEnd({ dispatch: 2, callId: "call-2", tool: "spawn_subagent", success: false, error: "invalid", delegate: { profile: "researcher", outcome: "invalid" } });
+      assert.equal(state.childStream.has(refused), false, "a call refused before it started leaves no history");
+    });
+  });
+
   test("start announces the protocol and an idle session", async () => {
     await withSidecar(readOnlyTurn, "auto", async ({ events, repo }) => {
       // The negotiation fields are covered in sidecar_initialize.test.ts; the fields a first-published client reads are these.
@@ -515,7 +536,10 @@ describe("SidecarServer: sessions and slash commands", () => {
   });
 
   test("after the agent moves into another workspace (a named worktree) turns are checkpointed there and /undo targets it", async () => {
-    await withSidecar(readOnlyTurn, "auto", async ({ server, send, app, repo }) => {
+    const writeOnce = (n: number): Reply => n === 1
+      ? { kind: "tools", calls: [{ name: "write_file", args: { path: "edited.txt", content: "edit\n" } }] }
+      : { kind: "text", content: "done" };
+    await withSidecar(writeOnce, "auto", async ({ server, send, app, repo }) => {
       const moved = makeRepo();
       try {
         app.getAgent().setWorkspace(moved); // what `run --worktree-branch` does inside the turn
@@ -523,11 +547,13 @@ describe("SidecarServer: sessions and slash commands", () => {
         await server.idle();
         assert.equal(new CheckpointManager(moved).listCheckpoints().length, 1, "the snapshot is of the workspace the agent works in");
         assert.equal(new CheckpointManager(repo).listCheckpoints().length, 0, "the launch checkout is not snapshotted");
-        fs.writeFileSync(path.join(moved, "edited.txt"), "edit\n");
+        assert.equal(fs.existsSync(path.join(moved, "edited.txt")), true, "the turn wrote its file");
+        fs.writeFileSync(path.join(moved, "operator.txt"), "keep\n");
         fs.writeFileSync(path.join(repo, "unrelated.txt"), "keep\n");
         await send({ type: "slash", id: "u1", command: "undo" });
         await server.idle();
         assert.equal(fs.existsSync(path.join(moved, "edited.txt")), false, "undo restored the agent's workspace");
+        assert.equal(fs.existsSync(path.join(moved, "operator.txt")), true, "a file the turn did not change is kept");
         assert.equal(fs.existsSync(path.join(repo, "unrelated.txt")), true, "the launch checkout is untouched");
       } finally { fs.rmSync(moved, { recursive: true, force: true }); }
     });
@@ -747,7 +773,7 @@ describe("SidecarServer: sessions and slash commands", () => {
       let attempts = 0;
       checkpointManager.createCheckpoint = (name: string, options?: { allowSensitive?: boolean }) => {
         attempts += 1;
-        assert.equal(options, undefined, "normal retry must not opt in to sensitive persistence");
+        assert.equal(options?.allowSensitive, undefined, "normal retry must not opt in to sensitive persistence");
         if (attempts === 1) throw new Error("Checkpoint could not verify protected Git state; no checkpoint was written");
         return createCheckpoint(name, options);
       };

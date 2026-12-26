@@ -1,3 +1,4 @@
+import { goalPauseLine } from "./core/goal_pause_line.js";
 import { assertValidContinuationBudget, DEFAULT_CONTINUATION } from "./types.js";
 import { GoalOrchestrator, goalEvidenceRows, goalRequirementRows, type GoalResult } from "./goal.js";
 import { parseGoalCommandLine, type GoalStartOptions, type GoalSubcommandName } from "./goal_options.js";
@@ -10,11 +11,13 @@ export interface GoalCommandResult {
   output: string;
 }
 
-function renderGoal(result: GoalResult, detailed = false): string {
+export function renderGoal(result: GoalResult, detailed = false): string {
   const operation = result.operation;
   const rows = [`Goal ${result.id}: ${result.status}`, `Objective: ${operation.objective}`];
   if (result.reason) rows.push(`Outstanding: ${result.reason}`);
-  if (operation.pauseReason && !result.reason?.includes(operation.pauseReason)) rows.push(`Paused: ${operation.pauseReason}`);
+  const pauseLine = goalPauseLine(result.progress);
+  if (pauseLine) rows.push(pauseLine);
+  else if (operation.pauseReason && !result.reason?.includes(operation.pauseReason)) rows.push(`Paused: ${operation.pauseReason}`);
   if (result.usage) {
     const cap = result.usage.maxTotalTokens !== undefined ? ` / cap ${result.usage.maxTotalTokens}` : "";
     const total = result.usage.tokenAccountingComplete
@@ -43,6 +46,8 @@ function listGoals(orchestrator: GoalOrchestrator): GoalCommandResult {
 
 /** Test seam: how the command obtains its orchestrator. Production uses the real GoalOrchestrator. */
 export interface GoalCommandDeps {
+  sessionId?: string;
+  onProgress?: (record: import("./goal_reducer.js").GoalRecord) => void;
   createOrchestrator?: (config: HarnessConfig, options: ConstructorParameters<typeof GoalOrchestrator>[1]) => GoalOrchestrator;
 }
 
@@ -89,7 +94,12 @@ async function startGoal(
   const applied = applyStartOptions(config, options);
   if (isResult(applied)) return applied;
   const result = await make(applied).start(objective, options);
-  return { success: result.status === "COMPLETE", output: renderGoal(result) };
+  return { success: goalVerified(result), output: renderGoal(result) };
+}
+
+/** A completed goal counts as success only while its receipt still matches the worktree it is asked about. */
+function goalVerified(result: GoalResult): boolean {
+  return result.status === "COMPLETE" && !result.receiptUnconfirmed;
 }
 
 /** Shared by REPL and sidecar so every terminal entry point drives the same durable goal records. */
@@ -102,7 +112,7 @@ export async function executeGoalCommand(
 ): Promise<GoalCommandResult> {
   const parsed = parseGoalCommandLine(args, { maxTotalTokens: MAX_TOTAL_TOKENS });
   if (parsed.kind === "error") return { success: false, output: parsed.message };
-  const runnerOptions = { signal, onEvent, maxInProcessWaitMs: 60_000 };
+  const runnerOptions = { signal, onEvent, sessionId: deps.sessionId, onProgress: deps.onProgress, maxInProcessWaitMs: 60_000 };
   const make = (cfg: HarnessConfig): GoalOrchestrator => deps.createOrchestrator?.(cfg, runnerOptions) ?? new GoalOrchestrator(cfg, runnerOptions);
   if (parsed.kind === "start") return startGoal(parsed.objective, parsed.options, config, make);
   return runSubcommand(parsed.name, parsed.operands, make(config));
@@ -116,7 +126,7 @@ async function runSubcommand(name: GoalSubcommandName, operands: readonly string
   if (first === "status" || first === "show" || first === "evidence") {
     const result = orchestrator.results(words[1]);
     if (first === "evidence") return { success: true, output: goalEvidenceRows(result.operation).join("\n") || "No goal evidence recorded." };
-    return { success: result.status === "COMPLETE", output: renderGoal(result, first === "show") };
+    return { success: goalVerified(result), output: renderGoal(result, first === "show") };
   }
   if (first === "requirements") {
     const action = words[1]?.toLowerCase();
@@ -140,8 +150,11 @@ async function runSubcommand(name: GoalSubcommandName, operands: readonly string
     return { success: true, output: [`Requirements for ${result.id}:`, ...goalRequirementRows(result)].join("\n") };
   }
   if (first === "pause" || first === "resume" || first === "cancel") {
-    const result = first === "pause" ? await orchestrator.pause(words[1]) : first === "resume" ? await orchestrator.resume(words[1]) : await orchestrator.cancel(words[1]);
-    return { success: result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED", output: renderGoal(result) };
+    const result = first === "pause" ? await orchestrator.pause(words[1]) : first === "resume" ? await orchestrator.resume(operands.find((word) => !word.startsWith("--")), {
+      ...(operands.includes("--retry") ? { retry: true } : {}),
+      ...(operands.includes("--rebaseline") ? { rebaseline: true } : {}),
+    }) : await orchestrator.cancel(words[1]);
+    return { success: goalVerified(result) || result.status === "CANCELLED" || result.status === "PAUSED", output: renderGoal(result) };
   }
   throw new Error(`unhandled goal subcommand ${first}`);
 }

@@ -59,9 +59,12 @@ export class SessionIdentityMismatchError extends Error {
  * Upgraded SessionData envelope conforming to DurableTaskState (PERS-001..PERS-004).
  */
 export interface SessionData extends DurableTaskState {
+  activeGoal?: { version: 1; id: string };
   id: string;
   workspace: string;
   model: string;
+  sessionAttachments?: Record<string, string>;
+  settledTurns?: number;
 }
 
 export interface SessionIndexEntry {
@@ -244,6 +247,27 @@ export class SessionManager {
     return withStateStoreGuard(this.sessionsDir, () => this.saveSessionLocked(session, workspacePath));
   }
 
+  /** Check ownership before admitting a goal, so a mismatch cannot leave an orphan operation. */
+  public assertGoalWorkspace(id: string, workspace: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+    });
+  }
+
+  /** Link an operation to its owning conversation. Forks deliberately omit this reference. */
+  public linkGoal(id: string, workspace: string, goalId: string): void {
+    withStateStoreGuard(this.sessionsDir, () => {
+      const existing = this.loadSessionLocked(id);
+      if (existing && path.resolve(existing.workspace) !== path.resolve(workspace)) throw new Error("Goal session workspace mismatch");
+      this.saveSessionLocked(
+        { ...(existing ?? {}), id, workspace, activeGoal: { version: 1, id: goalId } },
+        undefined,
+        WorkspacePath.fromSelectedWorkspace(workspace),
+      );
+    });
+  }
+
   private saveSessionLocked(
     session: Partial<SessionData> & { id: string },
     workspacePath?: WorkspacePath,
@@ -274,9 +298,11 @@ export class SessionManager {
     const forkedFrom = session.forkedFrom ?? previous?.forkedFrom;
     const now = new Date().toISOString();
 
+    const activeGoal = session.activeGoal ?? (previous as SessionData | undefined)?.activeGoal;
     const fullState: SessionData = {
       ...(previous ?? {} as DurableTaskState),
       ...session,
+      activeGoal: activeGoal?.version === 1 && /^goal-[a-f0-9-]+$/.test(activeGoal.id) ? activeGoal : undefined,
       schemaVersion: session.schemaVersion || previous?.schemaVersion || CURRENT_STATE_SCHEMA_VERSION,
       taskId,
       sessionId,
@@ -285,6 +311,12 @@ export class SessionManager {
       workspacePath: workspace,
       workspace,
       model: session.model || "default",
+      ...(Number.isSafeInteger(session.settledTurns) && session.settledTurns! >= 0 ? { settledTurns: session.settledTurns } : {}),
+      ...(session.sessionAttachments ? { sessionAttachments: Object.fromEntries(
+        Object.entries(session.sessionAttachments).filter(([id, value]) =>
+          /^[A-Za-z0-9_-]{1,128}$/.test(id) && typeof value === "string" && Buffer.byteLength(value) <= 65536
+        ).slice(0, 256),
+      ) } : {}),
       ...(session.endpoint ? { endpoint: persistableEndpoint(session.endpoint) } : {}),
       createdAt: previous?.createdAt || session.createdAt || now,
       updatedAt: now,
@@ -565,6 +597,8 @@ export class SessionManager {
           model: source.model,
           ...(source.endpoint ? { endpoint: source.endpoint } : {}),
           messages,
+          settledTurns: whole ? (source.settledTurns ?? source.contextInventory?.settledTurns ?? 0)
+            : messages.filter(message => message.role === "user" && message.settledTurn === true).length,
           ...(forkWorktree ? { worktreeBinding: {
             taskId: forkWorktree.taskId,
             worktreePath: forkWorktree.worktreePath,
@@ -968,4 +1002,9 @@ export class SessionManager {
   private currentSelectedWorkspace(): WorkspacePath | undefined {
     return this.selectedWorkspace?.();
   }
+}
+
+/** Select the newest conversation belonging to the selected workspace. */
+export function latestWorkspaceSessionId(sessions: Pick<SessionManager, "listSessions">, workspace: string): string | undefined {
+  return sessions.listSessions().find(session => path.resolve(session.workspace) === path.resolve(workspace))?.id;
 }

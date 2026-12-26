@@ -855,9 +855,15 @@ export function setupSpineHandlersImpl(this: any): void {
         inheritedWorktreeScope,
         { durable: false, role: profile as AgentRole, delegatedToolAllowList, delegatedAuthorityGrants, delegatedBudget: this.delegatedBudget }
       );
+      if (dispatch?.dispatch !== undefined)
+        this.registerDelegatedSteerTarget(dispatch.dispatch, subagent, delegatedController.signal);
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
+      const child = randomUUID(), attempt = randomUUID();
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = memory.entries.length ? `
+Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall), scope_paths, statement (400 characters maximum), and evidence_ref (a parent recorded operation reference). Return [] if none.` : "";
       const dispatchId = dispatch?.dispatch;
       const detail = (kind: import("../protocol.js").ChildKind, text: string) => {
         if (dispatchId !== undefined) this.observer?.onChildDetail?.({ dispatch: dispatchId, kind, text });
@@ -867,6 +873,7 @@ export function setupSpineHandlersImpl(this: any): void {
       detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
       detail("status", "running");
       subagent.addObserver({
+        onSubagentStatus: (status: "running" | "needs_input") => detail("status", status),
         onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
           const subject = e.args.path ?? e.args.file_path;
           detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
@@ -884,10 +891,6 @@ export function setupSpineHandlersImpl(this: any): void {
         detail("approval", `${approved ? "Approved" : "Declined"}: ${args[0]}`);
         return approved;
       });
-      const child = randomUUID(), attempt = randomUUID();
-      const binding = { child, attempt, snapshot: memory.id };
-      const instruction = memory.entries.length ? `
-Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (400 characters maximum), and evidence_ref (a parent recorded operation reference). Return [] if none.` : "";
       const reportPromise = withChildMemory(memory, () => subagent.runSubagent(subPrompt + instruction, childConfirm, delegatedController.signal));
       // These references describe the actual child system message and its inclusion reasons.
       const sources = subagent.getSystemPromptContextSources?.() as import("./context_inventory.js").ContextSourceItemInput[] | undefined;
@@ -899,8 +902,8 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
       }
       const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
       completed = subResult.completed;
-      detail("status", subResult.completed ? "completed" : subResult.reason ?? "failed");
       needsInput = !!subResult.needsInput?.length;
+      detail("status", timedOut ? "deadline" : parentSignal?.aborted ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed");
       this.ui.stopSpinner(subResult.completed);
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
       console.log(pc.cyan(`\n🤖 [Subagent Report Received]\n`));
@@ -949,6 +952,7 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
         error: `Subagent failed with error: ${subErr.message}`,
       };
     } finally {
+      if (dispatch?.dispatch !== undefined) this.unregisterDelegatedSteerTarget(dispatch.dispatch);
       if (dispatch) dispatch.result = {
         profile, child_id: subagentId, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
         outcome: timedOut ? "deadline" : stoppedAt !== undefined ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed",

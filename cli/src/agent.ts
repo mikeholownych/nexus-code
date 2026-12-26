@@ -40,6 +40,7 @@ import { selectRelevantFewShots } from "./fewshots.js";
 import { FlightRecorder } from "./flight.js";
 import type { SandboxDenialEvent } from "./sandbox_events.js";
 import { WorktreeManager } from "./worktree.js";
+import { OwnedWorktreeExitSweep } from "./core/runtime_exit_sweep.js";
 import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
@@ -292,6 +293,9 @@ function verifiedToolObservationPaths(name: string, args: Record<string, unknown
   return [];
 }
 
+/** Operator text for a running delegate; attached file context is kept apart from what the operator typed. */
+interface OperatorGuidance { id: string; text: string; attachmentContext: string }
+
 export class AutonomousAgent {
   private client: LocalLlmClient;
   private bridge: RustCoreBridge;
@@ -472,6 +476,46 @@ export class AutonomousAgent {
   private providerRecoveryHooks?: Pick<RecoveryHooks<unknown>, "onFailure" | "shouldYield">;
   private steeringDecisions: Promise<void> = Promise.resolve();
   private conflictAborts = new Map<string, AbortController>();
+  private readonly delegatedSteerTargets = new Map<number, { child: AutonomousAgent; signal: AbortSignal }>();
+  private readonly childSteers: OperatorGuidance[] = [];
+  private readonly childSteerSeen = new Set<string>();
+  private childSteeringEnabled = false;
+  private childInputWaiter?: (answer: OperatorGuidance | null) => void;
+  /** Set when a delegate's loop has returned: guidance sent after that could never be delivered, so it is refused. */
+  private childRunEnded = false;
+
+  public registerDelegatedSteerTarget(dispatch: number, child: AutonomousAgent, signal: AbortSignal): void {
+    child.childSteeringEnabled = Boolean(this.observer?.onChildDetail);
+    this.delegatedSteerTargets.set(dispatch, { child, signal });
+  }
+
+  public unregisterDelegatedSteerTarget(dispatch: number): void {
+    this.delegatedSteerTargets.delete(dispatch);
+  }
+
+  public steerDelegatedChild(dispatch: number, id: string, text: string, attachmentContext = ""): "queued" | "deferred" | "rejected" | "duplicate" {
+    const target = this.delegatedSteerTargets.get(dispatch);
+    if (!target || target.signal.aborted || !text.trim() || text.length > 2000) return "rejected";
+    return target.child.queueChildSteering({ id, text, attachmentContext });
+  }
+
+  private queueChildSteering(guidance: OperatorGuidance): "queued" | "deferred" | "rejected" | "duplicate" {
+    if (!this.runningAsSubagent || this.childRunEnded) return "rejected";
+    if (this.childSteerSeen.has(guidance.id)) return "duplicate";
+    if (this.childSteerSeen.size >= 1024) return "rejected";
+    // An answer to a waiting question is not queued, so the queue limit does not apply to it.
+    if (this.childInputWaiter) {
+      this.childSteerSeen.add(guidance.id);
+      const resolve = this.childInputWaiter;
+      this.childInputWaiter = undefined;
+      resolve(guidance);
+      return "queued";
+    }
+    if (this.childSteers.length >= 2) return "rejected";
+    this.childSteerSeen.add(guidance.id);
+    this.childSteers.push(guidance);
+    return this.childSteers.length === 1 ? "queued" : "deferred";
+  }
   private activeTurn?: {
     controller: AbortController;
     phase: "idle" | "inference" | "provider_wait" | "tool" | "confirmation";
@@ -519,6 +563,8 @@ export class AutonomousAgent {
   private activeCompactionTrace?: { span: SpanHandle; ended: boolean };
   private worktreeManager: WorktreeManager;
   private activeWorktree?: ActiveWorktree;
+  private readonly exitSweep = new OwnedWorktreeExitSweep();
+  private exitSweepDone = false;
   private originalWorkspace?: string;
   private inheritedWorktreeScope?: { workspace: string; requireSandbox: true };
   private plannerClient: LocalLlmClient;
@@ -550,6 +596,17 @@ export class AutonomousAgent {
   private currentTaskId: string = "task-" + randomUUID().slice(0, 8);
   private sessionDiff: SessionDiffTracker;
   private sessionTurnSeq = 0;
+  private settledTurns = 0;
+  private pendingTurnMessage?: ChatMessage;
+  public getSettledTurns(): number { return this.settledTurns; }
+  /** Adopts the count of a saved session, so a resumed conversation continues it. */
+  public restoreSettledTurns(session: { settledTurns?: number; contextInventory?: { settledTurns?: number } } | null): void {
+    this.settledTurns = Number.isSafeInteger(session?.settledTurns) && session!.settledTurns! >= 0
+      ? session!.settledTurns! : session?.contextInventory?.settledTurns ?? 0;
+  }
+  private settlePendingTurn(): void {
+    if (this.pendingTurnMessage) { this.pendingTurnMessage.settledTurn = true; this.settledTurns++; }
+  }
   /** The operator's objective and acceptance requirements (core/objective.ts); undefined before the first turn. */
   private objective?: ObjectiveLedger;
   /** Context compactions committed since the conversation started (their originals are in the archive). */
@@ -1945,7 +2002,49 @@ export class AutonomousAgent {
     this.integrator.observe(event);
   }
 
+  public sweepWorktreesOnExit(activeTurn = false, queuedFollowUp = false): string[] {
+    if (this.exitSweepDone) return [];
+    this.exitSweepDone = true;
+    const wt = this.activeWorktree;
+    if (!wt) return [];
+    const operation = this.getUnresolvedOperation();
+    return this.exitSweep.sweep([{
+      binding: { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() },
+      activeTurn: activeTurn || Boolean(this.activeTurn), queuedFollowUp,
+      ...(operation ? { operationId: operation.invocationId } : {}),
+      release: () => this.releaseWorktreeBindingForExit(),
+    }]);
+  }
+
+  /** Clears the session's worktree binding before its checkout is removed, so a resume never points at a deleted path. */
+  private releaseWorktreeBindingForExit(): () => void {
+    const activeWorktree = this.activeWorktree;
+    const originalWorkspace = this.originalWorkspace;
+    if (!activeWorktree || !originalWorkspace) throw new Error("the worktree's original workspace is unavailable");
+    const restore = () => {
+      this.activeWorktree = activeWorktree;
+      this.originalWorkspace = originalWorkspace;
+      this.switchWorktreeWorkspace(activeWorktree.worktreePath);
+    };
+    this.activeWorktree = undefined;
+    this.originalWorkspace = undefined;
+    this.switchWorktreeWorkspace(originalWorkspace);
+    if (this.durable) {
+      try {
+        this.checkpointDurableState("worktree binding cleared before exit sweep");
+      } catch (error) {
+        restore();
+        throw error;
+      }
+    }
+    return () => {
+      restore();
+      if (this.durable) this.checkpointDurableState("worktree binding restored after exit sweep refusal");
+    };
+  }
+
   public shutdown(): void {
+    for (const notice of this.sweepWorktreesOnExit()) console.warn(notice);
     this.integrator.close();
     if (!this.sessionEnding) {
       this.sessionEnding = true;
@@ -2593,6 +2692,8 @@ export class AutonomousAgent {
   }
 
   public resetConversation(): void {
+    this.settledTurns = 0;
+    this.pendingTurnMessage = undefined;
     this.resumedProviderWaits = [];
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
@@ -2667,6 +2768,10 @@ export class AutonomousAgent {
         : next;
     }
     this.observer = combined as AgentObserver;
+  }
+
+  public getObserver(): AgentObserver | undefined {
+    return this.observer;
   }
 
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
@@ -3436,6 +3541,8 @@ export class AutonomousAgent {
   public restoreConversation(
     session: {
       messages: ChatMessage[];
+      settledTurns?: number;
+      contextInventory?: { settledTurns?: number };
       unverifiedChangesPending?: boolean;
       objective?: ObjectiveLedger | null;
       findings?: readonly string[] | null;
@@ -3454,6 +3561,7 @@ export class AutonomousAgent {
     },
     readArchive: (committed?: ReadonlySet<string>) => ArchiveRead<ChatMessage>,
   ): string | undefined {
+    this.restoreSettledTurns(session);
     // Nothing is saved until the whole record is restored: a save part-way (restoreSession marks changes pending)
     // would write the session record without its last turn, history or model, poorer than the one being restored.
     this.restoringConversation = true;
@@ -4499,6 +4607,19 @@ export class AutonomousAgent {
     await this.refreshCapabilities(this.client, "startup", false, AbortSignal.timeout(2_000));
   }
 
+  /** Runs one auxiliary role's request under that route's limits, then restores the limits of the active route. */
+  private async withRoleCapabilities<T>(client: LocalLlmClient, reason: string, signal: AbortSignal | undefined, run: () => Promise<T>): Promise<T> {
+    const active = { capabilities: this.capabilities, key: this.capabilitiesKey, checkedAt: this.capabilitiesCheckedAt };
+    await this.refreshCapabilities(client, reason, false, signal);
+    try {
+      return await run();
+    } finally {
+      this.capabilities = active.capabilities;
+      this.capabilitiesKey = active.key;
+      this.capabilitiesCheckedAt = active.checkedAt;
+    }
+  }
+
   /**
    * Discovers (or refreshes) what the connection `client` advertises: context capacity, output allowance, limits
    * version, serving workers and request counting. Network only when nothing is known for this endpoint and model,
@@ -5269,8 +5390,12 @@ export class AutonomousAgent {
    */
   private async recordFindings(client: LocalLlmClient, step: number, source: ChatMessage[], removed: string[], signal?: AbortSignal): Promise<boolean> {
     // Search extraction is a distinct optional route; an unconfigured role keeps the established caller route.
-    client = this.roleClients.get("search") ?? client;
-    if (this.roleClients.has("search")) await this.refreshCapabilities(client, "search role", false, signal);
+    const searchClient = this.roleClients.get("search");
+    if (!searchClient) return this.recordFindingsWith(client, step, source, removed, signal);
+    return this.withRoleCapabilities(searchClient, "search role", signal, () => this.recordFindingsWith(searchClient, step, source, removed, signal));
+  }
+
+  private async recordFindingsWith(client: LocalLlmClient, step: number, source: ChatMessage[], removed: string[], signal?: AbortSignal): Promise<boolean> {
     const wanted = new Set(removed.filter((key) => !this.distilledObservations.has(key)));
     const unseen = new Set(this.unseenToolResults(source));
     const callKeys = new Map<string, string>();
@@ -6005,10 +6130,7 @@ export class AutonomousAgent {
     }
     let summaryText = String(compacted.find((message) => message.role === "system" && message !== original[0])?.content || "");
     let llmNote = "";
-    // A configured memory route is used only when the operator explicitly asks for model-assisted compaction.
-    const summaryClient = await this.compactionClient(useLlm, signal);
-
-    if (useLlm) {
+    const summarize = async (summaryClient: LocalLlmClient): Promise<{ cancelled: boolean }> => {
       try {
         const llmPrompt: ChatMessage[] = [
           {
@@ -6038,9 +6160,18 @@ export class AutonomousAgent {
         }
       } catch (err: any) {
         this.messages = original;
-        if (signal?.aborted) return { ok: false, durable: false, message: "Compaction cancelled before it was committed; the conversation is unchanged." };
+        if (signal?.aborted) return { cancelled: true };
         llmNote = ` The model summary failed (${redactSecrets(String(err?.message ?? err)).slice(0, 160)}); the deterministic summary was used.`;
       }
+      return { cancelled: false };
+    };
+    if (useLlm) {
+      // A configured memory route is used only when the operator explicitly asks for model-assisted compaction.
+      const memoryClient = this.roleClients.get("memory");
+      const { cancelled } = memoryClient
+        ? await this.withRoleCapabilities(memoryClient, "memory role", signal, () => summarize(memoryClient))
+        : await summarize(this.client);
+      if (cancelled) return { ok: false, durable: false, message: "Compaction cancelled before it was committed; the conversation is unchanged." };
     }
     if (this.messages !== original) return { ok: false, durable: false, message: "The conversation changed while the summary was prepared; not compacted." };
 
@@ -6057,14 +6188,6 @@ export class AutonomousAgent {
       if (!(err instanceof CompactionCommitError)) throw err;
       return { ok: false, durable: false, message: err.outcome.message + llmNote, outcome: err.outcome };
     }
-  }
-
-  private async compactionClient(useLlm: boolean, signal?: AbortSignal): Promise<LocalLlmClient> {
-    if (!useLlm) return this.client;
-    const memoryClient = this.roleClients.get("memory");
-    if (!memoryClient) return this.client;
-    await this.refreshCapabilities(memoryClient, "memory role", false, signal);
-    return memoryClient;
   }
 
   /**
@@ -6191,6 +6314,30 @@ export class AutonomousAgent {
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
   }
 
+  /** Generation of the project rules in the last built system prompt; undefined when their configuration was invalid. */
+  private promptRulesGeneration?: string;
+
+  /** Rules edited since the system prompt was built apply from the next turn, not only after a restart. */
+  private refreshRulesForTurn(): void {
+    const first = this.messages[0];
+    if (this.isolatedSystemPrompt !== undefined || first?.role !== "system" || typeof first.content !== "string") return;
+    if (this.config.rulesFlags !== undefined) reloadRulesConfigForWorkspace(this.config);
+    if (!this.config.rulesConfigError && !this.rulesStartupError) {
+      const reserves = this.getContextReserves();
+      const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+      const unchanged = rules.generation === this.promptRulesGeneration;
+      // Unchanged rules that no longer fit a window which shrank stay as they are; admission decides on the request.
+      if (unchanged && rules.contextLimitReached) return;
+      const current = rules.prompt ? first.content.includes(`\n${rules.prompt}\n`) : !GENERATED_RULES_HEADER.test(first.content);
+      if (unchanged && current) return;
+    }
+    this.installSystemPromptContent(first, this.buildSystemPrompt());
+  }
+
   private prefixSourceRevision?: string;
   private prefixPromptDigest?: string;
 
@@ -6246,6 +6393,7 @@ export class AutonomousAgent {
     const reserves = this.getContextReserves();
     const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
     this.rulesStartupError = undefined;
+    this.promptRulesGeneration = undefined;
     let projectRules: string | null = null;
     if (this.config.rulesConfigError) {
       const issue = this.config.rulesConfigError;
@@ -6258,6 +6406,7 @@ export class AutonomousAgent {
       });
       if (rulesStartup.contextLimitReached) throw new RulesContextLimitError(rulesStartup.warnings);
       projectRules = rulesStartup.prompt;
+      this.promptRulesGeneration = rulesStartup.generation;
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const memoryPrefix = this.currentMemoryPrefix();
@@ -6777,6 +6926,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   async runTurn(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    this.refreshRulesForTurn();
     if (this.rulesStartupError) throw this.rulesStartupError;
     const ownsWorktreeDelegation = this.config.worktree && !this.worktreeRunTurnAuthorized;
     const delegatedWorktreeCall = this.worktreeRunTurnAuthorized && this.worktreeDelegatedTurnInProgress;
@@ -6798,11 +6948,14 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       this.sessionTurnSeq++;
     }
     let result: TurnResult | undefined;
+    const cancelledBeforeAdmission = options?.signal?.aborted === true;
+    this.pendingTurnMessage = undefined;
     try {
       result = await this.runTurnImpl(taskPrompt, onConfirm, options);
       return result;
     } finally {
       if (result) {
+        if (!cancelledBeforeAdmission) this.settlePendingTurn();
         this.safeEndTraceSpan(span, this.traceStatusForExecution(result.execution), {
           "nexus.turn.execution": result.execution,
           "nexus.turn.outcome": result.outcome,
@@ -6813,6 +6966,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           "nexus.turn.outcome": "NOT_ESTABLISHED",
         });
       }
+      this.pendingTurnMessage = undefined;
       // A worker's window caps one turn only; the receipt of that turn has already recorded it.
       if (!delegatedWorktreeCall) this.noteRejectedWindow(undefined);
       this.activeTraceSpanId = previousParent;
@@ -6927,6 +7081,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       throw new Error("Cannot create or reuse a named worktree in read-only or dry-run mode.");
     }
     const named = this.worktreeManager.ensureNamedWorktree(this.config.worktreeBranch!, homeDir());
+    if (named.created) this.exitSweep.recordCreated({
+      taskId: this.currentTaskId, worktreePath: named.path, branch: named.branch, repository: this.worktreeManager.getGitRoot(),
+    });
     // The binding belongs to this durable task; the worktree itself is addressed by its branch.
     this.activeWorktree = { taskId: this.currentTaskId, worktreePath: named.path, branch: named.branch, kind: "named" };
     this.originalWorkspace = this.config.workspace;
@@ -6997,6 +7154,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         // Bind the worktree to the durable task identity. Recovery validates this relationship
         // before trusting or redacting persisted worktree paths.
         const wt = this.worktreeManager.createWorktree(this.currentTaskId);
+        this.exitSweep.recordCreated({ taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() });
         this.activeWorktree = { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, kind: "task", ...readWorktreeDestination(wt) };
         this.originalWorkspace = this.config.workspace;
         this.switchWorktreeWorkspace(wt.worktreePath);
@@ -7094,6 +7252,19 @@ ${NEXUS_RUNTIME_IDENTITY}`;
    * not use this path: it runs as scheduled work units.
    */
   public async runSubagent(prompt: string, onConfirm?: ConfirmHandler, signal?: AbortSignal): Promise<SubagentResult> {
+    this.childRunEnded = false;
+    try {
+      const result = await this.runSubagentLoop(prompt, onConfirm, signal);
+      const undelivered = this.childSteers.splice(0);
+      if (result.completed || !undelivered.length) return result;
+      const guidance = undelivered.map((item) => `[${item.id}] ${item.text}`).join("; ");
+      return { ...result, reason: `${result.reason ?? "the subagent stopped"}; operator guidance not delivered to the subagent: ${guidance}` };
+    } finally {
+      this.childRunEnded = true;
+    }
+  }
+
+  private async runSubagentLoop(prompt: string, onConfirm?: ConfirmHandler, signal?: AbortSignal): Promise<SubagentResult> {
     if (this.config.worktree && !this.activeWorktree && !this.inheritedWorktreeScope) {
       throw new Error("Cannot run a worktree-enabled subagent without an established worktree authority.");
     }
@@ -7128,6 +7299,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
     for (;;) {
       if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
+      const steering = this.childSteers.shift();
+      if (steering) this.messages.push({ role: "user", content: `[Operator steering ${steering.id}]: ${steering.text}${steering.attachmentContext}` });
       if (this.delegatedBudget && this.delegatedBudget.steps >= this.delegatedBudget.maxInferenceSteps) {
         return { completed: false, summary: finalSummary, reason: `delegated inference budget exhausted (${this.delegatedBudget.steps}/${this.delegatedBudget.maxInferenceSteps})` };
       }
@@ -7154,8 +7327,10 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       if (this.delegatedBudget) this.delegatedBudget.steps++;
       const requestId = randomUUID();
       const prefixRevision = this.refreshPromptPrefix();
+      // A rules reload can fail here as it can at turn entry: no request is sent without the project's rules.
+      if (this.rulesStartupError) throw this.rulesStartupError;
       const { client: activeClient } = this.selectCognitiveClient(currentStep, this.messages);
-activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
+      activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       let dispatchedMessages: ChatMessage[] = [];
       let dispatchedTools: ToolDefinition[] = [];
       try {
@@ -7250,6 +7425,13 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
 
       if (parsed.toolCalls.length === 0) {
         const report = parsed.thoughtText || (typeof assistantMessage.content === "string" ? assistantMessage.content : "");
+        if (report.trim() && this.childSteers.length > 0 && !signal?.aborted) {
+          // Guidance accepted while this report was being written still has to reach the subagent.
+          finalSummary = report;
+          tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: state, verdicts: [] });
+          currentStep++;
+          continue;
+        }
         if (report.trim()) return this.subagentResult("FINAL_TEXT", report, currentStep);
         return { completed: false, summary: "", reason: "the subagent stopped without a report" };
       }
@@ -7257,7 +7439,8 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       const verdicts: ObservationVerdict[] = [];
       let note: string | undefined;
       let inputState = state;
-      for (const call of parsed.toolCalls) {
+      for (let callIndex = 0; callIndex < parsed.toolCalls.length; callIndex++) {
+        const call = parsed.toolCalls[callIndex];
         const toolName = call.function.name;
         this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
@@ -7279,20 +7462,22 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
           }
         }
         const { receipt, shouldExit } = await this.dispatchToolCall(call, currentStep, "subagent", onConfirm);
-        // VC-9: a decision only the operator can make. The subagent neither waits for it nor takes it: it stops here and the parent surfaces the question.
-        if (this.subagentQuestions.length) {
-          return { completed: false, summary: finalSummary, reason: `needs an operator decision: ${this.subagentQuestions[0].prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] };
+        const question = await this.handleSubagentQuestion(call, parsed.toolCalls.slice(callIndex + 1), receipt, currentStep, finalSummary, signal);
+        if (question.kind === "return") return question.result;
+        if (question.kind === "answered") {
+          currentStep++;
+          break;
         }
 
-        if (shouldExit) {
-          let args: any = {};
-          try {
-            args =
-              typeof call.function.arguments === "string"
-                ? JSON.parse(call.function.arguments)
-                : call.function.arguments;
-          } catch {}
-          return this.subagentResult("TASK_COMPLETED_TOOL", String(args.summary), currentStep);
+        const completed = this.subagentTaskCompleted(call, shouldExit, currentStep);
+        if (completed && (this.childSteers.length === 0 || signal?.aborted)) return completed;
+        if (completed) {
+          finalSummary = completed.summary;
+          this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Not finished yet: new operator guidance arrived. Address it, then call task_completed again." });
+          for (const pending of parsed.toolCalls.slice(callIndex + 1)) {
+            this.messages.push({ role: "tool", tool_call_id: pending.id, name: pending.function.name, content: "Skipped for new operator guidance. No action was taken." });
+          }
+          break;
         }
 
         const verdict = tracker.observe(cumulativeStep, {
@@ -7330,6 +7515,72 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       finalSummary = parsed.thoughtText || finalSummary;
       currentStep++;
     }
+  }
+
+  private subagentTaskCompleted(call: ToolCall, shouldExit: boolean, step: number): SubagentResult | undefined {
+    if (!shouldExit) return undefined;
+    let args: Record<string, unknown> = {};
+    try {
+      args = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+    } catch {}
+    return this.subagentResult("TASK_COMPLETED_TOOL", String(args.summary), step);
+  }
+
+  private async handleSubagentQuestion(
+    call: ToolCall,
+    skipped: readonly ToolCall[],
+    receipt: ExecutionReceipt,
+    currentStep: number,
+    summary: string,
+    signal?: AbortSignal,
+  ): Promise<{ kind: "none" | "answered" } | { kind: "return"; result: SubagentResult }> {
+    if (!this.subagentQuestions.length) return { kind: "none" };
+    const question = await this.awaitSubagentQuestion(signal);
+    this.messages.push({
+      role: "tool",
+      tool_call_id: call.id,
+      name: call.function.name,
+      content: receipt.success
+        ? this.toolResultContent(call, receipt.output, currentStep, Number.POSITIVE_INFINITY)
+        : `Error executing ${call.function.name}: ${receipt.error || "Unknown error"}`,
+    });
+    for (const pending of skipped) {
+      this.messages.push({ role: "tool", tool_call_id: pending.id, name: pending.function.name, content: "Paused for operator input. No action was taken." });
+    }
+    if (question.kind === "unavailable") return { kind: "return", result: { completed: false, summary, reason: `needs an operator decision: ${question.question.prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] } };
+    if (question.kind === "cancelled") return { kind: "return", result: { completed: false, summary, reason: "cancelled with the parent turn", needsInput: [question.question] } };
+    // Providers require every tool result before the next user message.
+    this.messages.push({ role: "user", content: question.message });
+    return { kind: "answered" };
+  }
+
+  private async awaitSubagentQuestion(signal?: AbortSignal): Promise<
+    | { kind: "answered"; message: string }
+    | { kind: "cancelled"; question: NeedsInputQuestion }
+    | { kind: "unavailable"; question: NeedsInputQuestion }
+  > {
+    const question = this.subagentQuestions[0];
+    if (!this.childSteeringEnabled || !signal) return { kind: "unavailable", question };
+    this.observer?.onSubagentStatus?.("needs_input");
+    const answer = await new Promise<OperatorGuidance | null>((resolve) => {
+      const finish = (value: OperatorGuidance | null) => {
+        signal.removeEventListener("abort", abort);
+        this.childInputWaiter = undefined;
+        resolve(value);
+      };
+      const abort = () => finish(null);
+      this.childInputWaiter = finish;
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+    if (answer === null) return { kind: "cancelled", question };
+    this.subagentQuestions.shift();
+    // Attached files are context for the answer, never part of the approve/decline choice.
+    const choice = answer.text.trim().toLowerCase();
+    if ((choice === "approve" || choice === "decline") && question.options.some((option) => option.id === choice))
+      this.setOperatorAnswers(new Map([[question.id, choice]]));
+    this.observer?.onSubagentStatus?.("running");
+    return { kind: "answered", message: `[Operator answer to ${question.id}]: ${answer.text}${answer.attachmentContext}` };
   }
 
   private getTraceRecorder(): LocalTraceRecorder | undefined {
@@ -7371,11 +7622,13 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
     const previousRoute = this.activeInferenceRoute;
     const roleEntry = [...this.roleClients.entries()].find(([, roleClient]) => roleClient === client);
     const configuredRoute = roleEntry ? this.config.roleRoutes?.[roleEntry[0]] : undefined;
-    this.activeInferenceRoute = configuredRoute ? {
+    // An explicit /model choice changes the client, not the configured route: the evidence names the model that ran.
+    const routeModel = client.getModel?.() || configuredRoute?.model;
+    this.activeInferenceRoute = configuredRoute && routeModel ? {
       role: roleEntry![0],
       ...(configuredRoute.provider ? { provider: configuredRoute.provider } : {}),
-      model: configuredRoute.model,
-      ...(configuredRoute.revision ? { revision: configuredRoute.revision } : {}),
+      model: routeModel,
+      ...(configuredRoute.revision && routeModel === configuredRoute.model ? { revision: configuredRoute.revision } : {}),
     } : undefined;
     let providerName = "unknown";
     let requestModel = this.config.model;

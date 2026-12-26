@@ -619,6 +619,145 @@
         "valid"
       ]
     },
+    "GoalProgressSnapshot": {
+      "type": "object",
+      "properties": {
+        "checks": {
+          "type": "string"
+        },
+        "checks_passed": {
+          "type": "number"
+        },
+        "checks_total": {
+          "type": "number"
+        },
+        "deadline_ms": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "gate": {
+          "type": "string"
+        },
+        "generation": {
+          "type": "number"
+        },
+        "goal": {
+          "type": "string"
+        },
+        "pause_line": {
+          "type": "string"
+        },
+        "phase": {
+          "type": "string"
+        },
+        "review": {
+          "type": "string"
+        },
+        "sequence": {
+          "type": "number"
+        },
+        "session": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "stop": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "token_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens_remaining": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "tokens_reserved": {
+          "type": "number"
+        },
+        "tokens_used": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turn_limit": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "turns": {
+          "type": "number"
+        },
+        "turns_remaining": {
+          "anyOf": [
+            {
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "checks",
+        "checks_passed",
+        "checks_total",
+        "deadline_ms",
+        "gate",
+        "generation",
+        "goal",
+        "phase",
+        "review",
+        "sequence",
+        "session",
+        "status",
+        "stop",
+        "token_limit",
+        "tokens_remaining",
+        "tokens_reserved",
+        "tokens_used",
+        "turn_limit",
+        "turns",
+        "turns_remaining"
+      ]
+    },
     "HistoryEntry": {
       "description": "One entry of a resumed conversation: a message, a tool the agent called, or the last turn's outcome.",
       "type": "object",
@@ -1176,6 +1315,34 @@
           ]
         },
         {
+          "title": "attachment.store",
+          "type": "object",
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "attachment.store"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "attachment_id",
+            "id",
+            "text",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "cancel",
           "type": "object",
           "properties": {
@@ -1218,6 +1385,43 @@
           "required": [
             "choice",
             "id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.steer",
+          "type": "object",
+          "properties": {
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "child_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "key": {
+              "$ref": "#/$defs/ChildKey"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "child.steer"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "child_id",
+            "id",
+            "text",
             "type",
             "v"
           ]
@@ -1636,6 +1840,12 @@
           "title": "steer",
           "type": "object",
           "properties": {
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "id": {
               "type": "string"
             },
@@ -1798,6 +2008,30 @@
           ]
         },
         {
+          "title": "attachment.stored",
+          "type": "object",
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "attachment.stored"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "attachment_id",
+            "id",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "checkpoint.choice.request",
           "type": "object",
           "properties": {
@@ -1861,6 +2095,45 @@
           },
           "required": [
             "snapshot",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.status",
+          "type": "object",
+          "properties": {
+            "child_id": {
+              "type": "string"
+            },
+            "key": {
+              "$ref": "#/$defs/ChildKey"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "blocked",
+                "cancelled",
+                "completed",
+                "deadline",
+                "failed",
+                "needs_input",
+                "running"
+              ]
+            },
+            "type": {
+              "const": "child.status"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "key",
+            "profile",
+            "status",
             "type",
             "v"
           ]
@@ -2447,6 +2720,16 @@
                 }
               ]
             },
+            "goal": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/GoalProgressSnapshot"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
             "mode": {
               "enum": [
                 "auto",
@@ -2612,6 +2895,9 @@
                 "total"
               ]
             },
+            "settled_turns": {
+              "type": "number"
+            },
             "type": {
               "const": "session.state"
             },
@@ -2691,6 +2977,15 @@
           "title": "steer.ack",
           "type": "object",
           "properties": {
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "child_id": {
+              "type": "string"
+            },
             "id": {
               "type": "string"
             },
@@ -2907,6 +3202,9 @@
           "type": "object",
           "properties": {
             "call_id": {
+              "type": "string"
+            },
+            "child_id": {
               "type": "string"
             },
             "display_title": {
