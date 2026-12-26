@@ -1,6 +1,7 @@
 import { OperationStore } from "./core/operation_runner.js";
 import { latestWorkspaceSessionId } from "./session.js";
 import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
+import { SnapshotCounter, type MemorySummary, type RulesSummary } from "./session_summaries.js";
 import { sessionGoalAttachment } from "./goal.js";
 import type { GoalRecord } from "./goal_reducer.js";
 import type { GoalProgressState } from "./core/goal_progress.js";
@@ -95,11 +96,11 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
   if (name === "review" || name === "rules") return true;
+  if (name === "init") return value === "--preview";
   if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");
   if (name === "worktree") return isReadOnlyWorktreeArgs(value);
-  if (name === "batch") return /^(?:plan\s+show)(?:\s|$)/.test(value);
   if (name === "knowledge") return !value || /^(?:suggestions|show-suggestion|show-source|audit)(?:\s|$)/.test(value);
   if (name === "plan" || name === "requirements") return !value;
   if (name === "skill") return !value || !/^(init)(?:\s|$)/.test(value);
@@ -154,13 +155,16 @@ import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, 
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
 import { verifyFlightLog } from "./flight.js";
 
+/** The two forms of a line whose content depends on what each socket client negotiated. */
+export interface SocketLines { readonly plain: string; readonly negotiated: string }
+
 export interface SidecarOptions {
   sessionKind?: "sidecar" | "acp";
   app: ApplicationCore;
   /** Receives complete protocol lines (each ends with "\n"). */
-  write: (line: string, controllerOnly?: boolean, negotiatedLine?: string) => void;
-  /** Whether a socket client that negotiated is attached: it receives goal progress even if the stdio parent never negotiates. */
-  goalClientAttached?: () => boolean;
+  write: (line: string, controllerOnly?: boolean, socketLines?: SocketLines) => void;
+  /** Whether a socket client that negotiated is attached: it receives goal, rules and memory even if the stdio parent never negotiates. */
+  negotiatedClientAttached?: () => boolean;
   mode?: ApprovalMode;
   onShutdown?: () => void;
   /** Session to continue: an id, or "latest". */
@@ -176,8 +180,8 @@ export interface SidecarOptions {
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
 export class SidecarServer {
   private readonly app: ApplicationCore;
-  private readonly write: (line: string, controllerOnly?: boolean, negotiatedLine?: string) => void;
-  private readonly goalClientAttached: () => boolean;
+  private readonly write: NonNullable<SidecarOptions["write"]>;
+  private readonly negotiatedClientAttached: () => boolean;
   private readonly onShutdown: () => void;
   private mode: ApprovalMode;
   private alwaysApprove = false;
@@ -204,6 +208,8 @@ export class SidecarServer {
   private readonly history: string[];
   private sessionId: string;
   private goalSnapshot: GoalProgressSnapshot | null = null;
+  private readonly rulesCounter = new SnapshotCounter();
+  private readonly memoryCounter = new SnapshotCounter();
   private goalSequence = 0;
   private goalPublishTimer?: ReturnType<typeof setTimeout>;
   private pendingGoalContinue?: { id: string; session: string };
@@ -251,7 +257,7 @@ export class SidecarServer {
   constructor(options: SidecarOptions) {
     this.app = options.app;
     this.write = options.write;
-    this.goalClientAttached = options.goalClientAttached ?? (() => false);
+    this.negotiatedClientAttached = options.negotiatedClientAttached ?? (() => false);
     const config = this.app.getConfig();
     this.mode = options.mode ?? config.approvalMode ?? (config.readOnly ? "read-only" : config.fullAccess ? "auto" : "review");
     this.app.getAgent().setIntegratorSessionKind?.(options.sessionKind ?? "sidecar");
@@ -283,7 +289,7 @@ export class SidecarServer {
       return safe ? [encodeEvent(safe)] : [];
     });
     const state = this.sessionStateEvent();
-    return { common: lines([this.helloEvent(), state.type === "session.state" ? { ...state, goal: undefined } : state]), controller: lines([this.pendingApproval?.event]) };
+    return { common: lines([this.helloEvent(), plainState(state)]), controller: lines([this.pendingApproval?.event]) };
   }
 
   socketMayDriveTurns(): boolean {
@@ -894,6 +900,7 @@ export class SidecarServer {
           this.appendChildDetail(key, kind, text);
           if (kind === "status" && (text === "running" || text === "needs_input"))
             this.emit({ type: "child.status", key, ...(this.childStableIds.get(dispatch) ? { child_id: this.childStableIds.get(dispatch) } : {}), profile: childProfiles.get(dispatch) ?? "delegate", status: text });
+          if (this.anyNegotiated() && kind === "status" && text === "running") this.emitSessionState();
         }
       },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
@@ -931,6 +938,7 @@ export class SidecarServer {
           this.appendChildDetail(child, "status", status);
           this.emit({ type: "child.status", key: child, ...(stableChildId ? { child_id: stableChildId } : {}), profile: delegate?.profile ?? "delegate", status });
           this.childStream.finish(child);
+          if (this.anyNegotiated()) this.emitSessionState();
         }
         const declined = denied === true && this.operatorDeclined;
         if (denied === true) this.operatorDeclined = false;
@@ -1664,6 +1672,7 @@ export class SidecarServer {
         validationReceipts: receipt ? [receipt] : [],
         objective: agent.getObjective() ?? null,
         findings: agent.getFindings(),
+        ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
         history: agent.getHistoryCompleteness(),
         providerRecovery: durableState.providerRecovery,
         operation: durableState.operation,
@@ -1993,7 +2002,7 @@ export class SidecarServer {
     if (record.contract.sessionId !== this.sessionId) return;
     this.goalRecord = record;
     this.goalSnapshot = this.projectGoal(record, ++this.goalSequence);
-    if (!this.negotiated && !this.goalClientAttached()) return;
+    if (!this.anyNegotiated()) return;
     if (record.status !== "ACTIVE") {
       clearTimeout(this.goalPublishTimer);
       this.goalPublishTimer = undefined;
@@ -2008,6 +2017,23 @@ export class SidecarServer {
 
   private emitSessionState(): void {
     this.emit(this.sessionStateEvent());
+  }
+
+  private rulesSummary(agent: ReturnType<ApplicationCore["getAgent"]>): RulesSummary | null {
+    const counts = agent.getRulesSummary?.();
+    return counts ? { session: this.sessionId, sequence: this.rulesCounter.next([this.sessionId, counts]), ...counts } : null;
+  }
+
+  private memorySummary(agent: ReturnType<ApplicationCore["getAgent"]>): MemorySummary | null {
+    const counts = agent.getMemorySummary?.();
+    if (!counts) return null;
+    // The child the client is watching, else the one started last.
+    const running = [...this.childStableIds].reverse();
+    const watched = new Set([...this.childTargets].filter(([key]) => this.childSubscriptions.has(key)).map(([, dispatch]) => dispatch));
+    const child = running.find(([dispatch]) => watched.has(dispatch)) ?? running[0];
+    const use = child && agent.getChildMemoryUse?.(child[0]);
+    const subagent = child && use ? { child_id: child[1], ...use } : null;
+    return { session_id: this.sessionId, revision: this.memoryCounter.next([this.sessionId, counts, subagent]), ...counts, subagent };
   }
 
   private sessionStateEvent(): SidecarEvent {
@@ -2033,6 +2059,7 @@ export class SidecarServer {
       workspace_name: path.basename(config.workspace),
       gate_status: true,
       ...(this.goalSnapshot ? { goal: this.goalSnapshot } : {}),
+      ...(this.anyNegotiated() ? { rules: this.rulesSummary(agent), memory: this.memorySummary(agent) } : {}),
       ...(changes ? {session_files: {...changes, files: changes.files.map(file => ({
         ...file, path: redactThenCap(file.path, 512),
       }))}} : {}),
@@ -2059,19 +2086,33 @@ export class SidecarServer {
   }
 
   private emit(event: SidecarEvent): void {
-    // `goal` goes only to a client that negotiated: the stdio parent and each socket client negotiate separately.
-    const withGoal = event.type === "session.state" && event.goal && !this.negotiated ? formatSafeSidecarEvent(event) : undefined;
-    const safe = formatSafeSidecarEvent(withGoal && event.type === "session.state" ? { ...event, goal: undefined } : event);
-    if (safe) this.write(encodeEvent(safe), event.type === "child.detail" || event.type === "child.snapshot" ||
-      (event.type === "error" && event.id?.startsWith("child:") === true), withGoal && encodeEvent(withGoal));
+    const safe = formatSafeSidecarEvent(event);
+    if (!safe) return;
+    // The stdio parent and each socket client negotiate separately, and each gets only what it negotiated.
+    if (event.type === "session.state") {
+      const plain = formatSafeSidecarEvent(plainState(event));
+      if (!plain) return;
+      const lines = { plain: encodeEvent(plain), negotiated: encodeEvent(safe) };
+      return this.write(this.negotiated ? lines.negotiated : lines.plain, false, lines);
+    }
+    this.write(encodeEvent(safe), event.type === "child.detail" || event.type === "child.snapshot" ||
+      (event.type === "error" && event.id?.startsWith("child:") === true));
   }
 
-  /** The current state with its attached goal, for a socket client that has just negotiated. */
-  goalStateLine(): string | undefined {
-    const safe = this.goalSnapshot && formatSafeSidecarEvent(this.sessionStateEvent());
+  private anyNegotiated(): boolean {
+    return this.negotiated !== undefined || this.negotiatedClientAttached();
+  }
+
+  /** The current state with its goal, rules and memory, for a socket client that has just negotiated. */
+  negotiatedStateLine(): string | undefined {
+    const safe = formatSafeSidecarEvent(this.sessionStateEvent());
     return safe ? encodeEvent(safe) : undefined;
   }
 }
+
+/** The state without the snapshots only a client that negotiated may be sent. */
+const plainState = (event: SidecarEvent): SidecarEvent =>
+  event.type === "session.state" ? { ...event, goal: undefined, rules: undefined, memory: undefined } : event;
 
 /** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {
@@ -2275,6 +2316,7 @@ export function createSidecarProgram(): Command {
     .option("--context-limit <tokens>", "Model context window limit in tokens")
     .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
     .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
+    .option("--stage <stage>", "Workflow stage for Markdown rules: dev, test or release (default: dev)")
     .option("--dry-run", "Simulate file modifications without writing changes to disk")
     .option("--read-only", "Reject all mutating tool executions and commands")
     .option("--sandbox [mode]", "Isolate command execution using bubblewrap or Docker")
@@ -2352,11 +2394,11 @@ async function main(argv: string[]): Promise<void> {
     app,
     mode: config.approvalMode,
     resume: options.continue ? (latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__") : typeof options.resume === "string" ? options.resume : options.resume ? "latest" : undefined,
-    write: (line, controllerOnly, negotiatedLine) => {
+    write: (line, controllerOnly, socketLines) => {
       protocolWrite(line);
-      hub?.broadcast(line, controllerOnly, negotiatedLine);
+      hub?.broadcast(socketLines?.plain ?? line, controllerOnly, socketLines?.negotiated ?? line);
     },
-    goalClientAttached: () => hub?.hasNegotiatedClient() ?? false,
+    negotiatedClientAttached: () => hub?.hasNegotiatedClient() ?? false,
     onShutdown: () => {
       hub?.closeSync();
       process.exit(0);

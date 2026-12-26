@@ -2268,6 +2268,24 @@ test("DR223 D446: a squash setting is still refused as a receipt if Git ignores 
   assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
 });
 
+test("a merge that stops after writing some files says which files are left in the integration worktree", async () => {
+  const { root, p, ops } = freshOps("partial-merge");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
+  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
+  const run = internals.inIntegration.bind(ops);
+  internals.inIntegration = (args) => {
+    if (!args.includes("--ff-only")) return run(args);
+    fs.writeFileSync(path.join(p.integrationWorktree, "u1.txt"), "one\n");
+    return { ok: false, stdout: "", stderr: "error: unable to create file u2.txt: Permission denied" };
+  };
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.match((result as { reason: string }).reason, /Permission denied[\s\S]*partly written files[\s\S]*u1\.txt/);
+  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+});
+
 test("DR223 D446: the integration branch must reach exactly the prepared commit, not merely move", async () => {
   const { root, p, ops } = freshOps("dr223-exact");
   const prep = ops.prepareUnit(unit("u1"));

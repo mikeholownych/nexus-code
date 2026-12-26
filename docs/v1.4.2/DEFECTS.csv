@@ -1,514 +1,514 @@
 ID,Severity,Batch,Slice,Track,ContractLine,Status,BaseSHA,Regression,RedEvidence,FixSHA,GreenEvidence,PositiveControl,IndependentReview,MergeCI,InstalledEvidence,Disposition,ResidualRisk
-D01,High,1,DR01,A,704,OPEN,,,,,,,,,,,
-D02,High,1,DR01,A,705,OPEN,,,,,,,,,,,
-D03,High,1,DR03,F,717,OPEN,,,,,,,,,,,
-D04,High,2,DR04,C,729,OPEN,,,,,,,,,,,
-D05,High,2,DR04,C,730,OPEN,,,,,,,,,,,
-D06,High,3,DR05,J,740,OPEN,,,,,,,,,,,
-D07,Medium,2,DR04,C,731,OPEN,,,,,,,,,,,
-D08,Medium,2,DR04,C,732,OPEN,,,,,,,,,,,
-D09,Medium,4,DR06,H,750,OPEN,,,,,,,,,,,
-D10,Medium,4,DR06,H,751,OPEN,,,,,,,,,,,
-D11,Medium,5,DR07,F,759,SOURCE_PASS,,,,f08a33273,docs/v1.4.2/PLAN.md DR07,,,,,,
-D12,Medium,5,DR08,F,765,SOURCE_PASS,,,,3248b1459,docs/v1.4.2/PLAN.md DR08,,,,,,
-D13,Low,1,DR02,F,711,OPEN,,,,,,,,,,,
-D14,High,6,DR09,B,775,SOURCE_PASS,,,,d216a86eb,docs/v1.4.2/PLAN.md DR09,,,,,,
-D15,High,6,DR09,B,776,SOURCE_PASS,,,,d216a86eb,docs/v1.4.2/PLAN.md DR09,,,,,,
-D16,High,6,DR10,B,782,SOURCE_PASS,,,,e21c2b984,docs/v1.4.2/PLAN.md DR10,,,,,,
-D17,Medium,6,DR10,B,783,SOURCE_PASS,,,,e21c2b984,docs/v1.4.2/PLAN.md DR10,,,,,,
-D18,High,7,DR12,J,797,SOURCE_PASS,,,,490435380,docs/v1.4.2/PLAN.md DR12,,,,,,
-D19,Medium,7,DR12,J,798,SOURCE_PASS,,,,490435380,docs/v1.4.2/PLAN.md DR12,,,,,,
-D20,High,8,DR13,C,806,SOURCE_PASS,,,,cc4b022af,docs/v1.4.2/PLAN.md DR13,,,,,,
-D21,High,6,DR11,B,789,SOURCE_PASS,,,,e8af9799f,docs/v1.4.2/PLAN.md DR11,,,,,,
-D22,Medium,9,DR14,C,816,OPEN,,,,,,,,,,,
-D23,Medium,9,DR15,C,822,OPEN,,,,,,,,,,,
-D24,Medium,9,DR16,C,828,OPEN,,,,,,,,,,,
-D25,Medium,9,DR16,C,829,OPEN,,,,,,,,,,,
-D26,Medium,9,DR16,C,830,OPEN,,,,,,,,,,,
-D27,Medium,9,DR16,C,831,OPEN,,,,,,,,,,,
-D28,Low,9,DR16,C,832,OPEN,,,,,,,,,,,
-D29,Medium,10,DR17,C,840,OPEN,,,,,,,,,,,
-D30,High,11,DR18,J,850,OPEN,,,,,,,,,,,
-D31,High,11,DR18,J,851,OPEN,,,,,,,,,,,
-D32,Medium,11,DR18,J,852,OPEN,,,,,,,,,,,
-D33,High,11,DR19,J,856,OPEN,,,,,,,,,,,
-D34,High,11,DR19,J,857,OPEN,,,,,,,,,,,
-D35,Medium,11,DR20,J,861,OPEN,,,,,,,,,,,
-D36,High,12,DR21,H,871,OPEN,,,,,,,,,,,
-D37,High,12,DR21,H,872,OPEN,,,,,,,,,,,
-D38,High,12,DR22,H,878,OPEN,,,,,,,,,,,
-D39,Medium,13,DR23,J,886,SOURCE_PASS,,,,5328f566c,docs/v1.4.2/PLAN.md DR23,,,,,,
-D40,Medium,13,DR24,J,892,SOURCE_PASS,,,,822e1b049,docs/v1.4.2/PLAN.md DR24,,,,,,
-D41,Medium,14,DR25,H,900,SOURCE_PASS,,,,09c535764,docs/v1.4.2/PLAN.md DR25,,,,,,
-D42,High,15,DR26,C,908,SOURCE_PASS,,,,da2a30770,docs/v1.4.2/PLAN.md DR26,,,,,,
-D43,Medium,15,DR26,C,909,SOURCE_PASS,,,,da2a30770,docs/v1.4.2/PLAN.md DR26,,,,,,
-D44,Medium,15,DR27,C,913,SOURCE_PASS,,,,1af9883ea,docs/v1.4.2/PLAN.md DR27,,,,,,
-D45,Medium,15,DR27,C,914,SOURCE_PASS,,,,1af9883ea,docs/v1.4.2/PLAN.md DR27,,,,,,
-D46,Medium,17,DR30,K,938,SOURCE_PASS,,,,44a22350f,docs/v1.4.2/PLAN.md DR30,,,,,,
-D47,Medium,17,DR31,K,946,SOURCE_PASS,,,,61482ca0d,docs/v1.4.2/PLAN.md DR31,,,,,,
-D48,Medium,17,DR30,K,939,SOURCE_PASS,,,,44a22350f,docs/v1.4.2/PLAN.md DR30,,,,,,
-D49,Medium,17,DR30,K,940,SOURCE_PASS,,,,44a22350f,docs/v1.4.2/PLAN.md DR30,,,,,,
-D50,High,16,DR28,K,922,SOURCE_PASS,,,,d4ec4fd05,docs/v1.4.2/PLAN.md DR28,,,,,,
-D51,Medium,16,DR29,K,929,SOURCE_PASS,,,,ae6b25d22,docs/v1.4.2/PLAN.md DR29,,,,,,
-D52,Medium,17,DR31,K,947,SOURCE_PASS,,,,61482ca0d,docs/v1.4.2/PLAN.md DR31,,,,,,
-D53,Medium,16,DR29,K,930,SOURCE_PASS,,,,ae6b25d22,docs/v1.4.2/PLAN.md DR29,,,,,,
-D54,High,16,DR28,K,923,SOURCE_PASS,,,,d4ec4fd05,docs/v1.4.2/PLAN.md DR28,,,,,,
-D55,Low,18,DR32,K,955,SOURCE_PASS,,,,4e3bcf128,docs/v1.4.2/PLAN.md DR32,,,,,,
-D56,Medium,19,DR34,K,972,OPEN,,,,,,,,,,,
-D57,Medium,19,DR35,K,979,OPEN,,,,,,,,,,,
-D58,Medium,19,DR34,K,973,OPEN,,,,,,,,,,,
-D59,Medium,19,DR33,K,965,SOURCE_PASS,,,,98691644c,docs/v1.4.2/PLAN.md DR33,,,,,,
-D60,Medium,19,DR33,K,966,SOURCE_PASS,,,,98691644c,docs/v1.4.2/PLAN.md DR33,,,,,,
-D61,Low,19,DR35,K,980,OPEN,,,,,,,,,,,
-D62,High,20,DR36,G,988,OPEN,,,,,,,,,,,
-D63,Medium,20,DR36,G,989,OPEN,,,,,,,,,,,
-D64,High,21,DR38,G,1004,OPEN,,,,,,,,,,,
-D65,Medium,21,DR38,G,1005,OPEN,,,,,,,,,,,
-D66,Medium,21,DR39,G,1011,OPEN,,,,,,,,,,,
-D67,Medium,20,DR37,G,995,OPEN,,,,,,,,,,,
-D68,High,20,DR37,G,996,OPEN,,,,,,,,,,,
-D69,Medium,22,DR40,D,1019,OPEN,,,,,,,,,,,
-D70,Medium,22,DR41,D,1025,OPEN,,,,,,,,,,,
-D71,Medium,22,DR41,D,1026,OPEN,,,,,,,,,,,
-D72,Medium,23,DR44,F,1048,OPEN,,,,,,,,,,,
-D73,Medium,23,DR44,F,1049,OPEN,,,,,,,,,,,
-D74,High,23,DR42,F,1034,OPEN,,,,,,,,,,,
-D75,Medium,23,DR42,F,1035,OPEN,,,,,,,,,,,
-D76,High,23,DR43,F,1041,OPEN,,,,,,,,,,,
-D77,Medium,23,DR43,F,1042,OPEN,,,,,,,,,,,
-D78,Medium,24,DR46,F,1066,OPEN,,,,,,,,,,,
-D79,Medium,24,DR45,F,1060,OPEN,,,,,,,,,,,
-D80,Medium,24,DR47,F,1072,OPEN,,,,,,,,,,,
-D81,High,24,DR45,F,1059,OPEN,,,,,,,,,,,
-D82,Medium,24,DR47,F,1073,OPEN,,,,,,,,,,,
-D83,Low,24,DR47,F,1074,OPEN,,,,,,,,,,,
-D84,Medium,25,DR48,G,1082,SOURCE_PASS,,,,58a863add,docs/v1.4.2/PLAN.md DR48,,,,,,
-D85,High,25,DR48,G,1083,SOURCE_PASS,,,,58a863add,docs/v1.4.2/PLAN.md DR48,,,,,,
-D86,High,25,DR48,G,1084,SOURCE_PASS,,,,58a863add,docs/v1.4.2/PLAN.md DR48,,,,,,
-D87,Medium,25,DR49,G,1091,SOURCE_PASS,,,,ed427bcfc,docs/v1.4.2/PLAN.md DR49,,,,,,
-D88,Medium,25,DR49,G,1092,SOURCE_PASS,,,,ed427bcfc,docs/v1.4.2/PLAN.md DR49,,,,,,
-D89,Medium,25,DR49,G,1093,SOURCE_PASS,,,,ed427bcfc,docs/v1.4.2/PLAN.md DR49,,,,,,
-D90,Medium,26,DR50,G,1103,OPEN,,,,,,,,,,,
-D91,Medium,26,DR50,G,1104,OPEN,,,,,,,,,,,
-D92,High,26,DR51,G,1111,OPEN,,,,,,,,,,,
-D93,Medium,26,DR51,G,1112,OPEN,,,,,,,,,,,
-D94,Low,26,DR50,G,1105,OPEN,,,,,,,,,,,
-D95,Low,25,DR49,G,1094,SOURCE_PASS,,,,ed427bcfc,docs/v1.4.2/PLAN.md DR49,,,,,,
-D96,High,27,DR52,G,1120,OPEN,,,,,,,,,,,
-D97,High,27,DR52,G,1121,OPEN,,,,,,,,,,,
-D98,Medium,27,DR53,G,1127,OPEN,,,,,,,,,,,
-D99,High,28,DR54,G,1135,OPEN,,,,,,,,,,,
-D100,Medium,28,DR55,G,1141,OPEN,,,,,,,,,,,
-D101,Low,28,DR55,G,1142,OPEN,,,,,,,,,,,
-D102,Medium,25,DR49,G,1095,SOURCE_PASS,,,,ed427bcfc,docs/v1.4.2/PLAN.md DR49,,,,,,
-D103,Medium,25,DR48,G,1085,SOURCE_PASS,,,,58a863add,docs/v1.4.2/PLAN.md DR48,,,,,,
-D104,High,29,DR56,C,1150,OPEN,,,,,,,,,,,
-D105,High,29,DR56,C,1151,OPEN,,,,,,,,,,,
-D106,High,30,DR57,C,1159,OPEN,,,,,,,,,,,
-D107,High,30,DR57,C,1160,OPEN,,,,,,,,,,,
-D108,High,30,DR57,C,1161,OPEN,,,,,,,,,,,
-D109,Medium,30,DR58,C,1167,OPEN,,,,,,,,,,,
-D110,Medium,30,DR59,C,1173,OPEN,,,,,,,,,,,
-D111,Medium,30,DR59,C,1174,OPEN,,,,,,,,,,,
-D112,High,31,DR60,C,1182,OPEN,,,,,,,,,,,
-D113,High,31,DR60,C,1183,OPEN,,,,,,,,,,,
-D114,Low,31,DR60,C,1184,OPEN,,,,,,,,,,,
-D115,Low,31,DR61,C,1191,OPEN,,,,,,,,,,,
-D116,Medium,31,DR60,C,1185,OPEN,,,,,,,,,,,
-D117,High,32,DR62,E,1199,OPEN,,,,,,,,,,,
-D118,High,32,DR62,E,1200,OPEN,,,,,,,,,,,
-D119,Medium,32,DR63,E,1206,OPEN,,,,,,,,,,,
-D120,Medium,32,DR63,E,1207,OPEN,,,,,,,,,,,
-D121,Low,32,DR63,E,1208,OPEN,,,,,,,,,,,
-D122,High,33,DR64,E,1216,OPEN,,,,,,,,,,,
-D123,High,33,DR64,E,1217,OPEN,,,,,,,,,,,
-D124,Medium,33,DR65,E,1223,OPEN,,,,,,,,,,,
-D125,High,33,DR65,E,1224,OPEN,,,,,,,,,,,
-D126,Medium,33,DR65,E,1225,OPEN,,,,,,,,,,,
-D127,High,34,DR66,E,1233,OPEN,,,,,,,,,,,
-D128,High,34,DR66,E,1234,OPEN,,,,,,,,,,,
-D129,High,34,DR67,E,1240,OPEN,,,,,,,,,,,
-D130,Medium,34,DR67,E,1241,OPEN,,,,,,,,,,,
-D131,Medium,34,DR67,E,1242,OPEN,,,,,,,,,,,
-D132,Medium,34,DR68,E,1248,OPEN,,,,,,,,,,,
-D133,Medium,34,DR68,E,1249,OPEN,,,,,,,,,,,
-D134,High,35,DR69,E,1257,OPEN,,,,,,,,,,,
-D135,Medium,35,DR69,E,1258,OPEN,,,,,,,,,,,
-D136,Medium,35,DR69,E,1259,OPEN,,,,,,,,,,,
-D137,Medium,35,DR70,E,1265,OPEN,,,,,,,,,,,
-D138,Medium,35,DR70,E,1266,OPEN,,,,,,,,,,,
-D139,High,35,DR70,E,1267,OPEN,,,,,,,,,,,
-D140,High,35,DR70,E,1268,OPEN,,,,,,,,,,,
-D141,Medium,36,DR71,E,1276,OPEN,,,,,,,,,,,
-D142,High,36,DR72,E,1282,OPEN,,,,,,,,,,,
-D143,High,37,DR73,I,1290,OPEN,,,,,,,,,,,
-D144,Medium,37,DR73,I,1291,OPEN,,,,,,,,,,,
-D145,Medium,37,DR74,I,1297,OPEN,,,,,,,,,,,
-D146,High,37,DR74,I,1298,OPEN,,,,,,,,,,,
-D147,Medium,37,DR74,I,1299,OPEN,,,,,,,,,,,
-D148,Medium,38,DR75,I,1307,OPEN,,,,,,,,,,,
-D149,Low,38,DR75,I,1308,OPEN,,,,,,,,,,,
-D150,Medium,38,DR76,I,1314,OPEN,,,,,,,,,,,
-D151,High,38,DR76,I,1315,OPEN,,,,,,,,,,,
-D152,High,39,DR77,I,1323,OPEN,,,,,,,,,,,
-D153,Medium,39,DR77,I,1324,OPEN,,,,,,,,,,,
-D154,Medium,39,DR77,I,1325,OPEN,,,,,,,,,,,
-D155,High,40,DR78,I,1333,OPEN,,,,,,,,,,,
-D156,Medium,40,DR79,I,1339,OPEN,,,,,,,,,,,
-D157,High,40,DR79,I,1340,OPEN,,,,,,,,,,,
-D158,Medium,41,DR80,I,1348,OPEN,,,,,,,,,,,
-D159,Medium,41,DR80,I,1349,OPEN,,,,,,,,,,,
-D160,High,41,DR81,I,1355,OPEN,,,,,,,,,,,
-D161,High,42,DR82,I,1363,SOURCE_PASS,,,,cc53b3030,docs/v1.4.2/PLAN.md DR82,,,,,,
-D162,Medium,42,DR82,I,1364,SOURCE_PASS,,,,cc53b3030,docs/v1.4.2/PLAN.md DR82,,,,,,
-D163,Low,42,DR82,I,1365,SOURCE_PASS,,,,cc53b3030,docs/v1.4.2/PLAN.md DR82,,,,,,
-D164,Medium,42,DR83,I,1371,OPEN,,,,,,,,,,,
-D165,Low,43,DR84,I,1379,OPEN,,,,,,,,,,,
-D166,Low,43,DR84,I,1380,OPEN,,,,,,,,,,,
-D167,Medium,43,DR84,I,1381,OPEN,,,,,,,,,,,
-D168,High,44,DR85,B,1389,OPEN,,,,,,,,,,,
-D169,High,44,DR85,B,1390,OPEN,,,,,,,,,,,
-D170,High,44,DR85,B,1391,OPEN,,,,,,,,,,,
-D171,High,45,DR86,B,1399,OPEN,,,,,,,,,,,
-D172,High,45,DR86,B,1400,OPEN,,,,,,,,,,,
-D173,High,45,DR87,B,1406,OPEN,,,,,,,,,,,
-D174,High,46,DR88,B,1414,OPEN,,,,,,,,,,,
-D175,High,46,DR88,B,1415,OPEN,,,,,,,,,,,
-D176,Medium,46,DR88,B,1416,OPEN,,,,,,,,,,,
-D177,High,46,DR89,B,1422,OPEN,,,,,,,,,,,
-D178,Medium,46,DR89,B,1423,OPEN,,,,,,,,,,,
-D179,High,47,DR90,B,1431,OPEN,,,,,,,,,,,
-D180,Medium,47,DR90,B,1432,OPEN,,,,,,,,,,,
-D181,Medium,47,DR90,B,1433,OPEN,,,,,,,,,,,
-D182,Medium,47,DR91,B,1439,OPEN,,,,,,,,,,,
-D183,Medium,47,DR91,B,1440,OPEN,,,,,,,,,,,
-D184,High,48,DR92,B,1448,OPEN,,,,,,,,,,,
-D185,High,48,DR92,B,1449,OPEN,,,,,,,,,,,
-D186,High,48,DR93,B,1455,OPEN,,,,,,,,,,,
-D187,Medium,48,DR93,B,1456,OPEN,,,,,,,,,,,
-D188,Medium,48,DR93,B,1457,OPEN,,,,,,,,,,,
-D189,High,49,DR94,B,1465,OPEN,,,,,,,,,,,
-D190,High,49,DR94,B,1466,OPEN,,,,,,,,,,,
-D191,High,49,DR95,B,1472,OPEN,,,,,,,,,,,
-D192,Medium,49,DR95,B,1473,OPEN,,,,,,,,,,,
-D193,Medium,50,DR96,B,1481,OPEN,,,,,,,,,,,
-D194,Medium,50,DR96,B,1482,OPEN,,,,,,,,,,,
-D195,Medium,50,DR97,B,1488,OPEN,,,,,,,,,,,
-D196,High,51,DR98,B,1496,OPEN,,,,,,,,,,,
-D197,High,51,DR98,B,1497,OPEN,,,,,,,,,,,
-D198,High,51,DR99,B,1503,OPEN,,,,,,,,,,,
-D199,Medium,51,DR99,B,1504,OPEN,,,,,,,,,,,
-D200,Medium,51,DR99,B,1505,OPEN,,,,,,,,,,,
-D201,High,51,DR100,B,1511,OPEN,,,,,,,,,,,
-D202,High,52,DR101,B,1519,OPEN,,,,,,,,,,,
-D203,High,52,DR101,B,1520,OPEN,,,,,,,,,,,
-D204,Medium,52,DR101,B,1521,OPEN,,,,,,,,,,,
-D205,Medium,53,DR102,B,1529,OPEN,,,,,,,,,,,
-D206,Medium,53,DR102,B,1530,OPEN,,,,,,,,,,,
-D207,Medium,53,DR102,B,1531,OPEN,,,,,,,,,,,
-D208,Medium,53,DR103,B,1537,OPEN,,,,,,,,,,,
-D209,Medium,53,DR103,B,1538,OPEN,,,,,,,,,,,
-D210,High,54,DR104,B,1546,OPEN,,,,,,,,,,,
-D211,Medium,54,DR104,B,1547,OPEN,,,,,,,,,,,
-D212,Medium,54,DR105,B,1554,OPEN,,,,,,,,,,,
-D213,Medium,54,DR104,B,1548,OPEN,,,,,,,,,,,
-D214,High,55,DR106,A,1562,OPEN,,,,,,,,,,,
-D215,Medium,55,DR106,A,1563,OPEN,,,,,,,,,,,
-D216,High,55,DR107,A,1569,OPEN,,,,,,,,,,,
-D217,Medium,55,DR107,A,1570,OPEN,,,,,,,,,,,
-D218,Medium,55,DR107,A,1571,OPEN,,,,,,,,,,,
-D219,High,56,DR108,A,1579,OPEN,,,,,,,,,,,
-D220,High,56,DR108,A,1580,OPEN,,,,,,,,,,,
-D221,High,56,DR109,A,1586,OPEN,,,,,,,,,,,
-D222,Medium,56,DR109,A,1587,OPEN,,,,,,,,,,,
-D223,High,57,DR110,B,1595,OPEN,,,,,,,,,,,
-D224,High,57,DR110,B,1596,OPEN,,,,,,,,,,,
-D225,Medium,57,DR111,B,1602,OPEN,,,,,,,,,,,
-D226,Medium,57,DR111,B,1603,OPEN,,,,,,,,,,,
-D227,High,58,DR112,B,1611,OPEN,,,,,,,,,,,
-D228,High,58,DR112,B,1612,OPEN,,,,,,,,,,,
-D229,Medium,59,DR113,B,1620,OPEN,,,,,,,,,,,
-D230,High,59,DR113,B,1621,OPEN,,,,,,,,,,,
-D231,Medium,59,DR114,B,1627,OPEN,,,,,,,,,,,
-D232,Medium,59,DR114,B,1628,OPEN,,,,,,,,,,,
-D233,Medium,59,DR115,B,1634,OPEN,,,,,,,,,,,
-D234,Medium,59,DR115,B,1635,OPEN,,,,,,,,,,,
-D235,High,60,DR116,A,1643,SOURCE_PASS,,,,093e4ee8f,docs/v1.4.2/PLAN.md DR116,,,,,,
-D236,High,60,DR116,A,1644,SOURCE_PASS,,,,093e4ee8f,docs/v1.4.2/PLAN.md DR116,,,,,,
-D237,High,60,DR116,A,1645,SOURCE_PASS,,,,093e4ee8f,docs/v1.4.2/PLAN.md DR116,,,,,,
-D238,High,60,DR116,A,1646,SOURCE_PASS,,,,093e4ee8f,docs/v1.4.2/PLAN.md DR116,,,,,,
-D239,High,60,DR117,A,1652,SOURCE_PASS,,,,97af404ed,docs/v1.4.2/PLAN.md DR117,,,,,,
-D240,High,60,DR117,A,1653,SOURCE_PASS,,,,97af404ed,docs/v1.4.2/PLAN.md DR117,,,,,,
-D241,Medium,61,DR118,A,1661,SOURCE_PASS,,,,ee334bf3d,docs/v1.4.2/PLAN.md DR118,,,,,,
-D242,Medium,61,DR118,A,1662,SOURCE_PASS,,,,ee334bf3d,docs/v1.4.2/PLAN.md DR118,,,,,,
-D243,Medium,62,DR119,A,1670,SOURCE_PASS,,,,eba5e7154,docs/v1.4.2/PLAN.md DR119,,,,,,
-D244,Medium,62,DR120,A,1676,SOURCE_PASS,,,,4d887251e,docs/v1.4.2/PLAN.md DR120,,,,,,
-D245,Medium,62,DR120,A,1677,SOURCE_PASS,,,,4d887251e,docs/v1.4.2/PLAN.md DR120,,,,,,
-D246,High,62,DR120,A,1678,SOURCE_PASS,,,,4d887251e,docs/v1.4.2/PLAN.md DR120,,,,,,
-D247,Medium,62,DR120,A,1679,SOURCE_PASS,,,,4d887251e,docs/v1.4.2/PLAN.md DR120,,,,,,
-D248,High,63,DR121,D,1687,OPEN,,,,,,,,,,,
-D249,High,63,DR121,D,1688,OPEN,,,,,,,,,,,
-D250,Medium,63,DR122,D,1694,OPEN,,,,,,,,,,,
-D251,Medium,64,DR123,D,1702,OPEN,,,,,,,,,,,
-D252,Medium,64,DR123,D,1703,OPEN,,,,,,,,,,,
-D253,Medium,64,DR124,D,1709,OPEN,,,,,,,,,,,
-D254,Medium,64,DR124,D,1710,OPEN,,,,,,,,,,,
-D255,Medium,64,DR125,D,1716,OPEN,,,,,,,,,,,
-D256,Medium,65,DR126,D,1724,OPEN,,,,,,,,,,,
-D257,Medium,65,DR126,D,1725,OPEN,,,,,,,,,,,
-D258,Medium,65,DR127,D,1731,OPEN,,,,,,,,,,,
-D259,High,66,DR128,D,1739,OPEN,,,,,,,,,,,
-D260,Medium,66,DR128,D,1740,OPEN,,,,,,,,,,,
-D261,High,66,DR129,D,1746,OPEN,,,,,,,,,,,
-D262,High,66,DR129,D,1747,OPEN,,,,,,,,,,,
-D263,Medium,67,DR130,D,1755,OPEN,,,,,,,,,,,
-D264,Medium,67,DR131,D,1761,OPEN,,,,,,,,,,,
-D265,Medium,67,DR131,D,1762,OPEN,,,,,,,,,,,
-D266,Medium,67,DR131,D,1763,OPEN,,,,,,,,,,,
-D267,Medium,68,DR132,D,1771,OPEN,,,,,,,,,,,
-D268,Medium,68,DR133,D,1777,OPEN,,,,,,,,,,,
-D269,Medium,69,DR134,D,1785,OPEN,,,,,,,,,,,
-D270,Medium,69,DR134,D,1786,OPEN,,,,,,,,,,,
-D271,Medium,69,DR134,D,1787,OPEN,,,,,,,,,,,
-D272,Medium,69,DR135,D,1793,OPEN,,,,,,,,,,,
-D273,Medium,69,DR135,D,1794,OPEN,,,,,,,,,,,
-D274,Medium,69,DR135,D,1795,OPEN,,,,,,,,,,,
-D275,High,70,DR136,D,1803,OPEN,,,,,,,,,,,
-D276,High,70,DR137,D,1809,OPEN,,,,,,,,,,,
-D277,Medium,70,DR137,D,1810,OPEN,,,,,,,,,,,
-D278,High,71,DR138,D,1818,OPEN,,,,,,,,,,,
-D279,Medium,71,DR138,D,1819,OPEN,,,,,,,,,,,
-D280,Medium,71,DR139,D,1825,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:38,DEFECT_REMEDIATION_PLAN.md DR139,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; integrated receipt limitations retained,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D281,High,72,DR140,D,1833,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_lifecycle.test.ts:491,DEFECT_REMEDIATION_PLAN.md DR140,bdcd07f67e5f8558e93094cb3b82ea77e8730ed3,Composition PASS: explicit cancelled resume refused; combined suite FAIL,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D282,High,72,DR140,D,1834,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_lifecycle.test.ts,DEFECT_REMEDIATION_PLAN.md DR140,bdcd07f67e5f8558e93094cb3b82ea77e8730ed3,Source implementation present; full lifecycle suite FAIL,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D283,High,73,DR141,D,1842,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:104,DEFECT_REMEDIATION_PLAN.md DR141,a9d27bf33c64ad109158b23e243f21ae7436ef8f,Node 24 focused PASS; scheduler and goal verdict distinguished,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D284,High,73,DR141,D,1843,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:14,DEFECT_REMEDIATION_PLAN.md DR141,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; explicit negative flags rejected,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D285,Medium,73,DR141,D,1844,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_verification.test.ts,DEFECT_REMEDIATION_PLAN.md DR141,a6ae3166a0f8ece92093023d8059c3200221a743,Manual distinguishes feature and hard requirement verification; review pending,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D286,Medium,73,DR142,D,1850,OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:57,DEFECT_REMEDIATION_PLAN.md DR142,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; pending and accepted descopes preserved,,,,,Candidate evidence; independent review and installed RC pending,Combined qualification not ready
-D287,High,74,DR143,C,1858,SOURCE_PASS,,,,446b776a5,docs/v1.4.2/PLAN.md DR143,,,,,,
-D288,Medium,74,DR143,C,1859,SOURCE_PASS,,,,446b776a5,docs/v1.4.2/PLAN.md DR143,,,,,,
-D289,Medium,74,DR144,C,1865,SOURCE_PASS,,,,362b0fa55,docs/v1.4.2/PLAN.md DR144,,,,,,
-D290,High,74,DR144,C,1866,SOURCE_PASS,,,,362b0fa55,docs/v1.4.2/PLAN.md DR144,,,,,,
-D291,High,75,DR145,C,1874,SOURCE_PASS,,,,2abcab788,docs/v1.4.2/PLAN.md DR145,,,,,,
-D292,High,75,DR145,C,1875,SOURCE_PASS,,,,2abcab788,docs/v1.4.2/PLAN.md DR145,,,,,,
-D293,High,75,DR145,C,1876,SOURCE_PASS,,,,2abcab788,docs/v1.4.2/PLAN.md DR145,,,,,,
-D294,High,75,DR145,C,1877,SOURCE_PASS,,,,2abcab788,docs/v1.4.2/PLAN.md DR145,,,,,,
-D295,High,75,DR146,C,1883,SOURCE_PASS,,,,e284795fb,docs/v1.4.2/PLAN.md DR146,,,,,,
-D296,High,75,DR146,C,1884,SOURCE_PASS,,,,e284795fb,docs/v1.4.2/PLAN.md DR146,,,,,,
-D297,High,75,DR146,C,1885,SOURCE_PASS,,,,e284795fb,docs/v1.4.2/PLAN.md DR146,,,,,,
-D298,High,76,DR147,C,1893,SOURCE_PASS,,,,ead71b918,docs/v1.4.2/PLAN.md DR147,,,,,,
-D299,Medium,76,DR147,C,1894,SOURCE_PASS,,,,ead71b918,docs/v1.4.2/PLAN.md DR147,,,,,,
-D300,Medium,76,DR148,C,1900,SOURCE_PASS,,,,a492c1e50,docs/v1.4.2/PLAN.md DR148,,,,,,
-D301,Medium,77,DR149,C,1908,SOURCE_PASS,,,,6d1de7383,docs/v1.4.2/PLAN.md DR149,,,,,,
-D302,Medium,77,DR149,C,1909,SOURCE_PASS,,,,6d1de7383,docs/v1.4.2/PLAN.md DR149,,,,,,
-D303,Low,77,DR149,C,1910,SOURCE_PASS,,,,6d1de7383,docs/v1.4.2/PLAN.md DR149,,,,,,
-D304,Medium,77,DR149,C,1911,SOURCE_PASS,,,,6d1de7383,docs/v1.4.2/PLAN.md DR149,,,,,,
-D305,Medium,77,DR150,C,1917,SOURCE_PASS,,,,2fc3b5769,docs/v1.4.2/PLAN.md DR150,,,,,,
-D306,Medium,78,DR151,C,1925,SOURCE_PASS,,,,e08121e35,docs/v1.4.2/PLAN.md DR151,,,,,,
-D307,Medium,78,DR151,C,1926,SOURCE_PASS,,,,e08121e35,docs/v1.4.2/PLAN.md DR151,,,,,,
-D308,Medium,78,DR151,C,1927,SOURCE_PASS,,,,e08121e35,docs/v1.4.2/PLAN.md DR151,,,,,,
-D309,Medium,78,DR152,C,1933,SOURCE_PASS,,,,270a01c5c,docs/v1.4.2/PLAN.md DR152,,,,,,
-D310,Medium,78,DR152,C,1934,SOURCE_PASS,,,,270a01c5c,docs/v1.4.2/PLAN.md DR152,,,,,,
-D311,Medium,79,DR153,C,1942,OPEN,,,,,,,,,,,
-D312,Medium,79,DR153,C,1943,OPEN,,,,,,,,,,,
-D313,Medium,79,DR154,C,1949,OPEN,,,,,,,,,,,
-D314,Low,79,DR154,C,1950,OPEN,,,,,,,,,,,
-D315,Medium,79,DR154,C,1951,OPEN,,,,,,,,,,,
-D316,High,80,DR155,K,1959,SOURCE_PASS,,,,6fffad1ab,docs/v1.4.2/PLAN.md DR155,,,,,,
-D317,High,80,DR156,K,1965,SOURCE_PASS,,,,e8fdaac2a,docs/v1.4.2/PLAN.md DR156,,,,,,
-D318,Medium,81,DR157,K,1973,SOURCE_PASS,,,,e9ea17ff6,docs/v1.4.2/PLAN.md DR157,,,,,,
-D319,High,81,DR157,K,1974,SOURCE_PASS,,,,e9ea17ff6,docs/v1.4.2/PLAN.md DR157,,,,,,
-D320,Low,81,DR158,K,1980,SOURCE_PASS,,,,87b0d1746,docs/v1.4.2/PLAN.md DR158,,,,,,
-D321,Medium,81,DR158,K,1981,SOURCE_PASS,,,,87b0d1746,docs/v1.4.2/PLAN.md DR158,,,,,,
-D322,Medium,82,DR159,K,1989,OPEN,,,,,,,,,,,
-D323,Low,82,DR160,K,1996,OPEN,,,,,,,,,,,
-D324,Medium,83,DR161,K,2004,OPEN,,,,,,,,,,,
-D325,Medium,83,DR161,K,2005,OPEN,,,,,,,,,,,
-D326,Medium,83,DR162,K,2011,OPEN,,,,,,,,,,,
-D327,Low,84,DR163,K,2019,OPEN,,,,,,,,,,,
-D328,Low,84,DR163,K,2020,OPEN,,,,,,,,,,,
-D329,Low,84,DR164,K,2026,OPEN,,,,,,,,,,,
-D330,Low,84,DR164,K,2027,OPEN,,,,,,,,,,,
-D331,High,85,DR165,K2,2035,SOURCE_PASS,,,,9564312f7,docs/v1.4.2/PLAN.md DR165,,,,,,
-D332,Medium,85,DR166,K2,2041,SOURCE_PASS,,,,a48cee704,docs/v1.4.2/PLAN.md DR166,,,,,,
-D333,Medium,85,DR166,K2,2042,SOURCE_PASS,,,,a48cee704,docs/v1.4.2/PLAN.md DR166,,,,,,
-D334,Low,85,DR166,K2,2043,SOURCE_PASS,,,,a48cee704,docs/v1.4.2/PLAN.md DR166,,,,,,
-D335,Medium,82,DR159,K,1990,OPEN,,,,,,,,,,,
-D336,High,86,DR167,G,2051,OPEN,,,,,,,,,,,
-D337,Medium,86,DR168,G,2057,OPEN,,,,,,,,,,,
-D338,Medium,86,DR168,G,2058,OPEN,,,,,,,,,,,
-D339,Medium,86,DR168,G,2059,OPEN,,,,,,,,,,,
-D340,High,87,DR169,G,2067,OPEN,,,,,,,,,,,
-D341,High,87,DR169,G,2068,OPEN,,,,,,,,,,,
-D342,Medium,87,DR170,G,2074,OPEN,,,,,,,,,,,
-D343,High,88,DR171,G,2082,OPEN,,,,,,,,,,,
-D344,Medium,88,DR172,G,2088,OPEN,,,,,,,,,,,
-D345,Medium,88,DR172,G,2089,OPEN,,,,,,,,,,,
-D346,Medium,88,DR172,G,2090,OPEN,,,,,,,,,,,
-D347,High,89,DR173,G,2098,OPEN,,,,,,,,,,,
-D348,Medium,89,DR173,G,2099,OPEN,,,,,,,,,,,
-D349,Medium,89,DR174,G,2105,OPEN,,,,,,,,,,,
-D350,High,90,DR175,G,2113,OPEN,,,,,,,,,,,
-D351,Medium,90,DR175,G,2114,OPEN,,,,,,,,,,,
-D352,Medium,90,DR176,G,2120,OPEN,,,,,,,,,,,
-D353,Medium,90,DR176,G,2121,OPEN,,,,,,,,,,,
-D354,Medium,90,DR176,G,2122,OPEN,,,,,,,,,,,
-D355,High,91,DR177,H,2130,OPEN,,,,,,,,,,,
-D356,Medium,91,DR177,H,2131,OPEN,,,,,,,,,,,
-D357,Medium,91,DR178,H,2137,OPEN,,,,,,,,,,,
-D358,High,91,DR178,H,2138,OPEN,,,,,,,,,,,
-D359,Medium,92,DR179,H,2146,OPEN,,,,,,,,,,,
-D360,Medium,92,DR179,H,2147,OPEN,,,,,,,,,,,
-D361,Medium,92,DR180,H,2153,OPEN,,,,,,,,,,,
-D362,Medium,92,DR180,H,2154,OPEN,,,,,,,,,,,
-D363,High,93,DR181,H,2162,OPEN,,,,,,,,,,,
-D364,Medium,93,DR181,H,2163,OPEN,,,,,,,,,,,
-D365,Medium,93,DR182,H,2169,OPEN,,,,,,,,,,,
-D366,Low,93,DR182,H,2170,OPEN,,,,,,,,,,,
-D367,High,94,DR183,H,2178,OPEN,,,,,,,,,,,
-D368,High,94,DR183,H,2179,OPEN,,,,,,,,,,,
-D369,Medium,94,DR184,H,2185,OPEN,,,,,,,,,,,
-D370,Medium,94,DR184,H,2186,OPEN,,,,,,,,,,,
-D371,High,95,DR185,H,2194,OPEN,,,,,,,,,,,
-D372,Medium,95,DR185,H,2195,OPEN,,,,,,,,,,,
-D373,Medium,95,DR185,H,2196,OPEN,,,,,,,,,,,
-D374,Medium,95,DR186,H,2202,OPEN,,,,,,,,,,,
-D375,High,95,DR186,H,2203,OPEN,,,,,,,,,,,
-D376,Medium,95,DR186,H,2204,OPEN,,,,,,,,,,,
-D377,High,96,DR187,H,2212,OPEN,,,,,,,,,,,
-D378,High,96,DR187,H,2213,OPEN,,,,,,,,,,,
-D379,High,96,DR188,H,2219,OPEN,,,,,,,,,,,
-D380,Medium,96,DR188,H,2220,OPEN,,,,,,,,,,,
-D381,Medium,97,DR189,H,2228,OPEN,,,,,,,,,,,
-D382,Medium,97,DR189,H,2229,OPEN,,,,,,,,,,,
-D383,Medium,97,DR190,H,2235,OPEN,,,,,,,,,,,
-D384,Medium,97,DR190,H,2236,OPEN,,,,,,,,,,,
-D385,High,98,DR191,H,2244,OPEN,,,,,,,,,,,
-D386,Medium,98,DR191,H,2245,OPEN,,,,,,,,,,,
-D387,Medium,98,DR191,H,2246,OPEN,,,,,,,,,,,
-D388,High,98,DR192,H,2252,OPEN,,,,,,,,,,,
-D389,Medium,98,DR192,H,2253,OPEN,,,,,,,,,,,
-D390,Medium,98,DR192,H,2254,OPEN,,,,,,,,,,,
-D391,Medium,98,DR192,H,2255,OPEN,,,,,,,,,,,
-D392,Medium,99,DR193,H,2263,OPEN,,,,,,,,,,,
-D393,Medium,99,DR193,H,2264,OPEN,,,,,,,,,,,
-D394,Medium,99,DR194,H,2270,OPEN,,,,,,,,,,,
-D395,Medium,100,DR195,H,2278,OPEN,,,,,,,,,,,
-D396,Medium,100,DR195,H,2279,OPEN,,,,,,,,,,,
-D397,Medium,100,DR196,H,2285,OPEN,,,,,,,,,,,
-D398,High,101,DR197,H,2293,OPEN,,,,,,,,,,,
-D399,Medium,101,DR198,H,2299,OPEN,,,,,,,,,,,
-D400,Medium,101,DR198,H,2300,OPEN,,,,,,,,,,,
-D401,High,102,DR199,F,2308,OPEN,,,,,,,,,,,
-D402,High,102,DR199,F,2309,OPEN,,,,,,,,,,,
-D403,Medium,102,DR200,F,2315,OPEN,,,,,,,,,,,
-D404,Medium,103,DR201,F,2323,OPEN,,,,,,,,,,,
-D405,Medium,103,DR201,F,2324,OPEN,,,,,,,,,,,
-D406,Medium,103,DR202,F,2330,OPEN,,,,,,,,,,,
-D407,Medium,103,DR202,F,2331,OPEN,,,,,,,,,,,
-D408,Medium,104,DR203,F,2339,OPEN,,,,,,,,,,,
-D409,High,104,DR203,F,2340,OPEN,,,,,,,,,,,
-D410,Medium,104,DR204,F,2346,OPEN,,,,,,,,,,,
-D411,High,104,DR204,F,2347,OPEN,,,,,,,,,,,
-D412,High,105,DR205,F,2355,OPEN,,,,,,,,,,,
-D413,High,105,DR205,F,2356,OPEN,,,,,,,,,,,
-D414,Medium,105,DR206,F,2362,OPEN,,,,,,,,,,,
-D415,High,106,DR207,F,2370,OPEN,,,,,,,,,,,
-D416,Medium,106,DR207,F,2371,OPEN,,,,,,,,,,,
-D417,Medium,106,DR208,F,2377,OPEN,,,,,,,,,,,
-D418,Medium,106,DR208,F,2378,OPEN,,,,,,,,,,,
-D419,Low,107,DR209,F,2386,OPEN,,,,,,,,,,,
-D420,Medium,107,DR210,F,2392,OPEN,,,,,,,,,,,
-D421,High,107,DR210,F,2393,OPEN,,,,,,,,,,,
-D422,High,108,DR211,F,2401,OPEN,,,,,,,,,,,
-D423,Medium,108,DR211,F,2402,OPEN,,,,,,,,,,,
-D424,High,108,DR211,F,2403,OPEN,,,,,,,,,,,
-D425,Medium,108,DR212,F,2409,OPEN,,,,,,,,,,,
-D426,High,109,DR213,F2,2417,SOURCE_PASS,,,,b20a39fbd,docs/v1.4.2/PLAN.md DR213,,,,,,
-D427,High,109,DR213,F2,2418,SOURCE_PASS,,,,b20a39fbd,docs/v1.4.2/PLAN.md DR213,,,,,,
-D428,High,109,DR214,F,2424,SOURCE_PASS,,,,21cc9ced3,docs/v1.4.2/PLAN.md DR214,,,,,,
-D429,High,109,DR214,F,2425,SOURCE_PASS,,,,21cc9ced3,docs/v1.4.2/PLAN.md DR214,,,,,,
-D430,Medium,110,DR215,F,2433,OPEN,,,,,,,,,,,
-D431,High,110,DR216,F,2439,OPEN,,,,,,,,,,,
-D432,Medium,110,DR216,F,2440,OPEN,,,,,,,,,,,
-D433,Low,110,DR216,F,2441,OPEN,,,,,,,,,,,
-D434,Medium,111,DR217,F,2449,OPEN,,,,,,,,,,,
-D435,Medium,111,DR217,F,2450,OPEN,,,,,,,,,,,
-D436,Medium,111,DR218,F,2456,OPEN,,,,,,,,,,,
-D437,Medium,111,DR218,F,2457,OPEN,,,,,,,,,,,
-D438,Medium,112,DR219,F,2465,OPEN,,,,,,,,,,,
-D439,Medium,112,DR219,F,2466,OPEN,,,,,,,,,,,
-D440,Low,112,DR220,F,2472,OPEN,,,,,,,,,,,
-D441,High,113,DR221,D2,2480,OPEN,,,,,,,,,,,
-D442,High,113,DR221,D2,2481,OPEN,,,,,,,,,,,
-D443,High,113,DR222,D2,2487,OPEN,,,,,,,,,,,
-D444,High,113,DR222,D2,2488,OPEN,,,,,,,,,,,
-D445,High,114,DR223,D2,2496,OPEN,,,,,,,,,,,
-D446,High,114,DR223,D2,2497,OPEN,,,,,,,,,,,
-D447,Medium,114,DR224,D2,2503,OPEN,,,,,,,,,,,
-D448,High,114,DR224,D2,2504,OPEN,,,,,,,,,,,
-D449,High,115,DR225,D2,2512,OPEN,,,,,,,,,,,
-D450,Medium,115,DR226,D2,2518,OPEN,,,,,,,,,,,
-D451,Medium,116,DR227,D2,2526,OPEN,,,,,,,,,,,
-D452,Medium,116,DR227,D2,2527,OPEN,,,,,,,,,,,
-D453,Medium,116,DR228,D2,2533,OPEN,,,,,,,,,,,
-D454,High,117,DR229,D2,2541,OPEN,,,,,,,,,,,
-D455,Medium,117,DR230,D2,2547,OPEN,,,,,,,,,,,
-D456,High,118,DR231,D2,2555,OPEN,,,,,,,,,,,
-D457,High,118,DR232,D2,2561,OPEN,,,,,,,,,,,
-D458,High,119,DR233,D2,2569,OPEN,,,,,,,,,,,
-D459,High,119,DR234,D2,2575,OPEN,,,,,,,,,,,
-D460,High,120,DR235,D2,2583,OPEN,,,,,,,,,,,
-D461,High,120,DR235,D2,2584,OPEN,,,,,,,,,,,
-D462,Medium,120,DR236,D2,2590,OPEN,,,,,,,,,,,
-D463,Medium,120,DR236,D2,2591,OPEN,,,,,,,,,,,
-D464,High,121,DR237,A2,2599,OPEN,,,,,,,,,,,
-D465,High,121,DR237,A2,2600,OPEN,,,,,,,,,,,
-D466,High,121,DR238,A2,2606,OPEN,,,,,,,,,,,
-D467,Medium,121,DR238,A2,2607,OPEN,,,,,,,,,,,
-D468,High,122,DR239,A2,2615,SOURCE_PASS,,,,d75e12baa,docs/v1.4.2/PLAN.md DR239,,,,,,
-D469,Medium,122,DR239,A2,2616,SOURCE_PASS,,,,d75e12baa,docs/v1.4.2/PLAN.md DR239,,,,,,
-D470,Medium,122,DR240,A2,2622,OPEN,,,,,,,,,,,
-D471,Medium,122,DR240,A2,2623,OPEN,,,,,,,,,,,
-D472,Medium,122,DR241,A2,2629,SOURCE_PASS,,,,3b2f473e6,docs/v1.4.2/PLAN.md DR241,,,,,,
-D473,Medium,123,DR242,A2,2637,OPEN,,,,,,,,,,,
-D474,High,123,DR242,A2,2638,OPEN,,,,,,,,,,,
-D475,Medium,123,DR243,A2,2644,OPEN,,,,,,,,,,,
-D476,Medium,123,DR243,A2,2645,OPEN,,,,,,,,,,,
-D477,Low,123,DR243,A2,2646,OPEN,,,,,,,,,,,
-D478,Medium,124,DR244,E2,2654,OPEN,,,,,,,,,,,
-D479,Medium,124,DR244,E2,2655,OPEN,,,,,,,,,,,
-D480,Medium,124,DR245,E2,2661,OPEN,,,,,,,,,,,
-D481,High,124,DR245,E2,2662,OPEN,,,,,,,,,,,
-D482,Medium,124,DR245,E2,2663,OPEN,,,,,,,,,,,
-D483,High,125,DR246,E2,2671,OPEN,,,,,,,,,,,
-D484,Medium,125,DR246,E2,2672,OPEN,,,,,,,,,,,
-D485,High,125,DR247,E2,2678,OPEN,,,,,,,,,,,
-D486,Low,125,DR247,E2,2679,OPEN,,,,,,,,,,,
-D487,High,126,DR248,E2,2687,OPEN,,,,,,,,,,,
-D488,High,126,DR248,E2,2688,OPEN,,,,,,,,,,,
-D489,High,126,DR248,E2,2689,OPEN,,,,,,,,,,,
-D490,Medium,126,DR249,E2,2695,OPEN,,,,,,,,,,,
-D491,High,127,DR250,E2,2703,OPEN,,,,,,,,,,,
-D492,High,127,DR250,E2,2704,OPEN,,,,,,,,,,,
-D493,High,127,DR250,E2,2705,OPEN,,,,,,,,,,,
-D494,Medium,127,DR251,E2,2711,OPEN,,,,,,,,,,,
-D495,High,128,DR252,E2,2719,OPEN,,,,,,,,,,,
-D496,Medium,128,DR252,E2,2720,OPEN,,,,,,,,,,,
-D497,High,128,DR252,E2,2721,OPEN,,,,,,,,,,,
-D498,High,128,DR253,E2,2727,OPEN,,,,,,,,,,,
-D499,High,128,DR253,E2,2728,OPEN,,,,,,,,,,,
-D500,Medium,128,DR253,E2,2729,OPEN,,,,,,,,,,,
-D501,High,129,DR254,E2,2737,OPEN,,,,,,,,,,,
-D502,High,129,DR254,E2,2738,OPEN,,,,,,,,,,,
-D503,Medium,129,DR255,E2,2744,OPEN,,,,,,,,,,,
-D504,High,129,DR255,E2,2745,OPEN,,,,,,,,,,,
-D505,Medium,130,DR256,E2,2753,OPEN,,,,,,,,,,,
-D506,Medium,130,DR256,E2,2754,OPEN,,,,,,,,,,,
-D507,High,130,DR256,E2,2755,OPEN,,,,,,,,,,,
-D508,High,130,DR257,E2,2761,OPEN,,,,,,,,,,,
-D509,Medium,130,DR257,E2,2762,OPEN,,,,,,,,,,,
-D510,Medium,130,DR257,E2,2763,OPEN,,,,,,,,,,,
-D511,Medium,131,DR258,E2,2771,OPEN,,,,,,,,,,,
-D512,Medium,131,DR258,E2,2772,OPEN,,,,,,,,,,,
-D513,Medium,131,DR259,E2,2778,OPEN,,,,,,,,,,,
+D01,High,1,DR01,A,704,MERGED,,checkpoint_prune.test.ts; retention.test.ts,,d64af95f84bf,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1397, which names this defect",Installed RC qualification pending
+D02,High,1,DR01,A,705,MERGED,,checkpoint_prune.test.ts; retention.test.ts,,d64af95f84bf,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1397, which names this defect",Installed RC qualification pending
+D03,High,1,DR03,F,717,MERGED,,schedule_examples.test.ts,,d4efb3841122,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1420, which names this defect",Installed RC qualification pending
+D04,High,2,DR04,C,729,MERGED,,,,da4ac8588b08,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1419, which names this defect",Installed RC qualification pending
+D05,High,2,DR04,C,730,MERGED,,,,da4ac8588b08,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1419, which names this defect",Installed RC qualification pending
+D06,High,3,DR05,J,740,MERGED,,eval_integrity.test.ts,,6e991fc7fff1,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1418, which names this defect",Installed RC qualification pending
+D07,Medium,2,DR04,C,731,MERGED,,,,da4ac8588b08,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1419, which names this defect",Installed RC qualification pending
+D08,Medium,2,DR04,C,732,MERGED,,,,da4ac8588b08,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1419, which names this defect",Installed RC qualification pending
+D09,Medium,4,DR06,H,750,MERGED,,prompt_cache.test.ts; provider_limits.test.ts,,e832e9bb460c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1421, which names this defect",Installed RC qualification pending
+D10,Medium,4,DR06,H,751,MERGED,,prompt_cache.test.ts; provider_limits.test.ts,,e832e9bb460c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1421, which names this defect",Installed RC qualification pending
+D11,Medium,5,DR07,F,759,MERGED,,schedule.test.ts,,c10fee975c27,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1499, which names this defect",Installed RC qualification pending
+D12,Medium,5,DR08,F,765,MERGED,,trigger_examples.test.ts,,b25486e336db,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1500, which names this defect",Installed RC qualification pending
+D13,Low,1,DR02,F,711,MERGED,,schedule_examples.test.ts; trigger_examples.test.ts,,b8f23fc226b8,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1396, which names this defect",Installed RC qualification pending
+D14,High,6,DR09,B,775,MERGED,,,,0ea984728b70,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1485, which names this defect",Installed RC qualification pending
+D15,High,6,DR09,B,776,MERGED,,,,0ea984728b70,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1485, which names this defect",Installed RC qualification pending
+D16,High,6,DR10,B,782,MERGED,,,,a39268a2e8ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1486, which names this defect",Installed RC qualification pending
+D17,Medium,6,DR10,B,783,MERGED,,,,a39268a2e8ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1486, which names this defect",Installed RC qualification pending
+D18,High,7,DR12,J,797,MERGED,,examples.test.ts; verify_action.test.ts,,1aa772e1a308,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1488, which names this defect",Installed RC qualification pending
+D19,Medium,7,DR12,J,798,MERGED,,examples.test.ts; verify_action.test.ts,,1aa772e1a308,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1488, which names this defect",Installed RC qualification pending
+D20,High,8,DR13,C,806,MERGED,,session_diff_review.test.ts,,c6958672ebf2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1489, which names this defect",Installed RC qualification pending
+D21,High,6,DR11,B,789,MERGED,,git_commit.test.ts; session_diff_review.test.ts,,53bf90a4bd51,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1487, which names this defect",Installed RC qualification pending
+D22,Medium,9,DR14,C,816,MERGED,,,,14f3af66cc8b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1406, which names this defect",Installed RC qualification pending
+D23,Medium,9,DR15,C,822,MERGED,,,,51c1054a6472,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1407, which names this defect",Installed RC qualification pending
+D24,Medium,9,DR16,C,828,MERGED,,,,22dc3d2f8823,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1408, which names this defect",Installed RC qualification pending
+D25,Medium,9,DR16,C,829,MERGED,,,,22dc3d2f8823,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1408, which names this defect",Installed RC qualification pending
+D26,Medium,9,DR16,C,830,MERGED,,,,22dc3d2f8823,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1408, which names this defect",Installed RC qualification pending
+D27,Medium,9,DR16,C,831,MERGED,,,,22dc3d2f8823,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1408, which names this defect",Installed RC qualification pending
+D28,Low,9,DR16,C,832,MERGED,,,,22dc3d2f8823,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1408, which names this defect",Installed RC qualification pending
+D29,Medium,10,DR17,C,840,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D30,High,11,DR18,J,850,MERGED,,eval_cli.test.ts; evaluator.test.ts,,d5d85753df8d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1492, which names this defect",Installed RC qualification pending
+D31,High,11,DR18,J,851,MERGED,,eval_cli.test.ts; evaluator.test.ts,,d5d85753df8d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1492, which names this defect",Installed RC qualification pending
+D32,Medium,11,DR18,J,852,MERGED,,eval_cli.test.ts; evaluator.test.ts,,d5d85753df8d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1492, which names this defect",Installed RC qualification pending
+D33,High,11,DR19,J,856,MERGED,,eval_cli.test.ts; evaluator.test.ts,,d5d85753df8d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1493, which names this defect",Installed RC qualification pending
+D34,High,11,DR19,J,857,MERGED,,eval_cli.test.ts; evaluator.test.ts,,d5d85753df8d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1493, which names this defect",Installed RC qualification pending
+D35,Medium,11,DR20,J,861,MERGED,,eval_cli.test.ts; evaluator.test.ts,,d5d85753df8d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1494, which names this defect",Installed RC qualification pending
+D36,High,12,DR21,H,871,MERGED,,,,de2afdfab04a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1567,Installed RC qualification pending
+D37,High,12,DR21,H,872,MERGED,,,,de2afdfab04a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1567,Installed RC qualification pending
+D38,High,12,DR22,H,878,MERGED,,,,41f0cc506c4e,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1568,Installed RC qualification pending
+D39,Medium,13,DR23,J,886,MERGED,,flake_report.test.ts,,ba9151d02ca8,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1460, which names this defect",Installed RC qualification pending
+D40,Medium,13,DR24,J,892,MERGED,,test_shards.test.ts,,16a29cfa0ee2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1461, which names this defect",Installed RC qualification pending
+D41,Medium,14,DR25,H,900,MERGED,,provider_recovery.test.ts; provider_recovery_agent.test.ts,,6c972ddcd11a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1484, which names this defect",Installed RC qualification pending
+D42,High,15,DR26,C,908,MERGED,,session_diff_review.test.ts,,b630a9ae7b40,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1490, which names this defect",Installed RC qualification pending
+D43,Medium,15,DR26,C,909,MERGED,,session_diff_review.test.ts,,b630a9ae7b40,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1490, which names this defect",Installed RC qualification pending
+D44,Medium,15,DR27,C,913,MERGED,,session_diff_hunk_payload.test.ts; session_diff_review.test.ts,,9fc3c36e15b6,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1491, which names this defect",Installed RC qualification pending
+D45,Medium,15,DR27,C,914,MERGED,,session_diff_hunk_payload.test.ts; session_diff_review.test.ts,,9fc3c36e15b6,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1491, which names this defect",Installed RC qualification pending
+D46,Medium,17,DR30,K,938,MERGED,,install_durability.test.ts; install_policy.test.ts,,d0f2eac063f2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1467, which names this defect",Installed RC qualification pending
+D47,Medium,17,DR31,K,946,MERGED,,install_policy.test.ts,,7915f3964066,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1468, which names this defect",Installed RC qualification pending
+D48,Medium,17,DR30,K,939,MERGED,,install_durability.test.ts; install_policy.test.ts,,d0f2eac063f2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1467, which names this defect",Installed RC qualification pending
+D49,Medium,17,DR30,K,940,MERGED,,install_durability.test.ts; install_policy.test.ts,,d0f2eac063f2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1467, which names this defect",Installed RC qualification pending
+D50,High,16,DR28,K,922,MERGED,,install_policy.test.ts; upgrade.test.ts; upgrade_safety.test.ts; upgrade_transaction_recovery.test.ts,,adb53e7909b0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1465, which names this defect",Installed RC qualification pending
+D51,Medium,16,DR29,K,929,MERGED,,uninstall.test.ts,,828cdec2c274,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1466, which names this defect",Installed RC qualification pending
+D52,Medium,17,DR31,K,947,MERGED,,install_policy.test.ts,,7915f3964066,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1468, which names this defect",Installed RC qualification pending
+D53,Medium,16,DR29,K,930,MERGED,,uninstall.test.ts,,828cdec2c274,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1466, which names this defect",Installed RC qualification pending
+D54,High,16,DR28,K,923,MERGED,,install_policy.test.ts; upgrade.test.ts; upgrade_safety.test.ts; upgrade_transaction_recovery.test.ts,,adb53e7909b0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1465, which names this defect",Installed RC qualification pending
+D55,Low,18,DR32,K,955,MERGED,,upgrade.test.ts; upgrade_semver.test.ts,,faccec5a0338,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1469, which names this defect",Installed RC qualification pending
+D56,Medium,19,DR34,K,972,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D57,Medium,19,DR35,K,979,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D58,Medium,19,DR34,K,973,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D59,Medium,19,DR33,K,965,MERGED,,multiplatform_packaging.test.ts,,08801dd3390a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1478, which names this defect",Installed RC qualification pending
+D60,Medium,19,DR33,K,966,MERGED,,multiplatform_packaging.test.ts,,08801dd3390a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1478, which names this defect",Installed RC qualification pending
+D61,Low,19,DR35,K,980,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D62,High,20,DR36,G,988,MERGED,,nexus_client_turns.test.ts; sidecar_client.test.ts,,44f0370418e8,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1587, which names this defect",Installed RC qualification pending
+D63,Medium,20,DR36,G,989,MERGED,,nexus_client_turns.test.ts; sidecar_client.test.ts,,44f0370418e8,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1587, which names this defect",Installed RC qualification pending
+D64,High,21,DR38,G,1004,MERGED,,,,5c0d979fb239,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1589,Installed RC qualification pending
+D65,Medium,21,DR38,G,1005,MERGED,,,,5c0d979fb239,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1589,Installed RC qualification pending
+D66,Medium,21,DR39,G,1011,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D67,Medium,20,DR37,G,995,MERGED,,nexus_client_turns.test.ts; sdk_gate_bypass.test.ts; sidecar_client.test.ts,,aac9025e92af,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1588, which names this defect",Installed RC qualification pending
+D68,High,20,DR37,G,996,MERGED,,nexus_client_turns.test.ts; sdk_gate_bypass.test.ts; sidecar_client.test.ts,,aac9025e92af,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1588, which names this defect",Installed RC qualification pending
+D69,Medium,22,DR40,D,1019,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D70,Medium,22,DR41,D,1025,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D71,Medium,22,DR41,D,1026,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D72,Medium,23,DR44,F,1048,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D73,Medium,23,DR44,F,1049,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D74,High,23,DR42,F,1034,MERGED,,,,2487922e8aa1,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1584,Installed RC qualification pending
+D75,Medium,23,DR42,F,1035,MERGED,,,,2487922e8aa1,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1584,Installed RC qualification pending
+D76,High,23,DR43,F,1041,MERGED,,job_receipt_schema.test.ts,,77351d45b006,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1585, which names this defect",Installed RC qualification pending
+D77,Medium,23,DR43,F,1042,MERGED,,job_receipt_schema.test.ts,,77351d45b006,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1585, which names this defect",Installed RC qualification pending
+D78,Medium,24,DR46,F,1066,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D79,Medium,24,DR45,F,1060,MERGED,,,,6ff3c374fa36,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1586,Installed RC qualification pending
+D80,Medium,24,DR47,F,1072,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D81,High,24,DR45,F,1059,MERGED,,,,6ff3c374fa36,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1586,Installed RC qualification pending
+D82,Medium,24,DR47,F,1073,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D83,Low,24,DR47,F,1074,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D84,Medium,25,DR48,G,1082,MERGED,,mcp_http_delivery.test.ts,,feec7b3a5aab,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1495, which names this defect",Installed RC qualification pending
+D85,High,25,DR48,G,1083,MERGED,,mcp_http_delivery.test.ts,,feec7b3a5aab,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1495, which names this defect",Installed RC qualification pending
+D86,High,25,DR48,G,1084,MERGED,,mcp_http_delivery.test.ts,,feec7b3a5aab,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1495, which names this defect",Installed RC qualification pending
+D87,Medium,25,DR49,G,1091,MERGED,,mcp.test.ts,,b08c4d26398b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1496, which names this defect",Installed RC qualification pending
+D88,Medium,25,DR49,G,1092,MERGED,,mcp.test.ts,,b08c4d26398b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1496, which names this defect",Installed RC qualification pending
+D89,Medium,25,DR49,G,1093,MERGED,,mcp.test.ts,,b08c4d26398b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1496, which names this defect",Installed RC qualification pending
+D90,Medium,26,DR50,G,1103,MERGED,,mcp.test.ts,,b37c02489a49,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1497, which names this defect",Installed RC qualification pending
+D91,Medium,26,DR50,G,1104,MERGED,,mcp.test.ts,,b37c02489a49,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1497, which names this defect",Installed RC qualification pending
+D92,High,26,DR51,G,1111,MERGED,,mcp.test.ts; mcp_tool_through_spine.test.ts,,035383e24c1c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1498, which names this defect",Installed RC qualification pending
+D93,Medium,26,DR51,G,1112,MERGED,,mcp.test.ts; mcp_tool_through_spine.test.ts,,035383e24c1c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1498, which names this defect",Installed RC qualification pending
+D94,Low,26,DR50,G,1105,MERGED,,mcp.test.ts,,b37c02489a49,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1497, which names this defect",Installed RC qualification pending
+D95,Low,25,DR49,G,1094,MERGED,,mcp.test.ts,,b08c4d26398b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1496, which names this defect",Installed RC qualification pending
+D96,High,27,DR52,G,1120,MERGED,,acp_review_fixes.test.ts; acp_stdio.test.ts; acp_verify_followups.test.ts,,ea70304c2d07,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1590, which names this defect",Installed RC qualification pending
+D97,High,27,DR52,G,1121,MERGED,,acp_review_fixes.test.ts; acp_stdio.test.ts; acp_verify_followups.test.ts,,ea70304c2d07,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1590, which names this defect",Installed RC qualification pending
+D98,Medium,27,DR53,G,1127,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D99,High,28,DR54,G,1135,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D100,Medium,28,DR55,G,1141,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D101,Low,28,DR55,G,1142,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D102,Medium,25,DR49,G,1095,MERGED,,mcp.test.ts,,b08c4d26398b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1496, which names this defect",Installed RC qualification pending
+D103,Medium,25,DR48,G,1085,MERGED,,mcp_http_delivery.test.ts,,feec7b3a5aab,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1495, which names this defect",Installed RC qualification pending
+D104,High,29,DR56,C,1150,MERGED,,delete_preview.test.ts,,872f9aebf88a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1424, which names this defect",Installed RC qualification pending
+D105,High,29,DR56,C,1151,MERGED,,delete_preview.test.ts,,872f9aebf88a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1424, which names this defect",Installed RC qualification pending
+D106,High,30,DR57,C,1159,MERGED,,,,97b9726cc253,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1425, which names this defect",Installed RC qualification pending
+D107,High,30,DR57,C,1160,MERGED,,,,97b9726cc253,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1425, which names this defect",Installed RC qualification pending
+D108,High,30,DR57,C,1161,MERGED,,,,97b9726cc253,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1425, which names this defect",Installed RC qualification pending
+D109,Medium,30,DR58,C,1167,MERGED,,,,ac279828a8d7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1426, which names this defect",Installed RC qualification pending
+D110,Medium,30,DR59,C,1173,MERGED,,p10_process_crash_recovery.test.ts,,0e950eeb6f3b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1427, which names this defect",Installed RC qualification pending
+D111,Medium,30,DR59,C,1174,MERGED,,p10_process_crash_recovery.test.ts,,0e950eeb6f3b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1427, which names this defect",Installed RC qualification pending
+D112,High,31,DR60,C,1182,MERGED,,,,f1e90d8e149e,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1403, which names this defect",Installed RC qualification pending
+D113,High,31,DR60,C,1183,MERGED,,,,f1e90d8e149e,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1403, which names this defect",Installed RC qualification pending
+D114,Low,31,DR60,C,1184,MERGED,,,,f1e90d8e149e,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1403, which names this defect",Installed RC qualification pending
+D115,Low,31,DR61,C,1191,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D116,Medium,31,DR60,C,1185,MERGED,,,,f1e90d8e149e,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1403, which names this defect",Installed RC qualification pending
+D117,High,32,DR62,E,1199,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D118,High,32,DR62,E,1200,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D119,Medium,32,DR63,E,1206,MERGED,,doctor.test.ts; execution_tracking.test.ts; runner_pty.rs,,57f01b536de7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1405, which names this defect",Installed RC qualification pending
+D120,Medium,32,DR63,E,1207,MERGED,,doctor.test.ts; execution_tracking.test.ts; runner_pty.rs,,57f01b536de7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1405, which names this defect",Installed RC qualification pending
+D121,Low,32,DR63,E,1208,MERGED,,doctor.test.ts; execution_tracking.test.ts; runner_pty.rs,,57f01b536de7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1405, which names this defect",Installed RC qualification pending
+D122,High,33,DR64,E,1216,MERGED,,process_bounds_and_services.test.ts,,544aa531149d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1411, which names this defect",Installed RC qualification pending
+D123,High,33,DR64,E,1217,MERGED,,process_bounds_and_services.test.ts,,544aa531149d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1411, which names this defect",Installed RC qualification pending
+D124,Medium,33,DR65,E,1223,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D125,High,33,DR65,E,1224,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D126,Medium,33,DR65,E,1225,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D127,High,34,DR66,E,1233,MERGED,,convergence_invariants.test.ts; verification_binding.test.ts,,64d6579b14b2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1447, which names this defect",Installed RC qualification pending
+D128,High,34,DR66,E,1234,MERGED,,convergence_invariants.test.ts; verification_binding.test.ts,,64d6579b14b2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1447, which names this defect",Installed RC qualification pending
+D129,High,34,DR67,E,1240,MERGED,,verification_binding.test.ts,,91f9507146ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1448, which names this defect",Installed RC qualification pending
+D130,Medium,34,DR67,E,1241,MERGED,,verification_binding.test.ts,,91f9507146ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1448, which names this defect",Installed RC qualification pending
+D131,Medium,34,DR67,E,1242,MERGED,,verification_binding.test.ts,,91f9507146ca,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1448, which names this defect",Installed RC qualification pending
+D132,Medium,34,DR68,E,1248,MERGED,,tester_discovery.test.ts,,5910887fbe71,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1449, which names this defect",Installed RC qualification pending
+D133,Medium,34,DR68,E,1249,MERGED,,tester_discovery.test.ts,,5910887fbe71,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1449, which names this defect",Installed RC qualification pending
+D134,High,35,DR69,E,1257,MERGED,,cs4_shell_audit.test.ts; verifier_timeout.test.ts,,86bdbdfbbfae,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1450, which names this defect",Installed RC qualification pending
+D135,Medium,35,DR69,E,1258,MERGED,,cs4_shell_audit.test.ts; verifier_timeout.test.ts,,86bdbdfbbfae,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1450, which names this defect",Installed RC qualification pending
+D136,Medium,35,DR69,E,1259,MERGED,,cs4_shell_audit.test.ts; verifier_timeout.test.ts,,86bdbdfbbfae,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1450, which names this defect",Installed RC qualification pending
+D137,Medium,35,DR70,E,1265,MERGED,,verifier_evidence_adapter.test.ts,,86d881b38d6c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1582, which names this defect",Installed RC qualification pending
+D138,Medium,35,DR70,E,1266,MERGED,,verifier_evidence_adapter.test.ts,,86d881b38d6c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1582, which names this defect",Installed RC qualification pending
+D139,High,35,DR70,E,1267,MERGED,,verifier_evidence_adapter.test.ts,,86d881b38d6c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1582, which names this defect",Installed RC qualification pending
+D140,High,35,DR70,E,1268,MERGED,,verifier_evidence_adapter.test.ts,,86d881b38d6c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1582, which names this defect",Installed RC qualification pending
+D141,Medium,36,DR71,E,1276,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D142,High,36,DR72,E,1282,MERGED,,vc6_typecheck_gaps.test.ts,,28ef2ffe86d7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1583, which names this defect",Installed RC qualification pending
+D143,High,37,DR73,I,1290,MERGED,,tui_multiline_e2e.test.ts,,6c5822b17fce,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1400, which names this defect",Installed RC qualification pending
+D144,Medium,37,DR73,I,1291,MERGED,,tui_multiline_e2e.test.ts,,6c5822b17fce,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1400, which names this defect",Installed RC qualification pending
+D145,Medium,37,DR74,I,1297,MERGED,,tui_startup_e2e.test.ts,,48a49f817c64,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1401, which names this defect",Installed RC qualification pending
+D146,High,37,DR74,I,1298,MERGED,,tui_startup_e2e.test.ts,,48a49f817c64,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1401, which names this defect",Installed RC qualification pending
+D147,Medium,37,DR74,I,1299,MERGED,,tui_startup_e2e.test.ts,,48a49f817c64,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1401, which names this defect",Installed RC qualification pending
+D148,Medium,38,DR75,I,1307,MERGED,,,,c6da2c6ab849,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1402, which names this defect",Installed RC qualification pending
+D149,Low,38,DR75,I,1308,MERGED,,,,c6da2c6ab849,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1402, which names this defect",Installed RC qualification pending
+D150,Medium,38,DR76,I,1314,MERGED,,tui_multiline_e2e.test.ts,,325788890d4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1412, which names this defect",Installed RC qualification pending
+D151,High,38,DR76,I,1315,MERGED,,tui_multiline_e2e.test.ts,,325788890d4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1412, which names this defect",Installed RC qualification pending
+D152,High,39,DR77,I,1323,MERGED,,sidecar_steering_diff.test.ts,,523a81ba3e7d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1413, which names this defect",Installed RC qualification pending
+D153,Medium,39,DR77,I,1324,MERGED,,sidecar_steering_diff.test.ts,,523a81ba3e7d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1413, which names this defect",Installed RC qualification pending
+D154,Medium,39,DR77,I,1325,MERGED,,sidecar_steering_diff.test.ts,,523a81ba3e7d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1413, which names this defect",Installed RC qualification pending
+D155,High,40,DR78,I,1333,MERGED,,tui_surface_e2e.test.ts,,24ad11bc5040,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1409, which names this defect",Installed RC qualification pending
+D156,Medium,40,DR79,I,1339,MERGED,,tui_surface_e2e.test.ts,,68923e592316,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1410, which names this defect",Installed RC qualification pending
+D157,High,40,DR79,I,1340,MERGED,,tui_surface_e2e.test.ts,,68923e592316,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1410, which names this defect",Installed RC qualification pending
+D158,Medium,41,DR80,I,1348,MERGED,,tui_diff_e2e.test.ts,,170a6d8ea2aa,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1414, which names this defect",Installed RC qualification pending
+D159,Medium,41,DR80,I,1349,MERGED,,tui_diff_e2e.test.ts,,170a6d8ea2aa,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1414, which names this defect",Installed RC qualification pending
+D160,High,41,DR81,I,1355,MERGED,,,,026ff88e45cc,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1415, which names this defect",Installed RC qualification pending
+D161,High,42,DR82,I,1363,MERGED,,app.test.ts,,68751c53b957,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1459, which names this defect",Installed RC qualification pending
+D162,Medium,42,DR82,I,1364,MERGED,,app.test.ts,,68751c53b957,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1459, which names this defect",Installed RC qualification pending
+D163,Low,42,DR82,I,1365,MERGED,,app.test.ts,,68751c53b957,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1459, which names this defect",Installed RC qualification pending
+D164,Medium,42,DR83,I,1371,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D165,Low,43,DR84,I,1379,MERGED,,,,c2c7ea1246d6,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1404, which names this defect",Installed RC qualification pending
+D166,Low,43,DR84,I,1380,MERGED,,,,c2c7ea1246d6,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1404, which names this defect",Installed RC qualification pending
+D167,Medium,43,DR84,I,1381,MERGED,,,,c2c7ea1246d6,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1404, which names this defect",Installed RC qualification pending
+D168,High,44,DR85,B,1389,MERGED,,worktree_advance_flag.test.ts; worktree_destination_binding.test.ts,,f8097c662f8a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1542, which names this defect",Installed RC qualification pending
+D169,High,44,DR85,B,1390,MERGED,,worktree_advance_flag.test.ts; worktree_destination_binding.test.ts,,f8097c662f8a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1542, which names this defect",Installed RC qualification pending
+D170,High,44,DR85,B,1391,MERGED,,worktree_advance_flag.test.ts; worktree_destination_binding.test.ts,,f8097c662f8a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1542, which names this defect",Installed RC qualification pending
+D171,High,45,DR86,B,1399,MERGED,,worktree_destination_binding.test.ts,,4c01d50f9d7d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1543, which names this defect",Installed RC qualification pending
+D172,High,45,DR86,B,1400,MERGED,,worktree_destination_binding.test.ts,,4c01d50f9d7d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1543, which names this defect",Installed RC qualification pending
+D173,High,45,DR87,B,1406,MERGED,,candidate.test.ts,,e3fe2083309c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1437, which names this defect",Installed RC qualification pending
+D174,High,46,DR88,B,1414,MERGED,,candidate.test.ts,,92dd2a49217c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1438, which names this defect",Installed RC qualification pending
+D175,High,46,DR88,B,1415,MERGED,,candidate.test.ts,,92dd2a49217c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1438, which names this defect",Installed RC qualification pending
+D176,Medium,46,DR88,B,1416,MERGED,,candidate.test.ts,,92dd2a49217c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1438, which names this defect",Installed RC qualification pending
+D177,High,46,DR89,B,1422,MERGED,,worktrunk_review.test.ts,,dd9864b0e03e,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1439, which names this defect",Installed RC qualification pending
+D178,Medium,46,DR89,B,1423,MERGED,,worktrunk_review.test.ts,,dd9864b0e03e,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1439, which names this defect",Installed RC qualification pending
+D179,High,47,DR90,B,1431,MERGED,,session_fork.test.ts,,70829808df60,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1434, which names this defect",Installed RC qualification pending
+D180,Medium,47,DR90,B,1432,MERGED,,session_fork.test.ts,,70829808df60,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1434, which names this defect",Installed RC qualification pending
+D181,Medium,47,DR90,B,1433,MERGED,,session_fork.test.ts,,70829808df60,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1434, which names this defect",Installed RC qualification pending
+D182,Medium,47,DR91,B,1439,MERGED,,session_fork.test.ts; session_fork_start.test.ts,,74c7bc921346,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1436, which names this defect",Installed RC qualification pending
+D183,Medium,47,DR91,B,1440,MERGED,,session_fork.test.ts; session_fork_start.test.ts,,74c7bc921346,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1436, which names this defect",Installed RC qualification pending
+D184,High,48,DR92,B,1448,MERGED,,worktrunk_merge.test.ts; worktrunk_review.test.ts,,702d6b525e68,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1440, which names this defect",Installed RC qualification pending
+D185,High,48,DR92,B,1449,MERGED,,worktrunk_merge.test.ts; worktrunk_review.test.ts,,702d6b525e68,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1440, which names this defect",Installed RC qualification pending
+D186,High,48,DR93,B,1455,MERGED,,worktrunk_merge.test.ts; worktrunk_review.test.ts,,03a53961229f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1441, which names this defect",Installed RC qualification pending
+D187,Medium,48,DR93,B,1456,MERGED,,worktrunk_merge.test.ts; worktrunk_review.test.ts,,03a53961229f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1441, which names this defect",Installed RC qualification pending
+D188,Medium,48,DR93,B,1457,MERGED,,worktrunk_merge.test.ts; worktrunk_review.test.ts,,03a53961229f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1441, which names this defect",Installed RC qualification pending
+D189,High,49,DR94,B,1465,MERGED,,worktrunk_merge.test.ts; worktrunk_receipt.test.ts,,1cc2147b91af,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1442, which names this defect",Installed RC qualification pending
+D190,High,49,DR94,B,1466,MERGED,,worktrunk_merge.test.ts; worktrunk_receipt.test.ts,,1cc2147b91af,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1442, which names this defect",Installed RC qualification pending
+D191,High,49,DR95,B,1472,MERGED,,worktrunk_merge.test.ts; worktrunk_receipt.test.ts,,ee5eec311633,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1443, which names this defect",Installed RC qualification pending
+D192,Medium,49,DR95,B,1473,MERGED,,worktrunk_merge.test.ts; worktrunk_receipt.test.ts,,ee5eec311633,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1443, which names this defect",Installed RC qualification pending
+D193,Medium,50,DR96,B,1481,MERGED,,worktrunk_core.test.ts; worktrunk_review.test.ts,,ebbdf110f149,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1444, which names this defect",Installed RC qualification pending
+D194,Medium,50,DR96,B,1482,MERGED,,worktrunk_core.test.ts; worktrunk_review.test.ts,,ebbdf110f149,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1444, which names this defect",Installed RC qualification pending
+D195,Medium,50,DR97,B,1488,MERGED,,worktrunk_copy.test.ts,,71a73eb15cfc,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1435, which names this defect",Installed RC qualification pending
+D196,High,51,DR98,B,1496,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D197,High,51,DR98,B,1497,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D198,High,51,DR99,B,1503,MERGED,,,,5df3c7e7585d,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1574,Installed RC qualification pending
+D199,Medium,51,DR99,B,1504,MERGED,,,,5df3c7e7585d,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1574,Installed RC qualification pending
+D200,Medium,51,DR99,B,1505,MERGED,,,,5df3c7e7585d,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1574,Installed RC qualification pending
+D201,High,51,DR100,B,1511,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D202,High,52,DR101,B,1519,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D203,High,52,DR101,B,1520,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D204,Medium,52,DR101,B,1521,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D205,Medium,53,DR102,B,1529,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D206,Medium,53,DR102,B,1530,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D207,Medium,53,DR102,B,1531,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D208,Medium,53,DR103,B,1537,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D209,Medium,53,DR103,B,1538,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D210,High,54,DR104,B,1546,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D211,Medium,54,DR104,B,1547,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D212,Medium,54,DR105,B,1554,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D213,Medium,54,DR104,B,1548,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D214,High,55,DR106,A,1562,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1529, which names this defect",Installed RC qualification pending
+D215,Medium,55,DR106,A,1563,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1529, which names this defect",Installed RC qualification pending
+D216,High,55,DR107,A,1569,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1532, which names this defect",Installed RC qualification pending
+D217,Medium,55,DR107,A,1570,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1532, which names this defect",Installed RC qualification pending
+D218,Medium,55,DR107,A,1571,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1532, which names this defect",Installed RC qualification pending
+D219,High,56,DR108,A,1579,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1537, which names this defect",Installed RC qualification pending
+D220,High,56,DR108,A,1580,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1537, which names this defect",Installed RC qualification pending
+D221,High,56,DR109,A,1586,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1538, which names this defect",Installed RC qualification pending
+D222,Medium,56,DR109,A,1587,MERGED,,retention.test.ts; retention_ack.test.ts; retention_report.test.ts; retention_scope.test.ts (+2 more),,fadd68ac1b4a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1538, which names this defect",Installed RC qualification pending
+D223,High,57,DR110,B,1595,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D224,High,57,DR110,B,1596,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D225,Medium,57,DR111,B,1602,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D226,Medium,57,DR111,B,1603,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D227,High,58,DR112,B,1611,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D228,High,58,DR112,B,1612,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D229,Medium,59,DR113,B,1620,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D230,High,59,DR113,B,1621,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D231,Medium,59,DR114,B,1627,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D232,Medium,59,DR114,B,1628,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D233,Medium,59,DR115,B,1634,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D234,Medium,59,DR115,B,1635,MERGED,,app.test.ts; audit_export.test.ts; flight_sanitization.test.ts; persistence_protection.test.ts (+7 more),,a416ae686f19,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1612, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D235,High,60,DR116,A,1643,MERGED,,checkpoint_identity.test.ts; checkpoint_restore.test.ts,,f6a3fc29271c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1479, which names this defect",Installed RC qualification pending
+D236,High,60,DR116,A,1644,MERGED,,checkpoint_identity.test.ts; checkpoint_restore.test.ts,,f6a3fc29271c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1479, which names this defect",Installed RC qualification pending
+D237,High,60,DR116,A,1645,MERGED,,checkpoint_identity.test.ts; checkpoint_restore.test.ts,,f6a3fc29271c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1479, which names this defect",Installed RC qualification pending
+D238,High,60,DR116,A,1646,MERGED,,checkpoint_identity.test.ts; checkpoint_restore.test.ts,,f6a3fc29271c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1479, which names this defect",Installed RC qualification pending
+D239,High,60,DR117,A,1652,MERGED,,checkpoint_restore.test.ts,,694fab151bd9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1480, which names this defect",Installed RC qualification pending
+D240,High,60,DR117,A,1653,MERGED,,checkpoint_restore.test.ts,,694fab151bd9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1480, which names this defect",Installed RC qualification pending
+D241,Medium,61,DR118,A,1661,MERGED,,checkpoint_identity.test.ts; checkpoint_restore.test.ts; slash_router.test.ts,,c4cf05509d54,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1481, which names this defect",Installed RC qualification pending
+D242,Medium,61,DR118,A,1662,MERGED,,checkpoint_identity.test.ts; checkpoint_restore.test.ts; slash_router.test.ts,,c4cf05509d54,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1481, which names this defect",Installed RC qualification pending
+D243,Medium,62,DR119,A,1670,MERGED,,checkpoint_snapshot_confinement.test.ts,,4e1e3a220725,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1482, which names this defect",Installed RC qualification pending
+D244,Medium,62,DR120,A,1676,MERGED,,checkpoint_git_hook.test.ts; checkpoint_prune.test.ts; checkpoint_snapshot_confinement.test.ts,,d64df56e088f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1483, which names this defect",Installed RC qualification pending
+D245,Medium,62,DR120,A,1677,MERGED,,checkpoint_git_hook.test.ts; checkpoint_prune.test.ts; checkpoint_snapshot_confinement.test.ts,,d64df56e088f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1483, which names this defect",Installed RC qualification pending
+D246,High,62,DR120,A,1678,MERGED,,checkpoint_git_hook.test.ts; checkpoint_prune.test.ts; checkpoint_snapshot_confinement.test.ts,,d64df56e088f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1483, which names this defect",Installed RC qualification pending
+D247,Medium,62,DR120,A,1679,MERGED,,checkpoint_git_hook.test.ts; checkpoint_prune.test.ts; checkpoint_snapshot_confinement.test.ts,,d64df56e088f,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1483, which names this defect",Installed RC qualification pending
+D248,High,63,DR121,D,1687,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D249,High,63,DR121,D,1688,PR OPEN,,batch_plan_execution.test.ts,,20c7e8a3c,Regression tests pass on the #1647 branch,,,,,Fixed in #1647; no earlier pull request covered it,Not merged; installed RC qualification pending
+D250,Medium,63,DR122,D,1694,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D251,Medium,64,DR123,D,1702,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D252,Medium,64,DR123,D,1703,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D253,Medium,64,DR124,D,1709,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D254,Medium,64,DR124,D,1710,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D255,Medium,64,DR125,D,1716,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D256,Medium,65,DR126,D,1724,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D257,Medium,65,DR126,D,1725,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D258,Medium,65,DR127,D,1731,PR OPEN,,batch_lifecycle.test.ts; repl_readonly_commands.test.ts,,50e645daa,Regression tests pass on the #1647 branch,,,,,Fixed in #1647; no earlier pull request covered it,Not merged; installed RC qualification pending
+D259,High,66,DR128,D,1739,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D260,Medium,66,DR128,D,1740,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D261,High,66,DR129,D,1746,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D262,High,66,DR129,D,1747,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D263,Medium,67,DR130,D,1755,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D264,Medium,67,DR131,D,1761,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D265,Medium,67,DR131,D,1762,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D266,Medium,67,DR131,D,1763,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D267,Medium,68,DR132,D,1771,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D268,Medium,68,DR133,D,1777,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D269,Medium,69,DR134,D,1785,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D270,Medium,69,DR134,D,1786,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D271,Medium,69,DR134,D,1787,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D272,Medium,69,DR135,D,1793,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D273,Medium,69,DR135,D,1794,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D274,Medium,69,DR135,D,1795,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D275,High,70,DR136,D,1803,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D276,High,70,DR137,D,1809,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D277,Medium,70,DR137,D,1810,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D278,High,71,DR138,D,1818,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D279,Medium,71,DR138,D,1819,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D280,Medium,71,DR139,D,1825,MERGED,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:38,DEFECT_REMEDIATION_PLAN.md DR139,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; integrated receipt limitations retained,,,Required checks pass on #1609 at 0229a59b,,Merged in #1605 through #1609,Installed RC qualification pending
+D281,High,72,DR140,D,1833,MERGED,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_lifecycle.test.ts:491,DEFECT_REMEDIATION_PLAN.md DR140,bdcd07f67e5f8558e93094cb3b82ea77e8730ed3,Composition PASS: explicit cancelled resume refused; combined suite FAIL,,,Required checks pass on #1609 at 0229a59b,,Merged in #1605 through #1609,Installed RC qualification pending
+D282,High,72,DR140,D,1834,PR OPEN,67706543c6b4d223d85d2f83f0361a26a19bd6c7,operation_cli_policy.test.ts,DEFECT_REMEDIATION_PLAN.md DR140,bdcd07f67e5f8558e93094cb3b82ea77e8730ed3,Regression tests pass on the #1647 branch,,,,,Fixed in #1647; no earlier pull request covered it,Not merged; installed RC qualification pending
+D283,High,73,DR141,D,1842,MERGED,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:104,DEFECT_REMEDIATION_PLAN.md DR141,a9d27bf33c64ad109158b23e243f21ae7436ef8f,Node 24 focused PASS; scheduler and goal verdict distinguished,,,Required checks pass on #1609 at 0229a59b,,Merged in #1605 through #1609,Installed RC qualification pending
+D284,High,73,DR141,D,1843,MERGED,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:14,DEFECT_REMEDIATION_PLAN.md DR141,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; explicit negative flags rejected,,,Required checks pass on #1609 at 0229a59b,,Merged in #1605 through #1609,Installed RC qualification pending
+D285,Medium,73,DR141,D,1844,MERGED,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_verification.test.ts,DEFECT_REMEDIATION_PLAN.md DR141,a6ae3166a0f8ece92093023d8059c3200221a743,Manual distinguishes feature and hard requirement verification; review pending,,,Required checks pass on #1609 at 0229a59b,,Merged in #1605 through #1609,Installed RC qualification pending
+D286,Medium,73,DR142,D,1850,MERGED,67706543c6b4d223d85d2f83f0361a26a19bd6c7,goal_qualification.test.ts:57,DEFECT_REMEDIATION_PLAN.md DR142,a6ae3166a0f8ece92093023d8059c3200221a743,Node 24 focused PASS; pending and accepted descopes preserved,,,Required checks pass on #1609 at 0229a59b,,Merged in #1605 through #1609,Installed RC qualification pending
+D287,High,74,DR143,C,1858,MERGED,,engine_handshake.test.ts,,11f2003e7a8c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1445, which names this defect",Installed RC qualification pending
+D288,Medium,74,DR143,C,1859,MERGED,,engine_handshake.test.ts,,11f2003e7a8c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1445, which names this defect",Installed RC qualification pending
+D289,Medium,74,DR144,C,1865,MERGED,,engine_handshake.test.ts; rpc_worker_timeout.test.ts,,cc5f6b5ae25a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1446, which names this defect",Installed RC qualification pending
+D290,High,74,DR144,C,1866,MERGED,,engine_handshake.test.ts; rpc_worker_timeout.test.ts,,cc5f6b5ae25a,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1446, which names this defect",Installed RC qualification pending
+D291,High,75,DR145,C,1874,MERGED,,collaboration_concurrency.test.ts,,c5a6cb91e2d0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1451, which names this defect",Installed RC qualification pending
+D292,High,75,DR145,C,1875,MERGED,,collaboration_concurrency.test.ts,,c5a6cb91e2d0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1451, which names this defect",Installed RC qualification pending
+D293,High,75,DR145,C,1876,MERGED,,collaboration_concurrency.test.ts,,c5a6cb91e2d0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1451, which names this defect",Installed RC qualification pending
+D294,High,75,DR145,C,1877,MERGED,,collaboration_concurrency.test.ts,,c5a6cb91e2d0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1451, which names this defect",Installed RC qualification pending
+D295,High,75,DR146,C,1883,MERGED,,collaboration_concurrency.test.ts,,2df59d84a697,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1452, which names this defect",Installed RC qualification pending
+D296,High,75,DR146,C,1884,MERGED,,collaboration_concurrency.test.ts,,2df59d84a697,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1452, which names this defect",Installed RC qualification pending
+D297,High,75,DR146,C,1885,MERGED,,collaboration_concurrency.test.ts,,2df59d84a697,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1452, which names this defect",Installed RC qualification pending
+D298,High,76,DR147,C,1893,MERGED,,collaboration_concurrency.test.ts,,244cfa073833,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1453, which names this defect",Installed RC qualification pending
+D299,Medium,76,DR147,C,1894,MERGED,,collaboration_concurrency.test.ts,,244cfa073833,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1453, which names this defect",Installed RC qualification pending
+D300,Medium,76,DR148,C,1900,MERGED,,collaboration_concurrency.test.ts; engine_handshake.test.ts,,8b3a6be2300b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1454, which names this defect",Installed RC qualification pending
+D301,Medium,77,DR149,C,1908,MERGED,,observation_identity.test.ts,,fa11e55bbfdc,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1455, which names this defect",Installed RC qualification pending
+D302,Medium,77,DR149,C,1909,MERGED,,observation_identity.test.ts,,fa11e55bbfdc,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1455, which names this defect",Installed RC qualification pending
+D303,Low,77,DR149,C,1910,MERGED,,observation_identity.test.ts,,fa11e55bbfdc,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1455, which names this defect",Installed RC qualification pending
+D304,Medium,77,DR149,C,1911,MERGED,,observation_identity.test.ts,,fa11e55bbfdc,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1455, which names this defect",Installed RC qualification pending
+D305,Medium,77,DR150,C,1917,MERGED,,,,746d4ae556b6,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1456, which names this defect",Installed RC qualification pending
+D306,Medium,78,DR151,C,1925,MERGED,,repeated_calls.test.ts,,5271bf25fea9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1457, which names this defect",Installed RC qualification pending
+D307,Medium,78,DR151,C,1926,MERGED,,repeated_calls.test.ts,,5271bf25fea9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1457, which names this defect",Installed RC qualification pending
+D308,Medium,78,DR151,C,1927,MERGED,,repeated_calls.test.ts,,5271bf25fea9,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1457, which names this defect",Installed RC qualification pending
+D309,Medium,78,DR152,C,1933,MERGED,,observation_identity.test.ts; repeated_calls.test.ts,,6885996ac016,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1458, which names this defect",Installed RC qualification pending
+D310,Medium,78,DR152,C,1934,MERGED,,observation_identity.test.ts; repeated_calls.test.ts,,6885996ac016,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1458, which names this defect",Installed RC qualification pending
+D311,Medium,79,DR153,C,1942,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D312,Medium,79,DR153,C,1943,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D313,Medium,79,DR154,C,1949,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D314,Low,79,DR154,C,1950,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D315,Medium,79,DR154,C,1951,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D316,High,80,DR155,K,1959,MERGED,,install_durability.test.ts; install_policy.test.ts,,ac713dabbe62,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1471, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D317,High,80,DR156,K,1965,MERGED,,install_durability.test.ts; install_policy.test.ts,,ac713dabbe62,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1471, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D318,Medium,81,DR157,K,1973,MERGED,,version_only_diff.test.ts,,125477cb5078,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1464, which names this defect",Installed RC qualification pending
+D319,High,81,DR157,K,1974,MERGED,,version_only_diff.test.ts,,125477cb5078,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1464, which names this defect",Installed RC qualification pending
+D320,Low,81,DR158,K,1980,MERGED,,version_only_diff.test.ts,,d508ba8dfb69,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1470, which names this defect",Installed RC qualification pending
+D321,Medium,81,DR158,K,1981,MERGED,,version_only_diff.test.ts,,d508ba8dfb69,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1470, which names this defect",Installed RC qualification pending
+D322,Medium,82,DR159,K,1989,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D323,Low,82,DR160,K,1996,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D324,Medium,83,DR161,K,2004,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D325,Medium,83,DR161,K,2005,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D326,Medium,83,DR162,K,2011,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D327,Low,84,DR163,K,2019,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D328,Low,84,DR163,K,2020,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D329,Low,84,DR164,K,2026,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D330,Low,84,DR164,K,2027,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D331,High,85,DR165,K2,2035,MERGED,,security_gates.test.ts,,e8efe62b95e7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1462, which names this defect",Installed RC qualification pending
+D332,Medium,85,DR166,K2,2041,MERGED,,security_gates.test.ts,,460a70d6e61b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1472, which names this defect",Installed RC qualification pending
+D333,Medium,85,DR166,K2,2042,MERGED,,security_gates.test.ts,,460a70d6e61b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1472, which names this defect",Installed RC qualification pending
+D334,Low,85,DR166,K2,2043,MERGED,,security_gates.test.ts,,460a70d6e61b,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1472, which names this defect",Installed RC qualification pending
+D335,Medium,82,DR159,K,1990,MERGED,,,,dbb5f52decc5,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1613,Installed RC qualification pending
+D336,High,86,DR167,G,2051,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D337,Medium,86,DR168,G,2057,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D338,Medium,86,DR168,G,2058,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D339,Medium,86,DR168,G,2059,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D340,High,87,DR169,G,2067,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D341,High,87,DR169,G,2068,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D342,Medium,87,DR170,G,2074,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D343,High,88,DR171,G,2082,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D344,Medium,88,DR172,G,2088,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D345,Medium,88,DR172,G,2089,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D346,Medium,88,DR172,G,2090,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D347,High,89,DR173,G,2098,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D348,Medium,89,DR173,G,2099,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D349,Medium,89,DR174,G,2105,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D350,High,90,DR175,G,2113,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D351,Medium,90,DR175,G,2114,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D352,Medium,90,DR176,G,2120,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D353,Medium,90,DR176,G,2121,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D354,Medium,90,DR176,G,2122,MERGED,,acp_mapping.test.ts; acp_stdio.test.ts; lsp_honesty.test.ts; lsp_progress.test.ts (+14 more),,1dba3885dfec,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1611, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D355,High,91,DR177,H,2130,MERGED,,,,7560a74ca159,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1569,Installed RC qualification pending
+D356,Medium,91,DR177,H,2131,MERGED,,,,7560a74ca159,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1569,Installed RC qualification pending
+D357,Medium,91,DR178,H,2137,MERGED,,,,4e1f8e07069c,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1570,Installed RC qualification pending
+D358,High,91,DR178,H,2138,MERGED,,,,4e1f8e07069c,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1570,Installed RC qualification pending
+D359,Medium,92,DR179,H,2146,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D360,Medium,92,DR179,H,2147,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D361,Medium,92,DR180,H,2153,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D362,Medium,92,DR180,H,2154,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D363,High,93,DR181,H,2162,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D364,Medium,93,DR181,H,2163,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D365,Medium,93,DR182,H,2169,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D366,Low,93,DR182,H,2170,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D367,High,94,DR183,H,2178,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D368,High,94,DR183,H,2179,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D369,Medium,94,DR184,H,2185,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D370,Medium,94,DR184,H,2186,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D371,High,95,DR185,H,2194,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D372,Medium,95,DR185,H,2195,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D373,Medium,95,DR185,H,2196,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D374,Medium,95,DR186,H,2202,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D375,High,95,DR186,H,2203,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D376,Medium,95,DR186,H,2204,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D377,High,96,DR187,H,2212,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D378,High,96,DR187,H,2213,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D379,High,96,DR188,H,2219,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D380,Medium,96,DR188,H,2220,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D381,Medium,97,DR189,H,2228,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D382,Medium,97,DR189,H,2229,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D383,Medium,97,DR190,H,2235,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D384,Medium,97,DR190,H,2236,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D385,High,98,DR191,H,2244,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D386,Medium,98,DR191,H,2245,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D387,Medium,98,DR191,H,2246,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D388,High,98,DR192,H,2252,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D389,Medium,98,DR192,H,2253,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D390,Medium,98,DR192,H,2254,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D391,Medium,98,DR192,H,2255,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D392,Medium,99,DR193,H,2263,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D393,Medium,99,DR193,H,2264,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D394,Medium,99,DR194,H,2270,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D395,Medium,100,DR195,H,2278,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D396,Medium,100,DR195,H,2279,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D397,Medium,100,DR196,H,2285,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D398,High,101,DR197,H,2293,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D399,Medium,101,DR198,H,2299,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D400,Medium,101,DR198,H,2300,MERGED,,cloud_providers.test.ts; doctor.test.ts; doctor_providers.test.ts; doctor_state_scan.test.ts (+10 more),,a551a1830fea,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1614, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D401,High,102,DR199,F,2308,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D402,High,102,DR199,F,2309,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D403,Medium,102,DR200,F,2315,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D404,Medium,103,DR201,F,2323,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D405,Medium,103,DR201,F,2324,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D406,Medium,103,DR202,F,2330,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D407,Medium,103,DR202,F,2331,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D408,Medium,104,DR203,F,2339,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D409,High,104,DR203,F,2340,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D410,Medium,104,DR204,F,2346,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D411,High,104,DR204,F,2347,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D412,High,105,DR205,F,2355,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D413,High,105,DR205,F,2356,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D414,Medium,105,DR206,F,2362,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D415,High,106,DR207,F,2370,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D416,Medium,106,DR207,F,2371,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D417,Medium,106,DR208,F,2377,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D418,Medium,106,DR208,F,2378,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D419,Low,107,DR209,F,2386,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D420,Medium,107,DR210,F,2392,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D421,High,107,DR210,F,2393,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D422,High,108,DR211,F,2401,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D423,Medium,108,DR211,F,2402,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D424,High,108,DR211,F,2403,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D425,Medium,108,DR212,F,2409,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D426,High,109,DR213,F2,2417,MERGED,,trigger_trust.test.ts; triggers_cli.test.ts,,efbcd87a87c2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1473, which names this defect",Installed RC qualification pending
+D427,High,109,DR213,F2,2418,MERGED,,trigger_trust.test.ts; triggers_cli.test.ts,,efbcd87a87c2,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1473, which names this defect",Installed RC qualification pending
+D428,High,109,DR214,F,2424,MERGED,,trigger_firer.test.ts; trigger_rate_limit.test.ts,,e2e191bfed1c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1477, which names this defect",Installed RC qualification pending
+D429,High,109,DR214,F,2425,MERGED,,trigger_firer.test.ts; trigger_rate_limit.test.ts,,e2e191bfed1c,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1477, which names this defect",Installed RC qualification pending
+D430,Medium,110,DR215,F,2433,MERGED,,trigger_firer.test.ts,,261eb42605f7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1522, which names this defect",Installed RC qualification pending
+D431,High,110,DR216,F,2439,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D432,Medium,110,DR216,F,2440,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D433,Low,110,DR216,F,2441,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D434,Medium,111,DR217,F,2449,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D435,Medium,111,DR217,F,2450,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D436,Medium,111,DR218,F,2456,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D437,Medium,111,DR218,F,2457,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D438,Medium,112,DR219,F,2465,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D439,Medium,112,DR219,F,2466,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D440,Low,112,DR220,F,2472,MERGED,,background_cli.test.ts; job_receipt_schema.test.ts; p10_job_admission_crash_recovery.test.ts; p10_job_stop_crash_recovery.test.ts (+17 more),,370c411f3992,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1607, which names its slice only","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D441,High,113,DR221,D2,2480,MERGED,,operation_git.test.ts,,ad2811e8a819,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1575, which names this defect",Installed RC qualification pending
+D442,High,113,DR221,D2,2481,MERGED,,operation_git.test.ts,,ad2811e8a819,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1575, which names this defect",Installed RC qualification pending
+D443,High,113,DR222,D2,2487,MERGED,,operation_git.test.ts,,55d29dfd03f7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1576, which names this defect",Installed RC qualification pending
+D444,High,113,DR222,D2,2488,MERGED,,operation_git.test.ts,,55d29dfd03f7,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1576, which names this defect",Installed RC qualification pending
+D445,High,114,DR223,D2,2496,MERGED,,,,e2f6235ab35a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1577,Installed RC qualification pending
+D446,High,114,DR223,D2,2497,MERGED,,,,e2f6235ab35a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1577,Installed RC qualification pending
+D447,Medium,114,DR224,D2,2503,MERGED,,,,1f1438257ac1,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1578,Installed RC qualification pending
+D448,High,114,DR224,D2,2504,MERGED,,,,1f1438257ac1,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1578,Installed RC qualification pending
+D449,High,115,DR225,D2,2512,MERGED,,,,94113b82e7d2,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1579,Installed RC qualification pending
+D450,Medium,115,DR226,D2,2518,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D451,Medium,116,DR227,D2,2526,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D452,Medium,116,DR227,D2,2527,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D453,Medium,116,DR228,D2,2533,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D454,High,117,DR229,D2,2541,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D455,Medium,117,DR230,D2,2547,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D456,High,118,DR231,D2,2555,PR OPEN,,quality_gate.test.ts,,20c7e8a3c,Regression tests pass on the #1647 branch,,,,,Fixed in #1647; no earlier pull request covered it,Not merged; installed RC qualification pending
+D457,High,118,DR232,D2,2561,PR OPEN,,batch_plan_execution.test.ts,,20c7e8a3c + 8edaf47c0,Regression tests pass on the #1647 branch,,,,,Fixed in #1647; no earlier pull request covered it,Not merged; installed RC qualification pending
+D458,High,119,DR233,D2,2569,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D459,High,119,DR234,D2,2575,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D460,High,120,DR235,D2,2583,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D461,High,120,DR235,D2,2584,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice",Installed RC qualification pending; matched to the pull request by slice and checked against the merged code and tests by reading
+D462,Medium,120,DR236,D2,2590,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D463,Medium,120,DR236,D2,2591,MERGED,,batch_lifecycle.test.ts; batch_plan_command.test.ts; batch_plan_execution.test.ts; batch_spec.test.ts (+2 more),,e84d408fe641,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1610, which names neither the defect nor its slice","Installed RC qualification pending; matched to the pull request by slice, not re-tested individually"
+D464,High,121,DR237,A2,2599,MERGED,,durable_private_writers.test.ts,,d1afd8363cf0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1533, which names this defect",Installed RC qualification pending
+D465,High,121,DR237,A2,2600,MERGED,,durable_private_writers.test.ts,,d1afd8363cf0,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1533, which names this defect",Installed RC qualification pending
+D466,High,121,DR238,A2,2606,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1534, which names this defect",Installed RC qualification pending
+D467,Medium,121,DR238,A2,2607,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1534, which names this defect",Installed RC qualification pending
+D468,High,122,DR239,A2,2615,MERGED,,audit_flight_health.test.ts; audit_window_omission.test.ts,,2e55f7b118df,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1474, which names this defect",Installed RC qualification pending
+D469,Medium,122,DR239,A2,2616,MERGED,,audit_flight_health.test.ts; audit_window_omission.test.ts,,2e55f7b118df,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1474, which names this defect",Installed RC qualification pending
+D470,Medium,122,DR240,A2,2622,MERGED,,audit_receipt_validation.test.ts,,0c36b689ecdf,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1475, which names this defect",Installed RC qualification pending
+D471,Medium,122,DR240,A2,2623,MERGED,,audit_receipt_validation.test.ts,,0c36b689ecdf,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1475, which names this defect",Installed RC qualification pending
+D472,Medium,122,DR241,A2,2629,MERGED,,audit_bundle.test.ts; audit_command.test.ts; audit_export.test.ts; audit_publication_durability.test.ts,,7fde90490ac1,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1476, which names this defect",Installed RC qualification pending
+D473,Medium,123,DR242,A2,2637,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1535, which names this defect",Installed RC qualification pending
+D474,High,123,DR242,A2,2638,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1535, which names this defect",Installed RC qualification pending
+D475,Medium,123,DR243,A2,2644,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1536, which names this defect",Installed RC qualification pending
+D476,Medium,123,DR243,A2,2645,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1536, which names this defect",Installed RC qualification pending
+D477,Low,123,DR243,A2,2646,MERGED,,audit_export.test.ts; durable_private_writers.test.ts; git_exclude.test.ts; session_export_escaping.test.ts (+3 more),,d2f07b0e90b3,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1536, which names this defect",Installed RC qualification pending
+D478,Medium,124,DR244,E2,2654,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D479,Medium,124,DR244,E2,2655,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D480,Medium,124,DR245,E2,2661,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D481,High,124,DR245,E2,2662,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D482,Medium,124,DR245,E2,2663,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D483,High,125,DR246,E2,2671,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D484,Medium,125,DR246,E2,2672,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D485,High,125,DR247,E2,2678,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D486,Low,125,DR247,E2,2679,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D487,High,126,DR248,E2,2687,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D488,High,126,DR248,E2,2688,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D489,High,126,DR248,E2,2689,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D490,Medium,126,DR249,E2,2695,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D491,High,127,DR250,E2,2703,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D492,High,127,DR250,E2,2704,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D493,High,127,DR250,E2,2705,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D494,Medium,127,DR251,E2,2711,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D495,High,128,DR252,E2,2719,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D496,Medium,128,DR252,E2,2720,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D497,High,128,DR252,E2,2721,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D498,High,128,DR253,E2,2727,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D499,High,128,DR253,E2,2728,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D500,Medium,128,DR253,E2,2729,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D501,High,129,DR254,E2,2737,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D502,High,129,DR254,E2,2738,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D503,Medium,129,DR255,E2,2744,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D504,High,129,DR255,E2,2745,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D505,Medium,130,DR256,E2,2753,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D506,Medium,130,DR256,E2,2754,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D507,High,130,DR256,E2,2755,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D508,High,130,DR257,E2,2761,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D509,Medium,130,DR257,E2,2762,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D510,Medium,130,DR257,E2,2763,MERGED,,,,45b1729fbb6a,,,,Required checks pass on release/v1.4.2 at d7091bc8,,Merged in #1608,Installed RC qualification pending
+D511,Medium,131,DR258,E2,2771,MERGED,,si3_steering_conflict.test.ts,,05ef172b5c9d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1606, which names this defect",Installed RC qualification pending
+D512,Medium,131,DR258,E2,2772,MERGED,,si3_steering_conflict.test.ts,,05ef172b5c9d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1606, which names this defect",Installed RC qualification pending
+D513,Medium,131,DR259,E2,2778,MERGED,,si3_steering_conflict.test.ts,,05ef172b5c9d,,,,Required checks pass on release/v1.4.2 at aac9025e,,"Merged in #1606, which names this defect",Installed RC qualification pending
