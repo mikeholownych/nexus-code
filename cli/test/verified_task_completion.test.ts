@@ -19,6 +19,7 @@ import {
   assertTaskCompletionInvariants,
   bindCorrectionRerun,
   computeValidationFingerprint,
+  completionObligationBlockers,
   deriveTaskCompletionReport,
   formatTaskCompletionReport,
   invalidateValidationChecks,
@@ -32,6 +33,8 @@ import {
   setHumanReviewRequirement,
   setTaskScope,
   TaskCompletionInvariantError,
+  validationCommandKey,
+  validationExecutionContext,
 } from "../src/core/task_contract.js";
 import { runWithSandboxCleanupOnFailure, shellCommandForSandboxArgv, ValidationCommandManager } from "../src/core/validation_commands.js";
 import { DurableStateManager, CURRENT_STATE_SCHEMA_VERSION } from "../src/core/state.js";
@@ -618,9 +621,16 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
     const valDir = path.join(stateDir.dir, "val-cmds");
     const mgrBeforeCrash = new ValidationCommandManager({ baseDir: valDir });
     const allowAll = async () => ({ allowed: true });
-    const counterFile = path.join(stateDir.dir, "run-count.txt");
-
-    const cmd = `node -e 'require("fs").appendFileSync(${JSON.stringify(counterFile)}, "x"); setTimeout(() => process.exit(0), 1500);'`;
+    const counterFile = path.join(repo.dir, ".git", "nexus-test-count");
+    const releaseFile = path.join(repo.dir, ".git", "nexus-test-release");
+    // Keep the check alive until recovery and deduplication have both observed it.
+    fs.writeFileSync(path.join(repo.dir, ".git", "nexus-wait.cjs"), `
+      const fs = require("fs");
+      fs.appendFileSync(".git/nexus-test-count", "x");
+      setInterval(() => { if (fs.existsSync(".git/nexus-test-release")) process.exit(0); }, 50);
+      setTimeout(() => process.exit(2), 120000).unref();
+    `);
+    const cmd = "node .git/nexus-wait.cjs";
     const started = await mgrBeforeCrash.startCheck({
       taskId: "task-crash-1",
       workspace: repo.dir,
@@ -648,6 +658,8 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
     assert.equal(retryAttempt.deduplicated, true);
     assert.equal(retryAttempt.record.checkId, started.record.checkId);
 
+    fs.writeFileSync(releaseFile, "continue");
+
     // Wait for natural completion -> fresh recovery settles it cleanly to `passed`
     const settled = await waitFor(
       () => mgrAfterRestart.recoverChecks("task-crash-1", repo.dir),
@@ -665,6 +677,8 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
       checkId: "chk-vanished",
       taskId: "task-unknown-1",
       command: "echo safe-retry-target",
+      commandKey: validationCommandKey("echo safe-retry-target"),
+      executionContextKey: validationExecutionContext("bash", undefined),
       cwd: repo.dir,
       environmentProfile: "node=test",
       startedAt: new Date().toISOString(),
@@ -703,6 +717,7 @@ test("6. CLI crash/restart recovery: attaches to live check without duplicating,
       required: true,
       waitMs: 3000,
       allowRetryAfterUnknown: true,
+      retryCheckId: "chk-vanished",
       authorize: allowAll,
     });
     assert.equal(explicitRetry.deduplicated, false);
@@ -945,4 +960,327 @@ test("9. End-to-end agent & slash command integration: read-only policy enforcem
     repo.cleanup();
     stateDir.cleanup();
   }
+});
+
+function batch2Check(workspace: string, id: string, overrides: Partial<import("../src/core/task_contract.js").ValidationCheckRecord> = {}): import("../src/core/task_contract.js").ValidationCheckRecord {
+  return {
+    checkId: id, command: "verify", cwd: workspace, worktreePath: workspace,
+    environmentProfile: "test", startedAt: "2026-01-01T00:00:00.000Z",
+    outcome: "passed", required: true, stale: false, diffFingerprint: "abc", attemptNumber: 1,
+    ...overrides,
+  };
+}
+
+test("Batch 2: plans allocate unique IDs and preserve required command and directory identity", () => {
+  const l = createLedger("1. Feature one\n2. Feature two");
+  applyRequirementUpdates(l, [{ id: "R1", status: "implemented", evidence: ["tool"] }]);
+  const p = registerPlannedCheck(l, { id: "C2", command: "printf  'a  b'", required: true, source: "operator" });
+  const q = registerPlannedCheck(l, { command: "other", required: true, source: "operator" });
+  assert.notEqual(p.id, q.id);
+  assert.throws(() => registerPlannedCheck(l, { id: p.id, command: "different", required: true, source: "operator" }), /already used/);
+  assert.equal(registerPlannedCheck(l, { command: "printf  'a  b'", required: true, source: "operator" }), p);
+  recordValidationCheck(l, batch2Check("/example", "optional", { command: "printf  'a  b'", required: false, outcome: "skipped", plannedCheckId: p.id }));
+  recordValidationCheck(l, batch2Check("/example", "wrong-dir", { command: "other", cwd: "/example/sub", plannedCheckId: q.id }));
+  const report = deriveTaskCompletionReport({ ledger: JSON.parse(JSON.stringify(l)) });
+  assert.equal(report.canClaimComplete, false);
+  assert.ok(report.checks.notRunOrSkipped.some(c => c.id === p.id && c.required));
+  assert.ok(report.checks.notRunOrSkipped.some(c => c.id === q.id && c.required));
+});
+
+test("Batch 2: retention preserves unknown obligations and optional outcomes do not violate invariants", () => {
+  for (const count of [99, 100, 101, 150]) {
+    const l = createLedger("1. Feature one\n2. Feature two");
+    for (const r of l.requirements) { r.status = "verified"; }
+    recordValidationCheck(l, batch2Check("/example", "unknown", { outcome: "unknown", command: "important" }));
+    for (let n = 0; n < count; n++) recordValidationCheck(l, batch2Check("/example", `optional-${n}`, { command: `optional ${n}`, required: false, outcome: "skipped" }));
+    recordValidationCheck(l, batch2Check("/example", "control"));
+    const restored: ObjectiveLedger = JSON.parse(JSON.stringify(l));
+    const report = deriveTaskCompletionReport({ ledger: restored });
+    assert.equal(report.canClaimComplete, false);
+    assert.ok(report.blockers.some(b => b.includes("unknown")));
+  }
+  for (const outcome of ["failed", "cancelled", "timed_out", "unknown"] as const) {
+    const l = createLedger("1. Feature one\n2. Feature two");
+    for (const r of l.requirements) r.status = "verified";
+    recordValidationCheck(l, batch2Check("/example", "control"));
+    recordValidationCheck(l, batch2Check("/example", "optional", { command: "optional", required: false, outcome }));
+    const report = deriveTaskCompletionReport({ ledger: l });
+    assert.equal(report.canClaimComplete, outcome !== "unknown");
+    assert.doesNotThrow(() => formatTaskCompletionReport(report));
+  }
+});
+
+test("Batch 2: scoped freshness includes environment and rejects unsupported and escaped files", () => {
+  const repo = makeTempGitRepo();
+  try {
+    fs.writeFileSync(path.join(repo.dir, "..inputs"), "first");
+    const scoped = computeValidationFingerprint(repo.dir, ["..inputs"]);
+    assert.equal(scoped.available, true);
+    assert.equal(computeValidationFingerprint(repo.dir, ["."]).available, false);
+    assert.equal(computeValidationFingerprint(repo.dir, ["../outside"]).available, false);
+    fs.symlinkSync(os.tmpdir(), path.join(repo.dir, "redirect"));
+    assert.equal(computeValidationFingerprint(repo.dir, ["redirect/outside"]).available, false);
+    const l = createLedger("Check files");
+    recordValidationCheck(l, batch2Check(repo.dir, "scoped", { relevantFiles: ["..inputs"], relevantFileHashes: scoped.relevantFileHashes, diffFingerprint: scoped.diffFingerprint }));
+    fs.writeFileSync(path.join(repo.dir, "other.ts"), "changed");
+    reconcileValidationStaleness(l, repo.dir);
+    assert.equal(l.validationChecks![0].stale, false);
+    fs.writeFileSync(path.join(repo.dir, "..inputs"), "second");
+    reconcileValidationStaleness(l, repo.dir);
+    assert.equal(l.validationChecks![0].stale, true);
+    const throwing = { computeCandidateIdentitySync() { throw new Error("scan failed"); } } as any;
+    assert.equal(computeValidationFingerprint(repo.dir, undefined, throwing).available, false);
+    const second = createLedger("Check files");
+    recordValidationCheck(second, batch2Check(repo.dir, "pass", { diffFingerprint: "unavailable" }));
+    reconcileValidationStaleness(second, repo.dir, { tracker: throwing });
+    assert.equal(second.validationChecks![0].stale, true);
+  } finally { repo.cleanup(); }
+});
+
+test("Batch 2: review requests reopen approval and decisions use one ID comparison", () => {
+  const l = createLedger("Review task");
+  recordTaskDecision(l, "first", { id: "d2" });
+  resolveTaskDecision(l, "D2", "yes");
+  const d = recordTaskDecision(l, "second");
+  assert.notEqual(d.id.toLowerCase(), "d2");
+  assert.throws(() => recordTaskDecision(l, "different", { id: "D2" }), /already used/);
+  resolveTaskDecision(l, d.id, "yes");
+  recordHumanReviewDecision(l, "changes_requested", "fix it");
+  recordHumanReviewDecision(l, "approved");
+  assert.equal(l.contract!.humanReviewNote, undefined);
+  assert.equal(l.contract!.reviewHistory![0].note, "fix it");
+  setHumanReviewRequirement(l, true);
+  setHumanReviewRequirement(l, true);
+  assert.equal(l.contract!.humanReviewStatus, "pending");
+  assert.equal(l.contract!.humanReviewedAt, undefined);
+  assert.notEqual(deriveTaskCompletionReport({ ledger: JSON.parse(JSON.stringify(l)) }).status, "complete");
+});
+
+test("Batch 2: correction binding requires a later recorded compatible rerun", () => {
+  const l = createLedger("Correct failures");
+  const command = "verify " + "x".repeat(700);
+  const fail = recordValidationCheck(l, batch2Check("/example", "f", { command, outcome: "failed", failureClassification: "candidate_failed" }));
+  const correction = recordValidationFailureAndPlanCorrection(l, fail);
+  const unrelated = recordValidationCheck(l, batch2Check("/example", "u", { command: "other" }));
+  assert.equal(bindCorrectionRerun(l, correction.attemptId, unrelated), undefined);
+  const wrong = recordValidationCheck(l, batch2Check("/example", "w", { command, cwd: "/example/other" }));
+  assert.equal(bindCorrectionRerun(l, correction.attemptId, wrong), undefined);
+  assert.equal(bindCorrectionRerun(l, correction.attemptId, batch2Check("/example", "unrecorded", { command })), undefined);
+  const pass = recordValidationCheck(l, batch2Check("/example", "p", { command }));
+  assert.equal(correction.result, "resolved");
+  assert.equal(correction.rerunCheckId, pass.checkId);
+  assert.equal(bindCorrectionRerun(l, correction.attemptId, pass)?.result, "resolved");
+});
+
+test("Batch 2: retry budgets and unresolved corrections survive trimming and reload", () => {
+  const l = createLedger("Correct failures");
+  const first = recordValidationCheck(l, batch2Check("/example", "first", { outcome: "failed", failureClassification: "environment" }));
+  const original = recordValidationFailureAndPlanCorrection(l, first);
+  for (let n = 0; n < 55; n++) {
+    const c = recordValidationCheck(l, batch2Check("/example", `f-${n}`, { command: `command ${n}`, outcome: "failed", failureClassification: "candidate_failed" }));
+    recordValidationFailureAndPlanCorrection(l, c);
+    recordValidationCheck(l, batch2Check("/example", `p-${n}`, { command: `command ${n}` }));
+  }
+  const restored: ObjectiveLedger = JSON.parse(JSON.stringify(l));
+  assert.ok(restored.correctionAttempts!.some(a => a.attemptId === original.attemptId && a.result !== "resolved"));
+  assert.equal(new Set(restored.correctionAttempts!.map(a => a.attemptId)).size, restored.correctionAttempts!.length);
+  assert.ok(deriveTaskCompletionReport({ ledger: restored }).blockers.some(b => b.includes(original.attemptId)));
+});
+
+test("Batch 2: polling drains safe UTF-8 pages and recovery validates receipts after restart", async () => {
+  const repo = makeTempGitRepo();
+  const state = makeTempStateDir();
+  try {
+    const mgr = new ValidationCommandManager({ baseDir: state.dir });
+    const dir = (mgr as any).checkDir("task", "pages") as string;
+    fs.mkdirSync(dir, { recursive: true });
+    const logRef = path.join(dir, "output.log");
+    const content = "a ".repeat(65536) + "🌍\n end ";
+    fs.writeFileSync(logRef, content);
+    (mgr as any).persistRecord("task", batch2Check(repo.dir, "pages", { outcome: "failed", logRef }));
+    const first = mgr.pollCheck("task", "pages");
+    const second = mgr.pollCheck("task", "pages", { fromOffset: first.nextOffset });
+    const last = mgr.pollCheck("task", "pages", { fromOffset: second.nextOffset });
+    assert.equal(first.nextOffset, 65536);
+    assert.equal(second.nextOffset, 131072);
+    assert.equal(first.eof, false);
+    assert.equal(second.eof, false);
+    assert.equal(last.eof, true);
+    assert.equal(first.chunk + second.chunk + last.chunk, content);
+    let offset = second.nextOffset;
+    const globe = mgr.pollCheck("task", "pages", { fromOffset: offset, maxBytes: 1 });
+    assert.equal(globe.chunk, "🌍");
+    assert.ok(globe.nextOffset > offset);
+    fs.writeFileSync(logRef, "token=secretvalue\n  \n🌍");
+    const safe = mgr.pollCheck("task", "pages", { maxBytes: 100 });
+    assert.doesNotMatch(safe.chunk, /secretvalue/);
+    assert.match(safe.chunk, /\n  \n🌍$/);
+
+    for (const [id, receipt, expected] of [
+      ["mismatch", { version: 1, checkId: "other", exitCode: 0, signal: null, timedOut: false, cancelled: false, endedAt: "2026-01-01T00:00:00Z", durationMs: 1, outputSha256: "a".repeat(64) }, "unknown"],
+      ["partial", { exitCode: 0 }, "unknown"],
+      ["signal", { version: 1, checkId: "signal", exitCode: null, signal: "SIGTERM", timedOut: false, cancelled: false, endedAt: "2026-01-01T00:00:00Z", durationMs: 1, outputSha256: "a".repeat(64) }, "unknown"],
+      ["valid", { version: 1, checkId: "valid", exitCode: 0, signal: null, timedOut: false, cancelled: false, endedAt: "2026-01-01T00:00:00Z", durationMs: 1, outputSha256: "a".repeat(64) }, "passed"],
+      ["timeout", { version: 1, checkId: "timeout", exitCode: null, signal: "SIGTERM", timedOut: true, cancelled: false, endedAt: "2026-01-01T00:00:00Z", durationMs: 1, outputSha256: "a".repeat(64) }, "timed_out"],
+      ["cancel", { version: 1, checkId: "cancel", exitCode: null, signal: "SIGTERM", timedOut: false, cancelled: true, endedAt: "2026-01-01T00:00:00Z", durationMs: 1, outputSha256: "a".repeat(64) }, "cancelled"],
+    ] as const) {
+      const checkDir = (mgr as any).checkDir("task", id) as string;
+      fs.mkdirSync(checkDir, { recursive: true });
+      const exitReceiptPath = path.join(checkDir, "exit.json");
+      fs.writeFileSync(exitReceiptPath, JSON.stringify(receipt));
+      (mgr as any).persistRecord("task", batch2Check(repo.dir, id, {
+        outcome: "running", exitReceiptPath, diffFingerprint: computeValidationFingerprint(repo.dir).diffFingerprint,
+      }));
+      assert.equal(mgr.pollCheck("task", id).record.outcome, expected);
+    }
+    const recovered = await new ValidationCommandManager({ baseDir: state.dir }).recoverChecks("task", repo.dir);
+    assert.deepEqual(recovered.unknown.sort(), ["mismatch", "partial", "signal"]);
+    assert.deepEqual((await mgr.recoverChecks("task", repo.dir)).unknown.sort(), recovered.unknown.sort());
+  } finally { repo.cleanup(); state.cleanup(); }
+});
+
+test("Batch 2: command identity preserves whitespace and long prefixes", async () => {
+  const repo = makeTempGitRepo();
+  const state = makeTempStateDir();
+  try {
+    fs.mkdirSync(path.join(repo.dir, "..inputs"));
+    const mgr = new ValidationCommandManager({ baseDir: state.dir });
+    const seen: string[] = [];
+    const run = (command: string, cwd?: string) => mgr.startCheck({
+      taskId: "identity", workspace: repo.dir, command, cwd, waitMs: 3000,
+      authorize: req => { seen.push(req.command); return { allowed: false, reason: "fixture" }; },
+    });
+    const a = "printf 'a  b' # " + "x".repeat(650);
+    const b = "printf 'different' # " + "x".repeat(650);
+    const one = await run(a);
+    const two = await run(b, "..inputs");
+    assert.notEqual(one.record.commandKey, two.record.commandKey);
+    assert.deepEqual(seen, [a, b]);
+  } finally { repo.cleanup(); state.cleanup(); }
+});
+
+test("Batch 2: retry budgets are scoped to command and directory after reload", () => {
+  const l = createLedger("Check separate directories");
+  const failed = (id: string, cwd: string, diff: string) =>
+    recordValidationCheck(l, batch2Check("/example", id, { cwd, diffFingerprint: diff, outcome: "failed", failureClassification: "candidate_failed" }));
+  const first = recordValidationFailureAndPlanCorrection(l, failed("a", "/example/a", "one"), { maxRetriesPerSignature: 2 });
+  const second = recordValidationFailureAndPlanCorrection(l, failed("b", "/example/b", "one"), { maxRetriesPerSignature: 2 });
+  assert.equal(first.disposition, "bounded_fix");
+  assert.equal(second.disposition, "bounded_fix");
+  const restored: ObjectiveLedger = JSON.parse(JSON.stringify(l));
+  const next = recordValidationCheck(restored, batch2Check("/example", "c", { cwd: "/example/a", diffFingerprint: "two", outcome: "failed", failureClassification: "candidate_failed" }));
+  assert.equal(recordValidationFailureAndPlanCorrection(restored, next, { maxRetriesPerSignature: 2 }).disposition, "bounded_fix");
+  const last = recordValidationCheck(restored, batch2Check("/example", "d", { cwd: "/example/a", diffFingerprint: "three", outcome: "failed", failureClassification: "candidate_failed" }));
+  assert.equal(recordValidationFailureAndPlanCorrection(restored, last, { maxRetriesPerSignature: 2 }).disposition, "stop_dead_end");
+});
+
+test("Batch 2: legacy unknown commands cannot authorize a retry", async () => {
+  const repo = makeTempGitRepo();
+  const state = makeTempStateDir();
+  try {
+    const mgr = new ValidationCommandManager({ baseDir: state.dir });
+    const legacy = batch2Check(repo.dir, "legacy", { command: "echo test", outcome: "unknown" });
+    (mgr as any).persistRecord("task", legacy);
+    let authorized = false;
+    const result = await mgr.startCheck({ taskId: "task", workspace: repo.dir, command: "echo test",
+      allowRetryAfterUnknown: true, retryCheckId: "legacy", authorize: () => { authorized = true; return { allowed: true }; } });
+    assert.equal(result.deduplicated, true);
+    assert.equal(authorized, false);
+  } finally { repo.cleanup(); state.cleanup(); }
+});
+
+test("Batch 2: scoped checks become stale when external inputs change", () => {
+  const repo = makeTempGitRepo();
+  const originalPath = process.env.PATH;
+  try {
+    const l = createLedger("Check app");
+    const fp = computeValidationFingerprint(repo.dir, ["app.ts"]);
+    recordValidationCheck(l, batch2Check(repo.dir, "scoped", { relevantFiles: ["app.ts"], diffFingerprint: fp.diffFingerprint, relevantFileHashes: fp.relevantFileHashes }));
+    process.env.PATH = (originalPath ?? "") + path.delimiter + "/example/tool-bin";
+    reconcileValidationStaleness(l, repo.dir);
+    assert.equal(l.validationChecks![0].stale, true);
+  } finally {
+    if (originalPath === undefined) delete process.env.PATH;
+    else process.env.PATH = originalPath;
+    repo.cleanup();
+  }
+});
+
+test("operator registration binds legacy plans without accepting legacy passes", () => {
+  const ledger = createLedger("fixture");
+  const plan = registerPlannedCheck(ledger, { command: "npm test", required: true, source: "operator" });
+  delete plan.commandKey;
+  const check = recordValidationCheck(ledger, {
+    checkId: "legacy-check", plannedCheckId: plan.id, command: "npm test", cwd: "/fixture",
+    worktreePath: "/fixture", environmentProfile: "test", startedAt: new Date().toISOString(),
+    outcome: "passed", required: true, diffFingerprint: "fixture",
+  });
+  delete check.commandKey;
+  const rebound = registerPlannedCheck(ledger, { command: "npm test", required: true, source: "operator" });
+  assert.ok(rebound.commandKey);
+  assert.equal(check.commandKey, rebound.commandKey);
+  assert.equal(check.stale, true);
+});
+
+test("completion reports unmet hard requirements", () => {
+  const ledger = createLedger("fixture");
+  ledger.requirements = createLedger("1. preserve boundary").requirements;
+  ledger.requirements[0].kind = "constraint";
+  assert.ok(completionObligationBlockers({ ledger }).some((issue) => issue.includes("Hard requirement")));
+});
+
+test("polling keeps its cursor stable when a later append completes a secret", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-poll-"));
+  try {
+    const log = path.join(dir, "output.log");
+    const reader = Object.create(ValidationCommandManager.prototype) as any;
+    fs.writeFileSync(log, "start\nBearer" + "\n".repeat(100));
+    const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+    fs.appendFileSync(log, "abcdefghijklmno\ndiagnostic\n");
+    const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
+    assert.equal(first.chunk + second.chunk, "start\nBearer [REDACTED_TOKEN]\ndiagnostic\n");
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test("polling streams past completed credentials without holding the rest of the log", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-poll-"));
+  try {
+    const log = path.join(dir, "output.log");
+    const reader = Object.create(ValidationCommandManager.prototype) as any;
+    fs.writeFileSync(log, "start\nAuthorization: Bearer abcdefghijklmnop1234\nworking...\nMARKER\n");
+    const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+    assert.match(first.chunk, /MARKER/);
+    assert.doesNotMatch(first.chunk, /abcdefghijklmnop1234/);
+    fs.appendFileSync(log, "token=" + " ".repeat(65536) + "x\nnext\n");
+    const second = reader.readRedactedLogChunk(log, first.nextOffset, 100000, false);
+    assert.match(second.chunk, /next/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+
+test("prefixed credentials and incomplete encrypted keys remain safe across polls", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-poll-"));
+  const reader = Object.create(ValidationCommandManager.prototype) as any;
+  try {
+    for (const prefix of ["xBearer", "xauthorization: basic", "xpassword=", "xapi_key="]) {
+      const log = path.join(dir, "output.log");
+      fs.writeFileSync(log, "start\n" + prefix + "\n".repeat(100));
+      const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+      fs.appendFileSync(log, "abcdefghijklmno\ndiagnostic\n");
+      const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
+      assert.ok(second.nextOffset >= first.nextOffset, prefix);
+      assert.match(first.chunk + second.chunk, /diagnostic/, prefix);
+      assert.doesNotMatch(first.chunk + second.chunk, /abcdefghijklmno/, prefix);
+    }
+    const log = path.join(dir, "pem.log");
+    fs.writeFileSync(log, "start\n-----BEGIN ENCRYPTED PRIVATE KEY-----\nQUJDRA==\n");
+    const first = reader.readRedactedLogChunk(log, 0, 4096, false);
+    const terminal = reader.readRedactedLogChunk(log, 0, 4096, true);
+    assert.doesNotMatch(first.chunk + terminal.chunk, /QUJDRA==/);
+    fs.appendFileSync(log, "-----END ENCRYPTED PRIVATE KEY-----\ndiagnostic\n");
+    const second = reader.readRedactedLogChunk(log, first.nextOffset, 4096, true);
+    assert.doesNotMatch(second.chunk, /QUJDRA==/);
+    assert.match(second.chunk, /diagnostic/);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

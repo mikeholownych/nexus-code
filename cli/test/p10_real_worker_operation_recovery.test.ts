@@ -74,7 +74,7 @@ child.on("close", (code, signal) => {
 
   const gateway = await startGateway((requestNumber) => ({
     kind: "tools",
-    calls: [requestNumber === 2
+    calls: [...(requestNumber > 2 ? [{ name: "read_file", args: { path: "lost-ack-spine.txt" } }] : []), requestNumber === 2
       ? { name: "write_file", id: "unrelated-write", args: { path: "unrelated.txt", content: "must stay blocked while the first effect is unresolved\n" } }
       : { name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before the Rust RPC acknowledgement\n", overwrite: true } }],
   }));

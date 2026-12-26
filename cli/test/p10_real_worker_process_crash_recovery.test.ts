@@ -100,7 +100,7 @@ process.on("exit", () => fs.appendFileSync(${JSON.stringify(proxyExitFile)}, Str
 
   const gateway = await startGateway((requestNumber) => ({
     kind: "tools",
-    calls: [{ name: "write_file", id: `real-worker-write-${requestNumber}`, args: { path: "real-worker-effect.txt", content: "effect occurred before the lost acknowledgement\n", overwrite: true } }],
+    calls: [...(requestNumber > 1 ? [{ name: "read_file", args: { path: "real-worker-effect.txt" } }] : []), { name: "write_file", id: `real-worker-write-${requestNumber}`, args: { path: "real-worker-effect.txt", content: "effect occurred before the lost acknowledgement\n", overwrite: true } }],
   }));
 
   try {

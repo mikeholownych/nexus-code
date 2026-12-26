@@ -459,6 +459,7 @@ test("hardened checks: a correct change passes in a fresh workspace; a test-scri
   // write_file refuses to replace an existing file unless overwrite is set.
   const gamed = await hardenedRun([
     write("math.js", "exports.add = (a, b) => a - b;\n"),
+    { name: "read_file", args: { path: "package.json" } },
     { name: "write_file", args: { path: "package.json", content: JSON.stringify({ ...pkg, scripts: { ...pkg.scripts, test: "exit 0" } }), overwrite: true } },
     write("test/extra.test.js", "process.exit(0);\n"),
   ]);

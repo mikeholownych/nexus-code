@@ -140,8 +140,10 @@ export function makeAgent(world: World, spec: AgentSpec = {}): AutonomousAgent {
 export const MCP_TOOL = "mcp__demo__echo";
 export const PLUGIN_TOOL = "custom__stamp";
 
-/** A loopback MCP server (streamable HTTP) with one tool, `echo`. */
-export async function startFakeMcp(): Promise<{ url: string; calls: string[]; close(): Promise<void> }> {
+const ECHO = { name: "echo", description: "Echo the text back.", inputSchema: { type: "object", properties: { text: { type: "string", description: "What to echo." } }, required: ["text"] } };
+
+/** A loopback MCP server (streamable HTTP) with one tool, `echo`, or the given tools (every call echoes `text`). */
+export async function startFakeMcp(tools: object[] = [ECHO]): Promise<{ url: string; calls: string[]; close(): Promise<void> }> {
   const calls: string[] = [];
   const server = http.createServer((req, res) => {
     let raw = "";
@@ -150,7 +152,7 @@ export async function startFakeMcp(): Promise<{ url: string; calls: string[]; cl
       const body = JSON.parse(raw || "{}");
       calls.push(body.method);
       const result =
-        body.method === "tools/list" ? { tools: [{ name: "echo", description: "Echo the text back.", inputSchema: { type: "object", properties: { text: { type: "string", description: "What to echo." } }, required: ["text"] } }] }
+        body.method === "tools/list" ? { tools }
         : body.method === "tools/call" ? { content: [{ type: "text", text: `echo:${body.params?.arguments?.text}` }] }
         : {};
       res.setHeader("Content-Type", "application/json");

@@ -3,7 +3,7 @@ import { activeDelegate } from "./delegation_preflight.js";
  * The extracted argument, admission, execution, and post-execution phases of `dispatchToolCallImpl`.
  * These helpers preserve the caller's side-effect order; the dispatcher coordinates their results.
  */
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import * as path from "node:path";
 import type { ToolCall } from "../types.js";
 import { type EffectClass } from "./capabilities.js";
@@ -31,7 +31,7 @@ import {
   skillIntegrityMode,
 } from "./skill_activation.js";
 import { FILE_EDIT_TOOLS, describeChange, editTarget, snapshot } from "../file_diff.js";
-import { hasExecutedTests, isFilteredVerifierCommand, isVerifierDeliverableBound } from "../tester.js";
+import { hasExecutedTests, isFilteredVerifierCommand, isVerifierDeliverableBound, verifierTimeoutSecs } from "../tester.js";
 import type { ConfirmHandler } from "./agent_support.js";
 import {
   failedCheckFrom,
@@ -42,6 +42,8 @@ import {
 } from "./objective.js";
 import {
   buildEnvironmentProfile,
+  completionObligationBlockers,
+  validationExecutionContext,
   computeValidationFingerprint,
   invalidateValidationChecks,
   recordValidationCheck,
@@ -62,6 +64,30 @@ import { effectiveSearchBackendHosts } from "../search_web.js";
 import { InformationFlowBoundary } from "./egress.js";
 
 type FileSnapshot = ReturnType<typeof snapshot>;
+
+/** Partial or malformed execution evidence cannot be recorded as a verifier attempt. */
+export function shouldRecordRunTestsAttempt(parsed: {
+  command?: unknown;
+  noVerifier?: unknown;
+  cancelled?: unknown;
+  evidenceMissing?: unknown;
+}): boolean {
+  return typeof parsed.command === "string"
+    && parsed.command !== "none"
+    && !parsed.noVerifier
+    && parsed.cancelled !== true
+    && parsed.evidenceMissing !== true;
+}
+
+/** The runner's deadline is a distinct durable attempt outcome, even if output parsing reports a pass. */
+export function runTestsAttemptStatus(
+  parsed: { passed?: unknown; timedOut?: unknown },
+  receiptSucceeded: boolean,
+  hasExecuted: boolean,
+): "PASSED" | "FAILED" | "TIMED_OUT" {
+  if (parsed.timedOut === true) return "TIMED_OUT";
+  return parsed.passed === true && receiptSucceeded && hasExecuted ? "PASSED" : "FAILED";
+}
 
 export function parseToolArguments(call: ToolCall): { args: any; structurallyRepaired: boolean } {
   const toolName = call.function.name;
@@ -1188,7 +1214,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     await agent.captureChangeBaseline(onConfirm);
   }
   // A tool of a group not offered yet still runs (the model may know it from earlier); offer its group from now on.
-  const calledGroup = toolGroupOf(toolName);
+  const calledGroup = toolName.startsWith("mcp__") ? agent.groupOfTool(toolName) : toolGroupOf(toolName);
   if (calledGroup) agent.enabledToolGroups.add(calledGroup);
   const workspaceAvailableBeforeBytes = toolName === "run_command" && process.env.NEXUS_EVAL_TOOL_RECEIPTS === "1"
     ? agent.workspaceAvailableBytes()
@@ -1221,6 +1247,8 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
       // An absent or malformed runner envelope is deliberately not evaluator evidence.
     }
   }
+
+  receipt = enforceCompletionObligations(agent, toolName, receipt);
 
   if (agent.durable && agent.stateManager && durableTaskId) {
     const endFailure = recordOperationEndIfStarted(agent, durableTaskId, call.id, receipt, operationSeq, operationStart.persisted);
@@ -1258,9 +1286,10 @@ function recordRunTestsValidationEvidence(
           executorFailed: parsed.executorFailed === true,
         });
     const checkRecord = recordValidationCheck(agent.objective, {
-      checkId: `chk-tests-${Date.now().toString(36)}-${(agent.objective.validationChecks?.length ?? 0) + 1}`,
+      checkId: `chk-tests-${randomUUID()}`,
       ...(agent.currentTaskId ? { taskId: agent.currentTaskId } : {}),
       command: parsed.command,
+      executionContextKey: validationExecutionContext(agent.config.shell, agent.getEffectiveSandboxSetting?.() ?? agent.config.sandbox),
       cwd: agent.config.workspace,
       environmentProfile: buildEnvironmentProfile({
         shell: agent.config.shell,
@@ -1272,6 +1301,7 @@ function recordRunTestsValidationEvidence(
       durationMs: Math.max(0, receipt.durationMs ?? 0),
       ...(typeof parsed.exitCode === "number" ? { exitCode: parsed.exitCode } : {}),
       outcome: passed ? (filtered ? "partial" : "passed") : parsed.timedOut === true ? "timed_out" : "failed",
+      ...(parsed.timedOut === true ? { deadlineSecs: verifierTimeoutSecs(agent.config.verifierTimeoutSecs) } : {}),
       required: !filtered,
       repositoryId: fp.repositoryId,
       worktreePath: fp.workspacePath,
@@ -1336,8 +1366,31 @@ function recordPostEditDiffAndInvalidation(
   } catch {}
 }
 
+type CompletionObligationInput = Parameters<typeof completionObligationBlockers>[0];
+interface CompletionObligationAgent {
+  objective?: CompletionObligationInput["ledger"];
+  depth: number;
+  role: string;
+  config: { workspace: string };
+  candidateTracker: CompletionObligationInput["tracker"];
+  completionSummary?: unknown;
+  activeTurn?: { tddRed?: boolean };
+}
+
+function enforceCompletionObligations(agent: CompletionObligationAgent, toolName: string, receipt: ExecutionReceipt): ExecutionReceipt {
+  // RED records a failing verifier as its phase result before implementation.
+  if (agent.activeTurn?.tddRed) return receipt;
+  if (toolName !== "task_completed" || !receipt.success || !agent.objective ||
+      !(agent.depth === 0 || agent.role === "implementer" || agent.role === "tester")) return receipt;
+  const blockers = completionObligationBlockers({ ledger: agent.objective, workspace: agent.config.workspace, tracker: agent.candidateTracker });
+  if (!blockers.length) return receipt;
+  agent.completionSummary = undefined;
+  return { ...receipt, success: false, output: "", error: `Not complete: ${blockers.join("\n")}` };
+}
+
 export async function afterToolCall(agent: any, state: ExecutedToolCall): Promise<{ receipt: ExecutionReceipt; shouldExit: boolean }> {
-  const { call, currentStep, toolName, args, dispatch, receipt, diffTarget, before } = state;
+  const { call, currentStep, toolName, args, dispatch, diffTarget, before } = state;
+  let receipt = state.receipt;
   await agent.pluginManager.notifyToolResult(toolName, {
     success: receipt.success,
     output: receipt.output,
@@ -1348,7 +1401,7 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
     try {
       const parsed = JSON.parse(receipt.output || "{}");
       const verifierState = agent.verifierState();
-      if (verifierState && typeof parsed.command === "string" && parsed.command !== "none" && !parsed.noVerifier) {
+      if (verifierState && shouldRecordRunTestsAttempt(parsed)) {
         const rawOutput = typeof parsed.report === "string" ? parsed.report : (receipt.output || "");
         const hasExecuted = hasExecutedTests(rawOutput);
         const baselineTests = agent.changeBaseline?.tests;
@@ -1373,7 +1426,8 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
           isDeliverableBound,
           ...(judged ? { independent: judged !== "needs-copy" && judged.independent } : {}),
           filtered,
-          status: parsed.passed === true && receipt.success && hasExecuted ? "PASSED" : "FAILED",
+          status: runTestsAttemptStatus(parsed, receipt.success, hasExecuted),
+          ...(parsed.timedOut === true ? { deadlineSecs: verifierTimeoutSecs(agent.config.verifierTimeoutSecs) } : {}),
           ...(parsed.passed === true ? {} : { failedCheck: failedCheckFrom(`${rawOutput}\n${receipt.error ?? ""}`), ...attemptEvidence(`${rawOutput}\n${receipt.error ?? ""}`, typeof parsed.exitCode === "number" ? parsed.exitCode : undefined, { timedOut: parsed.timedOut === true, executorFailed: parsed.executorFailed === true }) }),
         }, undefined, rawOutput);
         recordRunTestsValidationEvidence(agent, parsed, receipt, rawOutput, hasExecuted, filtered);
@@ -1458,7 +1512,8 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
     receipt.output,
     receipt.error
   );
-  agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: receipt.success, output: receipt.output, error: receipt.error, ...(toolName === "spawn_subagent" ? { delegate: activeDelegate.get(agent)?.result } : {}) });
+  const childId = toolName === "spawn_subagent" ? activeDelegate.get(agent)?.childId : undefined;
+  agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: receipt.success, output: receipt.output, error: receipt.error, ...(childId ? { child_id: childId } : {}), ...(toolName === "spawn_subagent" ? { delegate: activeDelegate.get(agent)?.result } : {}) });
   if (receipt.success) agent.turnRemovedObservations.delete(observationKey(toolName, call.function.arguments));
 
   const shouldExit = toolName === "task_completed" && receipt.success;

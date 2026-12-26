@@ -19,6 +19,7 @@ import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { SessionManager } from "../src/session.js";
 import { startGateway, makeRepo, Reply } from "./helpers/fixtures.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
+import { withObservationDelivery, unseenTruncationNotice } from "../src/core/agent_support.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const fixture = JSON.parse(fs.readFileSync(path.join(here, "fixtures/nonprogress/incident_20261101_doctor.json"), "utf8"));
@@ -516,7 +517,11 @@ describe("recovery state continuity", () => {
       const result = await agent.compactNow(false);
       assert.equal(result.ok, true, result.message);
       // What compaction does to an output that does not fit: cut it, with Nexus's truncation marker. None is whole now.
-      for (const m of wholeReads(agent)) m.content = `${String(m.content).slice(0, 40)}\n[Nexus: output truncated to fit the context window; showed the first 40 of ${String(m.content).length} characters.]`;
+      for (const m of wholeReads(agent)) {
+        const original = String(m.content);
+        m.content = original.slice(0, 40) + unseenTruncationNotice(40, original.length);
+        withObservationDelivery(m, false);
+      }
       assert.equal(wholeReads(agent).length, 0, "precondition: no whole read of f.txt is in the conversation");
       assert.equal(recovery(agent).stage, "constrained");
       const ran = dispatchLog(agent);

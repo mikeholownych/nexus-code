@@ -42,3 +42,13 @@ test("the build writes the commit, its time, the branch and whether the source (
   assert.equal(fs.readFileSync(path.join(cli, "dist/build-info.json"), "utf8"), again, "deterministic for the same tree");
   assert.match(git("check-ignore", "dist/build-info.json"), /build-info\.json/, "not tracked");
 });
+
+test("smoke checks compare complete version tokens", () => {
+  const root = path.resolve(cli, "..");
+  for (const script of ["smoke-package.sh", "installer-smoke.sh"]) {
+    const contents = fs.readFileSync(path.join(root, "scripts", script), "utf8");
+    // The version is assigned first, so a failing launcher stops the script instead of being hidden by a pipeline.
+    assert.match(contents, /^REPORTED_VERSION=\$\("[^"\n]+" --version\)$/m);
+    assert.match(contents, /^\[ "\$\{REPORTED_VERSION%%\[\[:space:\]\]\*\}" = "\$\{VERSION#v\}" \]$/m);
+  }
+});

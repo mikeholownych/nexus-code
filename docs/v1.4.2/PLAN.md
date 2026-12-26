@@ -73,6 +73,8 @@ DR23–24 at 822e1b049 passed 36/36 runner and evaluator tests on each of Node 2
 
 ## Integrated delivery sequence
 
+**[IN_PROGRESS - codex] [owner: codex] RH-START, RH-BASELINE, RH-STREAM** Rebase recovery for startup and child-stream hardening. Bound MCP startup joins, preserve stream event integrity, and refuse to seed resume baselines from incomplete state. `RH-BASELINE` reports `CONFLICT_NO_BASELINE` when no valid baseline exists. Focused coverage is in `cli/test/rh_start.test.ts`, `cli/test/rh_baseline.test.ts`, `cli/test/rh_stream_child.test.ts` and `cli/test/stream_json.test.ts`.
+
 **[IN_PROGRESS - codex] [owner: codex] DR73 · D143, D144** from `b8f23fc22`, track I intake. Scope `core/src/bin/nexus_tui/live_state.rs`, `core/src/bin/nexus_tui/live.rs`, `core/src/bin/nexus_tui/live_view.rs` (queued notice regression), `cli/test/tui_multiline_e2e.test.ts`, `docs/v1.4.2/PLAN.md` and DR73 evidence. Preserve edited drafts, send unchanged confirmed input once and exit cleanly on queued quit.
 
 The stages describe when evidence becomes usable. Begin independent red fixtures and interface work early. Do not block a prototype on an unrelated issue. Keep integration prerequisites visible and never use a known unreliable path as its own oracle.

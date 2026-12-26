@@ -264,7 +264,14 @@ describe("PLAN-08 PR-8c: Persistence retention, GC, and indexed sessions (REQ-PE
       const res2 = await maybeRunDailyGc({ home: testHome });
       assert.equal(res2.status, "ran");
       assert.ok(res2.summary);
-      assert.ok(res2.summary.durationMs < 3000, "duration must stay bounded within budget");
+      // The budget bound is asserted on the pass's own record, not on wall-clock time, which a loaded host stretches.
+      // With records to scan: an empty home has nothing a deadline could cut off.
+      for (const kind of ["sessions", "tasks"]) {
+        fs.mkdirSync(path.join(testHome, ".nexus", kind), { recursive: true });
+        fs.writeFileSync(path.join(testHome, ".nexus", kind, "invented.json"), "{}");
+      }
+      const expired = await maybeRunDailyGc({ home: testHome, force: true, deadline: Date.now() - 1 });
+      assert.equal(expired.summary?.timedOut, true, "a pass past its deadline stops and says so");
 
       // 4. Immediate second run: already ran today
       const res3 = await maybeRunDailyGc({ home: testHome });

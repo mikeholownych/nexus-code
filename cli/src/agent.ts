@@ -52,7 +52,7 @@ import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
-import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy } from "./core/tool_groups.js";
+import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy, mcpGroupName, mcpGroupsTriggeredBy, mcpToolsNeedGroups, toolGroupOf } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
 import { credentialOriginOf, InferenceError, TokenCountError } from "./client.js";
 import { TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
@@ -92,7 +92,7 @@ import { TurnEvidence, TurnReason } from "./core/turn.js";
 import { isReadOnlyRole, ROLE_PROFILES, roleToolAllowList, roleToolDenyList, type AgentRole } from "./core/roles.js";
 import pc from "picocolors";
 import { untrustedWorkspaceExtensions } from "./workspace_trust.js";
-import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
+import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome, CompactionCommitError, CAPABILITY_TTL_MS, TOKEN_COUNT_COOLDOWN_MS, LOW_YIELD_COMPACTIONS_BEFORE_HOLD, NEXUS_RUNTIME_IDENTITY, ContextBudgetError, LedgerNotRetainedError, DurablePlanState, CanonicalDurableProvenance, CanonicalDurableSummary, canonicalDurableProvenance, REMOVED_OBSERVATION, REMOVED_UNSEEN, REMOVED_PARTIAL, REMOVED_CHANGED, REMOVED_RECORDED, REMOVED_UNRECORDED, REMOVED_CONDENSED, REMOVED_DROPPED, REMOVAL_PREFIXES, MEMORY_NOTES_BUDGET_CHARS, ARCHIVE_FOR_READING, boundMemoryNotes, FINDINGS_PREFIX, FINDINGS_NOTE_LIMIT, FINDINGS_BUDGET_CHARS, LEGACY_SHORTENED, FINDINGS_OUTGROWN, FINDINGS_INSTRUCTIONS, unseenTruncationNotice, withObservationDelivery, isTruncatedObservation, observationKey, labelSummaryBlocks, observationPresence, unreacquiredRemovals, LONG_RESPONSE_MS, truncatedReplyNotice, harnessNoteMessage, cutResponseNotice, outputDigest, withoutStepNotices, findingIdentity, shortenedFrom, withoutFindingId, recordedFindings, recordedFindingsState, recordedRetainedObservations, applyDetailBudget, normalizeMessageContent, externalInputsFingerprint, externalInputsContentIdentity, gitIndexIdentity, withPersistableEndpoints, RESUMED_WINDOW_REASON, auditCompactionsOnResume, RECOVERY_REFUSAL_PREFIX, describeArchiveRead, stepPosition, STATE_IDENTITY_BUDGET_MS, logAudit } from "./core/agent_support.js";
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
 import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
 import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
@@ -324,6 +324,13 @@ export class AutonomousAgent {
   private pluginManager: PluginManager;
   private securityManager: SecurityManager;
   private extensibilityInitialized: boolean = false;
+  /** A thrown startup attempt is terminal for this process until the managers are replaced. */
+  private extensibilityDegraded = false;
+  /** The turn already stopped waiting. Later turns must not wait again. */
+  private extensibilityJoinReleased = false;
+  private extensibilityGeneration = 0;
+  private extensibilityAttempt: Promise<void> | undefined;
+  private static readonly EXTENSIBILITY_JOIN_MS = 200;
   private activePlan: Array<{ name: string; status: string; detail?: string }> = [];
   private hasPendingModifications: boolean = false;
   /** Modified files tracked during the session/task for deliverable verification boundaries. */
@@ -1253,7 +1260,7 @@ export class AutonomousAgent {
       this.pluginManager = new PluginManager(workspace, { readOnly });
       if (this.flightRecorder) this.pluginManager.setFlightRecorder(this.flightRecorder);
     }
-    this.extensibilityInitialized = false;
+    this.resetExtensibilityAttempt();
     this.extensionPosture = { workspace, readOnly };
   }
 
@@ -1576,12 +1583,8 @@ export class AutonomousAgent {
     for (const definition of this.pluginManager.getCustomToolDefinitions()) add(definition, { kind: "plugin" });
   }
 
+  /** Slash commands and an explicit reload wait for the one attempt. A turn uses joinExtensibility. */
   public async initExtensibility(): Promise<void> {
-    if (this.disableExtensions) {
-      this.toolRegistry.unregisterExtensions();
-      this.extensibilityInitialized = true;
-      return;
-    }
     if (this.extensibilityInitialized) {
       // MCP servers and plugins can be added while the REPL is running. Refresh
       // the execution registry before each turn so newly advertised tools are
@@ -1589,24 +1592,105 @@ export class AutonomousAgent {
       this.syncExtensionCapabilities();
       return;
     }
+    await this.ensureExtensibilityAttempt();
+  }
+
+  /**
+   * The turn may spend at most 200ms waiting for plugins and MCP. The same attempt keeps running
+   * and is not started again.
+   */
+  public async joinExtensibility(budgetMs = AutonomousAgent.EXTENSIBILITY_JOIN_MS): Promise<void> {
+    if (this.disableExtensions || this.extensibilityInitialized) {
+      await this.initExtensibility();
+      return;
+    }
+    if (this.extensibilityDegraded || this.extensibilityJoinReleased) return;
+    const attempt = this.ensureExtensibilityAttempt();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      // Referenced on purpose. An unref'd timer does not keep the event loop
+      // alive, so a headless turn waiting on a hung connect exits before the
+      // budget elapses and the model call never starts.
+      timer = setTimeout(() => resolve("timeout"), budgetMs);
+    });
+    const winner = await Promise.race([attempt.then(() => "done" as const, () => "done" as const), timedOut]);
+    if (timer) clearTimeout(timer);
+    if (winner === "timeout") {
+      this.extensibilityJoinReleased = true;
+      const name = this.mcpManager.connectingServerName();
+      if (name) {
+        this.mcpManager.markJoinTimeout(name);
+        this.emitExtensibilityNotice(`MCP server ${name} did not connect (still connecting after ${budgetMs}ms). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
+      }
+    }
+  }
+
+  private resetExtensibilityAttempt(): void {
+    this.extensibilityGeneration += 1;
+    this.extensibilityInitialized = false;
+    this.extensibilityDegraded = false;
+    this.extensibilityJoinReleased = false;
+    this.extensibilityAttempt = undefined;
+  }
+
+  private ensureExtensibilityAttempt(): Promise<void> {
+    if (this.disableExtensions) {
+      this.toolRegistry.unregisterExtensions();
+      this.extensibilityInitialized = true;
+      return Promise.resolve();
+    }
+    if (this.extensibilityInitialized || this.extensibilityDegraded) return Promise.resolve();
+    if (!this.extensibilityAttempt) {
+      const generation = this.extensibilityGeneration;
+      this.extensibilityAttempt = this.runExtensibilityAttempt(generation);
+    }
+    return this.extensibilityAttempt;
+  }
+
+  private async runExtensibilityAttempt(generation: number): Promise<void> {
     try {
       await this.pluginManager.loadPlugins();
       await this.mcpManager.loadAndConnect();
+      if (generation !== this.extensibilityGeneration) return;
       this.syncExtensionCapabilities();
       this.extensibilityInitialized = true;
+      this.emitStartupProblems();
       const readOnly = this.isReadOnly();
       const skipped = untrustedWorkspaceExtensions(this.config.workspace, readOnly);
-      if (skipped.length && this.depth === 0) {
+      if (skipped.length) {
         const names = skipped.map((file) => path.relative(this.config.workspace, file)).join(", ");
         const text = readOnly
           ? `Workspace MCP servers and plugins are not loaded in read-only mode (${names}).`
           : `Workspace MCP servers and plugins are not loaded because this workspace is not trusted (${names}). Run \`nexus trust\` in it to allow them.`;
-        if (this.observer?.onNotice) this.observer.onNotice(text);
-        else console.warn(pc.yellow(text));
+        this.emitExtensibilityNotice(text);
       }
-    } catch {
-      // Ignore background extensibility init errors
+      if (this.extensibilityJoinReleased) {
+        const names = this.mcpManager.connectedServerNames();
+        if (names.length) this.emitExtensibilityNotice(`MCP server ${names.join(", ")} connected. Tools from it are available on the next turn.`);
+      }
+    } catch (err) {
+      if (generation !== this.extensibilityGeneration) return;
+      this.extensibilityDegraded = true;
+      const detail = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200);
+      this.emitExtensibilityNotice(`MCP server startup did not connect (${detail}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
     }
+  }
+
+  private emitStartupProblems(): void {
+    const { config, connects } = this.mcpManager.drainStartupProblems();
+    const lines = [
+      ...config,
+      ...connects.map((item) => `MCP server ${item.name} did not connect (${item.error}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`),
+    ];
+    if (!lines.length) return;
+    const fix = config.length ? " Fix the listed configuration entries." : "";
+    this.emitExtensibilityNotice(`${lines.join(" ")}${fix}`);
+  }
+
+  private emitExtensibilityNotice(text: string): void {
+    if (this.depth !== 0) return;
+    if (this.observer?.onNotice) this.observer.onNotice(text);
+    else console.warn(pc.yellow(text));
   }
 
   public getSkillManager(): SkillManager {
@@ -1914,10 +1998,50 @@ export class AutonomousAgent {
     };
   }
 
+  /** The group that offers a tool: a built-in group, or its MCP server's. */
+  public groupOfTool(name: string): string | undefined {
+    const server = this.mcpManager.getToolServer(name)?.serverName;
+    return toolGroupOf(name) ?? (server === undefined ? undefined : mcpGroupName(server));
+  }
+
+  /** Groups the operator's request turns on, including MCP servers it names. */
+  public groupsRequestedBy(text: string): string[] {
+    return [...groupsTriggeredBy(text), ...mcpGroupsTriggeredBy(text, this.mcpServerTools().keys())];
+  }
+
+  /** Connected MCP tools (qualified names) by server. */
+  public mcpServerTools(): Map<string, string[]> {
+    const servers = new Map<string, string[]>();
+    if (this.disableExtensions) return servers;
+    for (const { function: { name } } of this.mcpManager.getToolDefinitions()) {
+      const server = this.mcpManager.getToolServer(name)!.serverName;
+      servers.set(server, [...(servers.get(server) ?? []), name]);
+    }
+    return servers;
+  }
+
   /** The tools for a given enabled-group set (the estimate uses the set the prompt will enable). */
   private effectiveTools(enabled: ReadonlySet<string>): ToolDefinition[] {
     const owner = !this.isolatedReviewer && (this.depth === 0 || this.role === "implementer" || this.role === "tester");
     const posture = this.getCapabilityPosture();
+    const admits = (name: string): boolean => {
+      if (posture.roleAllows && !posture.roleAllows(name)) return false;
+      const cap = this.capabilityRegistry.getByToolName(name);
+      if (!cap) return !posture.readOnly;
+      return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
+    };
+    let mcpTools = this.disableExtensions ? [] : this.mcpManager.getToolDefinitions().filter((tool) => admits(tool.function.name));
+    const hiddenMcpGroups = new Map<string, string[]>();
+    // An agent without enable_tools (a role or delegated allow-list) could never reach a hidden tool, so it gets them all.
+    if (admits("enable_tools") && mcpToolsNeedGroups(mcpTools, this.contextLimit())) {
+      mcpTools = mcpTools.filter((tool) => {
+        const group = this.groupOfTool(tool.function.name);
+        if (!group || enabled.has(group)) return true;
+        const ownName = tool.function.name.slice(`mcp__${this.mcpManager.getToolServer(tool.function.name)!.serverName}__`.length);
+        hiddenMcpGroups.set(group, [...(hiddenMcpGroups.get(group) ?? []), ownName]);
+        return false;
+      });
+    }
     return this.toolRegistry.modelTools({
       enabledGroups: enabled,
       hasSkills: !this.disableExtensions && (this.skillManager?.listSkills().length ?? 0) > 0,
@@ -1927,13 +2051,9 @@ export class AutonomousAgent {
       offerRequirements: !this.isolatedReviewer && this.offersRequirements(),
       // Keep the retrieval capability out of normal requests unless masking is enabled.
       maskOutput: Boolean(this.toolOutputMaskThreshold),
-      extensions: this.disableExtensions ? [] : [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
-      admits: (name) => {
-        if (posture.roleAllows && !posture.roleAllows(name)) return false;
-        const cap = this.capabilityRegistry.getByToolName(name);
-        if (!cap) return !posture.readOnly;
-        return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
-      },
+      extensions: this.disableExtensions ? [] : [...mcpTools, ...this.pluginManager.getCustomToolDefinitions()],
+      hiddenMcpGroups,
+      admits,
     });
   }
 
@@ -1982,7 +2102,7 @@ export class AutonomousAgent {
     const reserves = this.getContextReserves();
     // Include the groups this prompt will enable inside the turn, so a prompt that triggers a tool group is not
     // estimated without that group's schema.
-    const enabled = new Set([...this.enabledToolGroups, ...groupsTriggeredBy(content)]);
+    const enabled = new Set([...this.enabledToolGroups, ...this.groupsRequestedBy(content)]);
     const estimatedPromptTokens = this.scaledBudget(messages, contextLimit, this.effectiveTools(enabled)).totalActiveTokens;
     return {
       estimatedPromptTokens,
@@ -2237,7 +2357,7 @@ export class AutonomousAgent {
   }
 
   /** Whether a passing, covering run of the discovered `command` is independent evidence of the change. */
-  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason"> {
+  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason" | "unclassifiedTestImports"> {
     return verifierDefinitionAtCaptureImpl.call(this, command, trustedDeliverables);
   }
 
@@ -2677,7 +2797,7 @@ export class AutonomousAgent {
     this.sessionDiff.setWorkspace(newWorkspace);
     this.engineeringReviewStore?.setWorkspace(newWorkspace);
     this.bridge.getConcurrencyCoordinator().setSessionId(this.sessionDiff.getSessionId());
-    this.extensibilityInitialized = false;
+    this.resetExtensibilityAttempt();
     this.setupSpineHandlers();
     this.resetConversation();
   }
@@ -5070,7 +5190,7 @@ export class AutonomousAgent {
       unseen.forEach(({ index, text }, position) => {
         const share = Math.min(text.length, Math.floor(remaining / (unseen.length - position)));
         remaining -= share;
-        if (share < text.length) selected.set(index, { ...source[index], content: `${text.slice(0, share)}${unseenTruncationNotice(share, text.length)}` });
+        if (share < text.length) selected.set(index, withObservationDelivery({ ...source[index], content: `${text.slice(0, share)}${unseenTruncationNotice(share, text.length)}` }, false));
       });
     }
     const orderedSelected = Array.from(selected.entries()).sort((left, right) => left[0] - right[0]);
@@ -6149,9 +6269,11 @@ export class AutonomousAgent {
     const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
 
     // Invariant prompt prefix optimization for local AI:
-    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama)
+    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama).
+    // No text to match, so every workspace gets the default edit example: matching the workspace path picked examples
+    // by the folder's name ("latest-app" contains "test").
     const nativeTools = this.client?.supportsNativeTools?.() ?? true;
-    const fewShotSection = `\n${selectRelevantFewShots(this.config.workspace, 2, { nativeTools })}\n`;
+    const fewShotSection = `\n${selectRelevantFewShots("", 1, { nativeTools })}\n`;
     const tddSection = this.config.tdd
       ? `\n### Test-Driven Development (RED-GREEN-REFACTOR) Protocol Enforced:
 1. PHASE 1 (RED): Before modifying any production code, author a reproduction test that asserts the desired behavior and verify that it FAILS.
@@ -6284,13 +6406,14 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       const result = await this.dispatchToolCallImpl(call, currentStep, actor, onConfirm);
       this.rememberToolObservationPaths(call, result.receipt);
       if (result.receipt.candidateMutated) this.duplicateReads?.reset();
-      else if (actor === "agent" && !result.receipt.success) this.duplicateReads?.failed(call);
+      else if (actor === "agent") this.duplicateReads?.settle(call, result.receipt.success, result.receipt.output ?? "");
       this.safeEndTraceSpan(span, result.receipt.success ? "ok" : "error", {
         "nexus.tool.success": result.receipt.success,
         "nexus.tool.duration_ms": result.receipt.durationMs,
       });
       return result;
     } catch (error) {
+      if (actor === "agent") this.duplicateReads?.failed(call);
       this.safeEndTraceSpan(span, "error", { "nexus.tool.success": false });
       throw error;
     }
@@ -6710,6 +6833,16 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     // plans without writing. A role that can write (implementer, tester, failure_debugger) is never exempt.
     const nonMutatingTeamRole = this.role === "architect" || (isReadOnlyRole(this.role) && this.isReadOnly());
     return !this.runningAsSubagent && !nonMutatingTeamRole && Boolean(this.config.authoritativeVerifierCommand?.trim());
+  }
+
+  /** Whether a plain-text ending would leave this turn's own edits unjudged although task_completed could run a verifier. */
+  private finalTextLeavesEditsUnchecked(): boolean {
+    return Boolean(this.config.continuation?.maxCompletionNudges) &&
+      this.hasPendingModifications && this.turnMutations > 0 &&
+      !this.runningAsSubagent && !this.isReadOnly() &&
+      !this.config.dryRun && !this.config.diagnosticRun && !this.config.operationVerificationOwned &&
+      !(this.objective && blockedRequirements(this.objective).length) &&
+      Boolean(this.config.authoritativeVerifierCommand?.trim() || discoverVerifier(this.config.workspace));
   }
 
   /** Whether workspace content differs from how this turn found it (D-04); "unknown" when either state is unknown. */

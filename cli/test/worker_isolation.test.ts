@@ -171,7 +171,7 @@ describe("the native worker inside the sandbox", { skip: SKIP }, () => {
 
   test("the worker and its children end with the CLI: no sandbox process survives shutdown", async () => {
     const b = bridge("bwrap");
-    const command = await sh(b, "sleep 31337", { background: true });
+    const command = await sh(b, "sleep 31337", { background: true, service_name: "isolation-test" });
     const pgid = `${command.stdout}\n${command.stderr}`.match(/\bpgid\s+(\d+)\b/)?.[1];
     assert.ok(pgid, `the runner returned the background process-group id: ${JSON.stringify(command)}`);
     const worker = (b as any).channels.primary.process as { pid?: number; once: (event: string, callback: () => void) => void; kill: (signal: NodeJS.Signals) => void } | null;

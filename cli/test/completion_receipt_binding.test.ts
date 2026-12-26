@@ -39,6 +39,7 @@ test("task completion receipt hashes the actual verifier output", { timeout: 90_
   const gateway = await startGateway(() => ({
     kind: "tools",
     calls: [
+      { name: "read_file", args: { path: "math.js" } },
       { name: "write_file", args: { path: "math.js", content: "exports.add = (a, b) => a + b;\n", overwrite: true } },
       { name: "task_completed", args: { summary: "Implemented and verified addition." } },
     ],

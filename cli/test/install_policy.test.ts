@@ -317,3 +317,38 @@ for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
     assert.equal(spawnSync(f.link, ["--version"], { encoding: "utf8" }).stdout, "1.2.3 fixture\n");
   });
 }
+
+test("installer checks complete reported versions and platform identity", () => {
+  assert.match(source, /PACKAGE_VERSION_REPORTED" = "\$NORMALIZED_VERSION"/);
+  assert.match(source, /asset\?\.archive === archive && asset\.os === platformOs && asset\.arch === platformArch/);
+  assert.match(source, /"cli", "core", "tui", "harness"/);
+});
+
+test("embedded installer validator rejects invalid compatibility metadata", () => {
+  const anchor = source.indexOf('const [file, version, archive, platformKey, platformOs, platformArch]');
+  assert.ok(anchor > 0);
+  const start = source.lastIndexOf('const fs = require("node:fs");', anchor);
+  const end = source.indexOf("\nNODE", anchor);
+  assert.ok(start >= 0 && end > start);
+  const validator = source.slice(start, end);
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-compat-test-"));
+  const file = path.join(dir, "compatibility.json");
+  const valid = {
+    schemaVersion: 1, product: "nexus-code", version: "1.0.0", revision: "abcdef0",
+    builtAt: "2026-01-01T00:00:00Z",
+    platforms: { "linux-x86_64": { os: "linux", arch: "x86_64", archive: "nexus-linux-x86_64-v1.0.0.tar.gz", libc: "glibc-2.35" } },
+    components: { cli: "1.0.0", core: "1.0.0", tui: "1.0.0", harness: "1.0.0" },
+    compatibility: { configSchemaVersion: 1, stateSchemaVersion: 1, minSupportedConfigVersion: 0, minSupportedStateVersion: 0 },
+  };
+  const check = (value: unknown) => {
+    fs.writeFileSync(file, JSON.stringify(value));
+    return spawnSync(process.execPath, ["-", file, "v1.0.0", "nexus-linux-x86_64-v1.0.0.tar.gz", "linux-x86_64", "linux", "x86_64"], { input: validator, encoding: "utf8", env: { ...process.env, HOME: dir } }).status;
+  };
+  try {
+    assert.equal(check(valid), 0);
+    assert.notEqual(check({ ...valid, platforms: { ...valid.platforms, unknown: valid.platforms["linux-x86_64"] } }), 0);
+    assert.notEqual(check({ ...valid, platforms: { "linux-x86_64": { ...valid.platforms["linux-x86_64"], libc: 7 } } }), 0);
+    assert.notEqual(check({ ...valid, components: { ...valid.components, core: "2.0.0" } }), 0);
+    assert.notEqual(check({ ...valid, compatibility: { ...valid.compatibility, minSupportedStateVersion: -1 } }), 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

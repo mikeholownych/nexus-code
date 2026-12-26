@@ -62,7 +62,10 @@ export function expandImports(rootFile: string, content: string, workspace: stri
 
   const expandSegment = (segment: string, dir: string, depth: number): string =>
     segment.replace(IMPORT_TOKEN, (match: string, lead: string, raw: string) => {
-      const rel = raw.replace(/[.,;:]+$/, "");
+      // A backwards scan: /[.,;:]+$/ backtracks quadratically over a long punctuation run followed by another character.
+      let end = raw.length;
+      while (end > 0 && ".,;:".includes(raw[end - 1])) end--;
+      const rel = raw.slice(0, end);
       const trailing = raw.slice(rel.length);
       if (!rel.includes(".") && !rel.includes("/")) return match;
       if (depth >= MAX_IMPORT_DEPTH) return match;

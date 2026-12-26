@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
+import { unreacquiredRemovals } from "../src/core/agent_support.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { SidecarServer } from "../src/sidecar.js";
@@ -73,9 +74,13 @@ test("an interrupted durable researcher plan update does not become carried work
     await resumed.recoverFromTaskState(first.getTaskId());
     assert.equal(resumed.hasUnverifiedChanges(), false, "recovery must not restore workspace-verification debt from update_plan");
 
+    const restored = (resumed as unknown as { messages: Parameters<typeof unreacquiredRemovals>[0] }).messages;
+    assert.equal(unreacquiredRemovals(restored).size, 0, "the complete plan receipt was retained");
+    assert.ok(restored.some(m => m.role === "tool" && m.name === "update_plan" &&
+      (m as { observationComplete?: boolean }).observationComplete === true));
     const completed = await resumed.runTurn("Finish the read-only research task.", undefined, { resume: true, step: true });
     assert.equal(completed.outcome, "NOT_REQUIRED");
-    assert.equal(completed.unverifiedChangesPending, false);
+    assert.equal(completed.unverifiedChangesPending, false, "no workspace changes were carried");
     const workspaceFiles = fs.readdirSync(repo).filter((entry) => entry !== ".git");
     assert.deepEqual(workspaceFiles, ["base.txt"], "read-only researcher leaves the workspace unchanged");
   } finally {

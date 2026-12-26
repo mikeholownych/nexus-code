@@ -33,7 +33,7 @@ const cfg = (endpoint: string, workspace: string, extra: Partial<HarnessConfig> 
 });
 const write = (name: string, content: string): Reply => ({
   kind: "tools",
-  calls: [{ name: "write_file", args: { path: name, content, overwrite: true } }],
+  calls: [{ name: "read_file", args: { path: name } }, { name: "write_file", args: { path: name, content, overwrite: true } }],
 });
 const done: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] };
 
@@ -208,7 +208,7 @@ describe("type-check as verifier evidence: agent level", () => {
     const { turn, ledger } = await run({ "tsconfig.json": TSCONFIG, "types.ts": TYPES_OK }, { steps });
     const skipped = ledger?.filter((a) => a.status === "SKIPPED_UNCHANGED_INPUTS") ?? [];
     assert.equal(skipped.length, 1);
-    assert.match(skipped[0].command, /tsc --noEmit/);
+    assert.equal(skipped[0].command, "npm test", "the unchanged workspace skips the repeated verifier");
     assert.equal(ledger?.filter((a) => /tsc --noEmit/.test(a.command) && a.status === "FAILED").length, 1);
     const failed = ledger?.find((a) => /tsc --noEmit/.test(a.command) && a.status === "FAILED");
     assert.equal(failed?.classification, "CANDIDATE_FAILED");

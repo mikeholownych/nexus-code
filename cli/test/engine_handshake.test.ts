@@ -182,6 +182,7 @@ require("node:readline").createInterface({ input: process.stdin }).on("line", li
         activeBridges.push(bridge);
         const file = path.join(ws, "partial.txt");
         fs.writeFileSync(file, "peer");
+        bridge.getConcurrencyCoordinator().recordRead("partial.txt"); // the caller has read the file it changes
         const args = tool === "write_file"
           ? { path: "partial.txt", content: "peer2", overwrite: true }
           : { path: "partial.txt", old_content: "peer", new_content: "peer2" };

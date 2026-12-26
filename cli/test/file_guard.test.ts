@@ -105,3 +105,16 @@ test("a failed close does not prevent releasing the remaining guards", () => fix
   assert.ok(reacquired);
   releaseFileGuard(reacquired);
 }));
+
+// #1637: other processes release and reacquire at once, so the lock is free only briefly. A waiter that looks
+// once every 50 ms can miss every one of those windows and report a busy store.
+test("a waiter takes a lock that is free only briefly between holders", () => fixture(root => {
+  const started = Date.now();
+  const lock = () => {
+    const phase = (Date.now() - started) % 50;
+    if (phase < 20 || phase >= 32) throw Object.assign(new Error("held"), { code: "EWOULDBLOCK" });
+  };
+  const guard = acquireFileGuard(path.join(root, "guard"), { waitMs: 1000, lock });
+  assert.ok(guard, "the free window was never observed");
+  releaseFileGuard(guard);
+}));
