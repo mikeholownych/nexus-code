@@ -7,6 +7,7 @@ import { operatorSetting } from "./client.js";
 import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFlag } from "./sandbox_network.js";
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
+import { recordBubblewrapProbeError, sandboxHelp, sandboxRefusalText } from "./sandbox_guidance.js";
 import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
 import { fileURLToPath } from "node:url";
 
@@ -635,7 +636,7 @@ export function sandboxStartupRefusal(requested: SandboxMode | boolean | string,
     ? requested as SandboxMode
     : "auto";
   if (available ?? isSandboxAvailable(mode)) return undefined;
-  return `Cannot start a Nexus session: no enforcing sandbox engine is available for ${mode}. Install the platform sandbox or explicitly pass --sandbox none to run unconfined.`;
+  return sandboxRefusalText(sandboxHelp(mode));
 }
 
 /** `candidate` is `root` or below it. A first segment that merely starts with two dots (`..hid`) is inside. */
@@ -888,6 +889,24 @@ function appendReadOnlyRuntime(args: string[], knownDirectories: Set<string>): s
   return npmNodePath;
 }
 
+/**
+ * The container engine's control sockets to mask, each by its real path and once. `/var/run` is a symlink to `/run` on
+ * current distributions, and bwrap cannot create a mount point through it, so masking both names made every sandboxed
+ * command fail while Docker was running. Masking the real path covers the symlinked name too.
+ */
+export function containerControlSockets(candidates: readonly string[] = ["/run/docker.sock", "/var/run/docker.sock"]): string[] {
+  const found = new Set<string>();
+  for (const candidate of candidates) {
+    try {
+      const real = fs.realpathSync(candidate);
+      if (fs.lstatSync(real).isSocket()) found.add(real);
+    } catch {
+      // Not present.
+    }
+  }
+  return [...found];
+}
+
 /** Exercise the actual mount boundary, not just the presence of a binary. */
 export function probeBwrapSandbox(dependencies: {
   resolveTrustedBwrap?: () => string | undefined;
@@ -899,6 +918,7 @@ export function probeBwrapSandbox(dependencies: {
   if (!resolveTrustedBwrap() || !bwrapAvailable()) return false;
   let root: string | undefined;
   let probe: SandboxedCommandResult | undefined;
+  recordBubblewrapProbeError(undefined);
   try {
     const createProbeRoot = dependencies.createProbeRoot ?? (() => fs.mkdtempSync(path.join(os.homedir(), ".nexus-bwrap-probe-")));
     root = createProbeRoot();
@@ -907,12 +927,18 @@ export function probeBwrapSandbox(dependencies: {
     fs.mkdirSync(workspace);
     fs.writeFileSync(outside, "protected");
     probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
-    if (!probe.sandboxed) return false;
+    if (!probe.sandboxed) {
+      recordBubblewrapProbeError(probe.denial?.reason ?? probe.warning);
+      return false;
+    }
     if (!probe.argv?.length) return false;
-    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: probe.seccompFd === undefined ? "ignore" : ["ignore", "ignore", "ignore", probe.seccompFd], timeout: 5000 });
+    execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: ["ignore", "ignore", "pipe", ...(probe.seccompFd === undefined ? [] : [probe.seccompFd])], timeout: 5000 });
     return fs.readFileSync(outside, "utf8") === "protected"
       && fs.readFileSync(path.join(workspace, "probe.txt"), "utf8") === "writable";
-  } catch {
+  } catch (error) {
+    // Kept for the operator: "the sandbox does not work" without bwrap's own reason cannot be acted on.
+    const { stderr, message } = error as Error & { stderr?: Buffer };
+    recordBubblewrapProbeError(String(stderr ?? "").trim() || message);
     return false;
   } finally {
     try { probe?.cleanup?.(); } catch { /* best-effort probe cleanup */ }
@@ -1450,13 +1476,7 @@ export function wrapSandboxedCommand(
       if (typeof process.getuid === "function" && fs.existsSync(`/run/user/${process.getuid()}`)) {
         bwrapArgs.push("--tmpfs", `/run/user/${process.getuid()}`);
       }
-      for (const socket of ["/run/docker.sock", "/var/run/docker.sock"]) {
-        try {
-          if (fs.lstatSync(socket).isSocket()) bwrapArgs.push("--ro-bind", "/dev/null", socket);
-        } catch {
-          // Not present.
-        }
-      }
+      for (const socket of containerControlSockets()) bwrapArgs.push("--ro-bind", "/dev/null", socket);
       // HOME=/ means the host root remains visible read-only in this profile. If
       // Nexus credentials already exist there, mask them before binding a workspace.
       if (userHome === "/" && fs.existsSync("/.config/nexus")) bwrapArgs.push("--tmpfs", "/.config/nexus");
