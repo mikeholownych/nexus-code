@@ -7,7 +7,9 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import http from "node:http";
+import os from "node:os";
 import { parseResponsesResponse, responsesStreamParser } from "../src/protocols/openai_responses.js";
+import { UsageLedger } from "../src/usage.js";
 import { connectionOf } from "../src/model_catalog.js";
 import { LocalLlmClient } from "../src/client.js";
 
@@ -152,6 +154,59 @@ test("stream parser captures delta.reasoning_content and delta.reasoning (REQ-PR
   }
 });
 
+test("only affirmative completion evidence completes a Responses reply (DR22/D38)", () => {
+  const output = [{ type: "message", content: [{ type: "output_text", text: "partial" }] }];
+  const parse = (extra: object) => parseResponsesResponse({ output, ...extra }, "openai", false).finish;
+  assert.equal(parse({ status: "completed", error: null, incomplete_details: null }), "stop");
+  for (const status of [undefined, "queued", "in_progress", "cancelled", "something_new"]) {
+    assert.equal(parse({ status }), "incomplete", String(status));
+  }
+  assert.equal(parse({ status: "incomplete" }), "incomplete", "incomplete without a reason");
+  assert.throws(() => parse({ status: "failed", error: { message: "boom" } }), /Response failed: boom/);
+  assert.throws(() => parse({ status: "completed", error: { message: "boom" } }), /Response failed: boom/);
+  assert.throws(() => parse({ status: "completed", incomplete_details: { reason: "max_output_tokens" } }), /inconsistent/);
+});
+
+test("a Responses stream's terminal event is not overridden or contradicted by its nested status (DR22/D38)", () => {
+  const output = [{ type: "message", content: [{ type: "output_text", text: "partial" }] }];
+  const run = (type: string, response: object | undefined) => {
+    const parser = responsesStreamParser("openai", false);
+    parser.event(undefined, { type: "response.output_item.done", output_index: 0, item: output[0] });
+    parser.event(undefined, { type, ...(response ? { response } : {}) });
+    return parser.result();
+  };
+  // The completed-output fallback: an empty final output is filled from the done items.
+  assert.equal(run("response.completed", { status: "completed", output: [] }).text, "partial");
+  assert.equal(run("response.completed", { output }).finish, "stop", "the event name is completion evidence");
+  assert.equal(run("response.incomplete", undefined).finish, "incomplete");
+  assert.equal(run("response.incomplete", { output }).finish, "incomplete");
+  assert.equal(run("response.incomplete", { output, status: "completed" }).finish, "incomplete");
+  assert.equal(run("response.incomplete", { output, incomplete_details: { reason: "max_output_tokens" } }).finish, "length");
+  assert.equal(run("response.incomplete", { output, incomplete_details: { reason: "content_filter" } }).finish, "refusal");
+  for (const status of ["incomplete", "cancelled", "in_progress", "queued", "something_new"]) {
+    assert.throws(() => run("response.completed", { output, status }), /inconsistent/, status);
+  }
+  assert.throws(() => run("response.completed", { output, incomplete_details: { reason: "content_filter" } }), /inconsistent/);
+  assert.throws(() => run("response.completed", { output, status: "failed", error: { message: "boom" } }), /Response failed: boom/);
+  assert.throws(() => run("response.incomplete", { output, status: "failed", error: { message: "boom" } }), /Response failed: boom/);
+});
+
+test("a Responses reply without completion evidence yields no successful receipt (DR22/D38)", async () => {
+  const srv = await server((_req, _body, res) => {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ id: "r1", status: "in_progress", output: [{ type: "message", content: [{ type: "output_text", text: "partial" }] }] }));
+  });
+  try {
+    UsageLedger.resetGlobal();
+    const client = new LocalLlmClient({ endpoint: srv.url, model: "gpt-test", provider: "openai", apiKey: "sk-test", workspace: os.tmpdir(), maxSteps: 1 } as any);
+    await assert.rejects(client.chatCompletion([{ role: "user", content: "hi" }], []), (e: any) => e.kind === "stream_incomplete");
+    assert.deepEqual(UsageLedger.global().all().map((r) => r.outcome), ["failed"]);
+  } finally {
+    UsageLedger.resetGlobal();
+    await srv.close();
+  }
+});
+
 test("Responses stream refusal delta is not forwarded as a token and ends as refusal", () => {
   const forwarded: string[] = [];
   const p = responsesStreamParser("openai", false, (t) => forwarded.push(t));
@@ -236,6 +291,25 @@ test("Responses stream refusal beats a function call and an incomplete reason, w
     assert.equal(r.text, "nope", status);
   }
 });
+
+test("a refusal part beats an output-limit status, and a stream refusal beats completed-item fallback tool calls (DR22 review)", () => {
+  const nonStream = parseResponsesResponse({
+    status: "incomplete",
+    incomplete_details: { reason: "max_output_tokens" },
+    output: [{ type: "message", content: [{ type: "refusal", refusal: "no" }] }],
+  }, "openai", false);
+  assert.equal(nonStream.finish, "refusal");
+  assert.equal(nonStream.text, "no");
+
+  const p = responsesStreamParser("openai", false);
+  p.event("", { type: "response.refusal.delta", delta: "no" });
+  p.event("", { type: "response.output_item.done", output_index: 0, item: { type: "function_call", call_id: "c1", name: "run_command", arguments: "{}", status: "completed" } });
+  p.event("", { type: "response.completed", response: { status: "completed", output: [] } });
+  const r = p.result();
+  assert.equal(r.finish, "refusal");
+  assert.equal(r.message.tool_calls, undefined);
+});
+
 
 test("a refusal in a completed content part or message item latches without any delta, against a tool-only final (DR21 review)", () => {
   const call = { type: "function_call", call_id: "c1", name: "run_command", arguments: "{}", status: "completed" };

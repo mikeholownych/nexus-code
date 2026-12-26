@@ -588,6 +588,23 @@ describe("OpenAI Responses adapter", () => {
     } finally { await m.close(); }
   });
 
+  test("partial text on a truncated or unfinished Responses stream never carries a secret (DR22 review)", async () => {
+    const SECRET = "partial sk-ant-api03-AAAABBBBCCCCDDDDEEEE and Bearer abcdefghijklmnop1234567890";
+    const leaky = (v: unknown) => /sk-ant-api03-AAAA|abcdefghijklmnop1234567890/.test(JSON.stringify(v));
+    const m = await mock((_s, res, n) => sendSse(res, n === 1
+      ? r.text(SECRET) + r.completed([{ type: "message", content: [{ type: "output_text", text: SECRET }] }], "incomplete", { incomplete_details: { reason: "max_output_tokens" } })
+      : r.text(SECRET)));
+    try {
+      const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`));
+      const a = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(a.kind, "output_truncated");
+      assert.equal(leaky(a.partialText) || leaky(a.message), false, "truncated: partial text redacted");
+      const b = await rejects(client.chatCompletionStream(msgs, TOOLS, undefined));
+      assert.equal(b.kind, "stream_incomplete");
+      assert.equal(leaky(b.partialText) || leaky(b.message), false, "unfinished: partial text redacted");
+    } finally { await m.close(); }
+  });
+
   test("encrypted reasoning items are owner-scoped: replayed to the same model, never to another provider", async () => {
     const reasoning = { type: "reasoning", id: "rs_1", encrypted_content: "ENC-abc", summary: [] };
     const call = { type: "function_call", call_id: "call_1", name: "read_file", arguments: "{}", status: "completed" };
