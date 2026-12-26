@@ -34,6 +34,7 @@ export const UNIT_FILES = [
   "test/rules_discovery.test.ts",
   "test/rules_config.test.ts",
   "test/rules_resolution.test.ts",
+  "test/project_rules_imports.test.ts",
   "test/rules_imports.test.ts",
   "test/rules_scope.test.ts",
   "test/goal_options.test.ts",
