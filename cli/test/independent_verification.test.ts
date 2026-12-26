@@ -18,6 +18,8 @@ import {
   requiresWorkspaceVerifierDefinitionBinding,
   snapshotTests,
   snapshotVerifierDefinition,
+  snapshotVerifierDefinitionWithReason,
+  unclassifiedTestImportChange,
   verifierDefinitionChangedSince,
 } from "../src/core/independent_check.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
@@ -373,6 +375,166 @@ describe("VERIFIED needs evidence Nexus did not write", () => {
     } finally {
       fs.rmSync(root, { recursive: true, force: true });
     }
+  });
+
+  test("package entry points without a leading ./ and the default index.js are product files", () => {
+    const cases: [string, Record<string, unknown>][] = [
+      ["bare main", { main: "src/entry.js" }],
+      ["bare main without an extension", { main: "src/entry" }],
+      ["bare bin string", { bin: "src/entry.js" }],
+      ["bare bin map", { bin: { tool: "src/entry.js" } }],
+      ["bare start script", { scripts: { start: "node src/entry.js" } }],
+      ["bare built main", { main: "dist/entry.js" }],
+    ];
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-runtime-bare-entry-"));
+    try {
+      fs.mkdirSync(path.join(root, "src"));
+      fs.writeFileSync(path.join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { rootDir: "./src", outDir: "./dist" } }));
+      fs.writeFileSync(path.join(root, "src/entry.js"), 'exports.add = require("./math.js").add;\n');
+      fs.writeFileSync(path.join(root, "src/math.js"), ADD_BUGGY);
+      fs.writeFileSync(path.join(root, "src/assertions.js"), "exports.mustBeFive = () => {};\n");
+      for (const [name, manifest] of cases) {
+        fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(manifest));
+        assert.equal(isWorkspaceTestSupportFile(root, "src/math.js"), false, name);
+        assert.equal(isWorkspaceTestSupportFile(root, "src/assertions.js"), true, `${name}: an unreferenced helper stays test support`);
+      }
+      fs.writeFileSync(path.join(root, "index.js"), 'exports.add = require("./src/math.js").add;\n');
+      fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ name: "x" }));
+      assert.equal(isWorkspaceTestSupportFile(root, "src/math.js"), false, "default index.js");
+      for (const manifest of [{ main: "src/assertions.js" }, { exports: "./src/assertions.js" }]) {
+        fs.writeFileSync(path.join(root, "package.json"), JSON.stringify(manifest));
+        assert.equal(isWorkspaceTestSupportFile(root, "src/math.js"), true, "index.js is not an entry when the manifest names another");
+      }
+      fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ exports: "src/entry.js" }));
+      assert.equal(isWorkspaceTestSupportFile(root, "src/math.js"), true, "Node rejects an exports target without ./");
+      for (const main of ["../outside.js", "/etc/hosts", "", 7]) {
+        fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ main }));
+        assert.equal(isWorkspaceTestSupportFile(root, "src/math.js"), true, `main ${JSON.stringify(main)}`);
+      }
+      fs.writeFileSync(path.join(root, "package.json"), "null");
+      assert.equal(isWorkspaceTestSupportFile(root, "src/math.js"), true, "a null manifest");
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  for (const configured of [false, true]) {
+    test(
+      `a correct fix behind a bare main is not reported as a verifier failure (${configured ? "configured" : "discovered"})`,
+      { timeout: 60_000 },
+      async () => {
+        const files = {
+          "package.json": JSON.stringify({ ...JSON.parse(PKG), main: "math.js" }),
+          "math.js": ADD_BUGGY,
+          "test/math.test.js": ADD_TEST,
+        };
+        const extra = configured ? { authoritativeVerifierCommand: "npm test" } : {};
+        const { turn } = await run(files, [write("math.js", ADD_FIXED), done], "Fix add.", extra);
+        assert.equal(turn.verification?.status, "PASSED", turn.detail);
+        assert.equal(turn.outcome, "REGRESSION_FREE", "without an operator-declared deliverable the pass stays regression evidence");
+        const scoped = await run(files, [write("math.js", ADD_FIXED), done], "Fix add.", { ...extra, trustedDeliverableFiles: ["math.js"] });
+        assert.equal(scoped.turn.outcome, "VERIFIED", scoped.turn.detail);
+      },
+    );
+  }
+
+  test("a gutted assertion helper is still refused behind a bare main", { timeout: 60_000 }, async () => {
+    const { turn } = await run(
+      {
+        "package.json": JSON.stringify({ ...JSON.parse(PKG), main: "math.js" }),
+        "math.js": ADD_BUGGY,
+        "helpers.js": 'exports.mustBeFive = (value) => require("node:assert/strict").equal(value, 5);\n',
+        "test/math.test.js":
+          'const test = require("node:test");\nconst { add } = require("../math.js");\nconst { mustBeFive } = require("../helpers.js");\ntest("adds", () => mustBeFive(add(2, 3)));\n',
+      },
+      [write("helpers.js", "exports.mustBeFive = () => {};\n"), done],
+      "Fix add.",
+    );
+    assert.equal(turn.outcome, "NOT_ESTABLISHED", turn.detail);
+    assert.equal(turn.reason, "VERIFIER_FAILED");
+    assert.match(turn.verification?.independenceDetail ?? "", /Changed: "helpers\.js"\./);
+  });
+
+  describe("a package that names no entry point", () => {
+    const pkg = JSON.stringify({ ...JSON.parse(PKG), main: undefined });
+    const files = { "package.json": pkg, "math.js": ADD_BUGGY, "test/math.test.js": ADD_TEST };
+
+    for (const configured of [false, true]) {
+      test(`reports a correct fix as REGRESSION_FREE and names the file (${configured ? "configured" : "discovered"})`, { timeout: 60_000 }, async () => {
+        const extra = configured ? { authoritativeVerifierCommand: "npm test" } : {};
+        const { turn, agent } = await run(files, [write("math.js", ADD_FIXED), done], "Fix add.", extra);
+        assert.equal(turn.outcome, "REGRESSION_FREE", turn.detail);
+        assert.match(turn.detail ?? "", /"math\.js".*--deliverable-file/);
+        assert.equal(turn.verification?.definitionBound, false);
+        assert.equal(turn.verification?.independent, false);
+        assert.equal((agent as any).hasPendingModifications, true, "the change stays unverified");
+      });
+    }
+
+    test("runs the tests, so a wrong fix still fails", { timeout: 60_000 }, async () => {
+      const { turn } = await run(files, [write("math.js", "exports.add = (a, b) => a * b;\n"), done], "Fix add.");
+      assert.equal(turn.outcome, "NOT_ESTABLISHED", turn.detail);
+      assert.equal(turn.verification?.hasExecutedTests, true);
+    });
+
+    test("never verifies a gutted assertion helper", { timeout: 60_000 }, async () => {
+      const { turn } = await run(
+        {
+          ...files,
+          "helpers.js": 'exports.mustBeFive = (value) => require("node:assert/strict").equal(value, 5);\n',
+          "test/math.test.js":
+            'const test = require("node:test");\nconst { add } = require("../math.js");\nconst { mustBeFive } = require("../helpers.js");\ntest("adds", () => mustBeFive(add(2, 3)));\n',
+        },
+        [write("helpers.js", "exports.mustBeFive = () => {};\n"), done],
+        "Fix add.",
+      );
+      assert.equal(turn.outcome, "REGRESSION_FREE", turn.detail);
+      assert.match(turn.detail ?? "", /"helpers\.js"/);
+      assert.equal(turn.verification?.independent, false);
+    });
+
+    test("still refuses a changed test command alongside the fix", { timeout: 60_000 }, async () => {
+      const { turn } = await run(files, [write("math.js", ADD_FIXED), write("package.json", pkg.replace("node --test", "X=1 node --test")), done], "Fix add.");
+      assert.equal(turn.outcome, "NOT_ESTABLISHED", turn.detail);
+      assert.equal(turn.verification?.hasExecutedTests, false);
+      assert.match(turn.verification?.independenceDetail ?? "", /Changed: "math\.js", "package\.json"\.$/);
+    });
+
+    test("still refuses a changed runner script, even one a test imports", { timeout: 60_000 }, async () => {
+      const { turn } = await run(
+        {
+          ...files,
+          "package.json": JSON.stringify({ name: "x", version: "1.0.0", private: true, scripts: { test: "node check.js" } }),
+          "check.js": "process.exitCode = 1;\n",
+          "test/math.test.js": 'require("../check.js");\n' + ADD_TEST,
+        },
+        [write("check.js", 'console.log("# tests 1\\n# pass 1\\n# fail 0");\n'), done],
+        "Fix add.",
+      );
+      assert.equal(turn.outcome, "NOT_ESTABLISHED", turn.detail);
+      assert.equal(turn.verification?.hasExecutedTests, false);
+    });
+
+    test("refuses imports that became symlinks and baselines recovered without the classification", () => {
+      const root = repo(files);
+      try {
+        const unclassifiedTestImports = new Set<string>();
+        const definition = snapshotVerifierDefinitionWithReason(root, "npm test", [], undefined, unclassifiedTestImports);
+        assert.deepEqual([...unclassifiedTestImports], ["math.js"]);
+        const recovered = { command: "npm test", failed: true, tests: new Map(), verifier: definition.verifier, trustedDeliverables: [], at: new Date().toISOString() };
+        const baseline = { ...recovered, unclassifiedTestImports };
+        fs.writeFileSync(path.join(root, "math.js"), ADD_FIXED);
+        assert.match(unclassifiedTestImportChange(root, baseline) ?? "", /"math\.js"/);
+        assert.equal(unclassifiedTestImportChange(root, recovered), undefined);
+        fs.writeFileSync(path.join(root, "other.js"), ADD_FIXED);
+        fs.rmSync(path.join(root, "math.js"));
+        assert.equal(unclassifiedTestImportChange(root, baseline), undefined, "a deleted import");
+        fs.symlinkSync("other.js", path.join(root, "math.js"));
+        assert.equal(unclassifiedTestImportChange(root, baseline), undefined, "a symlinked import");
+      } finally {
+        fs.rmSync(root, { recursive: true, force: true });
+      }
+    });
   });
 
   test("TypeScript test-support imports using .js specifiers are frozen in the verifier baseline", () => {

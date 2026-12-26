@@ -256,8 +256,10 @@ export async function captureChangeBaselineImpl(this: any, confirmHandler?: Conf
   }
 }
 
-export function verifierDefinitionAtCaptureImpl(this: any, command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason"> {
-  const definition = snapshotVerifierDefinitionWithReason(this.config.workspace, command, trustedDeliverables);
+export function verifierDefinitionAtCaptureImpl(this: any, command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason" | "unclassifiedTestImports"> {
+  const unclassifiedTestImports = new Set<string>();
+  const definition = snapshotVerifierDefinitionWithReason(this.config.workspace, command, trustedDeliverables, undefined, unclassifiedTestImports);
+  if (definition.verifier && unclassifiedTestImports.size) return { verifier: definition.verifier, unclassifiedTestImports };
   return definition.verifier || isInlineProgramVerifier(command) ? { verifier: definition.verifier } : { verifier: null, verifierUnbindableReason: definition.reason };
 }
 
@@ -293,6 +295,11 @@ export async function runRequirementVerifierImpl(this: any, requirement: { id: s
   const deadlineSecs = this.config.verifierTimeoutSecs ?? DEFAULT_VERIFIER_TIMEOUT_SECS;
   this.activity("verifying", { tool: command });
   const run = await runTestSuiteWithExecutor(this.config.workspace, (c) => this.bridge.executeTool("run_command", { command: c, timeout_secs: deadlineSecs }), command);
+  if (run.cancelled || run.evidenceMissing) {
+    return run.cancelled
+      ? `${requirement.id}: verifier was cancelled; partial output was discarded and no candidate failure was recorded`
+      : `${requirement.id}: verifier returned malformed execution evidence; partial output was discarded and no candidate failure was recorded`;
+  }
   // The state after the run: a verifier that writes build output must still be able to verify what it produced.
   const after = this.verifierState();
   if (after) {

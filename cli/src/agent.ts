@@ -52,7 +52,7 @@ import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
-import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy } from "./core/tool_groups.js";
+import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy, mcpGroupName, mcpGroupsTriggeredBy, mcpToolsNeedGroups, toolGroupOf } from "./core/tool_groups.js";
 import { snapshotTests, snapshotVerifierDefinition, type ChangeBaseline, type Independence } from "./core/independent_check.js";
 import { credentialOriginOf, InferenceError, TokenCountError } from "./client.js";
 import { TurnResult, VerificationEvidence, TypecheckEvidence, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn, lifecycleStatusForTurn, turnSucceeded } from "./core/turn.js";
@@ -1914,10 +1914,50 @@ export class AutonomousAgent {
     };
   }
 
+  /** The group that offers a tool: a built-in group, or its MCP server's. */
+  public groupOfTool(name: string): string | undefined {
+    const server = this.mcpManager.getToolServer(name)?.serverName;
+    return toolGroupOf(name) ?? (server === undefined ? undefined : mcpGroupName(server));
+  }
+
+  /** Groups the operator's request turns on, including MCP servers it names. */
+  public groupsRequestedBy(text: string): string[] {
+    return [...groupsTriggeredBy(text), ...mcpGroupsTriggeredBy(text, this.mcpServerTools().keys())];
+  }
+
+  /** Connected MCP tools (qualified names) by server. */
+  public mcpServerTools(): Map<string, string[]> {
+    const servers = new Map<string, string[]>();
+    if (this.disableExtensions) return servers;
+    for (const { function: { name } } of this.mcpManager.getToolDefinitions()) {
+      const server = this.mcpManager.getToolServer(name)!.serverName;
+      servers.set(server, [...(servers.get(server) ?? []), name]);
+    }
+    return servers;
+  }
+
   /** The tools for a given enabled-group set (the estimate uses the set the prompt will enable). */
   private effectiveTools(enabled: ReadonlySet<string>): ToolDefinition[] {
     const owner = !this.isolatedReviewer && (this.depth === 0 || this.role === "implementer" || this.role === "tester");
     const posture = this.getCapabilityPosture();
+    const admits = (name: string): boolean => {
+      if (posture.roleAllows && !posture.roleAllows(name)) return false;
+      const cap = this.capabilityRegistry.getByToolName(name);
+      if (!cap) return !posture.readOnly;
+      return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
+    };
+    let mcpTools = this.disableExtensions ? [] : this.mcpManager.getToolDefinitions().filter((tool) => admits(tool.function.name));
+    const hiddenMcpGroups = new Map<string, string[]>();
+    // An agent without enable_tools (a role or delegated allow-list) could never reach a hidden tool, so it gets them all.
+    if (admits("enable_tools") && mcpToolsNeedGroups(mcpTools, this.contextLimit())) {
+      mcpTools = mcpTools.filter((tool) => {
+        const group = this.groupOfTool(tool.function.name);
+        if (!group || enabled.has(group)) return true;
+        const ownName = tool.function.name.slice(`mcp__${this.mcpManager.getToolServer(tool.function.name)!.serverName}__`.length);
+        hiddenMcpGroups.set(group, [...(hiddenMcpGroups.get(group) ?? []), ownName]);
+        return false;
+      });
+    }
     return this.toolRegistry.modelTools({
       enabledGroups: enabled,
       hasSkills: !this.disableExtensions && (this.skillManager?.listSkills().length ?? 0) > 0,
@@ -1927,13 +1967,9 @@ export class AutonomousAgent {
       offerRequirements: !this.isolatedReviewer && this.offersRequirements(),
       // Keep the retrieval capability out of normal requests unless masking is enabled.
       maskOutput: Boolean(this.toolOutputMaskThreshold),
-      extensions: this.disableExtensions ? [] : [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
-      admits: (name) => {
-        if (posture.roleAllows && !posture.roleAllows(name)) return false;
-        const cap = this.capabilityRegistry.getByToolName(name);
-        if (!cap) return !posture.readOnly;
-        return evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST).available;
-      },
+      extensions: this.disableExtensions ? [] : [...mcpTools, ...this.pluginManager.getCustomToolDefinitions()],
+      hiddenMcpGroups,
+      admits,
     });
   }
 
@@ -1982,7 +2018,7 @@ export class AutonomousAgent {
     const reserves = this.getContextReserves();
     // Include the groups this prompt will enable inside the turn, so a prompt that triggers a tool group is not
     // estimated without that group's schema.
-    const enabled = new Set([...this.enabledToolGroups, ...groupsTriggeredBy(content)]);
+    const enabled = new Set([...this.enabledToolGroups, ...this.groupsRequestedBy(content)]);
     const estimatedPromptTokens = this.scaledBudget(messages, contextLimit, this.effectiveTools(enabled)).totalActiveTokens;
     return {
       estimatedPromptTokens,
@@ -2237,7 +2273,7 @@ export class AutonomousAgent {
   }
 
   /** Whether a passing, covering run of the discovered `command` is independent evidence of the change. */
-  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason"> {
+  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason" | "unclassifiedTestImports"> {
     return verifierDefinitionAtCaptureImpl.call(this, command, trustedDeliverables);
   }
 
@@ -6149,9 +6185,11 @@ export class AutonomousAgent {
     const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
 
     // Invariant prompt prefix optimization for local AI:
-    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama)
+    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama).
+    // No text to match, so every workspace gets the default edit example: matching the workspace path picked examples
+    // by the folder's name ("latest-app" contains "test").
     const nativeTools = this.client?.supportsNativeTools?.() ?? true;
-    const fewShotSection = `\n${selectRelevantFewShots(this.config.workspace, 2, { nativeTools })}\n`;
+    const fewShotSection = `\n${selectRelevantFewShots("", 1, { nativeTools })}\n`;
     const tddSection = this.config.tdd
       ? `\n### Test-Driven Development (RED-GREEN-REFACTOR) Protocol Enforced:
 1. PHASE 1 (RED): Before modifying any production code, author a reproduction test that asserts the desired behavior and verify that it FAILS.

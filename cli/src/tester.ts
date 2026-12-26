@@ -18,6 +18,8 @@ export interface TestRunResult {
   exitCode?: number;
   /** The executor itself failed (it returned failure, threw, or gave no exit status): the command may never have run. */
   executorFailed?: boolean;
+  /** The executor returned a malformed envelope, so its partial output cannot classify the candidate. */
+  evidenceMissing?: boolean;
   /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
   cancelled?: boolean;
   rawOutput: string;
@@ -560,6 +562,7 @@ export async function runTypecheck(
   if (run.timedOut) return { ...base, status: "TIMED_OUT" };
   // An interrupted run's partial output says nothing about the candidate: stop before diagnostics or baseline capture.
   if (run.cancelled) return { ...base, status: "ENVIRONMENT", cancelled: true };
+  if (run.evidenceMissing) return { ...base, status: "ENVIRONMENT" };
   if (run.succeeded) return { ...base, status: "PASSED" };
   if (run.exitCode === undefined || run.exitCode === null || run.exitCode === 126 || run.exitCode === 127) return { ...base, status: "ENVIRONMENT" };
   const { status, diagnostics, introducedCount, signatures } = classifyTypecheck(check, run.rawOutput, workspace, modified, baseline);
@@ -924,6 +927,7 @@ export async function runTestSuiteWithExecutor(
       ...(exitCode === undefined ? {} : { exitCode }),
       ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
       ...(cancelled ? { cancelled: true } : {}),
+      ...(evidenceMissing ? { evidenceMissing: true } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {
@@ -2441,10 +2445,11 @@ export function workspaceRuntimeFiles(root: string): Set<string> {
     }
     return candidates;
   };
-  const collectEntries = (value: unknown, entries: Set<string>) => {
-    if (typeof value === "string" && value.startsWith(".")) entries.add(value);
-    else if (Array.isArray(value)) value.forEach((item) => collectEntries(item, entries));
-    else if (value && typeof value === "object") Object.values(value).forEach((item) => collectEntries(item, entries));
+  // Only `exports` targets must start with "./"; npm resolves the other fields from the package root either way.
+  const collectEntries = (value: unknown, entries: Set<string>, requireDotPrefix = false) => {
+    if (typeof value === "string" && value && (!requireDotPrefix || value.startsWith("."))) entries.add(value);
+    else if (Array.isArray(value)) value.forEach((item) => collectEntries(item, entries, requireDotPrefix));
+    else if (value && typeof value === "object") Object.values(value).forEach((item) => collectEntries(item, entries, requireDotPrefix));
   };
   const pending: string[] = [];
   for (const manifest of manifests) {
@@ -2452,15 +2457,16 @@ export function workspaceRuntimeFiles(root: string): Set<string> {
     try { pkg = JSON.parse(fs.readFileSync(manifest, "utf8")); } catch { continue; }
     const packageRoot = path.dirname(manifest);
     const entries = new Set<string>();
-    for (const key of ["main", "module", "source", "browser", "exports", "bin"]) collectEntries(pkg[key], entries);
+    for (const key of ["main", "module", "source", "browser", "exports", "bin"]) collectEntries(pkg?.[key], entries, key === "exports");
+    // Without `main` or `exports`, Node loads the package's index.js.
+    if (pkg && pkg.main === undefined && pkg.exports === undefined) entries.add("index.js");
     for (const key of ["start", "serve", "dev"]) {
-      const script = pkg.scripts?.[key];
+      const script = pkg?.scripts?.[key];
       if (typeof script === "string") {
         for (const match of script.matchAll(/(?:node|tsx|ts-node)\s+([^\s;&|]+)/g)) entries.add(match[1]);
       }
     }
     for (const entry of entries) {
-      if (!entry.startsWith(".")) continue;
       for (const candidate of mapBuiltEntryToSource(packageRoot, entry)) {
         const resolved = resolveModule(path.resolve(packageRoot, candidate));
         if (resolved) pending.push(resolved);
