@@ -1032,6 +1032,11 @@ export class ValidationCommandManager {
           record.processIdentity && sameProcess(record.processIdentity, this.identityReader),
         );
         if (!alive) {
+          // The supervisor writes its receipt and then exits, which can happen between the two reads above. Now that
+          // it is gone the receipt is final, so look once more before calling the outcome unknown.
+          if (record.exitReceiptPath && fs.existsSync(record.exitReceiptPath)) {
+            return this.reconcileSingleCheck(taskId, record, workspace, ledger, knownLiveDiffFingerprint);
+          }
           // Process is gone and wrote no exit receipt (e.g., SIGKILL / crash / reboot / reused PID).
           const rawLog = this.readRedactedLogTail(record.logRef);
           record.outcome = "unknown";
