@@ -186,7 +186,7 @@ interface ClientEvents {
   /** Every well-formed event the sidecar writes, `hello` included. */
   event: [event: SidecarEvent];
   /** A line that was not a protocol event (not JSON, not an object with a `type`, another version, or over 16 MiB). It is dropped. */
-  "protocol-error": [message: string];
+  "protocol-error": [message: string, requestId?: string];
   exit: [exit: SidecarExit];
 }
 
@@ -503,7 +503,7 @@ export class SidecarClient {
     const prompt = this.activePrompt;
     if (typeof id === "string" && id.length > 0) {
       this.discarded = true;
-      this.emitter.emit("protocol-error", "a malformed turn.result event was dropped");
+      this.emitter.emit("protocol-error", "a malformed turn.result event was dropped", id);
       const waiting = this.pending.get(id);
       if (!waiting) return; // another turn's result, or one already settled: nothing of this client's is affected
       if (prompt?.id === id) prompt.terminal = true;

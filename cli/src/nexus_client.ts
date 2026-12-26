@@ -173,7 +173,10 @@ export class NexusClient implements AsyncDisposable {
       if (event.type === "error") errorSeen = true;
       signal();
     };
-    const onProtocolError = (message: string): void => {
+    const onProtocolError = (message: string, requestId?: string): void => {
+      // A malformed result with a readable foreign request id is scoped to that request. Framing errors and failures
+      // for this prompt remain fatal because they cannot be safely ignored by the active turn.
+      if (requestId !== undefined && requestId !== turnId) return;
       failure ??= new NexusClientError("PROTOCOL_ERROR", `the sidecar sent output the client could not use: ${message}`);
       done = true;
       signal();

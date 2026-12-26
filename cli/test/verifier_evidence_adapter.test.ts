@@ -8,6 +8,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseExecution, runTestSuite, runTestSuiteWithExecutor, runTypecheck, DiscoveredTypecheck } from "../src/tester.js";
+import { attemptEvidence } from "../src/core/objective.js";
 
 const envelope = (over: Record<string, unknown>) =>
   JSON.stringify({ stdout: "partial out\n", stderr: "", exit_code: 0, timed_out: false, ...over });
@@ -187,9 +188,14 @@ describe("review follow-up: invalid evidence and interruptions without an exit",
     const check: DiscoveredTypecheck = { tool: "tsc", probe: "tsc --version", command: "tsc --noEmit", configPath: "tsconfig.json", configSha256: "" };
     const exec = async (command: string) => command.includes("--version")
       ? { success: true, output: envelope({ stdout: "Version 5.0.0\n" }) }
-      : { success: true, output: envelope({ exit_code: 1.5, stdout: "src/a.ts(1,1): error TS2322: partial\n" }) };
+      : { success: true, output: envelope({ exit_code: 1, timed_out: "false", stdout: "src/a.ts(1,1): error TS2322: partial\n" }) };
     const result = await runTypecheck(check, exec, os.tmpdir(), new Set([path.join(os.tmpdir(), "src/a.ts")]), 10);
     assert.equal(result.status, "ENVIRONMENT");
     assert.equal(result.errorCount, undefined);
+  });
+  test("a cancelled attempt is never classified as a candidate failure, but a real failure is", () => {
+    const cancelled = attemptEvidence("not ok 1 - partial", undefined, { cancelled: true, executorFailed: true });
+    assert.equal(cancelled.classification, undefined);
+    assert.equal(attemptEvidence("not ok 1 - partial", 1, {}).classification, "CANDIDATE_FAILED");
   });
 });

@@ -736,6 +736,24 @@ test("a malformed result for another turn fails neither the live task nor a conc
   await f.client.close();
 });
 
+test("streamTurns ignores an attributable malformed result for another turn", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await f.say({ ...goodResult("lib-99"), turn: {} });
+  await f.say(goodResult(prompt.id));
+  const result = await first;
+  assert.equal(result.done, false);
+  assert.equal(result.value.type, "turn.result");
+  assert.equal(result.value.turn_id, prompt.id);
+  assert.equal((await iterator.next()).done, true);
+  assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
 test("a malformed result for the active turn fails that turn only", async () => {
   const f = fixture({}, { capabilities: ["gate.status"] });
   await f.client.connect();
