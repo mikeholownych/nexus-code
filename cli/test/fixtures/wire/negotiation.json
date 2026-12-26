@@ -4,15 +4,15 @@
   "steps": [
     {
       "expect": [
-        {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","attachment.store","checkpoint.choice","child.steer","child.subscribe","child.unsubscribe","gate.status","goal.progress","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]},
+        {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","attachment.store","checkpoint.choice","child.steer","child.subscribe","child.unsubscribe","gate.status","goal.progress","memory_v1","model.select","models.list","provider.connect","provider.disconnect","receipt","rules.summary","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]},
         {"v":1,"type":"session.state","settled_turns":0,"workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
       ]
     },
     {
       "send": {"v":1,"type":"initialize","id":"i1","client":{"name":"example-client","version":"0.1.0"},"protocol_min":1,"protocol_max":1},
       "expect": [
-        {"v":1,"type":"initialized","id":"i1","protocol":1,"capabilities":["answer","attachment.store","checkpoint.choice","child.steer","child.subscribe","child.unsubscribe","gate.status","goal.progress","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":[]},
-        {"v":1,"type":"session.state","settled_turns":0,"workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"goal":null,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
+        {"v":1,"type":"initialized","id":"i1","protocol":1,"capabilities":["answer","attachment.store","checkpoint.choice","child.steer","child.subscribe","child.unsubscribe","gate.status","goal.progress","memory_v1","model.select","models.list","provider.connect","provider.disconnect","receipt","rules.summary","slash","steer","tool.detail"],"experimental":[]},
+        {"v":1,"type":"session.state","settled_turns":0,"workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"goal":null,"rules":{"session":"<id:session>","sequence":1,"generation":"6709dff18e26","stage":"dev","active":0,"estimated_tokens":14,"warnings":1,"omitted":0,"budget":"ok"},"memory":null,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
       ]
     },
     {

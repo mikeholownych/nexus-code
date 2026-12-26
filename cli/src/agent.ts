@@ -30,7 +30,8 @@ import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
 import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
 import { advanceWorkingSet, invariantId, publishWorkingMemory, restoreWorkingSet, toWorkingState, type WorkingBlocker, type WorkingSet } from "./core/working_set.js";
-import { projectMemory, type FrozenMemoryPrefix } from "./core/memory_admission.js";
+import { projectMemory, type FrozenMemoryPrefix, type MemoryProjection } from "./core/memory_admission.js";
+import { summarizeMemory, summarizeRules, type MemorySlotUse, type MemorySummaryCounts, type RulesSummaryCounts } from "./session_summaries.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { SkillManager, skillCatalogBudget, skillNoteBudget, formatSkillNote, findCatalogSpan, MAX_SKILL_MATCHES, isSkillNote } from "./skills.js";
 import { McpClientManager } from "./mcp.js";
@@ -619,6 +620,9 @@ export class AutonomousAgent {
   private workingMirrored = false;
   /** Why the project-memory copy of the working state is out of date. */
   private memoryMirrorProblem?: string;
+  /** What the last request carried. */
+  private lastMemoryProjection?: MemoryProjection;
+  protected readonly childMemoryUse = new Map<number, MemorySlotUse>();
   /** Mutating tool calls so far (edits, writes, shell commands): a verifier failure is reused only while this is unchanged. */
   private mutationSeq = 0;
   /** Set when a workspace state identity proved too costly this turn; see workspaceStateIdentity. */
@@ -2689,6 +2693,26 @@ export class AutonomousAgent {
     return toolName === "spawn_subagent" || !capability || changesWorkspace(capability);
   }
 
+  /** Counts for the rules and memory lines of an attached interface; undefined where they are not known. */
+  public getRulesSummary(): RulesSummaryCounts | undefined {
+    if (!this.rulesApply()) return undefined;
+    try {
+      return summarizeRules(this.scopedRules.describe(this.rulesInput()));
+    } catch (error) {
+      if (process.env.NEXUS_DEBUG === "1") console.log(`[rules] summary unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      return undefined;
+    }
+  }
+
+  public getMemorySummary(): MemorySummaryCounts | undefined {
+    return this.lastMemoryProjection && summarizeMemory(this.lastMemoryProjection, this.memoryPrefixEpoch, this.memoryMirrorProblem !== undefined);
+  }
+
+  /** Memory admitted for the delegated children that are running, by dispatch number. */
+  public getChildMemoryUse(dispatch: number): MemorySlotUse | undefined {
+    return this.childMemoryUse.get(dispatch);
+  }
+
   /** Why the workspace copy of the working memory is out of date, when it is. */
   public getMemoryMirrorProblem(): string | undefined {
     return this.memoryMirrorProblem;
@@ -2698,6 +2722,7 @@ export class AutonomousAgent {
     this.workingSet = undefined;
     this.workingSetRestored = false;
     this.publishedWorkingRevision = undefined;
+    this.lastMemoryProjection = undefined;
     this.lastRecordedFailureAt = undefined;
     this.scopedRules.resetCandidate();
     this.ruleBaseline = undefined;
@@ -3918,6 +3943,7 @@ export class AutonomousAgent {
           working: this.memoryShedding.working,
         },
       });
+      this.lastMemoryProjection = projection;
       memoryDigest = `${rulesDigest}|${projection.digest}|${this.memoryShedding.recall ? 1 : 0}:${this.memoryShedding.working}:${this.memoryShedding.prefix ? 1 : 0}`;
       // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
       // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
@@ -3932,6 +3958,7 @@ export class AutonomousAgent {
         messages = [...messages.slice(0, at), { role: "system", content: projection.working.text }, ...messages.slice(at)];
       }
     } catch {
+      this.lastMemoryProjection = undefined;
       memoryDigest = `${rulesDigest}|error`;
       // A malformed or unavailable memory store never blocks an ordinary request; diagnostics remain in /memory.
     }

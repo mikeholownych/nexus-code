@@ -43,7 +43,7 @@ const status = await client.gateStatus({ cwd: workspace, branch }); // needs the
 {"schema_version":1,"valid":false,"reason":"stale_head","branch":"feature/x","head":"…","tree":"…","checked_at":"…"}
 ```
 
-`valid` is true only when the answer would let `nexus worktree merge` proceed. `reason` is one of `match`, `absent`, `stale_head`, `wrong_tree`, `signature_invalid`, `key_unavailable`, `registry_unreadable`, `not_a_worktree`. The query creates no key and writes nothing, so it is safe to poll. Treat `valid: true` as information, not as permission: Nexus re-checks at merge.
+`valid` is true only when the answer would let `nexus worktree merge` proceed. `reason` is one of `match`, `absent`, `stale_head`, `wrong_tree`, `signature_invalid`, `key_unavailable`, `registry_unreadable`, `not_a_worktree`, `hunk_feedback_open` (review comments on the diff are still open), `rules_proof_missing` (a Markdown rule requires a check the receipt does not cover) or `rules_stale` (the rules changed after the receipt). Treat a value you do not know as not verified. The query creates no key and writes nothing, so it is safe to poll. Treat `valid: true` as information, not as permission: Nexus re-checks at merge.
 
 ## 3. Register an integrator
 

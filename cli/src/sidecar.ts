@@ -1,6 +1,7 @@
 import { OperationStore } from "./core/operation_runner.js";
 import { latestWorkspaceSessionId } from "./session.js";
 import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
+import { SnapshotCounter, type MemorySummary, type RulesSummary } from "./session_summaries.js";
 import { sessionGoalAttachment } from "./goal.js";
 import type { GoalRecord } from "./goal_reducer.js";
 import type { GoalProgressState } from "./core/goal_progress.js";
@@ -202,6 +203,8 @@ export class SidecarServer {
   private readonly history: string[];
   private sessionId: string;
   private goalSnapshot: GoalProgressSnapshot | null = null;
+  private readonly rulesCounter = new SnapshotCounter();
+  private readonly memoryCounter = new SnapshotCounter();
   private goalSequence = 0;
   private goalPublishTimer?: ReturnType<typeof setTimeout>;
   private pendingGoalContinue?: { id: string; session: string };
@@ -890,6 +893,7 @@ export class SidecarServer {
           this.appendChildDetail(key, kind, text);
           if (kind === "status" && (text === "running" || text === "needs_input"))
             this.emit({ type: "child.status", key, ...(this.childStableIds.get(dispatch) ? { child_id: this.childStableIds.get(dispatch) } : {}), profile: childProfiles.get(dispatch) ?? "delegate", status: text });
+          if (this.negotiated && kind === "status" && text === "running") this.emitSessionState();
         }
       },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
@@ -927,6 +931,7 @@ export class SidecarServer {
           this.appendChildDetail(child, "status", status);
           this.emit({ type: "child.status", key: child, ...(stableChildId ? { child_id: stableChildId } : {}), profile: delegate?.profile ?? "delegate", status });
           this.childStream.finish(child);
+          if (this.negotiated) this.emitSessionState();
         }
         const declined = denied === true && this.operatorDeclined;
         if (denied === true) this.operatorDeclined = false;
@@ -2006,6 +2011,23 @@ export class SidecarServer {
     this.emit(this.sessionStateEvent());
   }
 
+  private rulesSummary(agent: ReturnType<ApplicationCore["getAgent"]>): RulesSummary | null {
+    const counts = agent.getRulesSummary?.();
+    return counts ? { session: this.sessionId, sequence: this.rulesCounter.next([this.sessionId, counts]), ...counts } : null;
+  }
+
+  private memorySummary(agent: ReturnType<ApplicationCore["getAgent"]>): MemorySummary | null {
+    const counts = agent.getMemorySummary?.();
+    if (!counts) return null;
+    // The child the client is watching, else the one started last.
+    const running = [...this.childStableIds].reverse();
+    const watched = new Set([...this.childTargets].filter(([key]) => this.childSubscriptions.has(key)).map(([, dispatch]) => dispatch));
+    const child = running.find(([dispatch]) => watched.has(dispatch)) ?? running[0];
+    const use = child && agent.getChildMemoryUse?.(child[0]);
+    const subagent = child && use ? { child_id: child[1], ...use } : null;
+    return { session_id: this.sessionId, revision: this.memoryCounter.next([this.sessionId, counts, subagent]), ...counts, subagent };
+  }
+
   private sessionStateEvent(): SidecarEvent {
     const config = this.app.getConfig();
     const agent = this.app.getAgent();
@@ -2028,7 +2050,7 @@ export class SidecarServer {
       workspace: config.workspace,
       workspace_name: path.basename(config.workspace),
       gate_status: true,
-      ...(this.negotiated ? { goal: this.goalSnapshot } : {}),
+      ...(this.negotiated ? { goal: this.goalSnapshot, rules: this.rulesSummary(agent), memory: this.memorySummary(agent) } : {}),
       ...(changes ? {session_files: {...changes, files: changes.files.map(file => ({
         ...file, path: redactThenCap(file.path, 512),
       }))}} : {}),

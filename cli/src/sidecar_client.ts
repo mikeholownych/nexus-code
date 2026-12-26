@@ -173,7 +173,7 @@ export function validReply(command: SidecarCommand, event: Record<string, unknow
     case "gate.status": {
       const s = event.status;
       return record(s) && s.schema_version === 1 && typeof s.valid === "boolean" &&
-        typeof s.reason === "string" && ["match", "absent", "stale_head", "wrong_tree", "signature_invalid", "key_unavailable", "registry_unreadable", "not_a_worktree"].includes(s.reason) &&
+        typeof s.reason === "string" && ["match", "absent", "stale_head", "wrong_tree", "signature_invalid", "key_unavailable", "registry_unreadable", "not_a_worktree", "hunk_feedback_open", "rules_proof_missing", "rules_stale"].includes(s.reason) &&
         s.valid === (s.reason === "match") &&
         nullableString(s.branch) && nullableString(s.head) && nullableString(s.tree) && typeof s.checked_at === "string" &&
         (s.receipt_digest === undefined || typeof s.receipt_digest === "string");

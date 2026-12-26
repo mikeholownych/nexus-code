@@ -23,6 +23,8 @@ export const MEMORY_ADMISSION_LIMITS = Object.freeze({
 });
 
 export interface MemoryOmission {
+  /** The slot that had no room for it, or refused it. */
+  readonly slot: MemorySlot["kind"];
   readonly kind: "fact" | "digest" | "working";
   readonly id: string;
   readonly tier?: MemoryTier;
@@ -207,15 +209,15 @@ function selectPrefix(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
   for (const { tier, fact } of candidates) {
     const target = `${tier}:${fact.id}`;
     if (frozenTargets.has(target)) continue;
-    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, tier, reason: "stale" }); continue; }
+    if (factStale(fact, nowMs)) { omissions.push({ slot: "prefix", kind: "fact", id: fact.id, tier, reason: "stale" }); continue; }
     if (fact.scope_paths.length > 0 && matchedPaths(fact, targets).length === 0) {
-      omissions.push({ kind: "fact", id: fact.id, tier, reason: "scope" });
+      omissions.push({ slot: "prefix", kind: "fact", id: fact.id, tier, reason: "scope" });
       continue;
     }
     const statement = safeText(fact.statement);
-    if (statement === null) { omissions.push({ kind: "fact", id: fact.id, tier, reason: "secret" }); continue; }
+    if (statement === null) { omissions.push({ slot: "prefix", kind: "fact", id: fact.id, tier, reason: "secret" }); continue; }
     const line = factLine(tier, fact, statement);
-    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, tier, reason: frozen ? "slot_budget" : "slot_budget" }); continue; }
+    if (!builder.tryAdd(line)) { omissions.push({ slot: "prefix", kind: "fact", id: fact.id, tier, reason: frozen ? "slot_budget" : "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
     builder.factTargets.push(target);
   }
@@ -245,26 +247,26 @@ function selectRecall(input: MemoryAdmissionInput, load: ReturnType<typeof loadM
   const digests = rankDigests(load.digests, targets, input.sessionId, input.branch).slice(0, 2);
   for (const { digest } of digests) {
     const summary = safeText(digest.summary);
-    if (summary === null) { omissions.push({ kind: "digest", id: digest.session_id, reason: "secret" }); continue; }
+    if (summary === null) { omissions.push({ slot: "recall", kind: "digest", id: digest.session_id, reason: "secret" }); continue; }
     const touched = digest.touched_paths.slice(0, 8).join(", ");
     const line = `- [digest:${digest.session_id}] ${summary}${touched ? ` (paths: ${safeText(touched) ?? "omitted"})` : ""}`;
-    if (!builder.tryAdd(line)) { omissions.push({ kind: "digest", id: digest.session_id, reason: "slot_budget" }); continue; }
+    if (!builder.tryAdd(line)) { omissions.push({ slot: "recall", kind: "digest", id: digest.session_id, reason: "slot_budget" }); continue; }
     builder.digestIds.push(digest.session_id);
   }
   const candidates = load.projectFacts.filter((fact) => !fact.pinned).map((fact) => {
     const matched = matchedPaths(fact, targets);
     return { fact, matched };
   }).filter(({ fact, matched }) => {
-    if (factStale(fact, nowMs)) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "stale" }); return false; }
-    if (safeText(fact.statement) === null) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "secret" }); return false; }
-    if (fact.scope_paths.length > 0 && matched.length === 0) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "scope" }); return false; }
+    if (factStale(fact, nowMs)) { omissions.push({ slot: "recall", kind: "fact", id: fact.id, tier: "project", reason: "stale" }); return false; }
+    if (safeText(fact.statement) === null) { omissions.push({ slot: "recall", kind: "fact", id: fact.id, tier: "project", reason: "secret" }); return false; }
+    if (fact.scope_paths.length > 0 && matched.length === 0) { omissions.push({ slot: "recall", kind: "fact", id: fact.id, tier: "project", reason: "scope" }); return false; }
     return true;
   }).sort((a, b) => b.matched.length - a.matched.length || scoreOf(b.fact, nowMs) - scoreOf(a.fact, nowMs) || a.fact.id.localeCompare(b.fact.id));
   for (const { fact } of candidates) {
     const statement = safeText(fact.statement);
     if (statement === null) continue;
     const line = factLine("project", fact, statement);
-    if (!builder.tryAdd(line)) { omissions.push({ kind: "fact", id: fact.id, tier: "project", reason: "slot_budget" }); continue; }
+    if (!builder.tryAdd(line)) { omissions.push({ slot: "recall", kind: "fact", id: fact.id, tier: "project", reason: "slot_budget" }); continue; }
     builder.factIds.push(fact.id);
     builder.factTargets.push(`project:${fact.id}`);
   }
@@ -300,11 +302,11 @@ function workingLines(state: WorkingState, compact: boolean): string[] {
 function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null, remainingCombinedTokens: number, remainingCombinedBytes: number, omissions: MemoryOmission[], tokenizer?: (text: string) => number): BuiltSlot | null {
   if (!working) return null;
   if (input.memoryPolicy?.working === "omit") {
-    omissions.push({ kind: "working", id: working.session_id, reason: "memory_pressure" });
+    omissions.push({ slot: "working", kind: "working", id: working.session_id, reason: "memory_pressure" });
     return null;
   }
   if (input.sessionId && working.session_id !== input.sessionId) {
-    omissions.push({ kind: "working", id: working.session_id, reason: "session_mismatch" });
+    omissions.push({ slot: "working", kind: "working", id: working.session_id, reason: "session_mismatch" });
     return null;
   }
   const workingText = [
@@ -312,7 +314,7 @@ function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null
     ...working.modified_files, ...working.verified_invariants, ...working.failed_attempts,
   ].filter((value) => value.length > 0);
   if (workingText.some((value) => safeText(value) === null)) {
-    omissions.push({ kind: "working", id: working.session_id, reason: "secret" });
+    omissions.push({ slot: "working", kind: "working", id: working.session_id, reason: "secret" });
     return null;
   }
   const header = `${SYSTEM_NOTICE_PREFIX}### Working Memory (session projection; unverified context, never evidence):`;
@@ -320,7 +322,7 @@ function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null
   for (const compact of modes) {
     let lines = workingLines(working, compact);
     if (!lines.length) {
-      omissions.push({ kind: "working", id: working.session_id, reason: "working_budget" });
+      omissions.push({ slot: "working", kind: "working", id: working.session_id, reason: "working_budget" });
       return null;
     }
     const build = (candidateLines: string[]): BuiltSlot | null => {
@@ -338,14 +340,14 @@ function selectWorking(input: MemoryAdmissionInput, working: WorkingState | null
         const truncatedLines = lines.map((line) => truncateDisplay(line, perLine));
         const truncated = build(truncatedLines);
         if (truncated) {
-          omissions.push({ kind: "working", id: working.session_id, reason: over.tokens > MEMORY_ADMISSION_LIMITS.workingTokens ? "working_budget" : "total_budget" });
+          omissions.push({ slot: "working", kind: "working", id: working.session_id, reason: over.tokens > MEMORY_ADMISSION_LIMITS.workingTokens ? "working_budget" : "total_budget" });
           return truncated;
         }
         perLine = Math.floor(perLine * 0.75);
       }
     }
   }
-  omissions.push({ kind: "working", id: working.session_id, reason: "working_budget" });
+  omissions.push({ slot: "working", kind: "working", id: working.session_id, reason: "working_budget" });
   return null;
 }
 
@@ -407,8 +409,8 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   if (recall) {
     const sep = separatorCost();
     if (tokensUsed + sep.tokens + recall.tokens > MEMORY_ADMISSION_LIMITS.totalTokens || bytesUsed + sep.bytes + recall.bytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
-      for (const id of recall.factIds) omissions.push({ kind: "fact", id, tier: "project", reason: "total_budget" });
-      for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
+      for (const id of recall.factIds) omissions.push({ slot: "recall", kind: "fact", id, tier: "project", reason: "total_budget" });
+      for (const id of recall.digestIds) omissions.push({ slot: "recall", kind: "digest", id, reason: "total_budget" });
       recall = null;
     } else {
       tokensUsed += sep.tokens + recall.tokens;
@@ -426,10 +428,10 @@ export function projectMemory(input: MemoryAdmissionInput): MemoryProjection {
   if (totalTokens > MEMORY_ADMISSION_LIMITS.totalTokens || totalBytes > MEMORY_ADMISSION_LIMITS.totalBytes) {
     warnings.push("memory projection exceeded combined budget; slots were omitted");
     if (recall) {
-      for (const id of recall.factIds) omissions.push({ kind: "fact", id, tier: "project", reason: "total_budget" });
-      for (const id of recall.digestIds) omissions.push({ kind: "digest", id, reason: "total_budget" });
+      for (const id of recall.factIds) omissions.push({ slot: "recall", kind: "fact", id, tier: "project", reason: "total_budget" });
+      for (const id of recall.digestIds) omissions.push({ slot: "recall", kind: "digest", id, reason: "total_budget" });
     }
-    if (working) omissions.push({ kind: "working", id: workingState?.session_id ?? "working", reason: "total_budget" });
+    if (working) omissions.push({ slot: "working", kind: "working", id: workingState?.session_id ?? "working", reason: "total_budget" });
     return finalize(prefix, omissions, warnings, tokenizer, frozenActive ? { tokens: frozenTokens, bytes: frozenBytes } : undefined);
   }
   const digest = createHash("sha256").update(JSON.stringify({
@@ -468,7 +470,7 @@ function finalize(prefix: BuiltSlot | null, omissions: MemoryOmission[], warning
       for (const target of prefix.factTargets) {
         const split = target.indexOf(":");
         const tier = split > 0 ? target.slice(0, split) as MemoryTier : "project";
-        omissions.push({ kind: "fact", id: split > 0 ? target.slice(split + 1) : target, tier, reason: "total_budget" });
+        omissions.push({ slot: "prefix", kind: "fact", id: split > 0 ? target.slice(split + 1) : target, tier, reason: "total_budget" });
       }
     }
     retained = null;

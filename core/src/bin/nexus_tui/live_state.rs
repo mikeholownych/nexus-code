@@ -784,7 +784,7 @@ impl Gate {
                     checked_at: r.checked_at,
                 }
             }
-            "stale_head" | "wrong_tree" => Self::Stale,
+            "stale_head" | "wrong_tree" | "rules_stale" => Self::Stale,
             "signature_invalid" => Self::Invalid,
             "key_unavailable" | "registry_unreadable" => Self::Unavailable,
             _ => Self::Pending,
@@ -794,6 +794,11 @@ impl Gate {
 
 pub struct LiveState {
     pub goal: Option<crate::protocol::GoalProgress>,
+    /// None while unknown or unsupported; an interface must not show that as zero.
+    pub rules: Option<crate::protocol::RulesSummary>,
+    pub memory: Option<crate::protocol::MemorySummary>,
+    rules_supported: bool,
+    memory_supported: bool,
     goal_supported: bool,
     goal_negotiating: bool,
     pub child_detail: Option<ChildDetail>,
@@ -893,6 +898,10 @@ impl LiveState {
     pub fn new() -> Self {
         LiveState {
             goal: None,
+            rules: None,
+            memory: None,
+            rules_supported: false,
+            memory_supported: false,
             goal_supported: false,
             goal_negotiating: false,
             child_detail: None,
@@ -1369,7 +1378,7 @@ impl LiveState {
         }
         match event {
             // Compatible by range overlap when the sidecar announces a range, by exact version when it is older.
-            // Negotiate goal progress only with peers that advertise it.
+            // Negotiate the optional snapshots only with peers that advertise one of them.
             Event::Hello {
                 protocol,
                 commands,
@@ -1380,7 +1389,14 @@ impl LiveState {
             } => match hello_mismatch(protocol, protocol_min, protocol_max) {
                 None => {
                     self.goal_supported = false;
-                    self.goal_negotiating = capabilities.iter().any(|c| c == "goal.progress");
+                    self.rules_supported = false;
+                    self.memory_supported = false;
+                    // A new sidecar numbers its snapshots from the start.
+                    self.rules = None;
+                    self.memory = None;
+                    self.goal_negotiating = capabilities.iter().any(|c| {
+                        matches!(c.as_str(), "goal.progress" | "rules.summary" | "memory_v1")
+                    });
                     if self.goal_negotiating {
                         self.outbox.push(Action::Send(Command::Initialize {
                             id: "tui-goal-initialize".into(),
@@ -1408,8 +1424,13 @@ impl LiveState {
             } => {
                 if self.goal_negotiating && id == "tui-goal-initialize" {
                     self.goal_negotiating = false;
-                    self.goal_supported = protocol == crate::protocol::PROTOCOL_VERSION
-                        && capabilities.iter().any(|c| c == "goal.progress");
+                    let offers = |name: &str| {
+                        protocol == crate::protocol::PROTOCOL_VERSION
+                            && capabilities.iter().any(|c| c == name)
+                    };
+                    self.goal_supported = offers("goal.progress");
+                    self.rules_supported = offers("rules.summary");
+                    self.memory_supported = offers("memory_v1");
                 }
             }
             Event::ChildDetail { event } => {
@@ -1498,6 +1519,8 @@ impl LiveState {
                 workspace,
                 gate_status,
                 goal,
+                rules,
+                memory,
                 settled_turns,
                 session_files,
                 plan,
@@ -1517,7 +1540,39 @@ impl LiveState {
                 self.session.settled_turns = settled_turns;
                 if self.session.session_id != session {
                     self.goal = None;
+                    self.rules = None;
+                    self.memory = None;
                     self.children.clear();
+                }
+                if self.rules_supported {
+                    match rules {
+                        Some(next) if next.valid_for(session.as_deref()) => {
+                            if self
+                                .rules
+                                .as_ref()
+                                .is_none_or(|old| next.sequence > old.sequence)
+                            {
+                                self.rules = Some(*next);
+                            }
+                        }
+                        None => self.rules = None,
+                        _ => {}
+                    }
+                }
+                if self.memory_supported {
+                    match memory {
+                        Some(next) if next.valid_for(session.as_deref()) => {
+                            if self
+                                .memory
+                                .as_ref()
+                                .is_none_or(|old| next.revision > old.revision)
+                            {
+                                self.memory = Some(*next);
+                            }
+                        }
+                        None => self.memory = None,
+                        _ => {}
+                    }
                 }
                 if self.goal_supported {
                     match goal {
@@ -5264,6 +5319,58 @@ mod tests {
         assert_eq!(state.goal.as_ref().unwrap().sequence, 10);
         state.apply(event("session-fixture", 3, 1));
         assert_eq!(state.goal.as_ref().unwrap().generation, 3);
+    }
+
+    #[test]
+    fn rules_and_memory_summaries_need_negotiation_and_ignore_late_or_foreign_snapshots() {
+        let state_event = |session: &str, number: u64, known: bool| {
+            let slot = serde_json::json!({"used_tokens":number,"limit_tokens":2000,"omitted":0});
+            let rules = serde_json::json!({"session":session,"sequence":number,"generation":"g","stage":"dev",
+                "active":number,"estimated_tokens":920,"warnings":1,"omitted":0,"budget":"ok"});
+            let memory = serde_json::json!({"session_id":session,"revision":number,"estimated":true,"prefix":slot,
+                "recall":slot,"working":slot,"subagent":null,"total_tokens":number,"limit_tokens":6000,
+                "total_bytes":number,"warnings":0});
+            ev(&serde_json::json!({
+                "v":1, "type":"session.state", "workspace":"/w", "workspace_name":"w",
+                "model":"m", "mode":"auto", "git":null, "busy":false, "session":"session-fixture",
+                "rules": if known { rules } else { serde_json::Value::Null },
+                "memory": if known { memory } else { serde_json::Value::Null }
+            })
+            .to_string())
+        };
+        let hello = || {
+            ev(
+                r#"{"v":1,"type":"hello","protocol":1,"version":"x","workspace":"/w","session":"s","commands":[],"capabilities":["memory_v1","rules.summary"]}"#,
+            )
+        };
+        let mut state = LiveState::new();
+        state.apply(state_event("session-fixture", 7, true));
+        assert!(
+            state.rules.is_none() && state.memory.is_none(),
+            "not negotiated"
+        );
+
+        state.apply(hello());
+        state.apply(ev(
+            r#"{"v":1,"type":"initialized","id":"tui-goal-initialize","protocol":1,"capabilities":["memory_v1","rules.summary"],"experimental":[]}"#,
+        ));
+        assert!(!state.goal_supported);
+        state.apply(state_event("session-fixture", 7, true));
+        state.apply(state_event("session-fixture", 6, true));
+        state.apply(state_event("other-session", 9, true));
+        assert_eq!(state.rules.as_ref().unwrap().active, 7);
+        assert_eq!(state.memory.as_ref().unwrap().total_tokens, 7);
+        state.apply(state_event("session-fixture", 8, false));
+        assert!(
+            state.rules.is_none() && state.memory.is_none(),
+            "a sidecar that no longer knows leaves nothing on screen"
+        );
+        state.apply(state_event("session-fixture", 9, true));
+        state.apply(hello());
+        assert!(
+            state.rules.is_none() && state.memory.is_none(),
+            "cleared on a new connection"
+        );
     }
 
     fn ev(json: &str) -> Event {

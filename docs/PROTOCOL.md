@@ -55,6 +55,12 @@ Commands may be sent at any time after `hello`, including while a turn runs. The
 
 After negotiation, the `goal.progress` capability announces that `session.state` can include a `goal` snapshot with the goal and session IDs, generation, sequence, phase, status, check and review outcomes, turn and token limits, reserved tokens and gate freshness. A `verified` gate requires a current receipt; `unconfirmed` preserves a historical settlement whose proof is no longer current. Treat absent goal data as unavailable. Older peers may omit it. Display the inspector on operator request; do not infer completion from an operation status alone.
 
+### Rules and memory counts
+
+After negotiation, the `rules.summary` capability announces that `session.state` can include `rules`: the generation and stage the counts describe, the number of active rules, their estimated tokens, warnings, active rules left out, and a budget state of `ok`, `partial` (some active rule text did not fit) or `blocked` (a mandatory rule did not fit). The `memory_v1` capability announces `memory`: tokens used, the limit and entries left out for the prefix, recall and working slots, the total against its limit, and warnings. `memory.subagent` describes the running delegated child the client subscribed to, or the one started last, against its own limit; it is not part of the total. Its `omitted` fields count entries left out for lack of room.
+
+Both carry only counts: never rule text, a fact, a path or a command. A `null` or missing summary means the value is not known, so do not show it as zero. Ignore a snapshot of another session, or one whose `sequence` or `revision` is not higher than the last. Clear both when the connection or the session changes.
+
 ### Child detail
 
 Send `child.subscribe` with a `key` containing `session`, `parent` and `child`. The sidecar returns a `child.snapshot` and then `child.detail` events for that key. Send `child.unsubscribe` with the same key to stop delivery. Subscribing again retrieves the current snapshot after a gap or reconnect.
@@ -164,7 +170,7 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `session.resumed` | `id`, `session` | A successful experimental `session.resume`, followed by the saved conversation as `history` and the current `session.state`. |
 | `gate.status.result` | `id`, `status` | Read-only gate status with validity, reason, branch, head, tree and time checked. Optional `status.receipt_digest` is SHA-256 of the validated HMAC bytes, only for a match. Optional `waiver` records an explicit prior branch and HEAD waiver with time and redacted reason. It has no tree binding and cannot change gate validity. |
 | `receipt.verify.result` | `id`, `verdict` | The `ChainVerdict` for this sidecar session's flight-recorder log: `intact`, `unchained`, or `broken`. An `intact` chain is internal link consistency only; it does not authenticate the log or detect a rewritten file or removed tail. |
-| `session.state` | `busy`, `git`, `mode`, `model`, `workspace`, `workspace_name` | Optional `gate_status` signals support for read-only checks, `plan` lists recorded phase names and statuses, and negotiated `goal` carries the optional `goal.progress` snapshot. The session as the client should show it: workspace, model, approval mode, git branch and dirty count (or `null`), and whether work is running. Sent at start-up and again when the state changes, for example when a turn starts and when it ends. Optional `session_files` reports the session ledger’s net totals and up to 100 paths. Null line counts indicate incomplete attribution. |
+| `session.state` | `busy`, `git`, `mode`, `model`, `workspace`, `workspace_name` | Optional `gate_status` signals support for read-only checks, `plan` lists recorded phase names and statuses, and negotiated `goal`, `rules` and `memory` carry the optional `goal.progress`, `rules.summary` and `memory_v1` snapshots. The session as the client should show it: workspace, model, approval mode, git branch and dirty count (or `null`), and whether work is running. Sent at start-up and again when the state changes, for example when a turn starts and when it ends. Optional `session_files` reports the session ledger’s net totals and up to 100 paths. Null line counts indicate incomplete attribution. |
 | `assistant.delta` | `text`, `turn_id` | A piece of the model's text for the running turn. Concatenate in order. |
 | `stream.stall` | `silent_secs`, `stalled`, `turn_id` | The provider's stream has been silent for `silent_secs` (`stalled: true`), or has resumed (`false`). |
 | `activity` | `phase`, `segment`, `step`, `turn_id` | What the running turn is doing now (`phase`, step and segment counters); sent on every phase change. |
@@ -214,7 +220,7 @@ The `code` of an `error` event:
 
 ## Capabilities
 
-Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown`. Most names in `hello.capabilities` are the `type` of a further command this sidecar accepts, so a client checks that the name is present before it sends that command. `goal.progress` advertises the optional goal snapshot on `session.state`. Names are sorted. Within a protocol version a name is never removed or given a new meaning.
+Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown`. Most names in `hello.capabilities` are the `type` of a further command this sidecar accepts, so a client checks that the name is present before it sends that command. `goal.progress`, `memory_v1` and `rules.summary` advertise optional snapshots on `session.state`. Names are sorted. Within a protocol version a name is never removed or given a new meaning.
 
 | Capability | The sidecar accepts |
 |---|---|
@@ -226,11 +232,13 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 | `child.unsubscribe` | `child.unsubscribe` |
 | `gate.status` | `gate.status` |
 | `goal.progress` | Optional goal snapshot on `session.state` after protocol initialization |
+| `memory_v1` | Optional memory usage counts on `session.state` after protocol initialization |
 | `model.select` | `model.select`, answered with `model.result` |
 | `models.list` | `models.list`, answered with `models.catalog` |
 | `provider.connect` | `provider.connect`, with `provider.cancel` and `provider.local-cancel` for the same request |
 | `provider.disconnect` | `provider.disconnect` |
 | `receipt` | `receipt` |
+| `rules.summary` | Optional rules counts on `session.state` after protocol initialization |
 | `slash` | `slash`, for the commands listed in `hello.commands` |
 | `steer` | `steer`, answered with `steer.ack` |
 | `tool.detail` | `tool.detail` |

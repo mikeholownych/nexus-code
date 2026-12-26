@@ -879,8 +879,10 @@ export function setupSpineHandlersImpl(this: any): void {
         inheritedWorktreeScope,
         { durable: false, role: profile as AgentRole, delegatedToolAllowList, delegatedAuthorityGrants, delegatedBudget: this.delegatedBudget }
       );
-      if (dispatch?.dispatch !== undefined)
+      if (dispatch?.dispatch !== undefined) {
         this.registerDelegatedSteerTarget(dispatch.dispatch, subagent, delegatedController.signal);
+        this.childMemoryUse.set(dispatch.dispatch, { used_tokens: memory.usedTokens, limit_tokens: memory.allowance.maxTokens, omitted: memory.omitted });
+      }
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
@@ -976,7 +978,10 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
         error: `Subagent failed with error: ${subErr.message}`,
       };
     } finally {
-      if (dispatch?.dispatch !== undefined) this.unregisterDelegatedSteerTarget(dispatch.dispatch);
+      if (dispatch?.dispatch !== undefined) {
+        this.unregisterDelegatedSteerTarget(dispatch.dispatch);
+        this.childMemoryUse.delete(dispatch.dispatch);
+      }
       if (dispatch) dispatch.result = {
         profile, child_id: subagentId, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
         outcome: timedOut ? "deadline" : stoppedAt !== undefined ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed",

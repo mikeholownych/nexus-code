@@ -82,6 +82,11 @@ export class ScopedRules {
     return resolveRules({ ...input, targets, admittedFirst: this.startup });
   }
 
+  /** The rules that apply to the paths this turn has touched, whether or not a request carried them yet. */
+  describe(input: RuleInput): RulesResolution {
+    return this.resolve(input, [...this.turnTargets]);
+  }
+
   /** The rules to add to the next request for the paths this turn has touched. */
   project(input: RuleInput): ScopedRulesSection {
     if (!this.turnTargets.size) {

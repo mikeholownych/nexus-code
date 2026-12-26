@@ -671,11 +671,15 @@ fn render_live_inner(
             })
             .collect();
         let posture = format_posture_summary(state);
+        let connected = matches!(state.link, crate::live_state::Link::Ready);
         let data = InspectorData {
             settled_turns: state.session.settled_turns,
             children: &state.children,
             goal: state.goal.as_ref(),
-            goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
+            goal_stale: !connected,
+            // Unlike a goal, these describe only the live connection: a detached one shows nothing.
+            rules: connected.then_some(state.rules.as_ref()).flatten(),
+            memory: connected.then_some(state.memory.as_ref()).flatten(),
             plan: &plan,
             files: &files,
             gate: &state.gate,
@@ -3152,6 +3156,11 @@ fn render_frontier_header(
     let left_label =
         if !inspector_visible && state.goal.as_ref().is_some_and(|g| g.pause_line.is_some()) {
             format!("{left_label} · Goal paused · /goal")
+        } else if !inspector_visible
+            && matches!(state.link, crate::live_state::Link::Ready)
+            && state.rules.as_ref().is_some_and(|r| r.needs_attention())
+        {
+            format!("{left_label} · Rules ! · /rules")
         } else {
             left_label
         };
@@ -5064,6 +5073,9 @@ mod tests {
             ("key_unavailable", "Unavailable"),
             ("registry_unreadable", "Unavailable"),
             ("not_a_worktree", "N/A"),
+            ("hunk_feedback_open", "Pending verification"),
+            ("rules_proof_missing", "Pending verification"),
+            ("rules_stale", "Stale receipt"),
         ] {
             let id = request(&mut state);
             let mut invalid = status.clone();
