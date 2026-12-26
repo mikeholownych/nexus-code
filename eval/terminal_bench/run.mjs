@@ -189,7 +189,7 @@ async function main() {
   const capUsd = args.scripted ? Number.MAX_SAFE_INTEGER : Number(args["budget-usd"]);
   if (!(capUsd > 0)) throw new Error("--budget-usd must be a positive number of dollars");
   const apiKey = args.scripted ? null : process.env[config.model.apiKeyEnv];
-  if (!args.scripted && !apiKey) throw new Error(`the model key must be in the environment variable ${config.model.apiKeyEnv}`);
+  if (!args.scripted && !apiKey) throw new Error("the model key is missing: set the environment variable that model.apiKeyEnv names in the configuration");
   const harborVersion = checkHarbor();
   const bridge = capture("docker", ["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]);
 
