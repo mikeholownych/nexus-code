@@ -2,7 +2,7 @@
 
 **513 defects · 199 high · 284 medium · 30 low · 259 PR slices · 131 batches**
 
-On 26 December 2026, 420 are merged (158 high, 241 medium, 21 low) and 93 are fixed only in open pull requests (41 high, 43 medium, 9 low). None is qualified on an installed release candidate. [DEFECTS.csv](DEFECTS.csv) names the pull request and tests for each one, and says where the match is by slice rather than by defect.
+On 26 December 2026, 508 are merged (195 high, 283 medium, 30 low) and 5 are fixed only in open pull request #1647 (4 high, 1 medium). None is qualified on an installed release candidate. [DEFECTS.csv](DEFECTS.csv) names the pull request and tests for each one, and says where the match is by slice rather than by defect.
 
 ## Intake and source of truth
 

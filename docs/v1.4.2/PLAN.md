@@ -14,8 +14,8 @@ The owner moved Nexus Desktop (DSK01–18, WP00–15, T01–T08) out of v1.4.2 a
 |---|---|---|
 | GOAL1 | Merged: #1392–#1394, #1528, #1530, #1531 | G01–G04 evidence |
 | GOAL2 | Merged: #1539–#1541, #1546 | G05–G06 evidence |
-| GOAL3 | Pull request #1604 | Merge, G07–G09 evidence |
-| GOAL4 | Pull request #1605 | Merge, installed G01–G10 |
+| GOAL3 | Merged: #1604 through #1609 | G07–G09 evidence |
+| GOAL4 | Merged: #1605 through #1609 | Installed G01–G10 |
 | RULES1 | Merged: #1388, #1390, #1391, #1558 | R01–R03 evidence |
 | RULES2, RULES3, RULES4 | Built in #1647 | Review, merge, R04–R10 evidence |
 | C1 | Built in #1647. Trimming starts near the context window. An earlier measurement did not support trimming every request | Review, merge, measurement on more models |
@@ -30,7 +30,7 @@ The owner moved Nexus Desktop (DSK01–18, WP00–15, T01–T08) out of v1.4.2 a
 | DM3 | Merged with C3: #1598. Working state built in #1647 | Review, merge, budget measurements |
 | Frontier TUI WP-1–WP-5 | Merged: #1501 | Manual visual check |
 | Unbounded execution | Merged: #1387, #1594 | Qualification |
-| Runtime hardening | Pull requests #1591, #1609 | Merge |
+| Runtime hardening | Merged: #1591, #1609 | Qualification |
 | FIX01 | See [DEFECTS.csv](DEFECTS.csv) | Independent review and installed evidence |
 | REL01 | Not started | Owner decision after the rows above |
 

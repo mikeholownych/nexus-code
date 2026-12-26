@@ -22,14 +22,14 @@ Operational record for the release drive. It complements [PLAN.md](PLAN.md), [DE
 | ID | Workstream | Scope | Status | PR | Next action |
 |---|---|---|---|---|---|
 | A | Global unbounded execution | Remove default time and turn ceilings; keep explicit limits, stall detection, safety controls | MERGED | #1387 | Follow-ups from the review: concurrency cap or opt-in bounds at trigger approval, log keys dropped by the v26 migration, accumulate task time regardless of the limit, heartbeat for over-long calls, ladder for subagents |
-| B | `/goal` redesign (current state: [PLAN.md](PLAN.md), "Status on 26 December 2026") | GOAL1–4 | IMPLEMENTING | #1392, #1393, #1394 | Merged: option parser (GOAL1a), wiring with honest refusal of `--verify` and `--check-timeout` (GOAL1b), check-evidence model and qualification (GOAL1c). Next: connect the deterministic executor to the proposed #1398 stream evidence, then G2 progress comparison, G3 persistence, authenticated completion and the Ratatui inspector |
+| B | `/goal` redesign (current state: [PLAN.md](PLAN.md), "Status on 26 December 2026") | GOAL1–4 | MERGED | #1392–#1394, #1528, #1530, #1531, #1539–#1541, #1546, #1604, #1605, #1609 | G01–G10 evidence on an installed release candidate |
 | C | Rules system (current state: PLAN.md) | RULES1–4 | PR OPEN | #1388, #1390, #1391 | Merged pure modules: discovery, `@import` expansion, YAML scope and activation. Next: wire into `git.ts` and `config.ts` (trust, availability, host scope), RULES3 budgets and compaction, RULES4 inspection, TOML `[rules]` |
 | D | 13 operator priorities (current state: PLAN.md) | C1–3, M1–3, DX1–4, Q1–3 | PR OPEN | #1398, #1399, #1416 | DM1 merged. Native C1 and C2 remain open. M1 and Q2 identities remain to be agreed |
 | E | Desktop client | WP00–WP15 | Moved out of v1.4.2 | #1616, #1617, #1618, #1620 | Later release (owner decision, 26 December 2026) |
 | F | Defect remediation | 513 contracts (199 High, 284 Medium, 30 Low), 259 slices, 131 batches | IMPLEMENTING | See DEFECTS.csv | Merge the open fixes, then qualify an installed release candidate |
 | G | Integration and qualification | Compatibility, docs, installed matrix, review | NOT STARTED | — | Tracks READINESS.csv |
 
-Defect dispositions by severity are the status column of [DEFECTS.csv](DEFECTS.csv). At the baseline all 513 rows were `OPEN`. On 26 December 2026, 420 are `MERGED` and 93 are `PR OPEN`; none is qualified on an installed release candidate. The sections below keep their December 15 and 16 observations.
+Defect dispositions by severity are the status column of [DEFECTS.csv](DEFECTS.csv). At the baseline all 513 rows were `OPEN`. On 26 December 2026, 508 are `MERGED` and 5 are `PR OPEN` (#1647); none is qualified on an installed release candidate. The sections below keep their December 15 and 16 observations.
 
 ## Slice log
 
