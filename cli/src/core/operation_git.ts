@@ -615,7 +615,7 @@ export class OperationGit {
   }
 
   currentTip(): string {
-    return git(this.plan.integrationWorktree, [...this.pin, "--no-replace-objects", "rev-parse", "HEAD"]);
+    return git(this.plan.repoRoot, ["--no-replace-objects", "rev-parse", "--verify", `refs/heads/${this.plan.integrationBranch}^{commit}`]);
   }
 
   /**
@@ -746,6 +746,19 @@ export class OperationGit {
     let snapshot = restart && options.snapshotOf ? this.snapshotCandidate(options.snapshotOf) : undefined;
     let restartBranch = branch;
     if (restart) {
+      // Restart is destructive. Validate the current path before removing it: the recorded unit can have been
+      // switched to an operator-owned branch or replaced with an unrelated directory since the state was saved.
+      if (fs.existsSync(recorded!.worktree)) {
+        const stat = fs.lstatSync(recorded!.worktree);
+        let linked = false;
+        try { linked = isLinkedCheckoutOf(this.plan.repoRoot, recorded!.worktree); } catch { /* unreadable counts as foreign */ }
+        const head = linked
+          ? gitResult(recorded!.worktree, [...trustedGitArgs(recorded!.worktree), "symbolic-ref", "--quiet", "HEAD"])
+          : undefined;
+        if (stat.isSymbolicLink() || !stat.isDirectory() || fs.realpathSync(recorded!.worktree) !== recorded!.worktree || !linked || !head?.ok || head.stdout.trim() !== `refs/heads/${recorded!.branch}`) {
+          throw new Error(`unit ${unit.id}'s recorded worktree at ${recorded!.worktree} no longer matches its recorded checkout; restart refused to preserve it`);
+        }
+      }
       // The worktree may be gone while its registration survives; drop that before deleting the branch, or `branch -D`
       // refuses and the restart silently resumes the old work.
       this.removeWorktree(recorded!.worktree);
@@ -973,35 +986,21 @@ export class OperationGit {
     }
     if (tooMany) return { kind: "failed", reason: `${tooMany}; nothing was merged` };
 
-    // Integration is mechanical: no commit hooks or signing, because the merged tree is re-verified instead. The unit's
-    // own commit uses the same settings so a signing prompt cannot hang a headless operation.
+    // Build the merge away from the recorded checkout. The checkout is mutable; it must not decide which ref receives
+    // the publication or be used as the compare-and-swap target.
     const waived = this.waivedMergeCandidate(unit.id, tip, commit);
-    const args = waived
-      ? ["--ff-only", "--no-verify", waived]
-      // Merge the exact commit captured above, not a movable branch name. A concurrent writer must not replace
-      // the candidate between the commit and merge steps.
-      : ["--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, commit];
-    // The checkout was verified earlier, before checks and status reads ran: confirm it again, on the expected tip, at the write.
-    const target = integrationCheckoutProblem(this.plan) ?? (this.currentTip() === tip ? undefined : "the integration tip moved");
-    if (target) return { kind: "failed", reason: `${target}; nothing was merged` };
-    const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
-    if (!merged.ok) {
-      if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
-      const unmerged = this.inIntegration(["diff", "--name-only", "--diff-filter=U", "-z"]);
-      if (!unmerged.ok) return { kind: "failed", reason: `Git merge failed and conflict paths could not be inspected: ${merged.stderr.trim() || unmerged.stderr.trim()}` };
-      const conflicted = nulPaths(unmerged.stdout);
-      if (!conflicted.length) {
-        return { kind: "failed", reason: `Git merge failed without unmerged index entries. Resolve the infrastructure or lock error, then resume. ${merged.stderr.trim()}`.trim() };
-      }
-      const aborted = this.inIntegration(["merge", "--abort"]);
-      if (!aborted.ok) return { kind: "failed", reason: `Git reported merge conflicts but could not abort its in-progress merge: ${aborted.stderr.trim()}` };
-      const conflictWith = earlier.filter((receipt) => conflicted.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
-      return { kind: "conflict", files: conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
+    const prepared = waived ? { commit: waived } : this.prepareIntegrationMerge(tip, commit, unit);
+    if ("conflict" in prepared) {
+      const conflictWith = earlier.filter((receipt) => prepared.conflict.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
+      return { kind: "conflict", files: prepared.conflict, tip, ...(conflictWith.length ? { conflictWith } : {}) };
     }
+    if ("error" in prepared) return { kind: "failed", reason: prepared.error };
+    const mergedTip = prepared.commit;
+    const publishProblem = this.publishIntegrationCommit(tip, mergedTip);
+    if (publishProblem) return { kind: "failed", reason: publishProblem };
 
     const advanceProblem = this.integrationAdvanceProblem(tip);
     if (advanceProblem) return { kind: "failed", reason: advanceProblem };
-    const mergedTip = this.currentTip();
     const takeover = this.verificationTakeover(unit, tip, mergedTip, earlier);
     if (takeover) {
       // Before any check runs: a check would be judging its own rewritten tests.
@@ -1053,6 +1052,82 @@ export class OperationGit {
     };
     this.state.units[unit.id] = { ...entry, integratedCommit };
     return { kind: "integrated", receipt };
+  }
+
+  /** Prepare an exact two-parent merge commit in a detached scratch checkout, leaving the operation checkout untouched. */
+  private prepareIntegrationMerge(
+    before: string,
+    candidate: string,
+    unit: WorkUnit,
+  ): { commit: string } | { conflict: string[] } | { error: string } {
+    const scratch = path.join(this.plan.baseDir, `.merge-${randomUUID()}`);
+    const added = gitResult(this.plan.repoRoot, ["worktree", "add", "--detach", scratch, before]);
+    if (!added.ok) return { error: `could not prepare an isolated merge checkout: ${added.stderr.trim() || "git worktree add failed"}` };
+    let result: { commit: string } | { conflict: string[] } | { error: string };
+    try {
+      const pin = trustedGitArgs(scratch);
+      const merged = gitResult(scratch, [...pin, ...this.mechanicalGitConfig(), "--no-replace-objects", "merge", "--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, candidate]);
+      if (!merged.ok) {
+        const unmerged = gitResult(scratch, [...pin, "--no-replace-objects", "diff", "--name-only", "--diff-filter=U", "-z"]);
+        const conflicted = unmerged.ok ? nulPaths(unmerged.stdout) : [];
+        if (conflicted.length) {
+          const aborted = gitResult(scratch, [...pin, "--no-replace-objects", "merge", "--abort"]);
+          result = aborted.ok
+            ? { conflict: conflicted }
+            : { error: `merge conflicts were found but the scratch merge could not be aborted: ${aborted.stderr.trim()}` };
+        } else {
+          result = { error: `Git merge failed without unmerged index entries. Resolve the infrastructure or lock error, then resume. ${merged.stderr.trim()}`.trim() };
+        }
+      } else {
+        const commit = gitResult(scratch, [...pin, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"]);
+        const parents = commit.ok ? gitResult(scratch, [...pin, "--no-replace-objects", "rev-list", "--parents", "-n", "1", commit.stdout.trim()]) : undefined;
+        if (!commit?.ok || !parents?.ok || parents.stdout.trim() !== `${commit.stdout.trim()} ${before} ${candidate}`) {
+          result = { error: "the isolated merge did not produce the expected two-parent commit" };
+        } else result = { commit: commit.stdout.trim() };
+      }
+    } catch (error) {
+      result = { error: `the isolated merge could not be inspected: ${error instanceof Error ? error.message : String(error)}` };
+    }
+    const removed = gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", scratch]);
+    if (!removed.ok) return { error: `could not remove the isolated merge checkout: ${removed.stderr.trim() || "git worktree remove failed"}` };
+    return result;
+  }
+
+  /** Publish only to the recorded integration ref, with the observed tip as the atomic expected-old value. */
+  private publishIntegrationCommit(before: string, next: string): string | undefined {
+    const checkoutProblem = integrationCheckoutProblem(this.plan);
+    if (checkoutProblem) return `${checkoutProblem}; nothing was published`;
+    const head = this.inIntegration(["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (!head.ok || head.stdout.trim() !== before) return "the integration checkout moved before publication; nothing was published";
+    const ref = `refs/heads/${this.plan.integrationBranch}`;
+    if (this.currentTip() !== before) return "the integration ref moved before publication; nothing was published";
+    const updated = gitResult(this.plan.repoRoot, ["update-ref", ref, next, before]);
+    if (!updated.ok) return `the integration ref could not be advanced atomically: ${updated.stderr.trim() || "expected-old-tip update failed"}`;
+
+    // A checkout can be changed while update-ref runs. In that case, roll back only if this exact publication is still
+    // the ref tip; never reset or clean the now-foreign worktree.
+    const changedCheckout = integrationCheckoutProblem(this.plan);
+    if (changedCheckout) {
+      const rolledBack = gitResult(this.plan.repoRoot, ["update-ref", ref, before, next]);
+      return rolledBack.ok
+        ? `${changedCheckout}; the atomic publication was rolled back and no receipt was recorded`
+        : `${changedCheckout}; the published integration ref could not be rolled back safely`;
+    }
+    const headAfterPublish = this.inIntegration(["rev-parse", "--verify", "HEAD^{commit}"]);
+    if (!headAfterPublish.ok || headAfterPublish.stdout.trim() !== next) {
+      const rolledBack = gitResult(this.plan.repoRoot, ["update-ref", ref, before, next]);
+      return rolledBack.ok
+        ? "the integration checkout moved during publication; the ref was rolled back and no receipt was recorded"
+        : "the integration checkout moved during publication and the ref could not be rolled back safely";
+    }
+    const reset = this.inIntegration(["reset", "--hard", next]);
+    if (!reset.ok) {
+      const rolledBack = gitResult(this.plan.repoRoot, ["update-ref", ref, before, next]);
+      return rolledBack.ok
+        ? `the integration worktree could not be synchronized; publication was rolled back: ${reset.stderr.trim()}`
+        : `the integration worktree could not be synchronized and the ref could not be rolled back safely: ${reset.stderr.trim()}`;
+    }
+    return undefined;
   }
 
   /**

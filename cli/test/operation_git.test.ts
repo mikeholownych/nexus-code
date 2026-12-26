@@ -247,6 +247,39 @@ test("candidate verification runs in a disposable checkout of the frozen candida
   assert.equal(fs.existsSync(path.join(prepared.workspace, "checked.txt")), true, "the agent-owned candidate checkout is not used as the verifier workspace");
 });
 
+test("D459: a pre-existing registered attempt worktree and untracked note survive check setup refusal", async () => {
+  const root = repo();
+  const p = plan(root, "candidate-check-owned-path");
+  const state = newOperationGitState(p);
+  ensureIntegrationWorktree(p, state);
+  const ops = new OperationGit(p, state);
+  const prepared = ops.prepareUnit(unit("u-check"));
+  fs.writeFileSync(path.join(prepared.workspace, "checked.txt"), "candidate\n");
+  const candidate = ops.freezeCandidate("u-check");
+  const runId = "7f79a1d2-0a39-4d3c-9b02-71b6dbb10db8";
+  const existing = path.join(p.baseDir, "quality-checks", runId);
+  fs.mkdirSync(path.dirname(existing), { recursive: true });
+  git(root, ["worktree", "add", "--detach", existing, p.baseCommit]);
+  fs.writeFileSync(path.join(existing, "operator-note.txt"), "preserve me\n");
+  const ref = git(root, ["rev-parse", "HEAD"]);
+  const registrations = git(root, ["worktree", "list", "--porcelain"]);
+  const pending: QualityCheckRun = {
+    runId, checkId: "candidate-file", required: true, applicability: "APPLICABLE",
+    command: "test -f checked.txt", workingDirectory: ".", configurationSha256: "a".repeat(64),
+    tool: "nexus-verifier-shell", toolVersion: process.version, startedAt: new Date().toISOString(), outcome: "PENDING",
+  };
+
+  const result = await ops.runFrozenCandidateCheck(pending, candidate, {
+    id: "candidate-file", purpose: "candidate is present", command: "test -f checked.txt", requirement: "required", cwd: ".", timeoutMs: 10_000,
+  });
+  assert.equal(result.outcome, "ERROR");
+  assert.match(result.failureReason ?? "", /path already exists/);
+  assert.equal(fs.readFileSync(path.join(existing, "operator-note.txt"), "utf8"), "preserve me\n");
+  assert.equal(git(existing, ["rev-parse", "HEAD"]), p.baseCommit);
+  assert.equal(git(root, ["rev-parse", "HEAD"]), ref);
+  assert.equal(git(root, ["worktree", "list", "--porcelain"]), registrations);
+});
+
 test("a test verifier that exits successfully without executing tests is not a passing candidate check", async () => {
   const root = repo();
   const p = plan(root, "empty-test-verifier");
@@ -429,6 +462,25 @@ test("restart discards the unit worktree and branch and starts from the current 
   assert.equal(restarted.branch, first.branch, "the branch name is deterministic; it is recreated at the new tip");
   assert.equal(state.units.u1.baseCommit, ops.currentTip());
   assert.equal(git(restarted.workspace, ["rev-parse", "HEAD"]), ops.currentTip());
+});
+
+test("restart preserves a recorded checkout that was switched to an operator branch", () => {
+  const { root, state, ops } = freshOps("restart-foreign-branch");
+  const prepared = ops.prepareUnit(unit("u1"));
+  const note = path.join(prepared.workspace, "operator-notes.txt");
+  git(prepared.workspace, ["checkout", "-b", "operator-owned"]);
+  fs.writeFileSync(note, "keep this operator note\n");
+  const recordedRef = git(root, ["rev-parse", `refs/heads/${prepared.branch}`]);
+  const operatorRef = git(root, ["rev-parse", "refs/heads/operator-owned"]);
+  const registrations = git(root, ["worktree", "list", "--porcelain"]);
+
+  assert.throws(() => ops.prepareUnit(unit("u1"), { restart: true }), /restart refused to preserve it/);
+  assert.equal(fs.readFileSync(note, "utf8"), "keep this operator note\n");
+  assert.equal(git(prepared.workspace, ["symbolic-ref", "--short", "HEAD"]), "operator-owned");
+  assert.equal(git(root, ["rev-parse", `refs/heads/${prepared.branch}`]), recordedRef);
+  assert.equal(git(root, ["rev-parse", "refs/heads/operator-owned"]), operatorRef);
+  assert.equal(git(root, ["worktree", "list", "--porcelain"]), registrations);
+  assert.equal(state.units.u1.branch, prepared.branch);
 });
 
 test("a recorded worktree that vanished is reported, not silently recreated", () => {
@@ -1706,6 +1758,39 @@ test("DR221 D443: a checkout switched to another branch while integration is und
   assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
 });
 
+test("#1575: a checkout switched at the ref publication boundary leaves both refs and worktree bytes unchanged", async () => {
+  const { root, p, ops, state } = freshOps("atomic-publish-switch");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate bytes\n");
+  const trackedBefore = fs.readFileSync(path.join(p.integrationWorktree, "file.txt"));
+  git(root, ["branch", "sibling", p.integrationBranch]);
+  const integrationRef = `refs/heads/${p.integrationBranch}`;
+  const integrationBefore = git(root, ["rev-parse", integrationRef]);
+  const siblingBefore = git(root, ["rev-parse", "refs/heads/sibling"]);
+  const internals = ops as unknown as {
+    publishIntegrationCommit(before: string, next: string): string | undefined;
+  };
+  const publish = internals.publishIntegrationCommit.bind(ops);
+  let switched = false;
+  internals.publishIntegrationCommit = (before, next) => {
+    // This is the last operation before the production helper performs its branch validation and atomic update-ref.
+    git(p.integrationWorktree, ["checkout", "-q", "sibling"]);
+    switched = true;
+    return publish(before, next);
+  };
+
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(switched, true);
+  assert.equal(result.kind, "failed");
+  assert.match(result.reason, /not on the integration branch|nothing was published/);
+  assert.equal(git(root, ["rev-parse", integrationRef]), integrationBefore);
+  assert.equal(git(root, ["rev-parse", "refs/heads/sibling"]), siblingBefore);
+  assert.equal(git(p.integrationWorktree, ["symbolic-ref", "--short", "HEAD"]), "sibling");
+  assert.deepEqual(fs.readFileSync(path.join(p.integrationWorktree, "file.txt")), trackedBefore);
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+  assert.equal(state.units.u1.integratedCommit, undefined, "no integration receipt is recorded");
+});
+
 test("DR221 D442: a missing checkout is not recreated from a branch that lost the base commit", () => {
   const root = repo();
   fs.writeFileSync(path.join(root, "later.txt"), "later\n");
@@ -1725,17 +1810,21 @@ test("DR221 D443: a merge that lands on another branch than the integration bran
   const prep = ops.prepareUnit(unit("u1"));
   fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "one\n");
   git(root, ["branch", "sibling", p.integrationBranch]);
-  const internals = ops as unknown as { inIntegration(args: string[]): unknown };
-  const run = internals.inIntegration.bind(ops);
-  internals.inIntegration = (args) => {
-    // After every earlier check, at the instant of the write, the checkout is on the sibling.
-    if (args.includes("merge") && !args.includes("--abort")) git(p.integrationWorktree, ["checkout", "-q", "sibling"]);
-    return run(args);
+  const internals = ops as unknown as {
+    publishIntegrationCommit(before: string, next: string): string | undefined;
+  };
+  const publish = internals.publishIntegrationCommit.bind(ops);
+  internals.publishIntegrationCommit = (before, next) => {
+    // Merge preparation is complete; switch the checkout at the publication boundary.
+    git(p.integrationWorktree, ["checkout", "-q", "sibling"]);
+    return publish(before, next);
   };
   const before = git(root, ["rev-parse", p.integrationBranch]);
+  const siblingBefore = git(root, ["rev-parse", "sibling"]);
   const result = await ops.integrate(unit("u1"), completed());
   assert.equal(result.kind, "failed");
   assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+  assert.equal(git(root, ["rev-parse", "sibling"]), siblingBefore);
 });
 
 test("DR222 D443: a recorded unit path that now holds another repository's checkout of the same branch is not reused", () => {
