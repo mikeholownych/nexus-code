@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { BatchOrchestrator, type BatchRunnerOptions } from "../src/batch.js";
 import { BatchPlanStore, validateBatchPlan } from "../src/batch_plan.js";
 import { driveOperation, OperationStore } from "../src/core/operation_runner.js";
+import { recordOperationVerificationWaiver } from "../src/core/operation_verification.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { batchPlanExecution } from "../src/batch_plan_execution.js";
 import type { BatchPlan } from "../src/batch_plan.js";
@@ -298,6 +299,23 @@ test("a failing plan-level check blocks completion, and a resume runs it again w
   assert.equal(resumed.status, "COMPLETE", JSON.stringify(resumed.operation.units.map((unit) => unit.blocked?.decision.question)));
   assert.deepEqual([...fixture.dispatched].sort(), ["left", "right"], "each unit ran once");
   assert.equal(resumed.operation.integrations?.at(-1)?.verificationBinding?.typedChecks?.length, 3);
+});
+
+test("an operator can waive a failed plan-level check for the exact integrated tree", async (t) => {
+  const fixture = disjointPlanFixture(t, "git config --get nexus.final-ready");
+  const blocked = await fixture.batch().runAcceptedPlan(fixture.plans, fixture.draft.id, fixture.draft.digest);
+  const state = fixture.store.load(blocked.id);
+  const candidate = state.git!.retainedVerificationCandidates!.at(-1)!;
+  const rejected = state.events.findLast((event) => event.type === "INTEGRATION_REJECTED");
+  assert.equal((rejected?.detail?.verificationBinding as { attemptId?: string }).attemptId, candidate.attemptId);
+  assert.equal(candidate.commit, state.integrations!.at(-1)!.integratedCommit);
+  const waiver = recordOperationVerificationWaiver(state, {
+    attemptId: candidate.attemptId, checkId: candidate.checkId, commit: candidate.commit, actor: "operator", reason: "Known fixture failure",
+  });
+  fixture.store.save(state);
+  const resumed = await fixture.batch().resume(blocked.id);
+  assert.equal(resumed.status, "COMPLETE", JSON.stringify(resumed.operation.blocked));
+  assert.equal(resumed.operation.integrations?.at(-1)?.verificationBinding?.typedChecks?.find((check) => check.id === candidate.checkId)?.waiverId, waiver.id);
 });
 
 test("a refused plan admission stays paused and dispatches nothing until the checks pass", async (t) => {

@@ -287,6 +287,14 @@ export interface UnitGitPreparation {
   snapshotReplaced?: boolean;
 }
 
+/** Why the final checks did not pass, with the evidence of what ran when any of it ran. */
+export interface FinalCheckFailure {
+  reason: string;
+  unitId?: string;
+  checks?: MergedCheck[];
+  binding?: IntegrationVerificationBinding;
+}
+
 export class OperationGit {
   /** Empty directory used as `core.hooksPath` for mechanical integration commits/merges. */
   private readonly hooksDir: string;
@@ -742,7 +750,7 @@ export class OperationGit {
    * Runs the final-only checks, with every other check of the operation, on the complete integrated tree and binds the
    * result to the receipt of its tip. Does nothing when that tip already has the evidence, so a restart repeats only what is missing.
    */
-  async verifyFinalChecks(receipts: readonly IntegrationReceipt[], requiredUnitIds: ReadonlySet<string>, signal?: AbortSignal): Promise<string | undefined> {
+  async verifyFinalChecks(receipts: readonly IntegrationReceipt[], requiredUnitIds: ReadonlySet<string>, signal?: AbortSignal): Promise<FinalCheckFailure | undefined> {
     if (!this.state.verificationChecks?.some((check) => check.finalOnly)) return undefined;
     if (!this.completionVerificationProblem(receipts, requiredUnitIds)) return undefined;
     try {
@@ -758,7 +766,12 @@ export class OperationGit {
       const problem = outcome.integrityFailure ?? (after.ok ? undefined : after.reason) ?? outcome.typedFailure ?? outcome.failed?.detail;
       if (problem) {
         const restoration = this.restoreIntegration(tip);
-        return `The final checks did not pass on the integrated tree: ${problem}${restoration ? `; ${restoration}` : ""}.`;
+        const retained = !restoration && after.ok && outcome.typedFailure && !signal?.aborted
+          ? this.retainFailedVerification(receipt.unitId, tip, receipt.commit, outcome.binding) : "";
+        return {
+          reason: `The final checks did not pass on the integrated tree: ${problem}${restoration ? `; ${restoration}` : ""}.${retained}`,
+          unitId: receipt.unitId, checks: outcome.ran, binding: outcome.binding,
+        };
       }
       this.cleanIntegrationWorktree();
       const rerun = new Set(operator.map((check) => check.command));
@@ -767,9 +780,10 @@ export class OperationGit {
         ...outcome.binding,
         runs: [...(receipt.verificationBinding?.runs ?? []).filter((run) => !rerun.has(run.command)), ...outcome.binding.runs],
       };
+      if (outcome.binding.typedChecks?.some((check) => check.status === "WAIVED")) receipt.verification = "WAIVED";
       return undefined;
     } catch (error) {
-      return `The final checks could not run on the integrated tree: ${formatDiagnosticForOutput(error)}.`;
+      return { reason: `The final checks could not run on the integrated tree: ${formatDiagnosticForOutput(error)}.` };
     }
   }
 

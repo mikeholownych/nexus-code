@@ -795,7 +795,10 @@ export function registerOperationCommands(program: Command): void {
           attemptId, checkId, commit, actor: userInfo().username, reason: options.reason ?? "",
         });
         store.save(state);
-        console.log(safeTerminal(`Recorded waiver for check ${checkId} on ${commit}. Use the existing retry decision for unit ${waiver.unitId} to continue.`));
+        const next = state.git?.verificationChecks?.find((check) => check.id === checkId)?.finalOnly
+          ? `Resume the operation to continue: nexus operation resume ${id}`
+          : `Use the existing retry decision for unit ${waiver.unitId} to continue.`;
+        console.log(safeTerminal(`Recorded waiver for check ${checkId} on ${commit}. ${next}`));
       } finally {
         release();
       }

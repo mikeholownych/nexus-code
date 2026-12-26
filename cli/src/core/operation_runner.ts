@@ -759,10 +759,16 @@ export class OperationRunner {
           return this.state;
         }
         const requiredUnits = new Set(this.state.units.filter((unit) => !unit.dropped && unit.required !== false).map((unit) => unit.id));
-        const finalProblem = await this.git?.verifyFinalChecks(this.state.integrations ?? [], requiredUnits, signal);
+        const finalFailure = await this.git?.verifyFinalChecks(this.state.integrations ?? [], requiredUnits, signal);
         if (signal?.aborted) return this.stopForAbort();
-        if (finalProblem) {
-          this.blockOnGit(finalProblem, "Correct the cause, then resume to run the final checks again.");
+        if (finalFailure) {
+          const { reason, unitId, checks, binding } = finalFailure;
+          if (unitId && binding) {
+            this.scheduler.emit("INTEGRATION_REJECTED", `The integrated tree was not accepted: ${reason.split("\n")[0]}`, {
+              unitId, detail: { unitId, conflictWith: [], checks, verificationBinding: binding },
+            });
+          }
+          this.blockOnGit(reason, "Correct the cause, then resume to run the final checks again.");
           return this.state;
         }
         const verificationProblem = this.git?.completionVerificationProblem(this.state.integrations ?? [], requiredUnits);

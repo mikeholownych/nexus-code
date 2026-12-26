@@ -179,7 +179,9 @@ export function recordOperationVerificationWaiver(
   const candidate = git?.retainedVerificationCandidates?.find((row) =>
     row.attemptId === input.attemptId && row.checkId === input.checkId && row.commit === input.commit);
   if (git?.isolate !== true || state.status !== "BLOCKED" || !candidate?.materialInputsSha256 || !validRetainedCandidate(state, candidate)
-    || !state.units.some((unit) => unit.id === candidate.unitId && unit.status === "BLOCKED" && !unit.dropped)) {
+    || !state.units.some((unit) => unit.id === candidate.unitId && !unit.dropped
+      // A final check is judged after every unit has completed, so no unit is blocked by its failure.
+      && (unit.status === "BLOCKED" || (unit.status === "COMPLETE" && git.verificationChecks?.some((check) => check.id === candidate.checkId && check.finalOnly))))) {
     throw new Error("no matching eligible failed verification on the exact blocked candidate");
   }
   const hasEvidence = state.events.some((event) => {
