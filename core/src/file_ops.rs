@@ -923,7 +923,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
     }
 
     let bytes = read_bounded(&file, MAX_READ_BYTES)?;
-    let (total, start, end, numbered_content) = if !bytes.is_empty() {
+    let (total, start, mut end, mut content, mut used) = if !bytes.is_empty() {
         let text = String::from_utf8_lossy(&bytes);
         let lines: Vec<&str> = text.lines().collect();
         let total = lines.len();
@@ -936,21 +936,22 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             ));
         }
 
-        let mut numbered_content = String::new();
+        let mut content = String::new();
         let mut used = 0;
-        for (idx, line) in lines[start - 1..end.max(start - 1)].iter().enumerate() {
+        for (idx, line) in lines[start - 1..end].iter().enumerate() {
             let numbered = format!("{:>5} | {line}\n", start + idx);
-            used += json_string_bytes(&numbered) - 2; // the quotes count once, for the whole content
-            numbered_content.push_str(&numbered);
-            // Over the limit without any metadata: the rest cannot fit, so it is not collected.
-            if args.end_line.is_none() && used > MAX_DEFAULT_READ_BYTES {
-                end = start + idx;
+            let size = json_string_bytes(&numbered) - 2; // the quotes count once, for the whole content
+            // Over the limit without any metadata: this line and the rest cannot fit, so they are not collected.
+            if args.end_line.is_none() && used + size > MAX_DEFAULT_READ_BYTES {
+                end = start + idx - 1;
                 break;
             }
+            used += size;
+            content.push_str(&numbered);
         }
-        (total, start, end, numbered_content)
+        (total, start, end, content, used)
     } else {
-        (0, 0, 0, String::new())
+        (0, 0, 0, String::new(), 0)
     };
 
     let digest = sha256_hex(&bytes);
@@ -972,35 +973,37 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
             content_sha256: Some(digest.clone()),
         }
     };
-    let whole = result(end, numbered_content);
-    if args.end_line.is_some() || serialized_bytes(&whole)? <= MAX_DEFAULT_READ_BYTES {
-        return Ok(whole);
+    if args.end_line.is_none() {
+        // Drop whole lines until the rest fits beside the metadata, whose size depends on the path and on the line
+        // numbers of the page itself.
+        while start > 0
+            && end >= start
+            && serialized_bytes(&result(end, String::new()))? + used > MAX_DEFAULT_READ_BYTES
+        {
+            let last = content[..content.len() - 1]
+                .rfind('\n')
+                .map_or(0, |newline| newline + 1);
+            used -= json_string_bytes(&content[last..]) - 2;
+            content.truncate(last);
+            end -= 1;
+        }
+        if end < start {
+            let offset: usize = bytes
+                .split_inclusive(|&b| b == b'\n')
+                .take(start - 1)
+                .map(<[u8]>::len)
+                .sum();
+            return Err(format!(
+                "Line {start} alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Read part of it by bytes, for example offset={offset} and length=8192, or pass end_line={start} to read all of it."
+            ));
+        }
+        if total == 0 && serialized_bytes(&result(0, String::new()))? > MAX_DEFAULT_READ_BYTES {
+            return Err(format!(
+                "The file is empty, but its path alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Use a shorter path to the same file."
+            ));
+        }
     }
-
-    // Too large: keep the whole lines that fit beside the metadata, whose size depends on the path and the line numbers.
-    // Line numbers below `end` are never longer than `end`, and a shortened result always carries the notice.
-    let metadata = serialized_bytes(&result(end.min(total.saturating_sub(1)), String::new()))?;
-    let budget = MAX_DEFAULT_READ_BYTES.saturating_sub(metadata);
-    let mut used = 0;
-    let kept: Vec<&str> = whole
-        .content
-        .split_inclusive('\n')
-        .take_while(|line| {
-            used += json_string_bytes(line) - 2;
-            used <= budget
-        })
-        .collect();
-    if kept.is_empty() {
-        let offset: usize = bytes
-            .split_inclusive(|&b| b == b'\n')
-            .take(start - 1)
-            .map(<[u8]>::len)
-            .sum();
-        return Err(format!(
-            "Line {start} alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Read part of it by bytes, for example offset={offset} and length=8192, or pass end_line={start} to read all of it."
-        ));
-    }
-    Ok(result(start + kept.len() - 1, kept.concat()))
+    Ok(result(end, content))
 }
 
 pub fn write_file(args: WriteFileArgs, base_dir: &Path) -> Result<WriteFileResult, String> {
@@ -5130,6 +5133,37 @@ mod tests {
                 Err(e) => assert!(head.is_empty() && e.contains("Line 1 alone"), "{e}"),
             }
         }
+
+        // A page is measured with its own line numbers, not the longer ones of lines that were dropped from it.
+        let mut last = None;
+        for n in 31_500..MAX_DEFAULT_READ_BYTES {
+            let rest = format!("{}\n", "y".repeat(40)).repeat(20);
+            fs::write(dir.join("digits.txt"), format!("{}\n{rest}", "x".repeat(n))).unwrap();
+            match read("digits.txt", None, None) {
+                Ok(page) => last = Some(page),
+                Err(e) => {
+                    assert!(e.contains("Line 1 alone"), "{e}");
+                    break;
+                }
+            }
+        }
+        let last = last.unwrap();
+        assert_eq!((last.end_line, last.next_start_line), (1, Some(2)));
+        assert_eq!(
+            serde_json::to_vec(&last).unwrap().len(),
+            MAX_DEFAULT_READ_BYTES
+        );
+
+        // An empty file has no line to name when its path alone is over the limit.
+        fs::write(dir.join("empty.txt"), "").unwrap();
+        assert_eq!(read("empty.txt", None, None).unwrap().total_lines, Some(0));
+        let err = read(
+            &format!("{}empty.txt", "./".repeat(MAX_DEFAULT_READ_BYTES / 2)),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert!(err.contains("path alone"), "{err}");
 
         // A long path takes its share of the limit from the content. macOS allows 1,024 bytes with the temp directory.
         let deep = vec!["d".repeat(222); 4].join("/");
