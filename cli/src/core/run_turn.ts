@@ -188,6 +188,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
     tddRed: options?.tddRed === true,
   };
   this.activeTurn = turn;
+  this.scopedRules.beginTurn();
   this.memoryBranchCache = undefined;
   this.memoryTurnBoundaries = new WeakMap();
   this.memoryTurnStartMarker = undefined;

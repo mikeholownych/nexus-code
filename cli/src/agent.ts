@@ -45,6 +45,9 @@ import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
 import { git as hardenedGit } from "./worktrunk/git.js";
+import { workspaceChangedPaths } from "./git.js";
+import type { RulesConfig } from "./rules/config.js";
+import type { WorkflowStage } from "./rules/scope.js";
 import { replacedWorktreeReason, verifyCheckout } from "./core/checkout_trust.js";
 import { inspectWorkspaceGitSafety, type WorkspaceGitSafetyReason } from "./core/workspace_git_safety.js";
 import { WORKTREE_BINDING_VERSION } from "./core/state.js";
@@ -69,6 +72,7 @@ import { withDurableSync, writePrivateFile, type ArchiveRead } from "./core/dura
 import { protectArchivedMessages } from "./core/persistence_protection.js";
 import { buildProbePrompt, describeRejection, parseProbeAnswer, PROBE_TIMEOUT_MS, type ProbeRequirement, type ProbeVerdict } from "./core/compaction_probe.js";
 import { buildCompactionRecord, type CompactionRecord } from "./core/compaction_record.js";
+import { ScopedRules, ruleTarget } from "./core/scoped_rules.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
 import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
@@ -399,6 +403,10 @@ export class AutonomousAgent {
   private turnRepeatedCall?: NonNullable<TurnResult["repeatedCall"]>;
   /** Set when a rules configuration error was captured at config build; turns refuse before inference while /rules still works. */
   private rulesStartupError?: RulesConfigurationError;
+  /** Rules whose `paths` match files this turn touched; rendered per request, never stored in history. */
+  private readonly scopedRules = new ScopedRules();
+  private scopedRulesOmitted: readonly string[] = [];
+  private scopedRulesMutationSeq?: number;
   /** Key for the durable operation record of each tool call (provider call ids may be redacted on disk). */
   private operationSeq = 0;
   /** Told after each durable progress write, so a host can keep its own session record in step. */
@@ -2613,6 +2621,7 @@ export class AutonomousAgent {
   }
 
   public resetConversation(): void {
+    this.scopedRules.resetCandidate();
     this.settledTurns = 0;
     this.pendingTurnMessage = undefined;
     this.resumedProviderWaits = [];
@@ -3011,6 +3020,7 @@ export class AutonomousAgent {
       ...(this.config.rules ? { rules: this.config.rules } : {}),
       readOnly: Boolean(this.config.readOnly),
       availableInputTokens: Math.max(0, this.contextLimit() - reserves.total),
+      ...(this.config.rulesStage ? { stage: this.config.rulesStage } : {}),
     });
     if (rules.contextLimitReached) throw new RulesContextLimitError(rules.warnings);
   }
@@ -3720,6 +3730,54 @@ export class AutonomousAgent {
     return maskToolOutputs(this.requestMessagesUnmasked(source), this.toolOutputMaskThreshold);
   }
 
+  private rulesInput(): { workspace: string; homeDir: string; trusted: boolean; stage: WorkflowStage; config?: RulesConfig; availableInputTokens: number } {
+    const reserves = this.getContextReserves();
+    return {
+      workspace: this.config.workspace,
+      homeDir: operatorConfigHome(),
+      trusted: isWorkspaceTrusted(this.config.workspace),
+      stage: this.config.rulesStage ?? "dev",
+      ...(this.config.rules ? { config: this.config.rules } : {}),
+      availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+    };
+  }
+
+  /** Why an edit is held until the model has seen the rules that cover its file, or undefined when it may run. */
+  public editHeldForRules(toolName: string, args: Record<string, unknown>): string | undefined {
+    if (!this.rulesApply()) return undefined;
+    return this.scopedRules.holdEdit(toolName, args, this.config.workspace, () => this.rulesInput());
+  }
+
+  private rulesApply(): boolean {
+    return !this.isolatedReviewer && this.isolatedSystemPrompt === undefined && !this.config.rulesConfigError;
+  }
+
+  /** Files a command changed without naming them: rules that cover them apply from the next request. */
+  private noteChangedRuleTargets(): void {
+    if (this.scopedRulesMutationSeq === this.mutationSeq) return;
+    if (this.preTaskChanged && this.mutationSeq > 0) {
+      const changed = workspaceChangedPaths(this.config.workspace).filter((file) => !this.preTaskChanged!.has(file));
+      this.scopedRules.note(changed.flatMap((file) => ruleTarget(this.config.workspace, file) ?? []));
+    }
+    this.scopedRulesMutationSeq = this.mutationSeq;
+  }
+
+  /** The path-scoped rules section for a request built from `messages`, or null when no touched file is covered. */
+  private scopedRulesSection(messages: readonly ChatMessage[], turnStart: number): string | null {
+    if (!this.rulesApply()) return null;
+    this.scopedRules.note(this.memoryTargetsFromMessages(messages, turnStart));
+    try {
+      this.noteChangedRuleTargets();
+    } catch (error) {
+      // Not a Git checkout, or Git refused: the tools' own targets still select rules, and verification reports the gap.
+      if (process.env.NEXUS_DEBUG === "1") console.log(`[rules] changed files unavailable: ${error instanceof Error ? error.message : String(error)}`);
+      this.scopedRulesMutationSeq = this.mutationSeq;
+    }
+    const section = this.scopedRules.project(this.rulesInput());
+    this.scopedRulesOmitted = section.omittedMandatory;
+    return section.text;
+  }
+
   private requestMessagesUnmasked(source: ChatMessage[]): ChatMessage[] {
     // Resolve the turn boundary on the source array before labelSummaryBlocks may clone it.
     const sourceTurnStartIndex = this.memoryTurnStartFor(source);
@@ -3732,6 +3790,9 @@ export class AutonomousAgent {
     const memoryTargets = memoryEligible ? this.memoryTargetsFromMessages(messages, sourceTurnStartIndex) : [];
     const sourceTurnStart = memoryEligible ? sourceTurnStartIndex : messages.length;
     let ledgerOffset = 0;
+    const scopedRules = messages.length > 0 ? this.scopedRulesSection(messages, sourceTurnStartIndex) : null;
+    if (scopedRules) memoryDigest = `${memoryDigest}|rules:${createHash("sha256").update(scopedRules).digest("hex")}`;
+    const rulesDigest = memoryDigest;
     const ledger = this.objective;
     if (ledger && this.durable && messages.length > 0) {
       const inContext = this.objectiveInContext(messages);
@@ -3743,6 +3804,10 @@ export class AutonomousAgent {
         messages = [messages[0], { role: "system", content: renderPinnedLedger(ledger, !inContext, budget, recovery) }, ...messages.slice(1)];
         ledgerOffset = 1;
       }
+    }
+    if (scopedRules) {
+      messages = [messages[0], { role: "system", content: scopedRules }, ...messages.slice(1)];
+      ledgerOffset++;
     }
     if (!memoryEligible) {
       this.lastRequestMemoryDigest = memoryDigest;
@@ -3767,7 +3832,7 @@ export class AutonomousAgent {
           working: this.memoryShedding.working,
         },
       });
-      memoryDigest = `${this.memoryPrefixDigest}|${projection.digest}|${this.memoryShedding.recall ? 1 : 0}:${this.memoryShedding.working}:${this.memoryShedding.prefix ? 1 : 0}`;
+      memoryDigest = `${rulesDigest}|${projection.digest}|${this.memoryShedding.recall ? 1 : 0}:${this.memoryShedding.working}:${this.memoryShedding.prefix ? 1 : 0}`;
       // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
       // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
       const memoryPrelude: ChatMessage[] = [];
@@ -3781,7 +3846,7 @@ export class AutonomousAgent {
         messages = [...messages.slice(0, at), { role: "system", content: projection.working.text }, ...messages.slice(at)];
       }
     } catch {
-      memoryDigest = `${this.memoryPrefixDigest}|error`;
+      memoryDigest = `${rulesDigest}|error`;
       // A malformed or unavailable memory store never blocks an ordinary request; diagnostics remain in /memory.
     }
     this.lastRequestMemoryDigest = memoryDigest;
@@ -4086,6 +4151,7 @@ export class AutonomousAgent {
           ...(this.config.rules ? { rules: this.config.rules } : {}),
           readOnly: Boolean(this.config.readOnly),
           availableInputTokens,
+          ...(this.config.rulesStage ? { stage: this.config.rulesStage } : {}),
         });
         if (!rulesStartup.contextLimitReached) projectRules = rulesStartup.prompt;
       } catch {
@@ -5755,6 +5821,8 @@ export class AutonomousAgent {
 
     // Whatever the ladder did, the request must still carry every gating requirement, or it is not sent.
     this.assertLedgerRetained(this.messages);
+    if (this.scopedRulesOmitted.length) throw new RulesContextLimitError(this.scopedRulesOmitted.map((source) => `${source} applies to a file this turn touches and does not fit`));
+    this.scopedRules.admitted();
 
     if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=admitted estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
     return Array.from(new Set(removedNow));
@@ -6276,6 +6344,7 @@ export class AutonomousAgent {
     const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
     this.rulesStartupError = undefined;
     let projectRules: string | null = null;
+    this.scopedRules.setStartup([]);
     if (this.config.rulesConfigError) {
       const issue = this.config.rulesConfigError;
       this.rulesStartupError = new RulesConfigurationError(issue.field, issue.source, issue.message);
@@ -6284,9 +6353,11 @@ export class AutonomousAgent {
         ...(this.config.rules ? { rules: this.config.rules } : {}),
         readOnly: Boolean(this.config.readOnly),
         availableInputTokens,
+        ...(this.config.rulesStage ? { stage: this.config.rulesStage } : {}),
       });
       if (rulesStartup.contextLimitReached) throw new RulesContextLimitError(rulesStartup.warnings);
       projectRules = rulesStartup.prompt;
+      this.scopedRules.setStartup(rulesStartup.sourceIds);
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const memoryPrefix = this.currentMemoryPrefix();

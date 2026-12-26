@@ -80,6 +80,19 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
     return receipt;
   };
 
+  const heldForRules = this.editHeldForRules(toolName, args);
+  if (heldForRules) {
+    return {
+      receipt: recordReceipt({
+        invocationId: call.id, taskId: this.currentTaskId, actor, toolName,
+        executionDomain: actor === "subagent" ? "subagent" : "agent", capabilityId: toolName, targetResources: [],
+        status: "BLOCKED", success: false, output: "", error: heldForRules,
+        durationMs: 0, candidateMutated: false, simulated: Boolean(this.config.dryRun), timestamp: new Date().toISOString(),
+      }),
+      shouldExit: false,
+    };
+  }
+
   this.ui.printToolCall(toolName, args);
   const dispatch = ++this.toolDispatchSeq;
   const delegate = activeDelegate.get(this);

@@ -25,6 +25,7 @@ import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { loadRulesConfig, parseRulesFlags, RulesConfigError } from "./rules/config.js";
+import { parseWorkflowStage } from "./rules/scope.js";
 import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode, ModelRoute, ModelRoutingRole } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
@@ -664,6 +665,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   const verifierTimeoutSecs = Number.isFinite(verifierTimeoutRaw) && verifierTimeoutRaw > 0 ? verifierTimeoutRaw : undefined;
   const retainDeniedDiffs = configuredRetainDeniedDiffs(options);
   const rulesFlags = parseRulesFlags({ maxBytes: options.rulesMaxBytes, maxTokens: options.rulesMaxTokens });
+  const rulesStage = options.stage === undefined ? undefined : parseWorkflowStage(options.stage);
   let rules: HarnessConfig["rules"];
   let rulesConfigError: HarnessConfig["rulesConfigError"];
   try {
@@ -706,6 +708,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     fullAccess,
     ...(rules ? { rules } : {}),
     rulesFlags,
+    ...(rulesStage ? { rulesStage } : {}),
     ...(rulesConfigError ? { rulesConfigError } : {}),
     sandbox,
     ...(expanded.profile ? { sandboxProfile: expanded.profile } : {}),
