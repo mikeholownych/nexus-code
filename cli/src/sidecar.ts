@@ -1978,7 +1978,7 @@ function limitEventFields(event: any): void {
     const value = event[field];
     if (typeof value !== "string") continue;
     if (event.type === "slash.result" && field === "output" && event.format === "diff" && value.length > max) {
-      const newline = value.lastIndexOf("\n", max);
+      const newline = value.lastIndexOf("\n", max - 1);
       event[field] = value.slice(0, newline > 0 ? newline + 1 : max);
       event.format = "diff_truncated";
       continue;

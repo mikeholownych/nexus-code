@@ -67,6 +67,10 @@ export function verifyInstalledRuntime(root: string, expectedVersion: string, ti
         PATH: process.env.PATH,
         ...(process.env.VOLTA_HOME ? { VOLTA_HOME: process.env.VOLTA_HOME }
           : fs.existsSync(path.join(os.homedir(), ".volta")) ? { VOLTA_HOME: path.join(os.homedir(), ".volta") } : {}),
+        // An asdf shim named `node` finds its tools through these; the temporary HOME hides the default directory.
+        ...(process.env.ASDF_DATA_DIR ? { ASDF_DATA_DIR: process.env.ASDF_DATA_DIR }
+          : fs.existsSync(path.join(os.homedir(), ".asdf")) ? { ASDF_DATA_DIR: path.join(os.homedir(), ".asdf") } : {}),
+        ...(process.env.ASDF_NODEJS_VERSION ? { ASDF_NODEJS_VERSION: process.env.ASDF_NODEJS_VERSION } : {}),
         ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
         HOME: home,
         XDG_CONFIG_HOME: path.join(home, ".config"),

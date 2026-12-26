@@ -2652,8 +2652,11 @@
               "type": "string"
             },
             "format": {
-              "description": "Colour unified-diff lines; diff_truncated indicates the transport limit was reached.",
-              "enum": ["diff", "diff_truncated"]
+              "description": "\"diff\": colour unified-diff lines. \"diff_truncated\": the same, cut at the output limit.",
+              "enum": [
+                "diff",
+                "diff_truncated"
+              ]
             },
             "id": {
               "type": "string"

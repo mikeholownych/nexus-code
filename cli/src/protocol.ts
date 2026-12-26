@@ -271,7 +271,7 @@ export type SidecarEvent =
       command: string;
       success: boolean;
       output: string;
-      /** "diff": colour unified-diff lines. */
+      /** "diff": colour unified-diff lines. "diff_truncated": the same, cut at the output limit. */
       format?: "diff" | "diff_truncated";
       /** Text for the client to put into the composer. */
       composer?: string;

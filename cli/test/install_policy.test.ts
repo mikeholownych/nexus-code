@@ -342,7 +342,7 @@ test("embedded installer validator rejects invalid compatibility metadata", () =
   };
   const check = (value: unknown) => {
     fs.writeFileSync(file, JSON.stringify(value));
-    return spawnSync(process.execPath, ["-", file, "v1.0.0", "nexus-linux-x86_64-v1.0.0.tar.gz", "linux-x86_64", "linux", "x86_64"], { input: validator, encoding: "utf8" }).status;
+    return spawnSync(process.execPath, ["-", file, "v1.0.0", "nexus-linux-x86_64-v1.0.0.tar.gz", "linux-x86_64", "linux", "x86_64"], { input: validator, encoding: "utf8", env: { ...process.env, HOME: dir } }).status;
   };
   try {
     assert.equal(check(valid), 0);

@@ -3949,6 +3949,14 @@ fn quiet_block(
 }
 
 /// Lines for one transcript entry. Entries that open with a blank separator drop it when they come first.
+/// Shown under transcript output that the sidecar cut at its limit.
+fn output_limit_notice() -> Line<'static> {
+    Line::from(Span::styled(
+        "  Output limit reached; inspect the workspace for the rest.",
+        Style::default().fg(theme::MUTED),
+    ))
+}
+
 fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
     let white = Style::default().fg(Color::Reset);
     let muted = Style::default().fg(MUTED);
@@ -4004,10 +4012,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 ctx.review_hint,
             ) {
                 if *truncated {
-                    lines.push(Line::from(Span::styled(
-                        "  Output limit reached; inspect the workspace for the rest.",
-                        Style::default().fg(theme::MUTED),
-                    )));
+                    lines.push(output_limit_notice());
                 }
                 return lines;
             }
@@ -4017,6 +4022,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                     line_style(diff_row_kind(row)),
                 ))
             }));
+            if *truncated {
+                lines.push(output_limit_notice());
+            }
         }
         Entry::User(text) => {
             lines.push(Line::default());
@@ -4399,10 +4407,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 Line::from(Span::styled(format!("  {}", expand_tabs(row)), style))
             }));
             if *truncated {
-                lines.push(Line::from(Span::styled(
-                    "  Output limit reached; inspect the workspace for the rest.",
-                    Style::default().fg(theme::MUTED),
-                )));
+                lines.push(output_limit_notice());
             }
         }
         Entry::Info(text) | Entry::Status { text, .. } => lines.push(Line::from(Span::styled(
@@ -6961,6 +6966,45 @@ mod tests {
             usage: usage.into(),
             summary: summary.into(),
         }
+    }
+
+    #[test]
+    fn clipped_output_shows_one_limit_notice_and_literal_markers_show_none() {
+        let notice = "Output limit reached; inspect the workspace for the rest.";
+        let shown = |text: &str, diff: bool, truncated: bool| {
+            let mut state = ready();
+            state.transcript = vec![Entry::Output {
+                success: true,
+                text: text.into(),
+                diff,
+                truncated,
+            }];
+            let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live(frame, &state);
+                })
+                .unwrap();
+            terminal.backend().to_string().matches(notice).count()
+        };
+        let diff = "diff --git a/x b/x\n@@ -0,0 +1,9 @@\n+one\n+two\n";
+        assert_eq!(shown(diff, true, true), 1, "clipped workspace diff");
+        assert_eq!(
+            shown("external tool text\n", true, true),
+            1,
+            "clipped diff without file headers"
+        );
+        assert_eq!(
+            shown("plain output", false, true),
+            1,
+            "clipped ordinary output"
+        );
+        let literal = "diff --git a/x b/x\n@@ -0,0 +1 @@\n+\u{2026}[truncated 42 chars]";
+        assert_eq!(
+            shown(literal, true, false),
+            0,
+            "a literal marker is not a cut"
+        );
     }
 
     #[test]

@@ -138,5 +138,10 @@
     "protocol": 1,
     "schemaSha256": "c2b496ef98230c0e517ce72b8f24fdb249375ad5dd6d6626e17d5e976b20b539",
     "note": "Add optional opaque destination identity to model references. Existing protocol v1 fields retain their meaning."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "5f9fd8e2ec9e57adf49181b328411e41b58afbe93ede374c4abe5aa03ee71a01",
+    "note": "slash.result.format gains the value diff_truncated: unified-diff output cut at the output limit. Additive, so the version stays 1: a client that does not know the value shows the output without diff colouring."
   }
 ]

@@ -605,6 +605,25 @@ describe("Public Release Upgrade Acceptance (REQ-REL-116, ACC-UPG-07..14)", () =
     }
   });
 
+  it("forwards a non-default asdf data directory to an isolated package probe", () => {
+    const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
+    const asdf = path.join(tmpPrefix, "asdf-data");
+    const bin = path.join(asdf, "shims");
+    fs.mkdirSync(bin, { recursive: true });
+    fs.writeFileSync(path.join(bin, "node"), '#!/bin/sh\n[ "$ASDF_DATA_DIR" = "' + asdf + '" ] || exit 1\necho "nexus v1.0.0"\n', { mode: 0o755 });
+    fs.writeFileSync(path.join(root, "bin", "nexus"), '#!/bin/sh\nnode --version\n', { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    const oldAsdf = process.env.ASDF_DATA_DIR;
+    try {
+      process.env.PATH = bin + path.delimiter + (oldPath ?? "");
+      process.env.ASDF_DATA_DIR = asdf;
+      assert.deepEqual(verifyInstalledRuntime(root, "v1.0.0"), { healthy: true });
+    } finally {
+      if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
+      if (oldAsdf === undefined) delete process.env.ASDF_DATA_DIR; else process.env.ASDF_DATA_DIR = oldAsdf;
+    }
+  });
+
   it("isolates package probes from caller worker settings", () => {
     const root = setupInstalledVersion(tmpPrefix, "v1.0.0");
     const launcher = path.join(root, "bin", "nexus");

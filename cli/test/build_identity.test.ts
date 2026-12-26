@@ -47,6 +47,8 @@ test("smoke checks compare complete version tokens", () => {
   const root = path.resolve(cli, "..");
   for (const script of ["smoke-package.sh", "installer-smoke.sh"]) {
     const contents = fs.readFileSync(path.join(root, "scripts", script), "utf8");
-    assert.match(contents, /--version \| sed -n '1s\/\[\[:space:\]\]\.\*\$\/\/p'/);
+    // The version is assigned first, so a failing launcher stops the script instead of being hidden by a pipeline.
+    assert.match(contents, /^REPORTED_VERSION=\$\("[^"\n]+" --version\)$/m);
+    assert.match(contents, /^\[ "\$\{REPORTED_VERSION%%\[\[:space:\]\]\*\}" = "\$\{VERSION#v\}" \]$/m);
   }
 });

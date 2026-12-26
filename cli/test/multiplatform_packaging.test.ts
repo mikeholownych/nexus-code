@@ -227,7 +227,8 @@ test("install.sh platform detection and shasum fallback handle supported and uns
 test(".github/workflows/release.yml defines package-linux-arm64, package-macos-arm64, and multi-arch publish", () => {
   const workflow = fs.readFileSync(releaseWorkflowPath, "utf8");
   assert.match(workflow, /^ {2}package-linux-arm64:$/m);
-  assert.match(workflow, /^ {4}runs-on: ubuntu-24\.04-arm$/m);
+  assert.match(workflow, /^ {4}runs-on: ubuntu-22\.04-arm$/m);
+  assert.match(workflow, /run: test "\$\(getconf GNU_LIBC_VERSION\)" = "glibc 2\.35"$/m, "the ARM64 build runs on the oldest supported glibc");
   assert.match(workflow, /^ {2}package-macos-arm64:$/m);
   assert.match(workflow, /^ {4}runs-on: macos-15$/m);
   assert.match(workflow, /^ {2}publish:$/m);

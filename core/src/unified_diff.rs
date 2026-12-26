@@ -147,7 +147,8 @@ pub fn parse(text: &str) -> Patch {
     // Lines still owed by the open hunk (old side, new side), and the next line numbers.
     let mut owed = (0u32, 0u32);
     let mut next = (0u32, 0u32);
-    for raw in text.split('\n') {
+    // `split_terminator`: text cut at a newline inside a hunk must not gain a blank context row.
+    for raw in text.split_terminator('\n') {
         let line = raw;
         if owed != (0, 0)
             && let Some(file) = current.as_mut()
@@ -277,5 +278,13 @@ mod literal_marker_tests {
         assert_eq!(lines[1].text, "old…[truncated 6 chars]");
         assert_eq!(lines[2].text, "new…[truncated 7 chars]");
         assert!(patch.truncated.is_none());
+    }
+
+    #[test]
+    fn text_cut_at_a_newline_inside_a_hunk_gains_no_blank_row() {
+        let patch = parse("--- /dev/null\n+++ b/a\n@@ -0,0 +1,9 @@\n+one\n+two\n");
+        let lines = &patch.files[0].hunks[0].lines;
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[1].text, "two");
     }
 }

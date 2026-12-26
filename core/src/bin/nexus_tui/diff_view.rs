@@ -1555,7 +1555,7 @@ mod tests {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    const SAMPLE: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,5 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n+let y = 3;\n \n \tindented\n@@ -40,3 +41,3 @@ fn tail()\n keep\n--- old dashes\n+++ new pluses\n";
+    const SAMPLE: &str = "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,4 +1,5 @@\n fn a() {}\n-let x = 1;\n+let x = 2;\n+let y = 3;\n \n \tindented\n@@ -40,3 +41,3 @@ fn tail()\n keep\n--- old dashes\n+++ new pluses\n \n";
 
     #[test]
     fn a_unified_diff_parses_with_exact_line_numbers_and_header_like_lines_inside_hunks() {
