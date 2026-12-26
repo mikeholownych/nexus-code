@@ -7,8 +7,9 @@ from what the agent said about its own work.
 - **`syntax_ast.mjs`**
   - Parses each modified file with a real parser.
   - The built-in parsers in `parsers.mjs` need nothing beyond the host's Node.js and Python:
-    - **TypeScript** (`.ts`, `.mts`, `.cts`): Node's own TypeScript parser (`module.stripTypeScriptTypes`, transform
-      mode). Requires Node.js 22.13 or later.
+    - **TypeScript** (`.ts`, `.mts`, `.cts`): Node's own TypeScript parser (`module.stripTypeScriptTypes`, strip
+      mode). Valid code that stripping cannot erase (enum, namespace, parameter property) passes. Requires Node.js
+      22.13 or later.
     - **JavaScript** (`.js`, `.mjs`, `.cjs`): `node --check` of the source as a module or as CommonJS, decided by the
       extension and the nearest `package.json` `type`. An undeclared `.js` passes when it parses as either. (`node
       --check <file>` alone accepts ESM syntax errors in such a file.) A malformed nearest `package.json` fails the file, as it does in Node. So does one that is a symlink (which makes every `.js` file below it fail),
