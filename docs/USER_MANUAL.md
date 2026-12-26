@@ -694,7 +694,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 | `/tokens` | Display visual BPE token accounting gauge and context breakdown |
 | `/onboard` | Scan workspace tech stack and generate customized `AGENTS.md` & diagram |
 | `/test [filter]` | Auto-detect and run test suite with compiler diagnostic parsing |
-| `/init` | Scaffold `AGENTS.md` project rules file |
+| `/init` | Create `AGENTS.md` in a trusted folder; `--preview` shows what would be created and `--rules` also adds rule files for development and tests |
 | `/model [name]` | Inspect or switch active model |
 | `/shell [bash\|zsh]` | Switch execution shell |
 | `/cd <path>` | Switch active workspace directory |
