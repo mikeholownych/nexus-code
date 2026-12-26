@@ -1410,9 +1410,13 @@ export class OperationGit {
       const forwarded = detached(["merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-verify", commit]);
       if (!forwarded.ok) {
         const collision = /would be overwritten|would lose untracked/i.test(forwarded.stderr);
-        return collision
-          ? { reason: why(forwarded.stderr), collision }
-          : { reason: `the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${why(forwarded.stderr)}` };
+        if (collision) return { reason: why(forwarded.stderr), collision };
+        // Git can stop after writing some of the files; the next integration would then refuse them without saying where they came from.
+        const left = detached(STATUS_UNTRACKED);
+        const partial = !left.ok
+          ? "; the integration worktree could not be inspected, check it before resuming"
+          : left.stdout.trim() ? `; the integration worktree holds partly written files, clean it before resuming:\n${why(left.stdout)}` : "";
+        return { reason: `the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${why(forwarded.stderr)}${partial}` };
       }
       if (detached(["rev-parse", "HEAD"]).stdout.trim() !== commit) {
         return restore("the integration branch did not advance to the merge (a squash or other inherited merge setting); nothing was published");
