@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { executeBatchCommand } from "../src/batch_command.js";
+import { defaultTaskStateDir } from "../src/core/state.js";
+import { readOnlySlashAllowed } from "../src/sidecar.js";
 import type { HarnessConfig } from "../src/types.js";
 
 test("batch planning saves an inspectable proposal without creating a batch", async (t) => {
@@ -41,9 +43,22 @@ test("batch planning saves an inspectable proposal without creating a batch", as
   assert.equal(envelope.plan.checks[0].command, plan.checks[0].command);
   assert.equal(envelope.provenance.model, "test-planner");
   assert.deepEqual(await executeBatchCommand(`plan show ${envelope.id}`, config), outcome);
+  // A session that fell back to read-only after a checkpoint failure keeps a writable config: only the command filter
+  // and this branch stop a write.
+  assert.equal(readOnlySlashAllowed("batch", `plan SHOW ${envelope.id}`), true);
+  const drafts = () => readdirSync(join(dirname(defaultTaskStateDir()), "batch-plans"), { recursive: true }).map(String)
+    .filter((file) => /plan-[^/\\]+\.json$/.test(file)).sort();
+  const before = drafts();
+  assert.ok(before.some((file) => file.endsWith(`${envelope.id}.json`)), before.join("\n"));
+  let proposals = 0;
   assert.deepEqual(await executeBatchCommand(`plan SHOW ${envelope.id}`, config, undefined, undefined, {
-    async propose(): Promise<never> { return assert.fail("SHOW must not start a proposal"); },
+    async propose() {
+      proposals++;
+      return { plan, provenance: { resourceId: "primary", model: "test-planner", disclosure: "local" } };
+    },
   }), outcome);
+  assert.equal(proposals, 0, "SHOW must not start a proposal");
+  assert.deepEqual(drafts(), before, "SHOW must not save a draft");
   assert.match((await executeBatchCommand("list", config)).output, /No batches/);
 });
 

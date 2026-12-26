@@ -4814,17 +4814,21 @@ mod tests {
             ],
         );
         let header = "Rules ! · /rules";
-        let screens = |state: &mut LiveState| {
-            let mut ui = LivePresentation::default();
-            let closed = draw_with_presentation(state, &mut ui, 140, 40);
-            ui.on_key(
-                state,
-                140,
-                KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
-            );
-            (closed, draw_with_presentation(state, &mut ui, 140, 40))
+        let mut closed_ui = LivePresentation::default();
+        let mut open_ui = LivePresentation::default();
+        open_ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let mut screens = |state: &LiveState| {
+            assert!(!closed_ui.inspector.is_visible(140) && open_ui.inspector.is_visible(140));
+            (
+                draw_with_presentation(state, &mut closed_ui, 140, 40),
+                draw_with_presentation(state, &mut open_ui, 140, 40),
+            )
         };
-        let (closed, open) = screens(&mut state);
+        let (closed, open) = screens(&state);
         assert!(
             closed.contains(header) && !closed.contains("Memory ~3"),
             "{closed}"
@@ -4838,7 +4842,8 @@ mod tests {
             reason: "stopped".to_string(),
             stderr: Vec::new(),
         };
-        let (closed, open) = screens(&mut state);
+        let (closed, open) = screens(&state);
+        assert!(open.contains("Modified Files"), "{open}");
         for gone in [closed, open] {
             assert!(
                 !gone.contains(header) && !gone.contains("Rules 3") && !gone.contains("Memory ~3"),

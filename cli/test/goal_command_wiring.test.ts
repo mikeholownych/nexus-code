@@ -636,6 +636,37 @@ test("RULES3 goal: naming the rule's command with --verify is the operator's app
   }
 });
 
+test("RULES3 goal: a resumed goal cannot pass after its last rule with a check was removed", async () => {
+  for (const removed of ["before", "after"] as const) {
+    const f = wiringFixture();
+    try {
+      const rule = addGoalRule(f.workspace);
+      const config = { ...f.config, approvalMode: "auto" as const };
+      const first = programmableGoalExecutor(f.workspace, () => fs.writeFileSync(path.join(f.workspace, "base.txt"), "same-content\n"));
+      const stalled = await new GoalOrchestrator(config, orchestratorOptions(f, first.executor, async () => commandResult(nodeReport(0, 1), 1)))
+        .start("Change the base file", { verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true });
+      assert.equal(stalled.status, "PAUSED", stalled.reason);
+      if (removed === "before") fs.rmSync(rule);
+      const requests: string[] = [];
+      // A new process has no record of the rules the goal started with.
+      const second = programmableGoalExecutor(f.workspace, () => {
+        fs.writeFileSync(path.join(f.workspace, "base.txt"), "fixed-content\n");
+        fs.rmSync(rule, { force: true });
+      });
+      const resumed = await new GoalOrchestrator(config, orchestratorOptions(f, second.executor, async (request) => {
+        requests.push(request.command);
+        return commandResult(nodeReport(1), 0);
+      })).resume(stalled.id, { correctiveInstruction: "use the fixed content" });
+      assert.notEqual(second.attempts(), 0, `nothing was dispatched: ${resumed.status} ${resumed.reason ?? ""}`);
+      assert.notEqual(resumed.status, "COMPLETE");
+      const record = f.store.loadGoalJournal(stalled.id)!;
+      assert.equal(record.lastCheck?.failureKind, "RULE_PLAN_CHANGED");
+      assert.equal(record.seal, null);
+      assert.deepEqual(requests, []);
+    } finally { f.cleanup(); }
+  }
+});
+
 test("GOAL1 live wiring: resuming an operator-paused verified goal dispatches the remaining work", async () => {
   const f = wiringFixture();
   const runCommand = async () => commandResult(nodeReport(1), 0);
