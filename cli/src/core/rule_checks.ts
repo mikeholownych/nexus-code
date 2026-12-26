@@ -14,7 +14,8 @@ import type { RulesConfig } from "../rules/config.js";
 import type { RuleCheckEvidence } from "./turn.js";
 
 export interface RuleBaseline {
-  readonly inventory: RuleInventory;
+  /** The rules read before the work began; absent when it was resumed and nobody recorded them. */
+  readonly inventory?: RuleInventory;
   readonly head: string | null;
 }
 
@@ -55,7 +56,7 @@ export function planCandidateRuleChecks(input: {
   readonly config?: RulesConfig;
 }): RuleCheckPlan {
   const current = checkoutRuleInventory(input.workspace, input.homeDir, input.config);
-  if (!current.requirements.length && !current.problems.length && !input.baseline?.inventory.requirements.length) {
+  if (!current.requirements.length && !current.problems.length && !input.baseline?.inventory?.requirements.length) {
     return { stage: input.stage, inventoryDigest: current.digest, checks: [], problems: [], requiresProof: false };
   }
   let changed: string[] = [];
@@ -69,7 +70,7 @@ export function planCandidateRuleChecks(input: {
     stage: input.stage, current, baseline: input.baseline?.inventory,
     targets: [...new Set([...input.touched.targets, ...changed])], targetsComplete: complete,
   });
-  if (input.baseline) return plan;
+  if (input.baseline?.inventory) return plan;
   // After a restart the pre-change rules are unknown; a rule file that differs from its commit may have been weakened.
   const edited = changed.filter((file) => file.startsWith(".nexus/rules/") && file.endsWith(".md"));
   if (!edited.length) return plan;

@@ -123,6 +123,8 @@ export function planRuleChecks(input: {
 
 const BINDING = /^rules-v1:(test|release):([0-9a-f]{64}):([0-9a-f]{64})$/;
 
+export const isRuleReceiptBinding = (value: unknown): value is string => typeof value === "string" && BINDING.test(value);
+
 /** The signed statement that a receipt covers this rules inventory and these passing checks. */
 export function ruleReceiptBinding(plan: RuleCheckPlan, evidence: ReadonlyArray<{ readonly checkId: string; readonly outputSha256: string }>): string {
   return `rules-v1:${plan.stage}:${plan.inventoryDigest}:${sha256(plan.checks.map((check) => [check.checkId, check.command, evidence.find((item) => item.checkId === check.checkId)?.outputSha256 ?? null]))}`;

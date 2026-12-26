@@ -408,7 +408,7 @@ export type GateReason = "match" | "absent" | "stale_head" | "wrong_tree" | "sig
   | "rules_proof_missing" | "rules_stale";
 
 /** Whether the rules in effect for this checkout today still agree with what a receipt states about them. */
-function rulesProblem(worktree: string, home: string, binding: string | undefined): "rules_proof_missing" | "rules_stale" | undefined {
+export function rulesProblem(worktree: string, home: string, binding: string | undefined): "rules_proof_missing" | "rules_stale" | undefined {
   try {
     return ruleReceiptProblem(binding, checkoutRuleInventory(worktree, home));
   } catch {
