@@ -1,0 +1,63 @@
+import { spawn, execFile } from "node:child_process";
+import { promisify } from "node:util";
+import { randomUUID } from "node:crypto";
+import { DesktopError } from "../contracts/protocol.js";
+import type { StreamRegistry } from "../contracts/streams.js";
+import type { Workspace } from "./workspace.js";
+import type { Files } from "./files.js";
+import { outputPump, stopTree } from "./terminals.js";
+
+const exec = promisify(execFile);
+export class Tests {
+  private targets = new Map<string, { exe: string; args: string[] }>();
+  constructor(private readonly workspace: Workspace, private readonly files: Files, private readonly streams: StreamRegistry) {}
+  async discover(language: "typescript" | "rust") {
+    const targets: { id: string; label: string }[] = []; let partial = false;
+    this.targets.clear();
+    const add = (label: string, exe: string, args: string[]) => {
+      if (targets.length >= 1000) { partial = true; return; }
+      const id = randomUUID(); this.targets.set(id, { exe, args }); targets.push({ id, label: label.slice(0, 500) });
+    };
+    if (language === "typescript") {
+      const queue = [this.workspace.root]; let visited = 0;
+      while (queue.length && visited++ < 10000 && targets.length < 1000) {
+        try {
+          const list = await this.files.list(queue.shift()!); partial ||= list.partial;
+          for (const e of list.entries) {
+            if (e.directory) { if (![".git", "node_modules", "target", "dist"].includes(e.name)) queue.push(e.uri); }
+            else if (/\.(test|spec)\.[cm]?[jt]s$/.test(e.name)) {
+              const file = await this.files.resolve(e.uri);
+              add(e.uri.split("/").slice(3).map(decodeURIComponent).join("/"), process.execPath, ["--experimental-strip-types", "--test", file]);
+            }
+          }
+        } catch { partial = true; }
+      }
+      partial ||= queue.length > 0;
+    } else {
+      try {
+        const { stdout } = await exec("cargo", ["test", "--", "--list"], { cwd: this.workspace.displayPath, timeout: 30000, maxBuffer: 750000 });
+        for (const line of stdout.split("\n")) {
+          const match = /^(.+): test$/.exec(line);
+          if (match) add(match[1], "cargo", ["test", match[1], "--", "--exact"]);
+        }
+      } catch { throw new DesktopError("unavailable", "Cargo test discovery unavailable"); }
+    }
+    return { targets, partial };
+  }
+  run(id: string) {
+    const target = this.targets.get(id);
+    if (!target) throw new DesktopError("denied", "Unknown test target");
+    const env = { ...process.env };
+    delete env.NODE_TEST_CONTEXT;
+    const child = spawn(target.exe, target.args, { env, cwd: this.workspace.displayPath, detached: process.platform !== "win32", stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+    const stream = this.streams.open(this.workspace.scope);
+    const stop = () => { if (child.pid) stopTree(child.pid, () => child.kill()); };
+    const pump = outputPump(stream, stop, () => { child.stdout.pause(); child.stderr.pause(); }, () => { child.stdout.resume(); child.stderr.resume(); });
+    let tail = "";
+    child.stdout.on("data", (b: Buffer) => { tail = (tail + b.toString("utf8")).slice(-4096); pump.data(b); });
+    child.stderr.on("data", (b: Buffer) => pump.data(b));
+    child.on("error", () => pump.end(false));
+    child.on("close", code => pump.end(code === 0 && !/# tests 0\b|running 0 tests/.test(tail)));
+    return { stream: stream.id };
+  }
+}

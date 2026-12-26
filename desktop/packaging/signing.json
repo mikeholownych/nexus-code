@@ -1,0 +1,14 @@
+{
+  "version": 1,
+  "runtimeManifest": "Ed25519 detached signature over exact manifest.json bytes",
+  "trustRoot": "runtime/trust.pem supplied by release owner",
+  "macOS": {
+    "hardenedRuntime": true,
+    "electronEntitlements": "entitlements-electron.plist",
+    "workerEntitlements": "entitlements-worker.plist",
+    "notarization": "protected credentialed build only",
+    "verification": ["codesign --verify --deep --strict", "spctl --assess", "xcrun stapler validate"]
+  },
+  "windows": { "signing": "Authenticode on protected build", "containment": "NexusContainment.exe" },
+  "linux": { "signing": "detached runtime signature and distribution signing by release owner" }
+}
