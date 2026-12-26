@@ -13,7 +13,7 @@ struct Fixture {
 fn sidecar_and_worker_share_canonical_memory_records() {
     let cases: Vec<Fixture> =
         serde_json::from_str(include_str!("fixtures/memory_v1.json")).unwrap();
-    assert_eq!(cases.len(), 35);
+    assert_eq!(cases.len(), 36);
     for (index, case) in cases.iter().enumerate() {
         let bytes = case.wire.as_bytes();
         let result = match case.kind.as_str() {

@@ -110,7 +110,7 @@ test("a scheduled run whose verifier passes can end VERIFIED: the operator's ver
   }));
   const gw = await startGateway((n, body) => qualityReviewReply(body) ?? (
     n === 1
-      ? { kind: "tools", calls: [{ name: "write_file", args: { path: "calc.js", content: "export const add = (a, b) => a + b;\n", overwrite: true } }] }
+      ? { kind: "tools", calls: [{ name: "read_file", args: { path: "calc.js" } }, { name: "write_file", args: { path: "calc.js", content: "export const add = (a, b) => a + b;\n", overwrite: true } }] }
       : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "add now adds" } }] }
   ));
   try {

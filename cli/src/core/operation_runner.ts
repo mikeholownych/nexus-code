@@ -1062,7 +1062,7 @@ export class OperationRunner {
             objective: this.state.objective,
             unit,
             repositoryRoot: this.state.git!.repoRoot,
-            candidate: frozenCandidate,
+            candidate: this.git.reviewCandidate(frozenCandidate),
             checkConfiguration: {
               verificationChecks: this.state.git!.verificationChecks ?? [],
               integrationVerifiers: this.state.git!.integrationVerifiers ?? [],
@@ -1679,7 +1679,7 @@ export class OperationRunner {
     let diff: ReturnType<OperationGit["qualityReviewDiff"]>;
     let baseInstructions: ReturnType<typeof materializeQualityBaseInstructions>;
     try {
-      diff = this.git!.qualityReviewDiff(unit.id, frozenCandidate);
+      diff = this.git!.qualityReviewDiff(unit.id, this.git!.reviewCandidate(frozenCandidate));
       baseInstructions = materializeQualityBaseInstructions(this.state.git!.repoRoot, binding);
     } catch (error: any) {
       return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${String(error?.message ?? error)})`);
@@ -2064,7 +2064,20 @@ export class OperationRunner {
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, signal?: AbortSignal): Promise<UnitRunResult> {
-    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateRequired()) {
+    let covered: FrozenOperationCandidate | undefined;
+    if (this.qualityGateRequired()) {
+      try {
+        covered = this.git!.reviewCandidate(frozenCandidate);
+      } catch (error: unknown) {
+        return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
+    if (covered && covered.changedPaths.length > 0) {
+      const record = this.state.qualityChanges.find((change) =>
+        change.binding.sourceUnitId === unit.id && change.binding.candidateRevision === frozenCandidate.candidateRevision);
+      if (record && record.binding.baseRevision !== covered.baseRevision) {
+        return this.qualityReviewFailure(unit, "the recorded quality evidence covers only part of the unit's commits and cannot accept it");
+      }
       const checkFailure = await this.runQualityChecks(unit, frozenCandidate, signal);
       if (checkFailure) return checkFailure;
       const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, signal);
@@ -2287,7 +2300,7 @@ export class OperationRunner {
     for (const entry of this.git?.preservedWorktrees(unitIds) ?? []) {
       this.scheduler.emit(
         "WORKTREE_RETAINED",
-        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.reason === "dirty" ? "uncommitted changes" : "ignored files only"}).`,
+        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.detail ?? (entry.reason === "dirty" ? "uncommitted changes" : "ignored files only")}).`,
         { unitId: entry.unitId, detail: { worktree: entry.worktree, reason: entry.reason } },
       );
     }

@@ -8,7 +8,7 @@
  * name comes from the assistant turn that made the call. Thought-summary parts (`thought: true`) are shown to nobody
  * and never replayed; every other part, including its `thoughtSignature`, is kept as provider_state owned by
  * "<provider>:<model>" and replayed verbatim only to that owner (Gemini 3 rejects a tool turn that lost its signature).
- * A stream is complete only once a chunk carries a `finishReason`.
+ * A reply, streamed or not, is complete only once the candidate carries a `finishReason`.
  */
 import { randomBytes } from "node:crypto";
 import type { ChatMessage, ToolCall } from "../types.js";
@@ -117,9 +117,14 @@ export function buildGeminiRequest(input: NativeRequestInput): NativeRequest {
 
 const REFUSALS = new Set(["SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII", "IMAGE_SAFETY", "LANGUAGE"]);
 
+/** A missing or unspecified reason is no evidence that the candidate finished. */
+const finished = (reason: unknown): reason is string => typeof reason === "string" && reason !== "" && reason !== "FINISH_REASON_UNSPECIFIED";
+
 function finishOf(reason: string | undefined, hasTools: boolean): NativeFinish {
+  if (!finished(reason)) return "incomplete";
   if (reason === "MAX_TOKENS") return "length";
   if (reason && REFUSALS.has(reason)) return "refusal";
+  if (reason !== "STOP") return "incomplete"; // OTHER, UNEXPECTED_TOOL_CALL and any unlisted reason
   return hasTools ? "tool_calls" : "stop";
 }
 
@@ -163,7 +168,7 @@ function assemble(parts: Part[], owner: string, reason: string | undefined, usag
 
 function blocked(data: any): string | undefined {
   const reason = data?.promptFeedback?.blockReason;
-  return typeof reason === "string" ? reason : undefined;
+  return finished(reason) && reason !== "BLOCK_REASON_UNSPECIFIED" ? reason : undefined;
 }
 
 export function parseGeminiResponse(data: any, owner: string): NativeResult {
@@ -175,7 +180,14 @@ export function parseGeminiResponse(data: any, owner: string): NativeResult {
   }
   if (cand.finishReason === "MALFORMED_FUNCTION_CALL") throw new ProviderStreamError("Gemini produced a malformed function call", cand.finishReason, "", true);
   const parts = Array.isArray(cand.content?.parts) ? cand.content.parts : [];
-  return assemble(parts, owner, cand.finishReason, usageOf(data.usageMetadata), data.responseId, data.modelVersion);
+  const result = assemble(parts, owner, cand.finishReason, usageOf(data.usageMetadata), data.responseId, data.modelVersion);
+  return blocked(data) ? { ...result, finish: "refusal" } : result;
+}
+
+export function geminiRefusal(_name: string | undefined, data: unknown): boolean {
+  const ev = data as { candidates?: Array<{ finishReason?: string }> } | null;
+  const cand = Array.isArray(ev?.candidates) ? ev.candidates[0] : undefined;
+  return blocked(ev) !== undefined || REFUSALS.has(cand?.finishReason ?? "");
 }
 
 export function geminiStreamParser(owner: string, onToken?: (t: string) => void): StreamParser {
@@ -199,6 +211,8 @@ export function geminiStreamParser(owner: string, onToken?: (t: string) => void)
       if (reason && (cand.finishReason || (Array.isArray(cand.content?.parts) && cand.content.parts.length > 0))) {
         throw new ProviderStreamError("Received candidate data after finishReason", undefined, text, true);
       }
+      // Text arriving with (or after) the refusal is refused text: it is kept for the redacted error, never streamed.
+      const withheld = sawBlock !== undefined || REFUSALS.has(cand.finishReason);
       for (const p of Array.isArray(cand.content?.parts) ? cand.content.parts : []) {
         const last = parts[parts.length - 1];
         // Consecutive text fragments of the same kind (answer or thought) are one part; a signature rides the fragment it signs.
@@ -206,16 +220,17 @@ export function geminiStreamParser(owner: string, onToken?: (t: string) => void)
           last.text += p.text;
           if (p.thoughtSignature) last.thoughtSignature = p.thoughtSignature;
         } else parts.push({ ...p });
-        if (typeof p.text === "string" && p.thought !== true && p.text) {
+        if (!withheld && typeof p.text === "string" && p.thought !== true && p.text) {
           text += p.text;
           onToken?.(p.text);
         }
       }
-      if (cand.finishReason) reason = cand.finishReason;
+      if (finished(cand.finishReason)) reason = cand.finishReason;
     },
     result() {
+      // A block reported for the prompt is a refusal whatever else the stream carried.
+      if (sawBlock !== undefined) return { ...assemble(parts, owner, reason, usage, id, model), finish: "refusal" };
       if (!reason) {
-        if (sawBlock && parts.length === 0) return { message: { role: "assistant", content: null }, finish: "refusal", usage, providerRequestId: id, effectiveModel: model, text };
         return { message: { role: "assistant", content: text || null }, finish: "incomplete", usage, providerRequestId: id, effectiveModel: model, text };
       }
       if (reason === "MALFORMED_FUNCTION_CALL") throw new ProviderStreamError("Gemini produced a malformed function call", reason, text, true);

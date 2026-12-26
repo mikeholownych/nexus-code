@@ -14,6 +14,8 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 **Implemented, qualification pending** — The [`/goal` redesign](docs/GOAL_REDESIGN_V1_4_2.md) provides executable checks, budgets, stall detection and resumable progress. [Implementation phases](docs/v1.4.2/PLAN.md#goal-redesign) track remaining qualification.
 
+**In progress for v1.4.2** — [Runtime hardening](docs/RUNTIME_HARDENING_V1_4_2.md) on this branch: startup waits at most 200ms for MCP connect and does not retry a failed connect every turn; a mutation of an existing file with no read baseline is refused with `CONFLICT_NO_BASELINE`; headless `tool.start` / `tool.end` for `spawn_subagent` carry `profile`, a stable `child_id`, and `status`, and a catchable run with an open tool emits `error.partial`. `schemaVersion` stays 1. Tool arguments and outputs are not streamed.
+
 ### First run on Linux
 
 - A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints steps to fix it, with commands where they are known. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer offers to install a missing Bubblewrap: it asks first, and only prints the command in CI or without a terminal. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).

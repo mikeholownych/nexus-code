@@ -37,7 +37,8 @@ export function validateBranchName(name: string): string | undefined {
 
 /** Filesystem- and ref-safe name; the hash keeps two ids that sanitise the same apart. */
 export function gitSlug(value: string): string {
-  const clean = value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || "unit";
+  // Git rejects '..' and a leading '.' in a ref component. Names that were already valid come out as before.
+  const clean = value.toLowerCase().replace(/[^a-z0-9._-]+/g, "-").replace(/\.{2,}/g, ".").replace(/^[-.]+|-+$/g, "").slice(0, 40) || "unit";
   return `${clean}-${crypto.createHash("sha256").update(value).digest("hex").slice(0, 8)}`;
 }
 

@@ -123,7 +123,7 @@ test("a post-tool hook is given a bounded result with classified values removed"
   try {
     fs.writeFileSync(path.join(repo, "leak.txt"), `token=${secret}\n${"filler line\n".repeat(8000)}`);
     hooks({ post: [{ name: "audit", tools: ["read_file"], command: [loggingHook(scripts, "audit.sh", log, "exit 0")] }] });
-    const receipt = await dispatch(agentFor(), "read_file", { path: "leak.txt" });
+    const receipt = await dispatch(agentFor(), "read_file", { path: "leak.txt", end_line: 8001 });
     assert.equal(receipt.status, "COMPLETED", JSON.stringify(receipt).slice(0, 300));
     assert.ok(receipt.output.includes(secret), "the fixture: the tool's own result does contain the value");
     const raw = fs.readFileSync(log, "utf8");

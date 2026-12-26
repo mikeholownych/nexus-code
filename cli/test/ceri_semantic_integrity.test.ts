@@ -97,7 +97,7 @@ const cfg = (endpoint: string, workspace: string, o: Partial<HarnessConfig> = {}
   ...o,
 });
 const text = (content: string): Reply => ({ kind: "text", content });
-const writeFile = (name: string, content: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: name, content, overwrite: true } }] });
+const writeFile = (name: string, content: string): Reply => ({ kind: "tools", calls: [{ name: "read_file", args: { path: name } }, { name: "write_file", args: { path: name, content, overwrite: true } }] });
 const done: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] };
 
 function repoWith(files: Record<string, string>): string {

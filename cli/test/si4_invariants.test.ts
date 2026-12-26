@@ -447,3 +447,47 @@ describe("authorizedScope reaches the reviewer (G-SI-5)", () => {
     assert.throws(() => newOperation("op", "x", [{ id: "u", prompt: "p", authorizedScope: [" "] }], [], 0), /authorizedScope/);
   });
 });
+
+test("Batch 2: verified and accepted requirements cannot change kind while retaining evidence", () => {
+  for (const kind of ["constraint", "invariant"] as const) {
+    const l = createLedger("A feature");
+    applyRequirementUpdates(l, [{ text: "Model feature", kind: "feature" }]);
+    const r = l.requirements.find(q => q.source === "model")!;
+    assert.equal(verify(l, r.id, pass("make test")).ok, true);
+    const before = structuredClone(r);
+    assert.equal(applyRequirementUpdates(l, [{ id: r.id, kind }]).ok, false);
+    assert.deepEqual(r, before);
+    assert.equal(applyRequirementUpdates(l, [{ id: r.id, kind: "feature" }]).ok, true);
+    applyRequirementUpdates(l, [{ id: r.id, status: "implemented", evidence: ["done"] }]);
+    assert.equal(applyRequirementUpdates(l, [{ id: r.id, kind }]).ok, true);
+    assert.equal(requirementDone(r), false);
+    assert.deepEqual(acceptDescoping(l, [r.id]).accepted, [r.id]);
+    const accepted = structuredClone(r);
+    assert.equal(applyRequirementUpdates(l, [{ id: r.id, kind: kind === "constraint" ? "invariant" : "constraint" }]).ok, false);
+    assert.deepEqual(r, accepted);
+  }
+});
+
+test("Batch 2: operator acceptance and exact current verifier are distinct evidence", async () => {
+  const { deriveTaskCompletionReport, recordValidationCheck, computeValidationFingerprint } = await import("../src/core/task_contract.js");
+  const repo = makeRepo();
+  try {
+    const l = createLedger("1. Invariant: marker stays [verify: test -f marker]\n2. Constraint: preserve API");
+    applyRequirementUpdates(l, [{ id: "R2", status: "implemented", evidence: ["preserved"] }]);
+    acceptDescoping(l, ["R2"]);
+    const fp = computeValidationFingerprint(repo);
+    const check = { checkId: "wrong", command: "other", cwd: repo, worktreePath: repo,
+      environmentProfile: "test", startedAt: new Date().toISOString(), outcome: "passed" as const,
+      required: true, stale: false, diffFingerprint: fp.diffFingerprint, attemptNumber: 1, criteriaIds: ["R1"] };
+    applyRequirementUpdates(l, [{ id: "R1", status: "implemented", evidence: ["done"] }]);
+    recordValidationCheck(l, check);
+    let report = deriveTaskCompletionReport({ ledger: l, workspace: repo });
+    assert.equal(report.criteria.find(c => c.id === "R1")?.status, "implemented_unverified");
+    assert.equal(report.criteria.find(c => c.id === "R2")?.status, "completed_with_evidence");
+    recordValidationCheck(l, { ...check, checkId: "right", command: "test -f marker" });
+    report = deriveTaskCompletionReport({ ledger: l, workspace: repo });
+    assert.equal(report.criteria.find(c => c.id === "R1")?.status, "completed_with_evidence");
+    applyRequirementUpdates(l, [{ id: "R2", status: "open" }]);
+    assert.equal(deriveTaskCompletionReport({ ledger: l, workspace: repo }).canClaimComplete, false);
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});

@@ -34,7 +34,7 @@ const cfg = (endpoint: string, workspace: string, extra: Partial<HarnessConfig> 
   continuation: { ...DEFAULT_CONTINUATION, maxCompletionNudges: 0 },
   ...extra,
 });
-const write = (name: string, content: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: name, content, overwrite: true } }] });
+const write = (name: string, content: string): Reply => ({ kind: "tools", calls: [{ name: "read_file", args: { path: name } }, { name: "write_file", args: { path: name, content, overwrite: true } }] });
 const shell = (command: string): Reply => ({ kind: "tools", calls: [{ name: "run_command", args: { command } }] });
 const done: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] };
 
@@ -434,8 +434,23 @@ describe("DR72 (D142): a mandatory type-check failure is not reusable passing ev
       assert.equal(turn.verification?.typecheck?.status, "FAILED");
       assert.notEqual(turn.outcome, "VERIFIED");
       assert.notEqual(r1(agent)?.status, "verified");
-      assert.equal(general(agent).at(-1)?.status, "PASSED", "the runtime result stays visible on its own attempt");
+      const combined = general(agent).at(-1);
+      assert.equal(combined?.status, "FAILED", "the combined attempt includes the compiler failure");
+      assert.equal(combined?.failedCheck, undefined, "the runtime command itself did not fail");
       assert.ok(inner(agent).objective.validationChecks?.some((c) => c.outcome === "failed"), "validation records the failure");
+    });
+  });
+
+  test("a refused type-check blocks completion but is not recorded as a verifier failure", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [good, done, done] }, async (agent) => {
+      const gate = agent as unknown as { ensureVerifierApproved(command: string, ...rest: unknown[]): Promise<boolean> };
+      const original = gate.ensureVerifierApproved.bind(agent);
+      let asked = 0;
+      gate.ensureVerifierApproved = async (command, ...rest) => (/\btsc\b/.test(command) ? (asked++, false) : original(command, ...rest));
+      const turn = await agent.runTurn(PROMPT);
+      assert.notEqual(turn.outcome, "VERIFIED");
+      assert.ok(asked >= 2, "a retry on the same inputs asks for the type-check again");
+      assert.equal(general(agent).some((a) => a.status === "FAILED"), false);
     });
   });
 

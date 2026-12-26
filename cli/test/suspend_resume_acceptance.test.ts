@@ -116,7 +116,7 @@ async function provider() {
         return { kind: "http", status: 429, body: JSON.stringify({ error: { message: "rate limited", type: "rate_limit_error" } }) };
       }
       if (state.mode === "implement" || (state.mode === "implement-unlimited" && toolResults(body) === 0)) {
-        return { kind: "tools", calls: [{ name: "write_file", args: { path: "impl.js", content: "module.exports = { answer: () => 42 };\n", overwrite: true } }] };
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "impl.js" } }, { name: "write_file", args: { path: "impl.js", content: "module.exports = { answer: () => 42 };\n", overwrite: true } }] };
       }
       if (state.mode === "complete" || state.mode === "implement-unlimited") return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "impl.js answers 42" } }] };
       return { kind: "text", content: "Nothing to add." };
@@ -370,7 +370,7 @@ describe("WP-1306 A1: suspend, restart and resume keep the operation, provider r
       assert.ok(waitingEvents(opAfterResume) > waitsBeforeResume, "the restart continued the wait (a new OPERATION_WAITING) instead of resubmitting at once");
       assert.match(lastUser(first.body), /^\[Work unit resumed on probe/, "the unit was resumed on the recorded resource");
       assert.ok(first.body.messages.some(writeCall), "the resumed request carries the earlier write_file call");
-      assert.equal(toolResults(first.body), 1, "the earlier tool result is part of the resumed conversation");
+      assert.equal(toolResults(first.body), 2, "the earlier tool results (the read, then the write) are part of the resumed conversation");
       assert.ok(state.arrivals.slice(before).every((a) => allText(a.body).includes("Make impl.js export answer()")), "every resumed request carries the authorized task");
 
       // The recovered baseline is evidence, not authority: the record keeps the original failing baseline (not

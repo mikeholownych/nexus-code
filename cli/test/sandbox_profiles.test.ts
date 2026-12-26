@@ -937,7 +937,10 @@ test("durable recovery retries pending cleanup when an exit receipt has been rec
   const exitReceiptPath = path.join(checkDir, "exit.json");
   const logRef = path.join(checkDir, "output.log");
   fs.writeFileSync(config, "{}");
-  fs.writeFileSync(exitReceiptPath, JSON.stringify({ exitCode: 1, durationMs: 10, endedAt: new Date().toISOString() }));
+  fs.writeFileSync(exitReceiptPath, JSON.stringify({
+    version: 1, checkId: "check", exitCode: 1, signal: null, timedOut: false, cancelled: false,
+    durationMs: 10, endedAt: new Date().toISOString(), outputSha256: "a".repeat(64),
+  }));
   const manager = new ValidationCommandManager({ baseDir: path.join(root, "checks") });
   const reader = t.mock.method(fs, "readFileSync");
   syncBuiltinESMExports();

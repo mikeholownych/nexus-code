@@ -640,3 +640,51 @@ describe("slash router: extensions and turns", () => {
     for (const spec of [...SLASH_COMMANDS, BANG]) assert.ok(hasHandler(spec.name), spec.name);
   });
 });
+
+test("Batch 2: validation commands retain quoted spaces and retries require confirmation", async () => {
+  await withRig(async ({ app, host, reply }) => {
+    const agent = app.getAgent() as any;
+    const { createLedger } = await import("../src/core/objective.js");
+    const { validationCommandKey } = await import("../src/core/task_contract.js");
+    agent.objective = createLedger("Check the output");
+    const command = "printf 'a  b'";
+    const calls: any[] = [];
+    const prior = { checkId: "check-1", command, commandKey: validationCommandKey(command), cwd: host.app.getConfig().workspace, outcome: "unknown" };
+    agent.getValidationCommandManager = () => ({
+      loadCheck: () => prior,
+      startCheck: async (opts: any) => { calls.push(opts); return { record: { ...prior, outcome: "running" }, deduplicated: false }; },
+    });
+    assert.equal((await reply("requirements", `check run ${command}`)).success, true);
+    assert.equal(calls[0].command, command);
+    assert.equal((await reply("requirements", "check run echo a\necho b")).success, false);
+    assert.equal((await reply("requirements", `check retry check-1 -- ${command}`)).success, false);
+    host.confirm = () => async (_name, _args, _signal, options) => options?.requireOperatorDecision === true;
+    assert.equal((await reply("requirements", `check retry check-1 -- ${command}`)).success, true);
+    assert.equal(calls[1].command, command);
+    assert.equal(calls[1].retryCheckId, "check-1");
+    assert.equal(calls[1].allowRetryAfterUnknown, true);
+    assert.equal((await reply("requirements", "check retry check-1 -- printf different")).success, false);
+    assert.equal(calls.length, 2);
+  });
+});
+
+test("Batch 2: status refuses cached completion when recovery or saving fails", async () => {
+  await withRig(async ({ app, host, reply }) => {
+    const agent = app.getAgent() as any;
+    const { createLedger } = await import("../src/core/objective.js");
+    agent.objective = createLedger("Check the output");
+    let failRecovery = true;
+    agent.getValidationCommandManager = () => ({ recoverChecks: async () => { if (failRecovery) throw new Error("recovery"); return {}; } });
+    let out = await reply("requirements", "status --json");
+    assert.equal(out.success, false);
+    assert.equal(JSON.parse(out.output).canClaimComplete, false);
+    failRecovery = false;
+    const save = host.saveSession;
+    host.saveSession = () => { throw new Error("save"); };
+    out = await reply("requirements", "status");
+    assert.equal(out.success, false);
+    assert.match(out.output, /could not be saved/);
+    host.saveSession = save;
+    assert.equal((await reply("requirements", "status --json")).success, true);
+  });
+});
