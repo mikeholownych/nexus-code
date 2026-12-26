@@ -270,7 +270,12 @@ impl Record for SessionDigest {
             && text(&self.summary)
             && distinct(&self.touched_paths, relative)
             && distinct(&self.promoted_fact_ids, id)
-            && self.store_id.as_deref().is_none_or(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
+            && self.store_id.as_deref().is_none_or(|value| {
+                value.len() == 64
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
     }
 }
 

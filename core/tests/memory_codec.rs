@@ -78,7 +78,14 @@ fn reject_missing_explicit_nulls_duplicate_keys_and_malformed_bytes() {
     invalid[3] = 0xff;
     assert!(WorkingState::decode(&invalid).is_err());
     assert!(SessionDigest::decode(DIGEST.replace(r#""branch":null,"#, "").as_bytes()).is_err());
-    assert!(SessionDigest::decode(BOUND_DIGEST.replace(&"a".repeat(64), &"A".repeat(64)).as_bytes()).is_err());
+    assert!(
+        SessionDigest::decode(
+            BOUND_DIGEST
+                .replace(&"a".repeat(64), &"A".repeat(64))
+                .as_bytes()
+        )
+        .is_err()
+    );
     assert!(
         FactTier::Project
             .decode(FACT.replace(r#","supersedes":null"#, "").as_bytes())
