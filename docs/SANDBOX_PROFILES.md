@@ -15,12 +15,22 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 | it could not create a sandbox | If the message is a permission error, allow unprivileged user namespaces. Inside a container, the container's own settings must allow them. |
 
 ```sh
+sudo apt-get update
 sudo apt-get install -y apparmor-profiles
 sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-This lifts the restriction for `bwrap` only. Turning it off for the whole system with `sysctl` also works, but weakens every other program's protection.
+The installer checks for this and offers to run these commands. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
+
+This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To undo it:
+
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+sudo rm /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Turning the restriction off for the whole system with `sysctl` also works, but weakens every other program's protection.
 
 `nexus doctor` checks the result. `--sandbox none` runs without a sandbox: commands can then read and change everything your user can.
 

@@ -2,12 +2,16 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { trustedSystemTool } from "./trusted_system_tool.js";
 
+const APPARMOR_PROFILE = "/etc/apparmor.d/bwrap-userns-restrict";
+
 /** What this Linux host shows about Bubblewrap. Read only to explain a refusal: nothing here decides whether a session may start. */
 export interface BubblewrapFacts {
   /** A root-owned `bwrap` exists in a system directory (the only kind Nexus runs). */
   installed: boolean;
   /** AppArmor restricts unprivileged user namespaces (the default since Ubuntu 23.10). */
   apparmorRestricted: boolean;
+  /** An AppArmor profile file for `bwrap` is already in place. It may be the administrator's own. */
+  apparmorProfile?: boolean;
   /** What `bwrap` printed when asked for a user namespace; undefined when that worked. */
   usernsError?: string;
   /** The first line of what the last full sandbox check printed when it failed. */
@@ -50,6 +54,7 @@ export function readBubblewrapFacts(): BubblewrapFacts {
   return {
     installed: true,
     apparmorRestricted,
+    apparmorProfile: fs.existsSync(APPARMOR_PROFILE),
     osRelease,
     ...(probeError ? { probeError } : {}),
     ...(userns.status === 0 ? {} : { usernsError: (userns.stderr ?? "").trim().split(/\r?\n/)[0] || userns.error?.message || "bwrap did not start" }),
@@ -72,10 +77,12 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
     return {
       problem: `Bubblewrap (bwrap) is installed, but it was denied permission to create a sandbox, most likely by AppArmor (${facts.usernsError}).`,
       // The profile Ubuntu ships for exactly this; it lifts the restriction for bwrap only, not for the whole system.
-      steps: [
+      // A file that is already there is loaded, never replaced. install.sh offers the same steps.
+      steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : [
+        "sudo apt-get update",
         "sudo apt-get install -y apparmor-profiles",
-        "sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict",
-        "sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict",
+        `sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ${APPARMOR_PROFILE}`,
+        `sudo apparmor_parser -r ${APPARMOR_PROFILE}`,
       ],
     };
   }
