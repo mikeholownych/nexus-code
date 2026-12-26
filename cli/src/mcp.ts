@@ -513,7 +513,7 @@ export class McpConnection {
         }
         let data: any;
         try {
-          data = await readResponseBodyWithSignal(res, () => res.json(), requestController.signal);
+          data = await readResponseBodyWithSignal(res, "json", requestController.signal);
         } catch (err: any) {
           if (method === "tools/call") {
             throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' returned an unreadable response (${err?.message ?? err})`);

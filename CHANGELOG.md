@@ -24,7 +24,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ### Stopping a quiet reply
 
-- Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way.
+- Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
 
 ## [Unreleased]
 

@@ -72,34 +72,38 @@ export function cancelOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, s
   const onAbort = () => {
     reader.cancel(signal.reason).catch(() => {});
   };
-  signal.addEventListener("abort", onAbort, { once: true });
+  if (signal.aborted) onAbort();
+  else signal.addEventListener("abort", onAbort, { once: true });
   return () => signal.removeEventListener("abort", onAbort);
 }
 
-/** Read a Fetch Response body while enforcing an AbortSignal bound even if the runtime stream stalls on abort. */
-export async function readResponseBodyWithSignal<T>(res: Response, read: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  const abortError = () => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-  if (signal.aborted) {
-    res.body?.cancel(abortError()).catch(() => {});
-    throw abortError();
+/**
+ * Reads a whole Fetch response body as text or JSON until `signal` aborts. The body is read here and not through
+ * `res.text()` or `res.json()`: those lock the stream, so an abort could not cancel it and the connection stayed open.
+ */
+export function readResponseBodyWithSignal(res: Response, as: "json", signal: AbortSignal): Promise<unknown>;
+export function readResponseBodyWithSignal(res: Response, as: "text", signal: AbortSignal): Promise<string>;
+export async function readResponseBodyWithSignal(res: Response, as: "json" | "text", signal: AbortSignal): Promise<unknown> {
+  if (!res.body) {
+    signal.throwIfAborted();
+    return res[as]();
   }
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      const reason = abortError();
-      res.body?.cancel(reason).catch(() => {});
-      reject(reason);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  const pending = read();
-  // Prevent unhandled rejection if the abort promise settles first and `read()` rejects later.
-  pending.catch(() => {});
+  const reader = res.body.getReader();
+  const stopCancelling = cancelOnAbort(reader, signal);
+  const decoder = new TextDecoder("utf-8");
+  let text = "";
   try {
-    return await Promise.race([pending, aborted]);
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      text += decoder.decode(value, { stream: true });
+    }
   } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
+    stopCancelling();
   }
+  text += decoder.decode();
+  return as === "json" ? JSON.parse(text) : text;
 }
 
 /**

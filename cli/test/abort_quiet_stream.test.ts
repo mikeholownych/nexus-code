@@ -48,11 +48,32 @@ for (const [name, read, first] of readers) {
   });
 }
 
-test("readResponseBodyWithSignal: an abort ends a body read that never finishes", { timeout: 5_000 }, async () => {
-  const { body } = quietBody("{");
-  const res = new Response(body);
-  const ac = new AbortController();
+for (const as of ["json", "text"] as const) {
+  test(`readResponseBodyWithSignal: an abort ends a ${as} read that never finishes, and closes the stream`, { timeout: 5_000 }, async () => {
+    const { body, cancelled } = quietBody("{");
+    const ac = new AbortController();
+    const why = new Error("cancelled");
+    setTimeout(() => ac.abort(why), 20);
+    await assert.rejects(readResponseBodyWithSignal(new Response(body), as, ac.signal), (error: unknown) => error === why);
+    assert.equal(cancelled(), why, "the connection is released, not left open");
+  });
+}
+
+test("readResponseBodyWithSignal: a signal that has already aborted closes the stream", { timeout: 5_000 }, async () => {
+  const { body, cancelled } = quietBody();
   const why = new Error("cancelled");
-  setTimeout(() => ac.abort(why), 20);
-  await assert.rejects(readResponseBodyWithSignal(res, () => res.json(), ac.signal), (error: unknown) => error === why);
+  await assert.rejects(readResponseBodyWithSignal(new Response(body), "text", AbortSignal.abort(why)), (error: unknown) => error === why);
+  assert.equal(cancelled(), why);
+  await assert.rejects(readResponseBodyWithSignal(new Response(null), "text", AbortSignal.abort(why)), (error: unknown) => error === why);
+});
+
+test("readResponseBodyWithSignal: reads the same value as Response.text and Response.json", async () => {
+  const { signal } = new AbortController();
+  const bytes = new TextEncoder().encode('\uFEFF{"price":"5 €"}');
+  // One byte per chunk splits the byte order mark and the euro sign.
+  const split = () => new Response(new ReadableStream({ start(controller) { for (const byte of bytes) controller.enqueue(Uint8Array.of(byte)); controller.close(); } }));
+  assert.equal(await readResponseBodyWithSignal(split(), "text", signal), await split().text());
+  assert.deepEqual(await readResponseBodyWithSignal(split(), "json", signal), { price: "5 €" });
+  assert.equal(await readResponseBodyWithSignal(new Response(null), "text", signal), "");
+  await assert.rejects(readResponseBodyWithSignal(new Response("not json"), "json", signal), SyntaxError);
 });

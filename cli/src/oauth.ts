@@ -91,7 +91,7 @@ async function postForm(url: string, form: Record<string, string>, headers: Reco
     signal: bounded,
     redirect: "error",
   });
-  const text = (await readResponseBodyWithSignal(res, () => res.text(), bounded)).slice(0, MAX_BODY);
+  const text = (await readResponseBodyWithSignal(res, "text", bounded)).slice(0, MAX_BODY);
   let body: any;
   try { body = JSON.parse(text); } catch { body = undefined; }
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}: ${boundedProviderText(String(body?.error_description ?? body?.error ?? text))}`);
@@ -153,7 +153,7 @@ async function openrouterFlow(ep: OAuthEndpoints, signal: AbortSignal): Promise<
       signal: bounded,
       redirect: "error",
     });
-    const body: any = await readResponseBodyWithSignal(res, () => res.json(), bounded).catch(() => ({}));
+    const body = (await readResponseBodyWithSignal(res, "json", bounded).catch(() => ({}))) as { key?: unknown };
     if (!res.ok || typeof body.key !== "string") throw new Error(`OpenRouter key exchange failed (HTTP ${res.status}): ${boundedProviderText(JSON.stringify(body))}`);
     return { type: "api", key: body.key, label: "OpenRouter sign-in", savedAt: savedAt() };
   })();
@@ -219,7 +219,7 @@ export async function copilotToken(githubToken: string, ep: OAuthEndpoints = end
     redirect: "error",
   });
   if (res.status === 401 || res.status === 403) throw new Error("This GitHub account has no Copilot access (or the token was revoked).");
-  const body: any = await readResponseBodyWithSignal(res, () => res.json(), bounded).catch(() => ({}));
+  const body = (await readResponseBodyWithSignal(res, "json", bounded).catch(() => ({}))) as { token?: unknown; expires_at?: unknown };
   if (!res.ok || typeof body.token !== "string") throw new Error(`Copilot token exchange failed (HTTP ${res.status}): ${boundedProviderText(JSON.stringify(body))}`);
   return {
     type: "oauth",

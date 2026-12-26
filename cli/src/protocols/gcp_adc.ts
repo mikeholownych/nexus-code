@@ -124,7 +124,7 @@ export class GcpTokenSource {
       throw new GcpAuthError("the Google token endpoint could not be reached");
     }
     let body: any;
-    try { body = await readResponseBodyWithSignal(res, () => res.json(), signal); } catch { body = undefined; }
+    try { body = await readResponseBodyWithSignal(res, "json", signal); } catch { body = undefined; }
     if (!res.ok) {
       const code = typeof body?.error === "string" && /^[a-z_]{1,40}$/.test(body.error) ? ` (${body.error})` : "";
       throw new GcpAuthError(`the Google token endpoint refused the service-account assertion: HTTP ${res.status}${code}`);

@@ -1538,15 +1538,15 @@ export class LocalLlmClient {
           signal: retrySignal,
           ...this.fetchPolicy(),
         });
-        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, () => retryRes.json(), retrySignal));
+        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, "json", retrySignal));
       }
 
       if (!res.ok) {
-        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
+        const text = await readResponseBodyWithSignal(res, "text", reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
 
-      return modelIds(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
+      return modelIds(await readResponseBodyWithSignal(res, "json", reqSignal));
     });
   }
 
@@ -1556,10 +1556,10 @@ export class LocalLlmClient {
       const reqSignal = metadataSignal(signal);
       const res = await fetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: reqSignal, ...this.fetchPolicy() });
       if (!res.ok) {
-        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
+        const text = await readResponseBodyWithSignal(res, "text", reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
-      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, "json", reqSignal)) as { data?: Awaited<ReturnType<LocalLlmClient["listModelCatalog"]>> };
       return Array.isArray(data.data) ? data.data : [];
     });
   }
@@ -1642,7 +1642,7 @@ export class LocalLlmClient {
       if (!res.ok) {
         return { state: "unavailable", detail: `HTTP ${res.status}` };
       }
-      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, "json", reqSignal)) as { data?: Array<Record<string, any>> };
       const entry = Array.isArray(data?.data) ? data.data.find((e) => e?.id === this.model) : undefined;
       // A catalog that cannot identify this model provides no contradictory identity evidence.
       if (!entry) {
@@ -1748,7 +1748,7 @@ export class LocalLlmClient {
         ...this.fetchPolicy(),
       });
       if (!res.ok) return undefined;
-      return parseVllmVersion(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
+      return parseVllmVersion(await readResponseBodyWithSignal(res, "json", reqSignal));
     } catch (err: any) {
       if (signal?.aborted) throw abortedError(randomUUID());
       return undefined;
@@ -1768,7 +1768,7 @@ export class LocalLlmClient {
         signal: versionSignal,
         ...this.fetchPolicy(),
       });
-      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, () => versionResponse.json(), versionSignal))) return false;
+      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, "json", versionSignal))) return false;
       const showSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
       const showResponse = await fetch(showUrl, {
         method: "POST",
@@ -1778,7 +1778,7 @@ export class LocalLlmClient {
         ...this.fetchPolicy(),
       });
       if (!showResponse.ok) return false;
-      const show = await readResponseBodyWithSignal(showResponse, () => showResponse.json(), showSignal);
+      const show = await readResponseBodyWithSignal(showResponse, "json", showSignal);
       if (!show || typeof show !== "object" || Array.isArray(show)) return false;
       const showRecord = show as Record<string, unknown>;
       if (typeof showRecord.model === "string" && showRecord.model !== this.model) return false;
@@ -1823,7 +1823,7 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
         if (!res.ok) continue;
-        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, () => res.json(), reqSignal), this.model);
+        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, "json", reqSignal), this.model);
         if (found) {
           LocalLlmClient.serverContextCache.set(cacheKey, found);
           return found;
@@ -1886,7 +1886,7 @@ export class LocalLlmClient {
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
       }
       try {
-        text = await readResponseBodyWithSignal(res, () => res!.text(), requestSignal);
+        text = await readResponseBodyWithSignal(res, "text", requestSignal);
       } catch (err: any) {
         if (signal?.aborted) throw new TokenCountError("aborted", "cancelled");
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
@@ -1954,7 +1954,7 @@ export class LocalLlmClient {
         signal: reqSignal,
         ...this.fetchPolicy(),
       });
-      const body = await readResponseBodyWithSignal(res, () => res.text(), reqSignal);
+      const body = await readResponseBodyWithSignal(res, "text", reqSignal);
       if (res.status < 500 && res.status !== 429 && res.status !== 408) {
         return { available: true, condition: "AVAILABLE", httpStatus: res.status };
       }
@@ -2145,11 +2145,11 @@ export class LocalLlmClient {
             watchdog.done();
             retryAfter401 = true;
           } else if (!res.ok) {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), watchdog.signal);
+            const errText = await readResponseBodyWithSignal(res, "text", watchdog.signal);
             throw this.httpError(res.status, errText, requestId, res.headers);
           } else {
             parsingSuccessfulJsonBody = true;
-            data = await readResponseBodyWithSignal(res, () => res.json(), watchdog.signal);
+            data = await readResponseBodyWithSignal(res, "json", watchdog.signal);
             parsingSuccessfulJsonBody = false;
           }
         } catch (err: any) {
@@ -2378,7 +2378,7 @@ export class LocalLlmClient {
 
         if (!res.ok || !res.body) {
           try {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
+            const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
             const failure = this.httpError(res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
@@ -2624,7 +2624,7 @@ export class LocalLlmClient {
         const requestWatchdog = watchdog!;
         if (!res.ok || (stream && !res.body)) {
           try {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
+            const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
             const failure = this.httpError(res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
@@ -2642,7 +2642,7 @@ export class LocalLlmClient {
         if (!stream) {
           let data: any;
           try {
-            data = await readResponseBodyWithSignal(res, () => res.json(), requestWatchdog.signal);
+            data = await readResponseBodyWithSignal(res, "json", requestWatchdog.signal);
             settleLease("response_received");
           } catch (err: any) {
             if (err instanceof InferenceAdmissionPersistenceError) throw err;
@@ -2804,13 +2804,13 @@ export class LocalLlmClient {
       });
 
       if (!res.ok) {
-        const responseText = await readResponseBodyWithSignal(res, () => res.text(), requestSignal);
+        const responseText = await readResponseBodyWithSignal(res, "text", requestSignal);
         const message = `Embedding request failed (${res.status}): ${boundedProviderText(responseText)}`;
         if (res.status === 404 || res.status === 501) this.embeddingsUnsupported = `${message} (embeddings are off for this session)`;
         throw new Error(message);
       }
 
-      const data: any = await readResponseBodyWithSignal(res, () => res.json(), requestSignal);
+      const data = (await readResponseBodyWithSignal(res, "json", requestSignal)) as { data?: Array<{ embedding?: number[] }> };
       if (data.data && Array.isArray(data.data) && data.data[0]?.embedding) {
         return data.data[0].embedding;
       }
