@@ -126,6 +126,11 @@
   },
   {
     "protocol": 1,
+    "schemaSha256": "b03e9e66a1e1d0085e1529b2231d321ba98d0e225e8866d395d2865a347e0b24",
+    "note": "Add hunk_feedback_open to gate status when an open feedback session prevents qualification; additive sidecar protocol v1 reason."
+  },
+  {
+    "protocol": 1,
     "schemaSha256": "b0d72a1cd05552ed9e2afc435594595fa31fae048910cabcd9b21afd3c79d82f",
     "note": "Add optional keyed child detail subscriptions and bounded snapshots for DX3; additive protocol v1 change."
   },
@@ -133,5 +138,20 @@
     "protocol": 1,
     "schemaSha256": "ccef67cf79fefe08200ab1a862abbc2bf55487b8d6610584e352c4e1b72a5563",
     "note": "Add optional negotiated goal.progress snapshots to session.state. Older clients ignore the field and older sidecars omit it."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "c2b496ef98230c0e517ce72b8f24fdb249375ad5dd6d6626e17d5e976b20b539",
+    "note": "Add optional opaque destination identity to model references. Existing protocol v1 fields retain their meaning."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "bb9a6280e8117fe2e28ee7f08cf0346c32fc4bae5e61975a7616effce1fed069",
+    "note": "Combine additive goal progress and opaque destination identity fields from the release branch; protocol remains v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "c9c3e82b8187bd35543c37a296bd418e0155e3e05be0224d1a1527e54ca7ff40",
+    "note": "Add attachment.store with attachment.stored, child.steer, child.status, and optional attachment, child, goal pause and settled-turn fields; additive protocol v1 change."
   }
 ]

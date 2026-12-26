@@ -660,38 +660,36 @@ fn render_live_inner(
             layout.row_entries = drawn.row_entries;
         }
     }
-    if inspector_visible {
-        if let Some(presentation) = presentation.as_deref() {
-            let files = inspector_files(state);
-            let plan: Vec<_> = state
-                .plan
-                .iter()
-                .map(|item| PlanItem {
-                    text: &item.name,
-                    status: &item.status,
-                })
-                .collect();
-            let posture = format_posture_summary(state);
-            let data = InspectorData {
-                settled_turns: state.session.settled_turns,
-                children: &state.children,
-                goal: state.goal.as_ref(),
-                goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
-                plan: &plan,
-                files: &files,
-                gate: &state.gate,
-                totals: state.session_files.as_ref(),
-                waiver: state.waiver.as_ref(),
-                busy: state.session.busy,
-                verdict: presentation.verdict.as_deref().unwrap_or_default(),
-                receipt_id: presentation.receipt_id.as_deref(),
-                posture_summary: (!posture.is_empty()).then_some(posture.as_str()),
-            };
-            if transcript_area.intersects(content[1]) {
-                frame.render_widget(Clear, content[1]);
-            }
-            inspector::render(frame, content[1], &data, &presentation.inspector);
+    if inspector_visible && let Some(presentation) = presentation.as_deref() {
+        let files = inspector_files(state);
+        let plan: Vec<_> = state
+            .plan
+            .iter()
+            .map(|item| PlanItem {
+                text: &item.name,
+                status: &item.status,
+            })
+            .collect();
+        let posture = format_posture_summary(state);
+        let data = InspectorData {
+            settled_turns: state.session.settled_turns,
+            children: &state.children,
+            goal: state.goal.as_ref(),
+            goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
+            plan: &plan,
+            files: &files,
+            gate: &state.gate,
+            totals: state.session_files.as_ref(),
+            waiver: state.waiver.as_ref(),
+            busy: state.session.busy,
+            verdict: presentation.verdict.as_deref().unwrap_or_default(),
+            receipt_id: presentation.receipt_id.as_deref(),
+            posture_summary: (!posture.is_empty()).then_some(posture.as_str()),
+        };
+        if transcript_area.intersects(content[1]) {
+            frame.render_widget(Clear, content[1]);
         }
+        inspector::render(frame, content[1], &data, &presentation.inspector);
     }
     if expanded_chrome {
         if let Some(p) = presentation.as_deref() {
@@ -2961,6 +2959,7 @@ fn render_composer(
 }
 
 /// Reserve the right edge before fitting the repository. Rates are rounded independently.
+#[cfg(test)]
 fn context_meter(state: &LiveState, width: u16) -> (String, Color) {
     let s = &state.session;
     let Some((used, limit)) = s
@@ -3196,143 +3195,6 @@ fn render_frontier_header(
         Paragraph::new(Line::from(right_spans)).alignment(Alignment::Right),
         cols[1],
     );
-}
-
-#[allow(dead_code)]
-fn render_status(frame: &mut Frame, area: Rect, state: &LiveState) {
-    let s = &state.session;
-    let (meter, color) = context_meter(state, area.width);
-    let right = meter.width() as u16 + 2;
-    let cols = Layout::horizontal([Constraint::Min(1), Constraint::Length(right)]).split(area);
-    frame.render_widget(
-        Paragraph::new(Span::styled(meter, Style::default().fg(color))),
-        cols[1],
-    );
-    let muted = Style::default().fg(MUTED);
-    let mut spans = vec![Span::styled(
-        "  NEXUS",
-        Style::default()
-            .fg(theme::PROSE)
-            .add_modifier(Modifier::BOLD),
-    )];
-    let room = usize::from(cols[0].width.saturating_sub(8));
-    if state.connecting() {
-        spans.push(Span::styled(" · connecting…", muted));
-    } else if matches!(state.link, Link::Crashed { .. }) {
-        spans.push(Span::styled(
-            " · agent stopped",
-            Style::default().fg(theme::FAILED),
-        ));
-    } else {
-        let posture = s.posture.as_ref();
-        let mode = posture.map_or(s.mode.as_str(), |p| p.mode.as_str());
-        let mode = if mode.is_empty() { "unknown" } else { mode };
-        let mut repo = one_line(&s.workspace_name);
-        if let Some(branch) = &s.branch {
-            repo.push_str(&format!("/{}", one_line(branch)));
-        }
-        if s.dirty > 0 {
-            repo.push_str(&format!(" ●{}", s.dirty));
-        }
-        let profile = posture
-            .and_then(|p| p.profile.as_deref())
-            .map(|v| v.trim_start_matches(':'));
-        let mut identity = mode.to_string();
-        if let Some(profile) = profile
-            && profile.width() + mode.width() + 10 <= room
-        {
-            identity = format!("{profile}/{mode}");
-        }
-        let repo_room = room.saturating_sub(6 + identity.width());
-        if repo_room > 0 {
-            spans.push(Span::styled(" · ", muted));
-            spans.push(Span::styled(
-                suffix(&repo, repo_room),
-                Style::default().fg(theme::PROSE),
-            ));
-        }
-        spans.push(Span::styled(" · ", muted));
-        spans.push(Span::styled(
-            identity,
-            if mode == "auto" {
-                muted
-            } else {
-                Style::default().fg(theme::WARNING)
-            },
-        ));
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), cols[0]);
-}
-
-#[allow(dead_code)]
-fn render_status_details(frame: &mut Frame, area: Rect, state: &LiveState) {
-    let s = &state.session;
-    let muted = Style::default().fg(MUTED);
-    let mut fields = Vec::new();
-    let endpoint = s.endpoint_kind.as_deref().unwrap_or("endpoint unknown");
-    if let Some(p) = &s.posture {
-        let sandbox = p.sandbox.split(" (").next().unwrap_or_default();
-        let scope = match sandbox {
-            "off" | "none" => "sandbox off",
-            "" => "sandbox unknown",
-            value => value.trim_start_matches(':'),
-        };
-        let network = p.sandbox.contains("network on") || p.profile.as_deref() == Some(":network");
-        let elevated = network || matches!(scope, "sandbox off" | "network" | "unconfined");
-        fields.push((endpoint, false));
-        fields.push((if p.trusted { "trusted" } else { "untrusted" }, !p.trusted));
-        fields.push((scope, elevated || scope == "read-only"));
-        if network && scope != "network" {
-            fields.push(("network on", true));
-        }
-        if s.read_only == Some(true)
-            && scope != "read-only"
-            && p.profile.as_deref() != Some(":read-only")
-        {
-            fields.push(("read-only", true));
-        }
-        if let Some(profile) = p.profile_to_show()
-            && profile != ":network"
-        {
-            fields.push((profile.trim_start_matches(':'), profile != ":workspace"));
-        }
-    } else {
-        fields.push((endpoint, false));
-        fields.push(("posture unknown", false));
-        if s.read_only == Some(true) {
-            fields.push(("read-only", true));
-        }
-    }
-    let mut remaining = usize::from(area.width.saturating_sub(4));
-    if fields.iter().map(|(v, _)| v.width() + 3).sum::<usize>() > remaining + 3 {
-        fields.sort_by_key(|(_, warn)| !warn);
-    }
-    if area.width <= 48 {
-        for (field, _) in &mut fields {
-            if *field == "sandbox off" {
-                *field = "no sandbox";
-            }
-        }
-    }
-    let mut spans = vec![Span::raw("  ")];
-    for (value, warn) in fields {
-        let sep = if spans.len() == 1 { "" } else { " · " };
-        let width = value.width() + sep.width();
-        if width > remaining {
-            continue;
-        }
-        spans.push(Span::styled(sep, muted));
-        spans.push(Span::styled(
-            value,
-            if warn {
-                Style::default().fg(theme::WARNING)
-            } else {
-                muted
-            },
-        ));
-        remaining -= width;
-    }
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_turn_strip(frame: &mut Frame, area: Rect, state: &LiveState, _usage: Option<&str>) {

@@ -1530,7 +1530,7 @@ export class CheckpointManager {
     }
     if (savedUntracked.length)
       this.copyUntrackedEntries(savedUntracked, cp.snapshotDir!, this.workspace, cp.allowSensitive === true, cp.untrackedFileModes);
-    return { success: true, message: `Restored paths owned by turn ${cp.turnId} from checkpoint '${cp.name}' (${cp.id})${warning}` };
+    return { success: true, message: `Restored paths owned by turn ${cp.turnId} from checkpoint '${cp.name}' (${cp.id})${warning}. Files changed by shell commands or outside the turn were not touched.` };
   }
 
   public restore(id: string): { success: boolean; message: string } {

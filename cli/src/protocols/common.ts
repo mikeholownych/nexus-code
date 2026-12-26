@@ -194,5 +194,5 @@ export function argumentsObject(args: string | undefined): Record<string, unknow
 }
 
 export function num(v: unknown): number | undefined {
-  return typeof v === "number" && Number.isFinite(v) ? v : undefined;
+  return typeof v === "number" && Number.isFinite(v) && v >= 0 ? v : undefined;
 }

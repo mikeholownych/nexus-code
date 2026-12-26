@@ -793,6 +793,7 @@ impl Gate {
 pub struct LiveState {
     pub goal: Option<crate::protocol::GoalProgress>,
     goal_supported: bool,
+    goal_negotiating: bool,
     pub child_detail: Option<ChildDetail>,
     pub children: Vec<crate::protocol::child_detail::ChildStatus>,
     child_stream_supported: bool,
@@ -891,6 +892,7 @@ impl LiveState {
         LiveState {
             goal: None,
             goal_supported: false,
+            goal_negotiating: false,
             child_detail: None,
             children: Vec::new(),
             child_stream_supported: false,
@@ -1056,7 +1058,7 @@ impl LiveState {
             }
             PickerIntent::Select { provider, model } => {
                 self.overlay = None;
-                let id = self.next_id('x');
+                let id = local_setup_id.unwrap_or_else(|| self.next_id('x'));
                 self.transcript
                     .push(Entry::Command(format!("/model {provider} {model}")));
                 Some(Action::Send(Command::ModelSelect {
@@ -1066,6 +1068,10 @@ impl LiveState {
                 }))
             }
             PickerIntent::Connect(at) => {
+                if let Some(id) = local_setup_id {
+                    self.outbox
+                        .push(Action::Send(Command::ProviderLocalCancel { id }));
+                }
                 let (flow, intent) = Connect::new(providers, at.as_deref());
                 self.overlay = Some(Overlay::Connect(flow));
                 intent.and_then(|intent| self.connect_intent(intent))
@@ -1166,10 +1172,11 @@ impl LiveState {
                     // Connected: show that provider's models.
                     if let Some(action) = self.open_models(false, Some(provider)) {
                         self.outbox.push(action);
-                        if local_setup && success {
-                            if let Some(Overlay::Models(picker)) = &mut self.overlay {
-                                picker.local_endpoint_setup_id = Some(id.clone());
-                            }
+                        if local_setup
+                            && success
+                            && let Some(Overlay::Models(picker)) = &mut self.overlay
+                        {
+                            picker.local_endpoint_setup_id = Some(id.clone());
                         }
                     }
                 }
@@ -1211,10 +1218,10 @@ impl LiveState {
                 return Some(tool.as_str());
             }
         }
-        if let Some(activity) = &self.activity {
-            if let Some(tool) = &activity.tool {
-                return Some(tool.as_str());
-            }
+        if let Some(activity) = &self.activity
+            && let Some(tool) = &activity.tool
+        {
+            return Some(tool.as_str());
         }
         None
     }
@@ -1359,7 +1366,7 @@ impl LiveState {
         }
         match event {
             // Compatible by range overlap when the sidecar announces a range, by exact version when it is older.
-            // This view does not send `initialize`: a sidecar that leaves it out keeps protocol 1 as first published.
+            // Negotiate goal progress only with peers that advertise it.
             Event::Hello {
                 protocol,
                 commands,
@@ -1369,7 +1376,20 @@ impl LiveState {
                 ..
             } => match hello_mismatch(protocol, protocol_min, protocol_max) {
                 None => {
-                    self.goal_supported = capabilities.iter().any(|c| c == "goal.progress");
+                    self.goal_supported = false;
+                    self.goal_negotiating = capabilities.iter().any(|c| c == "goal.progress");
+                    if self.goal_negotiating {
+                        self.outbox.push(Action::Send(Command::Initialize {
+                            id: "tui-goal-initialize".into(),
+                            client: crate::protocol::ClientInfo {
+                                name: "nexus-tui".into(),
+                                version: env!("CARGO_PKG_VERSION").into(),
+                            },
+                            protocol_min: crate::protocol::PROTOCOL_MIN,
+                            protocol_max: crate::protocol::PROTOCOL_MAX,
+                            experimental: false,
+                        }));
+                    }
                     self.child_stream_supported =
                         capabilities.iter().any(|c| c == "child.subscribe");
                     self.commands = commands;
@@ -1377,15 +1397,25 @@ impl LiveState {
                 }
                 Some(reason) => self.fail(reason, None, Vec::new()),
             },
-            // Never requested (see above); a stray one changes nothing.
-            Event::Initialized { .. } => {}
+            Event::Initialized {
+                id,
+                protocol,
+                capabilities,
+                ..
+            } => {
+                if self.goal_negotiating && id == "tui-goal-initialize" {
+                    self.goal_negotiating = false;
+                    self.goal_supported = protocol == crate::protocol::PROTOCOL_VERSION
+                        && capabilities.iter().any(|c| c == "goal.progress");
+                }
+            }
             Event::ChildDetail { event } => {
-                if let Some(detail) = &mut self.child_detail {
-                    if detail.event(event) {
-                        self.outbox.push(Action::Send(Command::ChildSubscribe {
-                            key: detail.key.clone(),
-                        }));
-                    }
+                if let Some(detail) = &mut self.child_detail
+                    && detail.event(event)
+                {
+                    self.outbox.push(Action::Send(Command::ChildSubscribe {
+                        key: detail.key.clone(),
+                    }));
                 }
             }
             Event::AttachmentStored { .. } => {}
@@ -1407,10 +1437,10 @@ impl LiveState {
                     status,
                 };
                 if child.valid(self.session.session_id.as_deref()) {
-                    if let Some(detail) = &mut self.child_detail {
-                        if detail.key == child.key {
-                            detail.child_id = child.child_id.clone();
-                        }
+                    if let Some(detail) = &mut self.child_detail
+                        && detail.key == child.key
+                    {
+                        detail.child_id = child.child_id.clone();
                     }
                     if let Some(old) = self.children.iter_mut().find(|c| c.key == child.key) {
                         *old = child;
@@ -2224,10 +2254,10 @@ impl LiveState {
                 if let Some(Overlay::Detail(detail)) = &mut self.overlay
                     && detail.request == id
                 {
-                    if detail.tool == "spawn_subagent" {
-                        if let Some(profile) = profile {
-                            detail.subject = profile;
-                        }
+                    if detail.tool == "spawn_subagent"
+                        && let Some(profile) = profile
+                    {
+                        detail.subject = profile;
                     }
                     let status = outcome.unwrap_or(status);
                     let output = if effects_unknown {
@@ -4036,12 +4066,12 @@ impl LiveState {
                         };
                     let banner = Some((if ok { Tone::Good } else { Tone::Bad }, message));
                     session.banner = banner.clone();
-                    if ok && let ReviewScope::Session { scope } = review.scope {
-                        if let Some(action) =
+                    if ok
+                        && let ReviewScope::Session { scope } = review.scope
+                        && let Some(action) =
                             self.open_session_review_with_banner(scope, true, banner)
-                        {
-                            self.outbox.push(action);
-                        }
+                    {
+                        self.outbox.push(action);
                     }
                 }
             }
@@ -7894,6 +7924,70 @@ mod tests {
         assert_eq!(
             state.on_key(key(KeyCode::Esc)),
             Some(Action::Send(Command::ProviderLocalCancel { id: request }))
+        );
+    }
+
+    #[test]
+    fn connecting_from_local_picker_cancels_its_setup() {
+        let mut state = ready();
+        type_text(&mut state, "/connect");
+        let Some(Action::Send(Command::ModelsList { id })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!()
+        };
+        state.apply(catalog(&id));
+        state.on_key(key(KeyCode::Enter)); // local appliance option
+        state.on_paste("http://127.0.0.1:1234/v1");
+        state.on_key(key(KeyCode::Enter));
+        state.on_paste("pending-secret");
+        let Some(Action::Send(Command::ProviderConnect { id: request, .. })) =
+            state.on_key(key(KeyCode::Enter))
+        else {
+            panic!()
+        };
+        state.apply(ev(&format!(r#"{{"v":1,"type":"provider.result","id":"{request}","provider":"appliance","success":true,"message":"verified"}}"#)));
+        let outbox = state.take_outbox();
+        let [
+            Action::Send(Command::ModelsList {
+                id: catalog_request,
+            }),
+        ] = outbox.as_slice()
+        else {
+            panic!("expected model discovery after verification")
+        };
+        let catalog_request = catalog_request.clone();
+        state.apply(catalog(&catalog_request));
+        assert!(
+            matches!(&state.overlay, Some(Overlay::Models(picker)) if picker.local_endpoint_setup_id.as_deref() == Some(request.as_str()))
+        );
+        state.on_key(KeyEvent::new(KeyCode::Char('p'), KeyModifiers::CONTROL));
+        assert_eq!(
+            state.take_outbox(),
+            vec![Action::Send(Command::ProviderLocalCancel { id: request })]
+        );
+        assert!(matches!(state.overlay, Some(Overlay::Connect(_))));
+    }
+
+    #[test]
+    fn selecting_from_local_picker_uses_the_setup_request() {
+        let mut state = ready();
+        let Some(Action::Send(Command::ModelsList { id })) =
+            state.open_models(false, Some("appliance".into()))
+        else {
+            panic!("expected models.list")
+        };
+        state.apply(catalog(&id));
+        let Some(Overlay::Models(picker)) = &mut state.overlay else {
+            panic!()
+        };
+        picker.local_endpoint_setup_id = Some("local-setup-identity".into());
+        assert_eq!(
+            state.on_key(key(KeyCode::Enter)),
+            Some(Action::Send(Command::ModelSelect {
+                id: "local-setup-identity".into(),
+                provider: "appliance".into(),
+                model: "engineering/b0".into(),
+            }))
         );
     }
 

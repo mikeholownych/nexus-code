@@ -21,11 +21,12 @@ import { buildConfig, mergeOperationPolicy } from "./config.js";
 import { acceptanceCriteriaProblem, ConvergenceScheduler, DecisionRejected, newOperation, unresolvedAssumptionsProblem, type DurableOperationState, type OperationEvent, type OperationPolicy, type QualityDisposition, type QualityReviewFinding, type WorkUnitSpec } from "./core/operation.js";
 import { BoundaryRules, parseBoundaryRules } from "./core/boundary_rules.js";
 import { UnsupportedOperationSchemaError, clampUnisolatedConcurrency, concurrencyIsolationProblem, parallelResourceBudgetProblem, validateExecutionResources, validateOperationPolicy, validateResourceSlots } from "./core/operation_schema.js";
-import { MessageRejected, publishMessage } from "./core/operation_messages.js";
+import { MessageRejected, publishMessage, type MessageInput } from "./core/operation_messages.js";
 import { collectOperationUsage, operationTaskWorkspace } from "./core/operation_usage.js";
 import { ROLE_PROFILES, specialistInputsProblem } from "./core/roles.js";
 import { AgentWorkUnitExecutor, applyOperatorDecision, driveOperation, OperationExistsError, type DriveOptions, OperationLockedError, OperationStore, resourcesFromConfig } from "./core/operation_runner.js";
 import { parseActiveMinutesCap, parseInferenceSubmissionCap, parseTokenCap, parseToolInvocationCap, setOperationBudget } from "./core/operation_budget.js";
+import { isGoalOperation } from "./core/goal_operation_identity.js";
 import { withDerivedPause } from "./core/driver_identity.js";
 import { buildOperationView, renderOperationView, renderReplay, watchOperation } from "./operation_view.js";
 import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } from "./core/operation_git.js";
@@ -198,8 +199,8 @@ export function adoptCurrentVerifierPolicy(
         throw new Error("the persisted verifier definitions or adoption record differ from the requested policy");
       }
       return persisted;
-    } catch (error: any) {
-      throw new Error(`operation ${id} verifier policy adoption could not be confirmed; its durable outcome may be unknown. No work was resumed. Inspect 'nexus operation status ${id}' before retrying. Cause: ${String(error?.message ?? error)}`);
+    } catch (error: unknown) {
+      throw new Error(`operation ${id} verifier policy adoption could not be confirmed; its durable outcome may be unknown. No work was resumed. Inspect 'nexus operation status ${id}' before retrying. Cause: ${String(error instanceof Error ? error.message : error)}`);
     }
   } finally {
     release();
@@ -221,7 +222,7 @@ const RESOURCE_KEYS = [
   "maxConcurrentUnits",
 ] as const;
 
-function rejectUnknown(scope: string, value: Record<string, unknown>, allowed: readonly string[]): void {
+function rejectUnknown(scope: string, value: object, allowed: readonly string[]): void {
   for (const key of Object.keys(value)) {
     if (allowed.includes(key)) continue;
     if (scope === "git" && key === "publish") {
@@ -238,7 +239,7 @@ function rejectUnknown(scope: string, value: Record<string, unknown>, allowed: r
  */
 export function validateOperationSpec(spec: unknown): asserts spec is OperationSpec {
   if (!spec || typeof spec !== "object" || Array.isArray(spec)) throw new OperationSpecError("operation spec must be a JSON object");
-  const s = spec as Record<string, any>;
+  const s = spec as Partial<OperationSpec>;
   rejectUnknown("spec", s, SPEC_KEYS);
   if (typeof s.objective !== "string" || !s.objective.trim()) throw new OperationSpecError("operation spec needs a non-empty 'objective'");
   if (!Array.isArray(s.units) || s.units.length === 0) throw new OperationSpecError("operation spec needs a non-empty 'units' array");
@@ -284,8 +285,8 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
     }
     try {
       validateOperationPolicy(s.policy);
-    } catch (error: any) {
-      throw new OperationSpecError(String(error?.message ?? error).replace(/^operation \(new\): /, ""));
+    } catch (error: unknown) {
+      throw new OperationSpecError(String(error instanceof Error ? error.message : error).replace(/^operation \(new\): /, ""));
     }
     const problem = concurrencyIsolationProblem(s.policy.maxConcurrentUnits, s.git?.isolate === true);
     if (problem) throw new OperationSpecError(problem);
@@ -295,15 +296,26 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
     for (const resource of s.resources) {
       if (!resource || typeof resource !== "object" || Array.isArray(resource)) throw new OperationSpecError("each resource must be an object");
       rejectUnknown("resource", resource, RESOURCE_KEYS);
+      if (typeof resource.id !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(resource.id)) {
+        throw new OperationSpecError("each resource needs a non-empty id containing only letters, digits, '.', '_' or '-'");
+      }
+      if (typeof resource.model !== "string" || !resource.model.trim()) throw new OperationSpecError(`resource '${resource.id}' needs a non-empty model`);
+      if (resource.endpoint !== undefined && (typeof resource.endpoint !== "string" || !originOf(resource.endpoint))) {
+        throw new OperationSpecError(`resource '${resource.id}' endpoint must be a valid URL`);
+      }
+      if (resource.providerId !== undefined && (typeof resource.providerId !== "string" || !providerDefinition(resource.providerId))) {
+        throw new OperationSpecError(`resource '${resource.id}' has an unknown providerId`);
+      }
+      if (!resource.endpoint && !resource.providerId) throw new OperationSpecError(`resource '${resource.id}' needs an endpoint or providerId`);
       try {
         validateResourceSlots([resource]);
-      } catch (error: any) {
-        throw new OperationSpecError(String(error?.message ?? error).replace(/^operation \(new\): /, ""));
+      } catch (error: unknown) {
+        throw new OperationSpecError(String(error instanceof Error ? error.message : error).replace(/^operation \(new\): /, ""));
       }
     }
   }
   const unitIds = new Set<string>();
-  for (const unit of s.units as Array<Record<string, any>>) {
+  for (const unit of s.units) {
     if (!unit || typeof unit !== "object" || Array.isArray(unit)) throw new OperationSpecError("each work unit must be an object");
     if (typeof unit.id !== "string" || !unit.id) throw new OperationSpecError("each work unit needs a non-empty 'id'");
     rejectUnknown(`unit '${unit.id}'`, unit, UNIT_KEYS);
@@ -327,8 +339,8 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
       rejectUnknown(`work unit '${unit.id}' executionResources`, unit.executionResources, EXECUTION_RESOURCE_KEYS);
       try {
         validateExecutionResources("(new)", `work unit '${unit.id}'.executionResources`, unit.executionResources);
-      } catch (error: any) {
-        throw new OperationSpecError(String(error?.message ?? error).replace(/^operation \(new\): /, ""));
+      } catch (error: unknown) {
+        throw new OperationSpecError(String(error instanceof Error ? error.message : error).replace(/^operation \(new\): /, ""));
       }
     }
     if (unit.unresolvedAssumptions !== undefined) {
@@ -348,10 +360,36 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
         throw new OperationSpecError(`work unit '${unit.id}' 'requires' must be an object`);
       }
       rejectUnknown(`unit '${unit.id}' requires`, unit.requires, REQUIREMENT_KEYS);
+      const requirements = unit.requires as Record<string, unknown>;
+      if (requirements.capabilities !== undefined && (!Array.isArray(requirements.capabilities)
+          || requirements.capabilities.length > 64
+          || requirements.capabilities.some((value) => typeof value !== "string" || !value.trim() || value.length > 100))) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.capabilities must be an array of up to 64 non-empty strings`);
+      }
+      if (requirements.qualification !== undefined && (typeof requirements.qualification !== "string" || !requirements.qualification.trim() || requirements.qualification.length > 100)) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.qualification must be a non-empty string`);
+      }
+      if (requirements.minContext !== undefined && (!Number.isSafeInteger(requirements.minContext) || Number(requirements.minContext) < 1 || Number(requirements.minContext) > 10_000_000)) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.minContext must be a positive token count`);
+      }
+      if (requirements.independentOf !== undefined && (!Array.isArray(requirements.independentOf)
+          || requirements.independentOf.length > 128
+          || requirements.independentOf.some((value) => typeof value !== "string" || !/^[A-Za-z0-9_.-]{1,128}$/.test(value))
+          || new Set(requirements.independentOf).size !== requirements.independentOf.length)) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.independentOf must contain unique work-unit ids`);
+      }
+      if (requirements.minTrust !== undefined && !["local", "private", "public"].includes(String(requirements.minTrust))) {
+        throw new OperationSpecError(`work unit '${unit.id}' requires.minTrust must be local, private, or public`);
+      }
     }
   }
   const resourceProblem = parallelResourceBudgetProblem(s.policy, s.units);
   if (resourceProblem) throw new OperationSpecError(resourceProblem);
+  try {
+    newOperation(s.id ?? "operation-validation", s.objective, s.units as WorkUnitSpec[], [], 0, s.policy ?? {});
+  } catch (error: unknown) {
+    throw new OperationSpecError(String(error instanceof Error ? error.message : error).replace(/^operation \(new\): /, ""));
+  }
 }
 
 export function normalizeResources(spec: OperationSpec, config: HarnessConfig, identity: ReturnType<typeof createOperationAccountIdentity>): ResourceDescriptor[] {
@@ -452,15 +490,41 @@ function operationAction<T extends unknown[]>(action: (...args: T) => void | Pro
   return async (...args: T) => {
     try {
       await action(...args);
-    } catch (error: any) {
-      console.error(pc.red(safeTerminal(String(error?.message ?? error))));
+    } catch (error: unknown) {
+      console.error(pc.red(safeTerminal(String(error instanceof Error ? error.message : error))));
       // A spec the operator must fix is a usage error, not an internal failure.
       process.exitCode = error instanceof OperationSpecError || error instanceof OperationExistsError || error instanceof MessageRejected || error instanceof UnsupportedOperationSchemaError ? 2 : 1;
     }
   };
 }
 
-function resolveOperationOptions(localOptions: Record<string, any>, cmd?: Command): Record<string, any> {
+interface OperationOptions {
+  workspace?: string;
+  json?: boolean;
+  dag?: boolean;
+  replay?: boolean;
+  discover?: boolean;
+  resume?: boolean;
+  confirmNoEffect?: boolean;
+  resetInferenceSubmissionHistory?: boolean;
+  seq?: string;
+  events?: string;
+  interval?: string;
+  reason?: string;
+  note?: string;
+  replacementReviewRun?: string;
+  name?: string;
+  from?: string;
+  to?: string;
+  kind?: string;
+  body?: string;
+  maxTotalTokens?: string;
+  maxTotalActiveMinutes?: string;
+  maxTotalInferenceSubmissions?: string;
+  maxToolInvocationsPerUnit?: string;
+}
+
+function resolveOperationOptions(localOptions: OperationOptions, cmd?: Command): OperationOptions {
   if (!cmd || typeof cmd.optsWithGlobals !== "function") return localOptions;
   const merged = cmd.optsWithGlobals();
   for (const option of cmd.options) {
@@ -498,7 +562,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--reason <text>", "Record what was inspected and why no effect was confirmed")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Record an operator-confirmed no-effect result before resuming a task")
-    .action(operationAction(async (taskId: string, options: any) => {
+    .action(operationAction(async (taskId: string, options: OperationOptions) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
       const state = store.manager.loadTaskState(taskId, workspace);
@@ -532,15 +596,21 @@ export function registerOperationCommands(program: Command): void {
 
   common(op.command("validate").argument("<spec>", "Operation spec JSON file"))
     .description("Validate an operation spec without starting work")
-    .action(operationAction(async (specPath: string, localOptions: any, cmd?: Command) => {
+    .action(operationAction(async (specPath: string, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       let spec: OperationSpec;
       try {
         spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf-8")) as OperationSpec;
-      } catch (error: any) {
-        throw new OperationSpecError(`cannot read operation spec ${specPath}: ${String(error?.message ?? error)}`);
+      } catch (error: unknown) {
+        throw new OperationSpecError(`cannot read operation spec ${specPath}: ${String(error instanceof Error ? error.message : error)}`);
       }
       validateOperationSpec(spec);
+      const config = buildConfig(options);
+      try {
+        mergeOperationPolicy(config.operationPolicy, spec.policy);
+      } catch (error: unknown) {
+        throw new OperationSpecError(String(error instanceof Error ? error.message : error));
+      }
       if (options.json) console.log(JSON.stringify({ valid: true, objective: spec.objective, units: spec.units.map((u) => ({ id: u.id, dependsOn: u.dependsOn ?? [] })) }, null, 2));
       else {
         console.log(pc.green(`Operation spec is valid: ${safeTerminal(spec.objective)}`));
@@ -550,13 +620,13 @@ export function registerOperationCommands(program: Command): void {
 
   common(op.command("run").argument("<spec>", "Operation spec JSON file"))
     .description("Start an operation from a work-unit spec")
-    .action(operationAction(async (specPath: string, localOptions: any, cmd?: Command) => {
+    .action(operationAction(async (specPath: string, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       let spec: OperationSpec;
       try {
         spec = JSON.parse(fs.readFileSync(path.resolve(specPath), "utf-8")) as OperationSpec;
-      } catch (error: any) {
-        throw new OperationSpecError(`cannot read operation spec ${specPath}: ${String(error?.message ?? error)}`);
+      } catch (error: unknown) {
+        throw new OperationSpecError(`cannot read operation spec ${specPath}: ${String(error instanceof Error ? error.message : error)}`);
       }
       validateOperationSpec(spec);
       if (spec.verificationChecks) {
@@ -580,10 +650,10 @@ export function registerOperationCommands(program: Command): void {
           const gitState = newOperationGitState(gitPlan);
           gitState.verificationChecks = verifierChecks;
           state.git = gitState;
-        } catch (error: any) {
+        } catch (error: unknown) {
           // Leave any partially created pair in place: it is visible in `git worktree list` and may be the very state the
           // error asks the operator to repair. Deleting it could destroy work from an earlier same-id operation.
-          console.error(pc.red(`Cannot start an isolated operation: ${safeTerminal(String(error?.message ?? error))}`));
+          console.error(pc.red(`Cannot start an isolated operation: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
           process.exitCode = 2;
           return;
         }
@@ -606,25 +676,30 @@ export function registerOperationCommands(program: Command): void {
 
   common(op.command("resume").argument("[id]", "Operation id (default: latest resumable operation in this workspace)"))
     .description("Resume an operation from durable state (after a restart, the wait continues or re-evaluates if overdue)")
-    .action(operationAction(async (id: string | undefined, localOptions: any, cmd?: Command) => {
+    .action(operationAction(async (id: string | undefined, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
       const state = id ? store.load(id) : store.list().find(candidate => {
-        if (candidate.id.startsWith("goal-")) {
+        if (isGoalOperation(candidate)) {
           const journal = store.loadGoalJournal(candidate.id);
-          if (journal && !["ACTIVE", "WAITING"].includes(journal.status)) return false;
-          return ["RUNNING", "WAITING"].includes(withDerivedPause(candidate).status);
+          if (journal && !["ACTIVE", "WAITING", "PAUSED"].includes(journal.status)) return false;
+          return ["RUNNING", "WAITING", "PAUSED"].includes(withDerivedPause(candidate).status);
         }
         return ["RUNNING", "WAITING", "PAUSED"].includes(candidate.status);
       });
       if (!state) throw new Error("No resumable operation in this workspace.");
-      if (state.id.startsWith("goal-") || store.loadGoalJournal(state.id)) {
+      if (isGoalOperation(state) || store.loadGoalJournal(state.id)) {
         const { GoalOrchestrator } = await import("./goal.js");
         const { renderGoal } = await import("./goal_command.js");
-        const result = await new GoalOrchestrator(config).resume(state.id);
-        console.log(options.json ? JSON.stringify(result, null, 2) : renderGoal(result));
-        process.exitCode = result.status === "COMPLETE" ? 0 : result.status === "CANCELLED" ? 130 : 2;
+        const controller = new AbortController();
+        const onSignal = () => controller.abort();
+        process.once("SIGINT", onSignal);
+        try {
+          const result = await new GoalOrchestrator(config, { signal: controller.signal }).resume(state.id);
+          console.log(options.json ? JSON.stringify(result, null, 2) : renderGoal(result));
+          process.exitCode = result.status === "COMPLETE" ? 0 : result.status === "CANCELLED" ? 130 : 2;
+        } finally { process.off("SIGINT", onSignal); }
         return;
       }
       // Re-read and adjust under the driver lock: this snapshot may already be stale.
@@ -644,14 +719,14 @@ export function registerOperationCommands(program: Command): void {
   common(op.command("adopt-verifier-policy").argument("<id>", "Legacy isolated operation id"))
     .requiredOption("--reason <text>", "Why the current operator verifier policy is being adopted")
     .description("Persist the current operator verifier policy for an unfinished legacy isolated operation; does not resume it")
-    .action(operationAction((id: string, localOptions: any, cmd?: Command) => {
+    .action(operationAction((id: string, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
         throw new OperationSpecError("Adopting a verifier policy requires a trusted writable workspace.");
       }
       const store = new OperationStore(config.workspace);
-      const saved = adoptCurrentVerifierPolicy(store, id, config, options.reason);
+      const saved = adoptCurrentVerifierPolicy(store, id, config, options.reason ?? "");
       const adoption = saved.git?.verificationPolicyAdoption;
       const checkIds = adoption?.checkIds.join(", ") ?? "";
       console.log(pc.green(`Adopted the current operator verifier policy for ${safeTerminal(id)} (${safeTerminal(checkIds)}).`));
@@ -670,7 +745,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--note <text>", "Operator note (required to revise a unit)")
     .option("--no-resume", "Record the decision without resuming the operation")
     .description("Apply an operator decision to a blocked unit, then resume the operation")
-    .action(operationAction(async (id: string, decisionId: string, optionId: string, localOptions: any, cmd?: Command) => {
+    .action(operationAction(async (id: string, decisionId: string, optionId: string, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       const store = new OperationStore(config.workspace);
@@ -695,7 +770,7 @@ export function registerOperationCommands(program: Command): void {
     .requiredOption("--reason <text>", "Operator reason recorded in the waiver")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Record a deliberate waiver for one failed check on an exact candidate")
-    .action(operationAction(async (id: string, attemptId: string, checkId: string, commit: string, localOptions: any, cmd?: Command) => {
+    .action(operationAction(async (id: string, attemptId: string, checkId: string, commit: string, localOptions: OperationOptions, cmd?: Command) => {
       const options = resolveOperationOptions(localOptions, cmd);
       const config = buildConfig(options);
       if (config.readOnly || config.approvalMode === "read-only" || config.dryRun || !isWorkspaceTrusted(config.workspace)) {
@@ -716,7 +791,7 @@ export function registerOperationCommands(program: Command): void {
       try {
         const state = store.load(id);
         const waiver = recordOperationVerificationWaiver(state, {
-          attemptId, checkId, commit, actor: userInfo().username, reason: options.reason,
+          attemptId, checkId, commit, actor: userInfo().username, reason: options.reason ?? "",
         });
         store.save(state);
         console.log(safeTerminal(`Recorded waiver for check ${checkId} on ${commit}. Use the existing retry decision for unit ${waiver.unitId} to continue.`));
@@ -733,9 +808,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--replay", "Read-only replay: the recorded event timeline, oldest first")
     .option("--events <count>", "Events to include with --dag (newest kept)", "20")
     .description("Show operation state, parked work, wake time and pending decisions")
-    .action(operationAction(async (id: string | undefined, options: {
-      workspace?: string; json?: boolean; dag?: boolean; replay?: boolean; events?: string;
-    }) => {
+    .action(operationAction(async (id: string | undefined, options: OperationOptions) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
       if (id?.startsWith("goal-") && !options.dag && !options.replay) {
@@ -765,8 +838,8 @@ export function registerOperationCommands(program: Command): void {
           ops = options.replay
             ? (id ? [store.loadForReplay(id)] : store.listForReplay()).map((state) => withDerivedPause(state))
             : (id ? [store.load(id)] : store.list()).map((state) => withDerivedPause(state));
-        } catch (error: any) {
-          console.error(pc.red(`Cannot read operation ${safeTerminal(id ?? "(all)")}: ${safeTerminal(String(error?.message ?? error))}`));
+        } catch (error: unknown) {
+          console.error(pc.red(`Cannot read operation ${safeTerminal(id ?? "(all)")}: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
           process.exitCode = 2;
           return;
         }
@@ -811,7 +884,7 @@ export function registerOperationCommands(program: Command): void {
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .option("-j, --json", "JSON output")
     .description("Show frozen quality evidence, findings, dispositions, and available decisions")
-    .action(operationAction((id: string, options: any) => {
+    .action(operationAction((id: string, options: OperationOptions) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const state = new OperationStore(workspace).loadForInspection(id);
       const result = {
@@ -822,6 +895,11 @@ export function registerOperationCommands(program: Command): void {
         changeId: change.binding.changeId,
         sourceUnitId: change.binding.sourceUnitId,
         headTree: change.binding.headTree,
+        checkRuns: change.checkRuns.map((run) => ({
+          runId: run.runId, checkId: run.checkId, applicability: run.applicability, outcome: run.outcome,
+          startedAt: run.startedAt, ...(run.completedAt ? { completedAt: run.completedAt } : {}),
+          ...(run.failureReason ? { failureReason: run.failureReason.slice(0, 1024) } : {}),
+        })),
         reviewRuns: change.reviewRuns.map((run) => ({
           runId: run.runId, role: run.role, outcome: run.outcome,
           findings: (run.report?.findings ?? run.legacy?.structuredReport?.findings ?? []).map((finding) => ({
@@ -829,7 +907,10 @@ export function registerOperationCommands(program: Command): void {
             disposition: [...change.findingDispositions].reverse().find((item) => item.reviewRunId === run.runId && item.findingId === finding.id),
           })),
         })),
-        legacyFindings: change.reviewRuns.flatMap((run) => (run.legacy?.findings ?? []).map((finding) => ({ runId: run.runId, role: run.role, ...finding }))),
+        legacyFindings: change.reviewRuns.flatMap((run) => (run.legacy?.findings ?? []).map((finding) => ({
+          runId: run.runId, role: run.role, evidence: "legacy", ...finding,
+          disposition: [...change.findingDispositions].reverse().find((item) => item.reviewRunId === run.runId && item.findingId === finding.findingId),
+        }))),
       })),
       };
       if (options.json) return void console.log(JSON.stringify(result, null, 2));
@@ -848,9 +929,18 @@ export function registerOperationCommands(program: Command): void {
             console.log("    " + safeTerminal(finding.id) + " [" + safeTerminal(severity) + "] " + safeTerminal(finding.title) + location + disposition);
           }
         }
-        for (const item of change.legacyFindings) console.log("  Legacy " + safeTerminal(item.role) + " review " + safeTerminal(item.runId) + " finding " + safeTerminal(item.findingId) + ": " + safeTerminal(item.summary) + " (not dispositionable from legacy evidence)");
+        for (const check of change.checkRuns) {
+          console.log("  Check " + safeTerminal(check.checkId) + " (" + safeTerminal(check.applicability) + "): " + safeTerminal(check.outcome)
+            + (check.failureReason ? " — " + safeTerminal(check.failureReason) : ""));
+        }
+        for (const item of change.legacyFindings) {
+          const disposition = item.disposition
+            ? " — " + safeTerminal(item.disposition.decision) + " (" + safeTerminal(item.disposition.actor) + ": " + safeTerminal(item.disposition.reason) + ")"
+            : " — UNRESOLVED";
+          console.log("  Legacy " + safeTerminal(item.role) + " review " + safeTerminal(item.runId) + " finding " + safeTerminal(item.findingId) + ": " + safeTerminal(item.summary) + disposition);
+        }
       }
-      for (const decision of result.decisions) console.log("Available decision for " + safeTerminal(decision.unitId) + ": nexus operation decide " + safeTerminal(id) + " " + safeTerminal(decision.decisionId) + " <option-id> (" + safeTerminal(decision.options.map((option: any) => option.id).join(", ")) + ")");
+      for (const decision of result.decisions) console.log("Available decision for " + safeTerminal(decision.unitId) + ": nexus operation decide " + safeTerminal(id) + " " + safeTerminal(decision.decisionId) + " <option-id> (" + safeTerminal(decision.options.map((option) => option.id).join(", ")) + ")");
     }));
 
   quality.command("disposition")
@@ -863,7 +953,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--replacement-review-run <id>", "Submitted same-role review of the fixed candidate (required for FIXED)")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Append an operator disposition to a finding without changing reviewer evidence")
-    .action(operationAction(async (id: string, changeId: string, reviewRunId: string, findingId: string, decision: string, options: any) => {
+    .action(operationAction(async (id: string, changeId: string, reviewRunId: string, findingId: string, decision: string, options: OperationOptions) => {
       const allowed: QualityDisposition[] = ["UNRESOLVED", "FIXED", "ACCEPTED_WITH_RATIONALE", "REJECTED_WITH_REASON"];
       const normalized = decision.toUpperCase() as QualityDisposition;
       if (!allowed.includes(normalized)) throw new OperationSpecError("decision must be one of " + allowed.join(", "));
@@ -883,7 +973,7 @@ export function registerOperationCommands(program: Command): void {
       const store = new OperationStore(config.workspace);
       const disposition = recordQualityFindingDisposition(
         store, id, changeId, reviewRunId, findingId, normalized, userInfo().username,
-        options.reason, options.replacementReviewRun,
+        options.reason ?? "", options.replacementReviewRun,
       );
       console.log(safeTerminal("Recorded " + disposition.decision + " for " + findingId + " as " + disposition.actor + "."));
       const state = store.load(id);
@@ -905,7 +995,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--reset-inference-submission-history", "Explicitly start a new request-accounting epoch when older usage is unknown")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Operator command: change operation budgets (audited in its journal; applies to the next active interval)")
-    .action(operationAction((id: string, options: any) => {
+    .action(operationAction((id: string, options: OperationOptions) => {
       const changes: { maxTotalTokens?: number | undefined; maxTotalActiveMs?: number; maxInferenceCalls?: number; maxToolInvocationsPerUnit?: number; resetInferenceSubmissionHistory?: boolean } = {};
       if (options.maxTotalTokens !== undefined) changes.maxTotalTokens = parseTokenCap(String(options.maxTotalTokens));
       if (options.maxTotalActiveMinutes !== undefined) changes.maxTotalActiveMs = parseActiveMinutesCap(String(options.maxTotalActiveMinutes));
@@ -931,7 +1021,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--kind <kind>", "request | observation | artifact | verdict", "observation")
     .option("--body <text>", "Message body (advisory context; pointers, not content)")
     .description("Publish a typed message to an operation's work units")
-    .action(operationAction((id: string, options: any) => {
+    .action(operationAction((id: string, options: OperationOptions) => {
       const store = new OperationStore(path.resolve(options.workspace ?? process.cwd()));
       if (!options.to) throw new MessageRejected("--to is required: a unit id, or '*' for the whole operation");
       if (!options.body) throw new MessageRejected("--body is required");
@@ -943,7 +1033,7 @@ export function registerOperationCommands(program: Command): void {
         const scheduler = new ConvergenceScheduler(state, registry, () => now);
         const { message, dropped } = publishMessage(
           state,
-          { from: String(options.from), to: String(options.to), kind: String(options.kind) as any, body: String(options.body) },
+          { from: String(options.from), to: String(options.to), kind: String(options.kind) as MessageInput["kind"], body: String(options.body) },
           now,
         );
         scheduler.emit("OPERATION_MESSAGE", `${message.from} published a ${message.kind} to ${message.to}.`, {
@@ -970,7 +1060,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--name <name>", "Checkpoint name (default: a timestamp)")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Snapshot a settled unit's conversation so it can be restored later")
-    .action((id: string, unitId: string, options: any) => {
+    .action((id: string, unitId: string, options: OperationOptions) => {
       const store = new OperationStore(path.resolve(options.workspace ?? process.cwd()));
       const name = options.name ?? `cp-${new Date().toISOString().replace(/[:.]/g, "-")}`;
       try {
@@ -985,14 +1075,14 @@ export function registerOperationCommands(program: Command): void {
         } finally {
           release();
         }
-      } catch (error: any) {
+      } catch (error: unknown) {
         if (error instanceof OperationLockedError) {
           console.error(pc.red(`Operation ${id} is being driven by another process; checkpoint it when the driver is stopped.`));
           process.exitCode = 2;
           return;
         }
         if (!(error instanceof ContextCheckpointError)) {
-          console.error(pc.red(`Cannot checkpoint ${id}: ${safeTerminal(String(error?.message ?? error))}`));
+          console.error(pc.red(`Cannot checkpoint ${id}: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
           process.exitCode = 2;
           return;
         }
@@ -1006,13 +1096,13 @@ export function registerOperationCommands(program: Command): void {
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .option("-j, --json", "JSON output")
     .description("List the operation's context checkpoints")
-    .action((id: string, options: any) => {
+    .action((id: string, options: OperationOptions) => {
       const store = new OperationStore(path.resolve(options.workspace ?? process.cwd()));
       let state: DurableOperationState;
       try {
         state = store.load(id);
-      } catch (error: any) {
-        console.error(pc.red(`Cannot read operation ${id}: ${safeTerminal(String(error?.message ?? error))}`));
+      } catch (error: unknown) {
+        console.error(pc.red(`Cannot read operation ${id}: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
         process.exitCode = 2;
         return;
       }
@@ -1030,7 +1120,7 @@ export function registerOperationCommands(program: Command): void {
     .argument("<name>", "Checkpoint name")
     .option("-w, --workspace <path>", "Workspace directory (default: current directory)")
     .description("Restore a unit's conversation from a checkpoint (verification restarts fail-closed)")
-    .action((id: string, unitId: string, name: string, options: any) => {
+    .action((id: string, unitId: string, name: string, options: OperationOptions) => {
       const store = new OperationStore(path.resolve(options.workspace ?? process.cwd()));
       try {
         const release = store.acquire(id);
@@ -1045,14 +1135,14 @@ export function registerOperationCommands(program: Command): void {
         } finally {
           release();
         }
-      } catch (error: any) {
+      } catch (error: unknown) {
         if (error instanceof OperationLockedError) {
           console.error(pc.red(`Operation ${id} is being driven by another process; restore it when the driver is stopped.`));
           process.exitCode = 2;
           return;
         }
         if (!(error instanceof ContextCheckpointError)) {
-          console.error(pc.red(`Cannot restore ${id}: ${safeTerminal(String(error?.message ?? error))}`));
+          console.error(pc.red(`Cannot restore ${id}: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
           process.exitCode = 2;
           return;
         }
@@ -1067,7 +1157,7 @@ export function registerOperationCommands(program: Command): void {
     .option("--interval <seconds>", "Refresh interval (minimum 0.25)", "2")
     .option("--events <count>", "Events to include (newest kept)", "20")
     .description("Watch an operation read-only until it completes or you stop it (Ctrl-C)")
-    .action(operationAction(async (id: string | undefined, options: any) => {
+    .action(operationAction(async (id: string | undefined, options: OperationOptions) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
       const intervalSecs = Number(options.interval);
@@ -1083,8 +1173,8 @@ export function registerOperationCommands(program: Command): void {
         let operations: DurableOperationState[];
         try {
           operations = store.list();
-        } catch (error: any) {
-          console.error(pc.red(`Cannot read operations: ${safeTerminal(String(error?.message ?? error))}`));
+        } catch (error: unknown) {
+          console.error(pc.red(`Cannot read operations: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
           process.exitCode = 2;
           return;
         }
@@ -1112,8 +1202,8 @@ export function registerOperationCommands(program: Command): void {
         let state: DurableOperationState;
         try {
           state = withDerivedPause(store.load(watchId));
-        } catch (error: any) {
-          console.error(pc.red(`Cannot read operation ${safeTerminal(watchId)}: ${safeTerminal(String(error?.message ?? error))}`));
+        } catch (error: unknown) {
+          console.error(pc.red(`Cannot read operation ${safeTerminal(watchId)}: ${safeTerminal(String(error instanceof Error ? error.message : error))}`));
           process.exitCode = 2;
           return;
         }

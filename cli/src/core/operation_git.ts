@@ -56,7 +56,7 @@ const GIT_TIMEOUT_MS = 300_000;
 
 /** Test commands cannot pass an acceptance gate without output proving that tests actually ran. */
 function isTestRunnerCommand(command: string): boolean {
-  return /(?:^|[\s;&|])(?:node(?:@\d+(?:\.\d+)?)?\s+(?:\S+\s+)*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test(?:[:\s]|$)|(?:make(?:\s+-C\s+\S+)?\s+test|cargo\s+test|go\s+test|python\d?(?:\.\d+)?\s+-m\s+pytest)\b|(?:\S*\/)?pytest\b|(?:npx\s+)?(?:jest|vitest|mocha)\b)/i.test(command);
+  return /(?:^|[\s;&|])(?:(?:\S*\/)?node(?:\.exe)?(?:@\d+(?:\.\d+)?)?\s+(?:\S+\s+)*--test\b|(?:npm|pnpm|yarn|bun)\s+(?:--prefix\s+\S+\s+)?(?:run\s+)?test(?:[:\s]|$)|(?:make(?:\s+-C\s+\S+)?\s+test|cargo\s+test|go\s+test|python\d?(?:\.\d+)?\s+-m\s+(?:pytest|unittest)(?:\s+discover)?\b)|(?:\S*\/)?pytest\b|(?:npx\s+)?(?:jest|vitest|mocha)\b)/i.test(command);
 }
 
 function git(cwd: string, args: string[]): string {
@@ -70,6 +70,10 @@ function gitResult(cwd: string, args: string[]): { ok: boolean; stdout: string; 
   } catch (error: any) {
     return { ok: false, stdout: String(error?.stdout ?? ""), stderr: String(error?.stderr ?? error?.message ?? "") };
   }
+}
+
+function nulPaths(output: string): string[] {
+  return output.split("\0").filter((file) => file.length > 0).sort();
 }
 
 export { gitSlug } from "../worktrunk/paths.js";
@@ -289,6 +293,21 @@ export class OperationGit {
     return gitResult(this.plan.integrationWorktree, [...this.pin, "--no-replace-objects", ...args]);
   }
 
+  /** Returns the exact paths contributed by a proven merge commit containing `candidate` as its second parent. */
+  private pathsForIntegratedCandidate(candidate: string): string[] | undefined {
+    const history = this.inIntegration(["log", "--first-parent", "--merges", "--format=%H"]);
+    if (!history.ok) return undefined;
+    for (const mergeCommit of history.stdout.split(/\r?\n/).filter(Boolean)) {
+      const parents = this.inIntegration(["rev-list", "--parents", "-n", "1", mergeCommit]);
+      if (!parents.ok) return undefined;
+      const fields = parents.stdout.trim().split(/\s+/);
+      if (fields.length !== 3 || fields[2] !== candidate) continue;
+      const paths = this.inIntegration(["diff", "--no-renames", "--name-only", "-z", fields[1], mergeCommit]);
+      return paths.ok ? nulPaths(paths.stdout) : undefined;
+    }
+    return undefined;
+  }
+
   /**
    * Commit and identify the exact unit candidate for downstream review/check evidence. This does not make the
    * worktree immutable: consumers must use the returned commit or re-check its digest before accepting later work.
@@ -317,9 +336,9 @@ export class OperationGit {
     if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
     const baseTree = run(["rev-parse", "--verify", `${baseRevision}^{tree}`]);
     const candidateTree = run(["rev-parse", "--verify", `${candidateRevision}^{tree}`]);
-    const pathsRaw = run(["diff", "--no-ext-diff", "--no-textconv", "--name-only", "-z", baseRevision, candidateRevision], true);
-    const changedPaths = pathsRaw.split("\0").filter(Boolean).sort();
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseRevision, candidateRevision], {
+    const pathsRaw = run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", baseRevision, candidateRevision], true);
+    const changedPaths = nulPaths(pathsRaw);
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", baseRevision, candidateRevision], {
       cwd: entry.worktree,
       encoding: "buffer",
       stdio: ["ignore", "pipe", "pipe"],
@@ -410,17 +429,23 @@ export class OperationGit {
     const root = this.qualityCheckWorktreePath(pending.runId);
     let outcome: QualityCheckRun | undefined;
     let setupFailure: string | undefined;
+    let acquired = false;
     try {
       fs.mkdirSync(path.dirname(root), { recursive: true, mode: 0o700 });
       if (fs.existsSync(root)) throw new Error("candidate-check worktree path already exists");
       const added = this.inIntegration(["worktree", "add", "--detach", root, candidate.candidateRevision]);
       if (!added.ok) throw new Error(`could not create frozen candidate worktree: ${added.stderr.trim()}`);
+      acquired = true;
       const tree = this.candidateWorktreeTree(root);
       if (tree !== candidate.candidateTree) throw new Error("candidate worktree tree does not match the frozen candidate digest");
+      const trackedBefore = gitResult(root, ["status", "--porcelain", "--untracked-files=no"]);
+      if (!trackedBefore.ok || trackedBefore.stdout) throw new Error("candidate worktree has tracked changes before verification");
       const materialBefore = verificationMaterialDigest(root, [definition]);
       const verified = await this.verifyMerged(definition.command, definition, signal, root, "frozen candidate");
       const materialAfter = verificationMaterialDigest(root, [definition]);
       if (materialAfter !== materialBefore) throw new Error("verification changed a bound material input");
+      const trackedAfter = gitResult(root, ["status", "--porcelain", "--untracked-files=no"]);
+      if (!trackedAfter.ok || trackedAfter.stdout) throw new Error("verification changed tracked candidate files or index state");
       if (this.candidateWorktreeTree(root) !== candidate.candidateTree) throw new Error("verification changed the frozen candidate commit tree");
       const outcomeName: QualityCheckRun["outcome"] = verified.ok ? "PASSED"
         : verified.status === "TIMED_OUT" ? "TIMED_OUT"
@@ -444,7 +469,7 @@ export class OperationGit {
       };
     } finally {
       try {
-        this.removeQualityCheckWorktree(pending.runId);
+        if (acquired) this.removeOwnedQualityCheckWorktree(pending.runId, candidate.candidateRevision);
       } catch (error: any) {
         outcome = {
           ...(outcome ?? pending),
@@ -475,6 +500,24 @@ export class OperationGit {
     forgetMissingWorktree(this.plan.repoRoot, root);
   }
 
+  private removeOwnedQualityCheckWorktree(runId: string, expectedCommit: string): void {
+    const root = this.qualityCheckWorktreePath(runId);
+    if (!fs.existsSync(root)) return;
+    const stat = fs.lstatSync(root);
+    if (stat.isSymbolicLink() || !stat.isDirectory() || fs.realpathSync(root) !== root) {
+      throw new Error("candidate-check worktree ownership is ambiguous; inspect it before cleanup");
+    }
+    const top = gitResult(root, ["rev-parse", "--show-toplevel"]);
+    const head = gitResult(root, ["rev-parse", "--verify", "HEAD"]);
+    const registrations = this.inIntegration(["worktree", "list", "--porcelain"]);
+    const registered = registrations.ok && registrations.stdout.split(/\r?\n/).some((line) => line === `worktree ${root}`);
+    if (!top.ok || top.stdout.trim() !== root || !head.ok || head.stdout.trim() !== expectedCommit || !registered) {
+      throw new Error("candidate-check worktree changed ownership during verification; inspect it before cleanup");
+    }
+    const removed = this.inIntegration(["worktree", "remove", "--force", root]);
+    if (!removed.ok) throw new Error(`could not unregister owned candidate-check worktree: ${removed.stderr.trim()}`);
+  }
+
   private qualityCheckWorktreePath(runId: string): string {
     return path.join(this.plan.baseDir, "quality-checks", runId);
   }
@@ -499,7 +542,7 @@ export class OperationGit {
     const entry = this.state.units[unitId];
     if (!entry) throw new Error(`unit ${unitId} has no worktree recorded for quality review`);
     const pin = trustedGitArgs(entry.worktree);
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--binary", actual.baseRevision, actual.candidateRevision], {
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", actual.baseRevision, actual.candidateRevision], {
       cwd: entry.worktree,
       encoding: "buffer",
       stdio: ["ignore", "pipe", "pipe"],
@@ -869,6 +912,10 @@ export class OperationGit {
       const before = !noChanges && this.inIntegration(["rev-parse", "--verify", "HEAD^2"]).stdout.trim() === commit
         ? this.inIntegration(["rev-parse", "--verify", "HEAD^1"]).stdout.trim()
         : undefined;
+      const recoveredFiles = noChanges ? [] : this.pathsForIntegratedCandidate(commit);
+      if (recoveredFiles === undefined) {
+        return { kind: "failed", reason: "the candidate is present in integration history, but its merge boundary cannot be proven; inspect the integration history before resuming" };
+      }
       const takeover = before ? this.verificationTakeover(unit, before, tip, earlier) : undefined;
       if (takeover) return { kind: "failed", ...takeover, reason: `${takeover.reason}${inPlace}` };
       if (hasChecks) {
@@ -903,7 +950,7 @@ export class OperationGit {
           commit,
           integratedCommit: tip,
           mergedAt: new Date().toISOString(),
-          files: [],
+          files: recoveredFiles,
           outcome: result.outcome,
           summary: result.summary,
           verification: posthoc
@@ -940,9 +987,14 @@ export class OperationGit {
     const merged = this.inIntegration([...this.mechanicalGitConfig(), "merge", ...args]);
     if (!merged.ok) {
       if (waived) return { kind: "failed", reason: "the retained waived candidate could not be restored exactly" };
-      const conflicted = this.inIntegration(["diff", "--name-only", "--diff-filter=U"]).stdout
-        .split("\n").map((line) => line.trim()).filter(Boolean).sort();
-      this.inIntegration(["merge", "--abort"]);
+      const unmerged = this.inIntegration(["diff", "--name-only", "--diff-filter=U", "-z"]);
+      if (!unmerged.ok) return { kind: "failed", reason: `Git merge failed and conflict paths could not be inspected: ${merged.stderr.trim() || unmerged.stderr.trim()}` };
+      const conflicted = nulPaths(unmerged.stdout);
+      if (!conflicted.length) {
+        return { kind: "failed", reason: `Git merge failed without unmerged index entries. Resolve the infrastructure or lock error, then resume. ${merged.stderr.trim()}`.trim() };
+      }
+      const aborted = this.inIntegration(["merge", "--abort"]);
+      if (!aborted.ok) return { kind: "failed", reason: `Git reported merge conflicts but could not abort its in-progress merge: ${aborted.stderr.trim()}` };
       const conflictWith = earlier.filter((receipt) => conflicted.some((file) => receipt.files?.includes(file))).map((receipt) => receipt.unitId);
       return { kind: "conflict", files: conflicted, tip, ...(conflictWith.length ? { conflictWith } : {}) };
     }
@@ -976,8 +1028,9 @@ export class OperationGit {
     if (verification) this.cleanIntegrationWorktree();
 
     const integratedCommit = this.currentTip();
-    const files = gitResult(this.plan.repoRoot, ["diff", "--name-only", tip, integratedCommit]).stdout
-      .split("\n").map((line) => line.trim()).filter(Boolean).sort();
+    const changed = gitResult(this.plan.repoRoot, ["diff", "--no-renames", "--name-only", "-z", tip, integratedCommit]);
+    if (!changed.ok) return { kind: "failed", reason: `integration succeeded but changed paths could not be recorded: ${changed.stderr.trim() || "Git path query failed"}` };
+    const files = nulPaths(changed.stdout);
     const receipt: IntegrationReceipt = {
       unitId: unit.id,
       branch: entry.branch,
@@ -1135,8 +1188,11 @@ export class OperationGit {
   }
 
   /** Drop clean remaining unit worktrees; branches, dirty files and the integration worktree stay. */
-  disposeAllUnits(): void {
-    for (const entry of Object.values(this.state.units)) this.removeWorktree(entry.worktree, true);
+  disposeAllUnits(preserveUnitIds: readonly string[] = []): void {
+    const preserve = new Set(preserveUnitIds);
+    for (const [unitId, entry] of Object.entries(this.state.units)) {
+      if (!preserve.has(unitId)) this.removeWorktree(entry.worktree, true);
+    }
   }
 
   unitState(unitId: string): OperationGitUnit | undefined {

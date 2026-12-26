@@ -312,7 +312,7 @@ async function muted<T>(fn: () => Promise<T>): Promise<T> {
 }
 
 const cfg = (gw: Gw, workspace: string, o: Partial<HarnessConfig> = {}): HarnessConfig =>
-  ({ endpoint: gw.url, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", sandbox: "auto", approvalMode: "auto", fullAccess: true, ...o });
+  ({ endpoint: gw.url, model: "m", maxSteps: 6, temperature: 0, workspace, shell: "bash", approvalMode: "auto", fullAccess: true, sandbox: "auto", ...o });
 
 /** A durable operation driven in-process with the real agent executor; decisions are applied as the CLI does. */
 function operationRig(config: HarnessConfig, gw: Gw) {

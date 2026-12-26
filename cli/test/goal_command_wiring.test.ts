@@ -5,6 +5,7 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { defaultSessionsDir } from "../src/session.js";
 import { executeGoalCommand, type GoalCommandDeps } from "../src/goal_command.js";
 import { GOAL_USAGE, type GoalStartOptions } from "../src/goal_options.js";
 import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
@@ -376,6 +377,10 @@ function orchestratorOptions(f: ReturnType<typeof wiringFixture>, executor: Work
 
 test("GOAL1 live wiring: --verify runs the deterministic plan, journals before dispatch, gates independent review and seals COMPLETE", async () => {
   const f = wiringFixture();
+  const journalDir = path.join(defaultSessionsDir(), "hunk-feedback");
+  fs.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+  const journalPath = path.join(journalDir, createHash("sha256").update(fs.realpathSync(f.workspace)).digest("hex") + ".json");
+  fs.writeFileSync(journalPath, JSON.stringify({ version: 1, workspace: fs.realpathSync(f.workspace), feedback: [], edits: [], epoch: "fixture-epoch" }), { mode: 0o600 });
   const requests: GoalRunCommandRequest[] = [];
   const runCommand = async (request: GoalRunCommandRequest) => {
     requests.push(request);
@@ -419,7 +424,23 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     const changedLedger = structuredClone(result.ledger);
     changedLedger.requirements[0]!.text += " changed";
     assert.equal(currentGoalReceipt(f.workspace, persisted, changedLedger), false, "changed scope cannot reuse the signed receipt");
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { qualifiedEpoch?: string };
+    assert.equal(journal.qualifiedEpoch, "fixture-epoch");
+    delete journal.qualifiedEpoch; // Simulate a crash after the seal was persisted.
+    fs.writeFileSync(journalPath, JSON.stringify(journal));
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), false);
+    const file = path.join(f.workspace, "base.txt");
+    const exact = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, "changed after seal\n");
+    await orchestrator.resume(result.id);
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, "utf8")).qualifiedEpoch, undefined, "drift cannot qualify");
+    fs.writeFileSync(file, exact);
+    const callCount = calls.length;
+    await orchestrator.resume(result.id);
+    assert.equal(calls.length, callCount, "recovery must not redispatch");
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), true);
   } finally {
+    fs.rmSync(journalPath, { force: true });
     f.cleanup();
   }
 });

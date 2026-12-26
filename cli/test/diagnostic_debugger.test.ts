@@ -36,7 +36,7 @@ for (const configured of [true, false]) {
           : { kind: "text", content: "The verifier still fails; I cannot claim completion." });
       const executor = new AgentWorkUnitExecutor({
         baseConfig: {
-          endpoint: gw.url, model: "m", workspace: ws, shell: "bash", sandbox: "auto", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true,
+          endpoint: gw.url, model: "m", workspace: ws, shell: "bash", maxSteps: 8, temperature: 0, approvalMode: "auto", fullAccess: true, sandbox: "auto",
           ...(configured ? { authoritativeVerifierCommand: VERIFIER } : {}),
         } as any,
       });

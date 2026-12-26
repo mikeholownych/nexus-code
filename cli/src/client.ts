@@ -293,16 +293,25 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
 interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effectiveModel?: string; endpoint?: string; executions?: number }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
+type ModelListEntry = { id?: unknown; slug?: unknown; name?: unknown; visibility?: unknown; supportedGenerationMethods?: unknown };
 function modelIds(body: any): string[] {
-  if (Array.isArray(body?.data)) return body.data.map((m: any) => m?.id).filter((id: unknown): id is string => typeof id === "string");
-  if (Array.isArray(body?.models) && body.models.some((m: any) => typeof m?.name === "string" && m.name.startsWith("models/"))) {
+  if (!body || typeof body !== "object" || body.error) throw new Error("Invalid model list response");
+  if (Array.isArray(body?.data)) {
+    const ids = body.data.map((m: ModelListEntry | null | undefined) => m?.id).filter((id: unknown): id is string => typeof id === "string" && id.trim().length > 0);
+    if (body.data.length && !ids.length) throw new Error("Invalid model list response: no valid model IDs");
+    return ids;
+  }
+  if (Array.isArray(body?.models) && body.models.some((m: ModelListEntry | null | undefined) => typeof m?.name === "string" && m.name.startsWith("models/"))) {
     // Gemini: `models/<id>`; only models that can generate content are chat models.
     return body.models
-      .filter((m: any) => typeof m?.name === "string" && (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent")))
-      .map((m: any) => (m.name as string).replace(/^models\//, ""));
+      .filter((m: ModelListEntry | null | undefined) => typeof m?.name === "string" && (!Array.isArray(m.supportedGenerationMethods) || m.supportedGenerationMethods.includes("generateContent")))
+      .map((m: ModelListEntry | null | undefined) => (m?.name as string).replace(/^models\//, ""));
   }
-  if (Array.isArray(body?.models)) return body.models.filter((m: any) => !m?.visibility || m.visibility === "list").map((m: any) => m?.slug ?? m?.id).filter((id: unknown): id is string => typeof id === "string");
-  return [];
+  if (Array.isArray(body?.models)) {
+    if (body.models.length && !body.models.some((m: ModelListEntry | null | undefined) => typeof (m?.slug ?? m?.id) === "string")) throw new Error("Invalid model list response: no valid model IDs");
+    return body.models.filter((m: ModelListEntry | null | undefined) => !m?.visibility || m.visibility === "list").map((m: ModelListEntry | null | undefined) => m?.slug ?? m?.id).filter((id: unknown): id is string => typeof id === "string");
+  }
+  throw new Error("Invalid model list response: expected data or models");
 }
 
 /** Optional request parameters a provider may reject; dropping one never changes what the request asks for. */
@@ -746,7 +755,7 @@ export class LocalLlmClient {
 
   private serializePrefix(body: Record<string, unknown>, messages: ChatMessage[], tools: ToolDefinition[], endpoint: string): string {
     const credential = this.credentialFor(endpoint);
-    const principal = `${process.getuid?.() ?? os.userInfo().username}:${credential ? accountMarker(credential) : "-"}:${this.oauthAccountId ? accountMarker(this.oauthAccountId) : "-"}`;
+    const principal = JSON.stringify([process.getuid?.() ?? os.userInfo().username, credential ? accountMarker(credential) : null, this.oauthAccountId ? accountMarker(this.oauthAccountId) : null]);
     const prepared = this.prefixTracker.prepare(body, messages, {
       host: os.hostname(), workspace: this.prefixWorkspace, principal, endpoint,
       adapter: `${this.conn.providerId ?? "local"}:${this.conn.protocol}`, model: this.model,

@@ -4,14 +4,17 @@
  * negotiates protocol version 1..1, and refuses restart once closed or exited (F-14).
  */
 import type { EngineeringOutcome, ExecutionState } from "./core/turn.js";
-import type { ErrorCode, SidecarEvent, TurnUsage } from "./protocol.js";
+import type { ErrorCode, SidecarCommand, SidecarEvent, TurnUsage } from "./protocol.js";
 import type { GateStatus } from "./worktrunk/verification.js";
 import type { ChainVerdict } from "./core/hash_chain.js";
 import {
   SidecarClient,
   SidecarClientError,
+  activeTurnIdOf,
+  hasDiscardedLine,
   promptWithTurnId,
   spawnSidecar,
+  validReply,
   type ApprovalHandler,
   type ApprovalRequest,
   type PromptOptions as SidecarPromptOptions,
@@ -99,9 +102,16 @@ export class NexusClient implements AsyncDisposable {
   private sidecarShutdownPromise?: Promise<void>;
   private closePromise?: Promise<void>;
   private userAbortCleanup?: () => void;
-  private activeTurn = false;
+  private resuming = false;
+  private sessionUnconfirmed = false;
   private negotiatedExperimental = new Set<string>();
   private readonly spawner: SidecarSpawner;
+  private deliverableFiles: string[] = [];
+
+  /** A turn owns the sidecar from when its prompt is registered until the sidecar settles it, a failed turn included. */
+  private get activeTurn(): boolean {
+    return this.sidecar !== undefined && activeTurnIdOf(this.sidecar) !== undefined;
+  }
 
   constructor(private readonly options: NexusClientOptions, spawner: SidecarSpawner = spawnSidecar) {
     this.spawner = spawner;
@@ -123,13 +133,11 @@ export class NexusClient implements AsyncDisposable {
         finalResponse: result.line,
         turnId: result.turn_id,
         receiptId: result.receipt_id ?? null,
-        deliverableFiles: [...(this.options.deliverableFiles ?? [])],
+        deliverableFiles: [...this.deliverableFiles],
         ...(result.usage === undefined ? {} : { usage: result.usage }),
       };
     } catch (error) {
       throw this.fromTurn(error);
-    } finally {
-      this.activeTurn = false;
     }
   }
 
@@ -189,9 +197,7 @@ export class NexusClient implements AsyncDisposable {
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
       // After a completed turn, wait for that settlement so `for await (...) {}` followed by runTask() is not BUSY.
       // promptPromise never rejects: both outcomes are handled where it is created.
-      const release = (): void => { this.activeTurn = false; };
-      if (resultSeen) await promptPromise.then(release);
-      else void promptPromise.then(release);
+      if (resultSeen) await promptPromise;
     }
   }
 
@@ -207,7 +213,9 @@ export class NexusClient implements AsyncDisposable {
       throw new NexusClientError("UNSUPPORTED_PROTOCOL", "The sidecar does not support gate.status");
     }
     try {
-      return (await this.sidecar.gateStatus(cwd, branch)).status;
+      const result = await this.sidecar.gateStatus(cwd, branch);
+      this.checkReply({ type: "gate.status", id: "", cwd, branch }, result, "gate.status.result");
+      return result.status;
     } catch (error) {
       throw this.fromTurn(error);
     }
@@ -215,10 +223,14 @@ export class NexusClient implements AsyncDisposable {
 
   /** Returns the sidecar's evidence receipt unchanged. */
   async receipt(): Promise<Receipt> {
+    if (this.resuming) throw new NexusClientError("BUSY", "session resume is in progress");
+    if (this.sessionUnconfirmed) throw new NexusClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
     try {
-      return await this.sidecar.receipt();
+      const result = await this.sidecar.receipt();
+      this.checkReply({ type: "receipt", id: "" }, result, "receipt");
+      return result;
     } catch (error) {
       throw this.fromTurn(error);
     }
@@ -227,26 +239,35 @@ export class NexusClient implements AsyncDisposable {
   /** Resumes the requested session on this sidecar; it never starts a replacement session. */
   async resumeSession(sessionId: string): Promise<void> {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
+    if (this.resuming) throw new NexusClientError("BUSY", "session resume is in progress");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
     if (this.options.experimental !== true || !this.negotiatedExperimental.has("session.resume")) {
       throw new NexusClientError("EXPERIMENTAL_DISABLED", "session.resume was not enabled by both client and sidecar");
     }
+    this.resuming = this.sessionUnconfirmed = true;
     try {
-      await this.sidecar.resumeSession(sessionId);
+      const result = await this.sidecar.resumeSession(sessionId);
+      this.checkReply({ type: "session.resume", id: "", session: sessionId }, result, "session.resumed");
+      this.sessionUnconfirmed = false;
     } catch (error) {
+      if (error instanceof SidecarClientError && (error.code === "NOT_FOUND" || error.code === "NOT_PERMITTED")) this.sessionUnconfirmed = false;
       throw this.fromTurn(error);
-    }
+    } finally { this.resuming = false; }
   }
 
   /** Verifies the current sidecar session's flight-recorder log and returns its explicit verdict. */
   async verifyReceiptChain(): Promise<ChainVerdict> {
+    if (this.resuming) throw new NexusClientError("BUSY", "session resume is in progress");
+    if (this.sessionUnconfirmed) throw new NexusClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
     if (this.options.experimental !== true || !this.negotiatedExperimental.has("receipt.verify")) {
       throw new NexusClientError("EXPERIMENTAL_DISABLED", "receipt.verify was not enabled by both client and sidecar");
     }
     try {
-      return (await this.sidecar.verifyReceiptChain()).verdict;
+      const result = await this.sidecar.verifyReceiptChain();
+      this.checkReply({ type: "receipt.verify", id: "" }, result, "receipt.verify.result");
+      return result.verdict;
     } catch (error) {
       throw this.fromTurn(error);
     }
@@ -254,10 +275,17 @@ export class NexusClient implements AsyncDisposable {
 
   private beginTurn(signal?: AbortSignal): SidecarClient {
     if (this.activeTurn) throw new NexusClientError("BUSY", "a turn is already running");
+    if (this.resuming) throw new NexusClientError("BUSY", "session resume is in progress");
+    if (this.sessionUnconfirmed) throw new NexusClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (signal?.aborted) throw new NexusClientError("ABORTED", "the turn was aborted before it was sent");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
-    this.activeTurn = true;
     return this.sidecar;
+  }
+
+  private checkReply(command: SidecarCommand, event: SidecarEvent, type: SidecarEvent["type"]): void {
+    if (!event || event.type !== type || !validReply(command, event as unknown as Record<string, unknown>)) {
+      throw new NexusClientError("PROTOCOL_ERROR", `invalid ${type} response`);
+    }
   }
 
   private promptOptions(options: PromptOptions): PromptOptions {
@@ -313,6 +341,8 @@ export class NexusClient implements AsyncDisposable {
     let spawnOpts: SpawnSidecarOptions;
     try {
       spawnOpts = this.validateOptions();
+      this.deliverableFiles = [...(spawnOpts.deliverableFiles ?? [])];
+      spawnOpts.deliverableFiles = [...this.deliverableFiles];
     } catch (error) {
       this.phase = "closed";
       throw error;
@@ -345,6 +375,14 @@ export class NexusClient implements AsyncDisposable {
 
     this.startupAbort = undefined;
     this.startupPromise = undefined;
+
+    if ((this.phase as Phase) === "connecting" && hasDiscardedLine(sidecar)) {
+      // A line was dropped around the greeting: this sidecar is not one the client can trust, so stop it.
+      this.sidecar = sidecar;
+      await this.shutdownSidecar();
+      this.cleanupUserSignal();
+      throw new NexusClientError("PROTOCOL_ERROR", "the sidecar sent output the client could not use while starting");
+    }
 
     if ((this.phase as Phase) !== "connecting") {
       this.sidecar ??= sidecar;

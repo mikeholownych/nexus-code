@@ -278,3 +278,20 @@ test("bounds and outcomes: jobs run up to --max-jobs, the queue holds 32, a queu
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+
+test("failed startup releases its guard without disturbing a subsequent runner", async () => {
+  const repo = makeRepo(), b = bench(repo);
+  try {
+    ensureRunnerTree(b.paths.root);
+    fs.mkdirSync(b.paths.runnerJson);
+    const runner = b.runner();
+    assert.throws(() => runner.start());
+    assert.equal(runnerAlive(b.paths), false);
+    fs.rmdirSync(b.paths.runnerJson);
+    runner.start();
+    assert.equal(runnerAlive(b.paths), true);
+    assert.throws(() => b.runner().start(), /already serving/);
+    assert.equal(runnerAlive(b.paths), true);
+  } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});

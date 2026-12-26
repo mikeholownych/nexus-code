@@ -146,6 +146,7 @@ export class InteractiveRepl {
   private history: string[] = [];
   private sessionManager: SessionManager;
   private currentSessionId: string;
+  private resumeSessionId?: string;
   private restoredGoalSession?: SessionData;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
@@ -182,34 +183,31 @@ export class InteractiveRepl {
     this.historyFile = path.join(os.homedir(), ".nexus_history");
     this.loadHistory();
 
-    if (resumeSessionId) {
-      try {
-        const sess = resumeSessionId === "latest"
-          ? this.sessionManager.getLatestSession()
-          : this.sessionManager.loadSession(resumeSessionId);
-        if (sess) {
-          this.currentSessionId = sess.id;
-          this.restoredGoalSession = sess;
-          if (sess.workspace && fs.existsSync(sess.workspace)) {
-            this.config.workspace = sess.workspace;
-            this.agent.setWorkspace(sess.workspace);
-          }
-          const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-          if (archiveNotice) console.log(pc.yellow(archiveNotice));
-          console.log(pc.green(`✔ Restored previous session ${pc.bold(sess.id)} (${sess.messages.length} messages)`));
-        } else {
-          console.log(pc.red(`Session not found: ${resumeSessionId}\n`));
-          this.currentSessionId = this.sessionManager.generateSessionId();
-          void this.agent.detectPlaceholderModel();
-        }
-      } catch (err: any) {
-        console.log(pc.red(`Failed to restore session ${resumeSessionId}: ${formatDiagnosticForOutput(err)}\n`));
-        this.currentSessionId = this.sessionManager.generateSessionId();
-        void this.agent.detectPlaceholderModel();
-      }
-    } else {
-      this.currentSessionId = this.sessionManager.generateSessionId();
+    this.resumeSessionId = resumeSessionId;
+    this.currentSessionId = this.sessionManager.generateSessionId();
+  }
+
+  private restoreSavedSession(session: SessionData): void {
+    const recovery = this.sessionManager.recoverLoadedSession(session, {
+      expectedWorkspace: this.config.workspace,
+      workspacePaths: [this.agent.getWorkspacePathIdentity()],
+      candidateTracker: this.agent.getCandidateTracker(),
+      worktreeManager: this.agent.getWorktreeManager(),
+      authorityEngine: this.agent.getAuthorityEngine(),
+      currentConfig: { readOnly: this.config.readOnly, fullAccess: this.config.fullAccess },
+    });
+    if (recovery.state.worktreeBinding) this.agent.restoreSessionWorktree(recovery);
+    else {
+      if (!session.workspace || !fs.existsSync(session.workspace)) throw new Error(`Session workspace is unavailable: ${session.workspace || "unknown"}`);
+      this.config.workspace = session.workspace;
+      this.agent.setWorkspace(session.workspace);
     }
+    this.currentSessionId = session.id;
+    this.restoredGoalSession = session;
+    this.agent.bindSessionDiff(session.id, this.sessionManager.getSessionsDir());
+    const archiveNotice = this.agent.restoreConversation(session, (committed) => this.sessionManager.readArchivedHistory(session.id, committed));
+    if (Array.isArray(session.activePlan)) this.agent.setActivePlan(session.activePlan);
+    if (archiveNotice) console.log(pc.yellow(archiveNotice));
   }
 
   public getApp(): ApplicationCore {
@@ -374,6 +372,7 @@ export class InteractiveRepl {
       workspace: this.config.workspace,
       model: this.config.model,
       endpoint: persistableEndpoint(this.config.endpoint),
+      settledTurns: this.agent.getSettledTurns(),
       messages,
       ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
@@ -756,17 +755,32 @@ export class InteractiveRepl {
 
   async start(): Promise<void> {
     const exitRequested = new Promise<void>((resolve) => { this.exitResolve = resolve; });
+    if (this.resumeSessionId) {
+      try {
+        const session = this.resumeSessionId === "latest" ? this.sessionManager.getLatestSession() : this.sessionManager.loadSession(this.resumeSessionId);
+        if (!session) throw new Error(`Session not found: ${this.resumeSessionId}`);
+        this.restoreSavedSession(session);
+        console.log(pc.green(`✔ Restored previous session ${pc.bold(session.id)} (${session.messages.length} messages)`));
+      } catch (err: unknown) {
+        console.error(pc.red(`Failed to restore session ${this.resumeSessionId}: ${formatDiagnosticForOutput(err)}`));
+        process.exitCode = 1;
+        return;
+      }
+      this.resumeSessionId = undefined;
+    }
     this.printWelcome();
     if (this.restoredGoalSession) {
       try {
         const attachment = sessionGoalAttachment(this.config, this.restoredGoalSession);
         if (attachment.message) console.log(pc.yellow(formatDiagnosticForOutput(attachment.message)));
-        if (attachment.continueId && !this.config.readOnly) {
+        if (attachment.continueId && !this.config.readOnly && this.agent.getApprovalMode() !== "read-only") {
           this.operationAbort = new AbortController();
+          const onSignal = () => this.operationAbort?.abort();
+          process.on("SIGINT", onSignal);
           try {
             const result = await executeGoalCommand(`resume ${attachment.continueId}`, this.config, this.operationAbort.signal, undefined, { sessionId: this.currentSessionId });
             console.log(formatDiagnosticForOutput(result.output));
-          } finally { this.operationAbort = undefined; }
+          } finally { process.off("SIGINT", onSignal); this.operationAbort = undefined; }
         }
       } catch (error) { console.log(pc.yellow(formatDiagnosticForOutput(error))); }
       this.restoredGoalSession = undefined;
@@ -1436,13 +1450,7 @@ export class InteractiveRepl {
               if (!sess) {
                 console.log(pc.red(`Session not found: ${arg || "latest"}\n`));
               } else {
-                this.currentSessionId = sess.id;
-                if (sess.workspace && fs.existsSync(sess.workspace)) {
-                  this.config.workspace = sess.workspace;
-                  this.agent.setWorkspace(sess.workspace);
-                }
-                const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-                if (archiveNotice) console.log(pc.yellow(archiveNotice));
+                this.restoreSavedSession(sess);
                 console.log(pc.green(`✔ Resumed session ${pc.bold(sess.id)} (${sess.messages.length} messages loaded).\n`));
               }
             } catch (err: any) {
@@ -1460,9 +1468,7 @@ export class InteractiveRepl {
                 this.saveCurrentSession("Snapshot");
                 const forked = this.sessionManager.forkSession(source, arg ? { atMessage: Number(arg) } : {});
                 const sess = this.sessionManager.loadSession(forked.id)!;
-                this.currentSessionId = sess.id;
-                const archiveNotice = this.agent.restoreConversation(sess, (committed) => this.sessionManager.readArchivedHistory(sess.id, committed));
-                if (archiveNotice) console.log(pc.yellow(archiveNotice));
+                this.restoreSavedSession(sess);
                 console.log(pc.green(`✔ Forked ${source} at message ${forked.atMessage} into ${pc.bold(forked.id)}; you are now in the fork${forked.worktreePath ? " with a separate working checkout" : ""}. /resume ${source} returns to the original.${forkCutNote(forked)}\n`));
               }
             } catch (err: any) {
@@ -2224,8 +2230,13 @@ export class InteractiveRepl {
           } else if (cmd === "cd") {
             if (arg) {
               const newPath = path.resolve(this.config.workspace, arg);
-              this.config.workspace = newPath;
-              this.agent.setWorkspace(newPath);
+              if (path.resolve(newPath) !== path.resolve(this.config.workspace)) {
+                this.saveCurrentSession("Snapshot");
+                this.agent.setWorkspace(newPath);
+                this.currentSessionId = this.sessionManager.generateSessionId();
+                this.config.workspace = newPath;
+                this.saveCurrentSession("Workspace changed");
+              }
               console.log(pc.green(`✔ Workspace changed to ${newPath}\n`));
             } else {
               console.log(`Current workspace: ${pc.cyan(this.config.workspace)}\n`);

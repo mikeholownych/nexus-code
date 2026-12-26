@@ -13,7 +13,7 @@ import type { ResourceDescriptor } from "./core/resources.js";
 import type { HarnessConfig, ExecutionResult, ChatMessage } from "./types.js";
 import { GOAL_DEFAULT_CHECK_TIMEOUT_MS, type GoalStartOptions } from "./goal_options.js";
 import { MAX_TOTAL_TOKENS } from "./core/operation_schema.js";
-import { admitVerifiedGoal, captureGoalSnapshot, createRustGoalCommandRunner, currentGoalReceipt, finalizeVerifiedGoal, GoalRuntime, wrapGoalExecutor, type GoalCommandRunnerHandle } from "./goal_runtime.js";
+import { admitVerifiedGoal, captureGoalSnapshot, createRustGoalCommandRunner, currentGoalReceipt, recoverGoalQualification, finalizeVerifiedGoal, GoalRuntime, wrapGoalExecutor, type GoalCommandRunnerHandle } from "./goal_runtime.js";
 import type { GoalCheckAuthority, GoalRecord } from "./goal_reducer.js";
 import { createGoalRecord, projectGoal } from "./goal_reducer.js";
 import type { GoalRunCommandRequest } from "./goal_verification.js";
@@ -696,6 +696,7 @@ export class GoalOrchestrator {
           0,
         );
         const progressState = createGoalProgressState(id, record.contract, baseline, nowIso);
+        if (this.options.sessionId) new SessionManager().assertGoalWorkspace(this.options.sessionId, this.config.workspace);
         this.store.save(operation, ledger, record, progressState);
         if (this.options.sessionId) new SessionManager().linkGoal(this.options.sessionId, this.config.workspace, id);
         this.options.onProgress?.(record);
@@ -716,7 +717,19 @@ export class GoalOrchestrator {
     const selected = this.resolveTarget(id);
     if (selected.status === "COMPLETE") {
       const journal = this.store.loadGoalJournal(selected.id);
-      if (!journal || journal.status === "SETTLED") return this.result(selected);
+      if (!journal) return this.result(selected);
+      if (journal.status === "SETTLED") {
+        if (this.options.sessionId && journal.contract.sessionId !== this.options.sessionId)
+          throw new Error("Goal session does not match the current session");
+        const release = this.store.acquire(selected.id);
+        try {
+          const freshJournal = this.store.loadGoalJournal(selected.id);
+          const ledger = this.store.manager.loadTaskState(selected.id, this.config.workspace).objective ?? undefined;
+          if (freshJournal && recoverGoalQualification(this.config.workspace, freshJournal, ledger))
+            this.options.onProgress?.(freshJournal);
+        } finally { release(); }
+        return this.result(selected);
+      }
     }
     if (selected.status === "CANCELLED") throw new Error(`goal ${selected.id} was cancelled and cannot be resumed`);
     const existingProgress = this.loadProgress(selected.id);
@@ -743,10 +756,13 @@ export class GoalOrchestrator {
       runtime = GoalRuntime.load(this.store, fresh.id, this.options.onProgress);
       if (runtime) {
         this.revalidateResumePolicy(fresh, runtime.record);
+        if (this.options.sessionId && runtime.record.contract.sessionId !== this.options.sessionId)
+          throw new Error("Goal session does not match the current session");
         const current = captureGoalSnapshot(this.config.workspace, runtime.record.contract);
         if (!readReceiptKey(operatorConfigHome())) throw new Error("Goal receipt key is unavailable; restore the operator key before resuming");
         const saved = runtime.record.candidate;
-        if (saved && (current.candidateId !== saved.candidateId || current.tree !== saved.tree))
+        if (saved && (current.candidateId !== saved.candidateId || current.tree !== saved.tree) &&
+            !(rebaseline && existingProgress && existingProgress.status !== "ACTIVE"))
           throw new Error("Goal candidate or verifier material changed; reconcile the workspace before resuming");
       }
       const progress = this.loadProgress(fresh.id);
@@ -777,6 +793,7 @@ export class GoalOrchestrator {
               captureGoalSnapshot(this.config.workspace, runtime.record.contract),
               runtime.record.revision,
             );
+            runtime.require({ type: "rebaseline" });
             updated = { ...updated, baseline, finishLineDigest: goalFinishLineDigest(runtime.record.contract) };
           }
           this.store.saveGoalProgress(fresh.id, updated);

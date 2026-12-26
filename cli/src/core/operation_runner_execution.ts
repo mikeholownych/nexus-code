@@ -642,18 +642,14 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
             .map(s => `${s.sourceLocation}: ${s.inclusionReason}\n${s.content}`).join("\n") || "No project rules included";
           if (text !== lastRules) { lastRules = text; detail("rules", text); }
         };
-        const previousObserver = agent.getObserver?.();
-        agent.setObserver?.({
-          ...previousObserver,
-          onActivity: e => { previousObserver?.onActivity?.(e); rules(); detail("progress", `${e.phase} · step ${e.step}`); },
+        agent.addObserver?.({
+          onActivity: e => { rules(); detail("progress", `${e.phase} · step ${e.step}`); },
           onToolStart: e => {
-            previousObserver?.onToolStart?.(e);
             rules();
             const subject = e.args.path ?? e.args.file_path;
             detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
           },
           onToolEnd: e => {
-            previousObserver?.onToolEnd?.(e);
             detail("tool", `${e.tool} · ${e.denied ? "denied" : e.success ? "succeeded" : "failed"}`);
             gate();
           },

@@ -852,7 +852,7 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
       gate();
       detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
       detail("status", "running");
-      subagent.setObserver({
+      subagent.addObserver({
         onSubagentStatus: (status: "running" | "needs_input") => detail("status", status),
         onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
           const subject = e.args.path ?? e.args.file_path;

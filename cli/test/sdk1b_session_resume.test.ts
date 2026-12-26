@@ -61,11 +61,12 @@ function makeServer(records: Map<string, SessionRecord> = new Map(), sessionMana
   const events: any[] = [];
   const binds: string[] = [];
   const approvalModes: string[] = [];
-  const live = { sessionId: "", messages: [{ role: "user", content: "live conversation" }], workspace: "/workspace/current", restoreCalls: 0 };
+  const live = { sessionId: "", messages: [{ role: "user", content: "live conversation" }], workspace: process.cwd(), restoreCalls: 0 };
   const manager = {
     generateSessionId: () => "session_current",
     getSessionsDir: () => "/tmp/nexus-sessions",
     loadSession: (id: string) => records.get(id) ?? null,
+    recoverLoadedSession: (session: SessionRecord) => ({ state: { sessionId: session.id, taskId: session.id } }),
     readArchivedHistory: () => ({ messages: [], unreadableLines: 0, missingCompactions: [], byCompaction: new Map() }),
     appendArchivedHistory() {},
   };
@@ -73,6 +74,11 @@ function makeServer(records: Map<string, SessionRecord> = new Map(), sessionMana
     setApprovalMode(mode: string) { approvalModes.push(mode); },
     getApprovalMode() { return approvalModes.at(-1) ?? "review"; },
     bindSessionDiff(id: string) { binds.push(id); },
+    getWorkspacePathIdentity() { return undefined; },
+    getCandidateTracker() { return undefined; },
+    getWorktreeManager() { return undefined; },
+    getAuthorityEngine() { return undefined; },
+    setWorkspace() {},
     setArchiveSink() {},
     setProgressListener() {},
     restoreConversation(session: SessionRecord) { live.messages = session.messages; live.restoreCalls++; },
@@ -174,14 +180,14 @@ test("a successful resume reports session.resumed, history, then current session
   const saved: SessionRecord = {
     id: validId,
     messages: [{ role: "user", content: "saved conversation" }],
-    workspace: "/workspace/current",
+    workspace: process.cwd(),
     approvalMode: "auto",
   };
   const rig = makeServer(new Map([[validId, saved]]));
   await initializeExperimental(rig.server);
   await rig.server.handleLine(JSON.stringify({ v: 1, type: "session.resume", id: "resume-ok", session: validId }));
   const resumed = rig.events.findIndex((event) => event.type === "session.resumed");
-  const history = rig.events.findIndex((event) => event.type === "history");
+  const history = rig.events.findIndex((event, index) => index > resumed && event.type === "history");
   const state = rig.events.findIndex((event, index) => index > history && event.type === "session.state");
   assert.ok(resumed >= 0 && resumed < history && history < state, "resume acknowledgement precedes transcript and current state");
   assert.equal(rig.events[resumed].id, "resume-ok");
@@ -190,7 +196,7 @@ test("a successful resume reports session.resumed, history, then current session
   assert.equal(rig.events[state].session, validId);
   assert.deepEqual(rig.live.messages, saved.messages);
   assert.deepEqual(rig.approvalModes, ["review"], "resume retains current authority instead of saved approval mode");
-  assert.equal(rig.config.workspace, "/workspace/current");
+  assert.equal(rig.config.workspace, process.cwd());
   assert.equal(rig.config.approvalMode, "review");
 });
 
@@ -215,7 +221,7 @@ test("cross-workspace resume refuses saved conversation and broader saved author
     assert.equal(rig.live.restoreCalls, 0);
     assert.deepEqual(rig.binds, ["session_current"]);
     assert.deepEqual(rig.approvalModes, ["review"]);
-    assert.equal(rig.config.workspace, "/workspace/current");
+    assert.equal(rig.config.workspace, process.cwd());
     assert.equal(rig.config.approvalMode, "review");
     assert.equal(rig.config.readOnly, false);
     assert.equal(rig.config.fullAccess, false);
@@ -225,7 +231,7 @@ test("cross-workspace resume refuses saved conversation and broader saved author
 });
 
 test("a restore failure returns INTERNAL and blocks turns until a later resume succeeds", async () => {
-  const saved: SessionRecord = { id: validId, messages: [{ role: "user", content: "saved" }], workspace: "/workspace/current" };
+  const saved: SessionRecord = { id: validId, messages: [{ role: "user", content: "saved" }], workspace: process.cwd() };
   const rig = makeServer(new Map([[validId, saved]]));
   await initializeExperimental(rig.server);
   const agent = (rig.server as any).app.getAgent();

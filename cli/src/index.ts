@@ -1,7 +1,9 @@
 #!/usr/bin/env node
+import { firstChatModel } from "./model_catalog.js";
 import { parseOperatorAnswers } from "./core/needs_input.js";
 import { forkStartError, forkStartNotice, startFork } from "./core/fork_start.js";
 import type { StartupSessionOptions } from "./core/startup_gc.js";
+import { latestWorkspaceSessionId } from "./session.js";
 import { Command } from "commander";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -293,14 +295,15 @@ async function startRepl(options: any): Promise<void> {
     exitAfterFlush(2);
     return;
   }
-  await runStartupGc(options);
+  await runStartupGc({ ...options, workspace: config.workspace });
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
-  if (config.model === "local-model" && !options.resume && options.forkSession === undefined) {
+  if (!config.provider && config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
       const client = new LocalLlmClient(config);
       const models = await client.listModels();
-      if (models.length > 0) {
-        config.model = models[0];
+      const model = firstChatModel(models);
+      if (model) {
+        config.model = model;
       }
     } catch {
       // Fallback
@@ -310,7 +313,7 @@ async function startRepl(options: any): Promise<void> {
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
-  if (options.continue) resumeId = app.getSessionManager().listSessions().find(s => path.resolve(s.workspace) === path.resolve(config.workspace))?.id ?? "__no_workspace_session__";
+  if (options.continue) resumeId = latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__";
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {
@@ -360,7 +363,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    await runStartupGc(options);
+    await runStartupGc({ ...options, workspace: buildConfig(options).workspace });
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -376,7 +379,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    await runStartupGc(options);
+    await runStartupGc({ ...options, workspace: buildConfig(options).workspace });
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -635,12 +638,13 @@ program
 
     // Auto-detect loaded model if model is 'local-model' (not on a resume: the task record supplies it, or the first
     // step detects it after the resumed provider wait)
-    if (config.model === "local-model" && (options.resume === undefined || options.resume === false) && options.forkSession === undefined) {
+    if (!config.provider && config.model === "local-model" && (options.resume === undefined || options.resume === false) && options.forkSession === undefined) {
       try {
         const client = new LocalLlmClient(config);
         const models = await client.listModels();
-        if (models.length > 0) {
-          config.model = models[0];
+        const model = firstChatModel(models);
+        if (model) {
+          config.model = model;
           if (!isJson) {
             console.log(pc.dim(`🔍 Auto-detected active model: ${pc.bold(config.model)}`));
           }
@@ -949,11 +953,24 @@ async function doctorCommand(_options: any, cmd?: Command): Promise<void> {
           }
           process.stderr.write(`Proposed repairs:\n${proposals.map((p) => `  - ${p.description}`).join("\n")}\nApply them? [y/N] `);
           const answer = await new Promise<string>((resolve) => {
-            process.stdin.resume();
-            process.stdin.once("data", (d) => {
-              process.stdin.pause();
-              resolve(String(d).trim().toLowerCase());
-            });
+            const input = process.stdin;
+            const wasPaused = input.isPaused();
+            const finish = (answer: string) => {
+              input.removeListener("data", onData);
+              input.removeListener("end", onEnd);
+              input.removeListener("error", onEnd);
+              controller.signal.removeEventListener("abort", onEnd);
+              if (wasPaused) input.pause();
+              resolve(answer);
+            };
+            const onData = (data: Buffer) => finish(String(data).trim().toLowerCase());
+            const onEnd = () => finish("");
+            if (controller.signal.aborted || input.readableEnded || input.destroyed) { finish(""); return; }
+            input.once("data", onData);
+            input.once("end", onEnd);
+            input.once("error", onEnd);
+            controller.signal.addEventListener("abort", onEnd, { once: true });
+            input.resume();
           });
           return answer === "y" || answer === "yes";
         },
@@ -1050,6 +1067,7 @@ program
   .command("gc")
   .description("Clean up old sessions, tasks, checkpoints, and flights according to retention policy (REQ-PER-102, DEC-11). Exits 1 when any item was skipped or failed, or the time budget ran out; --json then carries incomplete: true and incompleteReasons")
   .option("--dry-run", "Report what would be deleted without deleting")
+  .option("-w, --workspace <path>", "Workspace whose .nexus/flights directory is included", process.cwd())
   .option("--only-test-pollution", "Only delete records whose workspace is a directory a test run generated directly under the temp root: nexus-app-test-<6 chars>, nexus-test-<kind>-<6 chars> and the legacy perm-ws-<6 chars> / perm-home-<6 chars> (exact shapes only; pinned and current records are kept)")
   .option("--max-age-days <days>", "Retention age limit in whole days (default: 90)")
   .option("--max-size-mb <mb>", "Retention size limit in whole MiB (default: 2048)")
@@ -1100,6 +1118,7 @@ program
       onlyTestPollution: Boolean(options.onlyTestPollution),
       maxAgeDays,
       maxSizeBytes,
+      workspace: options.workspace ? path.resolve(options.workspace) : process.cwd(),
     });
 
     // Skipped or failed work (a busy store, a record that changed, a deadline) is not a successful run, even when the
@@ -1495,8 +1514,9 @@ program
     }
     console.log(pc.bold(pc.cyan(`\n=== Nexus Code Deterministic Flight Logs (${manifests.length}) ===\n`)));
     for (const m of manifests) {
-      const status = m.status === "completed" ? pc.green("COMPLETED") : pc.yellow(m.status.toUpperCase());
+      const status = m.status === "completed" ? pc.green("COMPLETED") : m.status === "failed" ? pc.red("FAILED") : pc.yellow(m.integrityWarning ? "INCOMPLETE" : "IN_PROGRESS");
       console.log(`• ${pc.bold(m.flightId)} [${status}] - ${pc.dim(m.recordedAt)}`);
+      if (m.integrityWarning) console.log(`  ${pc.yellow(m.integrityWarning)}`);
       console.log(`  Model: ${pc.cyan(m.model)} | Branch: ${pc.dim(m.initialBranch || "unknown")}`);
       if (m.taskPrompt) {
         console.log(`  Prompt: ${pc.white(m.taskPrompt.slice(0, 80))}`);
@@ -1535,21 +1555,29 @@ program
             console.log(pc.cyan(`⚡ ${stepPrefix}Tool Call: ${pc.bold(ev.payload.toolName)}(${JSON.stringify(ev.payload.arguments || {}).slice(0, 80)})`));
             break;
           case "tool_result": {
-            const status = ev.payload.success ? pc.green("✔") : pc.red("✘");
-            console.log(`  ${status} Result (${ev.payload.durationMs || 0}ms): ${ev.payload.outputSnippet?.slice(0, 100) || "ok"}`);
+            const succeeded = ev.payload.success === true;
+            const raw = succeeded ? ev.payload.outputSnippet : (ev.payload.error || ev.payload.outputSnippet);
+            const detail = typeof raw === "string" ? formatDiagnosticForOutput(raw).slice(0, 160) : "";
+            const status = succeeded ? pc.green("✔") : pc.red("✘");
+            console.log(`  ${status} ${succeeded ? "Result" : "Tool Failed"} (${ev.payload.durationMs || 0}ms): ${detail || (succeeded ? "ok" : "tool failed; no output was recorded")}`);
             break;
           }
           case "file_diff":
             console.log(pc.yellow(`📝 File Diff: ${ev.payload.path} (${ev.payload.diffSnippet?.slice(0, 80)}...)`));
             break;
-          case "session_end":
-            console.log(pc.bold(pc.green(`\n🏁 Flight Completed: ${ev.payload.summary} (${ev.payload.durationMs}ms)`)));
+          case "session_end": {
+            const succeeded = ev.payload.success === true;
+            const summary = typeof ev.payload.summary === "string" ? formatDiagnosticForOutput(ev.payload.summary).slice(0, 240) : "No terminal summary was recorded";
+            const message = `\n🏁 ${succeeded ? "Flight Completed" : "Flight Failed"}: ${summary} (${ev.payload.durationMs || 0}ms)`;
+            console.log(pc.bold(succeeded ? pc.green(message) : pc.red(message)));
             break;
+          }
         }
       }, delay);
       console.log();
     } catch (err: any) {
-      console.error(pc.red(`Replay error: ${formatDiagnosticForOutput(err)}`));
+      console.error(pc.red(`Replay error: ${formatDiagnosticForOutput(String(err?.message ?? err)).slice(0, 300)}`));
+      process.exitCode = 1;
     }
   });
 

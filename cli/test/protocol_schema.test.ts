@@ -124,12 +124,15 @@ test("parseCommand handles exactly the command variants the schema publishes", (
   assert.ok(handled.includes("initialize"));
 });
 
-test("announced capabilities describe published commands or the goal state feature", () => {
+test("every announced capability names a published command or event extension, and the list is sorted and unique", () => {
   const commands = variantTypes("SidecarCommand");
+  const sessionState = schema.$defs.SidecarEvent.oneOf.find((variant: Schema) => variant.properties.type.const === "session.state");
   for (const capability of SIDECAR_CAPABILITIES) {
     if (capability === "goal.progress") {
-      const state = schema.$defs.SidecarEvent.oneOf.find((variant: Schema) => variant.properties.type.const === "session.state");
-      assert.ok(state?.properties.goal, "goal.progress announces the optional session.state goal snapshot");
+      assert.ok(
+        sessionState && Object.hasOwn(sessionState.properties, "goal") && !sessionState.required.includes("goal"),
+        "goal.progress is an optional session.state extension",
+      );
     } else {
       assert.ok(commands.includes(capability), `${capability} is a command type`);
     }

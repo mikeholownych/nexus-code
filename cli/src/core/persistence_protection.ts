@@ -11,7 +11,7 @@ import { readRegistry } from "../worktrunk/registry.js";
 import { openRepo } from "../worktrunk/repo.js";
 import { MAX_POINTER_BYTES, parseGitfilePointer, readSmallFile, untrustedCheckoutReason } from "./checkout_trust.js";
 import { ensurePrivateDir, writePrivateFile, appendPrivateFile } from "./durable_file.js";
-import type { DurableOperationState, OperationGitUnit } from "./operation.js";
+import type { DurableOperationState } from "./operation.js";
 
 export class SensitivePersistenceError extends Error {
   constructor(destination: string) {
@@ -182,16 +182,20 @@ export function protectArchivedMessages<T>(messages: T[]): T[] {
 function withStableToolCallIds<T>(value: T): T {
   const record = value as unknown as { messages?: unknown };
   if (!record || typeof record !== "object" || !Array.isArray(record.messages)) return value;
-  const messages = record.messages.map((message: any) => {
-    if (!message || typeof message !== "object") return message;
-    let next = message;
-    if (typeof message.tool_call_id === "string") next = { ...next, tool_call_id: stableToolCallId(message.tool_call_id) };
-    if (Array.isArray(message.tool_calls)) {
-      next = { ...next, tool_calls: message.tool_calls.map((call: any) => (call && typeof call.id === "string" ? { ...call, id: stableToolCallId(call.id) } : call)) };
+  const messages = record.messages.map((message: unknown) => {
+    if (!recordOf(message)) return message;
+    const fields = message as UnknownRecord;
+    let next = fields;
+    if (typeof fields.tool_call_id === "string") next = { ...next, tool_call_id: stableToolCallId(fields.tool_call_id) };
+    if (Array.isArray(fields.tool_calls)) {
+      next = { ...next, tool_calls: fields.tool_calls.map((call: unknown) => {
+        const entry = recordOf(call);
+        return entry && typeof entry.id === "string" ? { ...entry, id: stableToolCallId(entry.id) } : call;
+      }) };
     }
     return next;
   });
-  return { ...(value as any), messages } as T;
+  return { ...value, messages } as T;
 }
 
 const OPERATION_GIT_PATH_PLACEHOLDER = "[NEXUS_VALIDATED_OPERATION_GIT_PATH]";
@@ -496,11 +500,11 @@ function maskGoalJournalField(
   return { masked: maskedJournal, restore };
 }
 
-function hasValidatedOperationGitPaths(value: { operation?: any }, selectedWorkspace: WorkspacePath): boolean {
-  const git = value.operation?.git;
-  if (!git?.isolate) return false;
-  const units = Object.values(git.units ?? {}) as Array<{ worktree?: unknown }>;
-  const paths = [git.repoRoot, git.baseDir, git.integrationWorktree, ...units.map((unit) => unit.worktree)];
+function hasValidatedOperationGitPaths(value: { operation?: unknown }, selectedWorkspace: WorkspacePath): boolean {
+  const git = recordOf(recordOf(value.operation)?.git);
+  if (!git?.isolate || typeof git.repoRoot !== "string" || typeof git.baseDir !== "string" || typeof git.integrationWorktree !== "string") return false;
+  const units = Object.values(recordOf(git.units) ?? {}).map(recordOf);
+  const paths = [git.repoRoot, git.baseDir, git.integrationWorktree, ...units.map((unit) => unit?.worktree)];
   if (paths.some((candidate) => typeof candidate !== "string")) return false;
   for (const candidate of paths as string[]) {
     if (classifyPathComponents(candidate).some((finding) => finding.classificationType !== "UNCERTAIN")) {
@@ -518,15 +522,16 @@ function hasValidatedOperationGitPaths(value: { operation?: any }, selectedWorks
       fs.realpathSync(repoRoot) === repoRoot &&
       baseDir === path.join(repoRoot, ".nexus", "worktrees", path.basename(baseDir)) &&
       path.resolve(git.integrationWorktree) === path.join(baseDir, "integration") &&
-      units.every((unit) => path.resolve(unit.worktree as string) === path.join(baseDir, "units", path.basename(unit.worktree as string)));
+      units.every((unit) => path.resolve(unit?.worktree as string) === path.join(baseDir, "units", path.basename(unit?.worktree as string)));
   } catch {
     return false;
   }
 }
 
 /** Preserve only a unit branch that Git confirms is checked out in its expected linked unit worktree. */
-function hasValidatedOperationUnitBranch(git: any, unit: any): boolean {
-  if (typeof unit?.branch !== "string" || typeof unit?.worktree !== "string" || typeof git?.repoRoot !== "string") return false;
+function hasValidatedOperationUnitBranch(gitValue: unknown, unitValue: unknown): boolean {
+  const git = recordOf(gitValue), unit = recordOf(unitValue);
+  if (typeof unit?.branch !== "string" || typeof unit?.worktree !== "string" || typeof git?.repoRoot !== "string" || typeof git.baseDir !== "string") return false;
   try {
     const repo = openRepo(git.repoRoot);
     const worktree = path.resolve(unit.worktree);
@@ -569,6 +574,7 @@ export function resolveOperationIntegrationBranch(
  */
 export function redactTaskStateForPersistence<T extends {
   taskId: string;
+  operation?: DurableOperationState;
   workspacePath: string;
   workspace?: string;
   worktreeBinding?: { worktreePath?: string; taskId?: string; branch?: string; kind?: string; bindingVersion?: number } | null;
@@ -638,17 +644,17 @@ export function redactTaskStateForPersistence<T extends {
   }
 
   const stateRecord = value as unknown as UnknownRecord;
-  const operation = (value as unknown as { operation: DurableOperationState }).operation;
-  const goalPayload = operation?.goalPayload;
+  const goalPayload = value.operation?.goalPayload;
   const goalJournalMask = maskGoalJournalField(goalPayload?.journal ?? stateRecord.goalJournal, stateRecord, selectedWorkspace, boundary);
   const goalProgressMask = maskGoalProgressField(goalPayload?.progress ?? stateRecord.goalProgress, stateRecord, selectedWorkspace, boundary);
-  const preserveOperationGitPaths = hasValidatedOperationGitPaths(value as any, selectedWorkspace);
-  const operationGit = operation?.git!;
-  const integrationBranch = preserveOperationGitPaths && operation.id === value.taskId
+  const preserveOperationGitPaths = hasValidatedOperationGitPaths(value, selectedWorkspace);
+  const operation = value.operation;
+  const operationGit = operation?.git;
+  const integrationBranch = preserveOperationGitPaths && operationGit && operation?.id === value.taskId
     ? resolveOperationIntegrationBranch(value.taskId, operationGit)
     : undefined;
   const operationUnits = Object.values(operationGit?.units ?? {});
-  const preserveUnitBranches = preserveOperationGitPaths
+  const preserveUnitBranches = preserveOperationGitPaths && operationGit
     ? operationUnits.map((unit) => {
         if (typeof unit.branch !== "string") return false;
         const findings = boundary.classifyText(unit.branch);
@@ -672,7 +678,7 @@ export function redactTaskStateForPersistence<T extends {
           },
         }
       : {}),
-    ...(preserveOperationGitPaths ? {
+    ...(preserveOperationGitPaths && operationGit && operation ? {
       operation: {
         ...operation,
         git: {
@@ -692,12 +698,12 @@ export function redactTaskStateForPersistence<T extends {
     ...(!goalPayload && goalProgressMask ? { goalProgress: goalProgressMask.masked } : {}),
   };
   if (goalPayload) Object.assign(masked, { operation: {
-    ...(masked as unknown as { operation: DurableOperationState }).operation,
+    ...masked.operation,
     goalPayload: { ...goalPayload, journal: goalJournalMask?.masked ?? goalPayload.journal,
       progress: goalProgressMask?.masked ?? goalPayload.progress },
   } });
-  const protectedValue = redactForPersistence(masked) as typeof masked & { operation: DurableOperationState };
-  if (preserveOperationGitPaths &&
+  const protectedValue = redactForPersistence(masked);
+  if (preserveOperationGitPaths && operationGit && protectedValue.operation?.git &&
       Object.keys(operationGit.units ?? {}).length !== Object.keys(protectedValue.operation.git.units ?? {}).length) {
     throw new Error("Operation git unit identities collide during persistence protection");
   }
@@ -714,7 +720,7 @@ export function redactTaskStateForPersistence<T extends {
           },
         }
       : {}),
-    ...(preserveOperationGitPaths ? {
+    ...(preserveOperationGitPaths && operationGit && protectedValue.operation?.git ? {
       operation: {
         ...protectedValue.operation,
         git: {
@@ -723,7 +729,7 @@ export function redactTaskStateForPersistence<T extends {
           baseDir: operationGit.baseDir,
           integrationWorktree: operationGit.integrationWorktree,
           ...(integrationBranch ? { integrationBranch } : {}),
-          units: Object.fromEntries(Object.entries(protectedValue.operation.git.units ?? {}).map(([id, unit]: [string, any], index) => [
+          units: Object.fromEntries(Object.entries(protectedValue.operation.git.units ?? {}).map(([id, unit], index) => [
             id,
             {
               ...unit,
@@ -736,13 +742,13 @@ export function redactTaskStateForPersistence<T extends {
     } : {}),
     ...(goalPayload && protectedValue.operation?.goalPayload ? { operation: {
       ...protectedValue.operation,
-      ...(preserveOperationGitPaths ? {
+      ...(preserveOperationGitPaths && operationGit && protectedValue.operation.git ? {
         git: {
           ...protectedValue.operation.git!,
           repoRoot: operationGit.repoRoot, baseDir: operationGit.baseDir,
           integrationWorktree: operationGit.integrationWorktree,
           ...(integrationBranch ? { integrationBranch } : {}),
-          units: Object.fromEntries(Object.entries(protectedValue.operation.git!.units ?? {}).map(([id, unit]: [string, OperationGitUnit], index) => [
+          units: Object.fromEntries(Object.entries(protectedValue.operation.git!.units ?? {}).map(([id, unit], index) => [
             id, { ...unit, worktree: operationUnits[index].worktree,
               ...(preserveUnitBranches[index] ? { branch: operationUnits[index].branch } : {}) },
           ])),

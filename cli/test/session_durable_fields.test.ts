@@ -38,6 +38,7 @@ function fixture(prefix: string) {
     hasUnverifiedChanges: () => false,
     getTokenStats: () => ({ prompt: 0, completion: 0, total: 0 }),
     getActivePlan: () => [],
+    getSettledTurns: () => 3,
     getObjective: () => null,
     getFindings: () => [],
     getHistoryCompleteness: () => ({ complete: true, compactions: 0, archivedMessages: 0 }),
@@ -70,6 +71,25 @@ test("session save preserves explicit null recovery fields", () => {
   } finally { f.cleanup(); }
 });
 
+test("progress saves retain pins, creation time, plan, binding and unresolved operation state on omission", () => {
+  const f = fixture("nexus-session-omission-preserve-");
+  try {
+    const createdAt = "2025-01-02T03:04:05.000Z";
+    const currentOperation = { id: "op-still-running", sequence: 7, outcome: "INTERRUPTED" };
+    f.manager.saveSession({ id: "preserve-envelope", workspace: f.workspace, createdAt, pinned: true,
+      activePlan: [{ id: "phase", prompt: "continue", status: "pending" }] as any,
+      currentOperation: currentOperation as any, unresolvedOperations: [currentOperation] as any });
+    f.manager.saveSession({ id: "preserve-envelope", workspace: f.workspace, messages: [{ role: "user", content: "resume" }] });
+    const restored = f.manager.loadSession("preserve-envelope")!;
+    assert.equal(restored.createdAt, createdAt);
+    assert.equal(restored.pinned, true);
+    assert.equal(restored.activePlan?.[0]?.id, "phase");
+    assert.equal(restored.currentOperation?.id, "op-still-running");
+    assert.equal(restored.unresolvedOperations?.[0]?.id, "op-still-running");
+    assert.equal(restored.updatedAt > createdAt, true);
+  } finally { f.cleanup(); }
+});
+
 test("REPL and sidecar save the complete durable recovery envelope", () => {
   const f = fixture("nexus-interactive-durable-fields-");
   try {
@@ -92,10 +112,12 @@ test("REPL and sidecar save the complete durable recovery envelope", () => {
       getActiveValidationReceipt: () => null,
     };
     sidecar.sessionId = "sidecar-recovery";
+    sidecar.sessionAttachments = new Map();
     sidecar.saveSession("interactive session");
 
     for (const id of ["repl-recovery", "sidecar-recovery"]) {
       const restored = f.manager.loadSession(id)!;
+      assert.equal(restored.settledTurns, 3, id);
       assert.equal(restored.operation?.id, f.operation.id, id);
       assert.deepEqual(restored.providerRecovery, f.providerRecovery, id);
       assert.deepEqual(restored.changeBaseline, f.changeBaseline, id);
