@@ -151,7 +151,7 @@ test("DR96: conditional deletion retires only the deleted branch settings", asyn
       if (scenario === "deleted") {
         assert.ok(wt(f, f.repo, ["switch", "-c", "topic", "--no-copy"]).success);
         assert.equal(git(f.repo, "for-each-ref", "--format=%(upstream)", "refs/heads/topic"), "");
-        assert.throws(() => git(f.repo, "config", "--get", "branch.topic.description"));
+        assert.throws(() => git(f.repo, "config", "--get", "branch.topic.description"), /Command failed: git config --get branch\.topic\.description/);
       } else {
         assert.match(result.output, /kept/);
         assert.equal(git(f.repo, "branch", "--list", "topic"), "topic");

@@ -31,6 +31,7 @@ import { SecurityManager } from "../../src/security.js";
 import type { ToolDefinition } from "../../src/types.js";
 import { makeRepo } from "./fixtures.js";
 import { policyWorld } from "./policy_enforcement.js";
+import { onlyCodes } from "./expected_errors.js";
 
 const FIXTURES = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "fixtures");
 export const RECORDING = process.env.NEXUS_TOOLS_RECORD === "1";
@@ -246,7 +247,7 @@ export function instrument(agent: AutonomousAgent, world: World): Instrumented &
   const a = agent as any;
   let events: string[] = [];
   const auditFile = path.join(world.home, ".nexus", "audit.log");
-  const auditSize = (): number => { try { return fs.statSync(auditFile).size; } catch { return 0; } };
+  const auditSize = (): number => { return onlyCodes(["ENOENT"], () => fs.statSync(auditFile).size, 0); };
   let seenAudit = auditSize();
   const trace = (event: string): void => {
     const size = auditSize();

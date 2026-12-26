@@ -8,6 +8,7 @@ import assert from "node:assert/strict";
 import { spawn, type ChildProcess } from "node:child_process";
 import { bootId, descendants, hostProcessIdentity, identityOf, processStartTicks, ProcessTreeMemory, sameProcess, signalProcess, type ProcessIdentityReader } from "../src/core/process_identity.js";
 import { waitUntil } from "./helpers/fixtures.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 function stop(child: ChildProcess): Promise<void> {
   return new Promise((resolve) => {
@@ -78,7 +79,7 @@ test("descendants finds a grandchild and nothing unrelated", async () => {
     assert.ok(descendants([process.pid]).includes(found[0]), "the grandchild is below this process too");
   } finally {
     // The group is the child's own (detached), so this reaches the grandchild and nothing else.
-    try { process.kill(-child.pid!, "SIGKILL"); } catch { /* already gone */ }
+    signalIfAlive(-child.pid!, "SIGKILL");
     await stop(child);
   }
 });

@@ -22,6 +22,7 @@ import { chatStreamParser, readChatStream } from "../src/protocols/openai_chat.j
 import type { ChatMessage, HarnessConfig, ToolDefinition } from "../src/types.js";
 import { newOperation } from "../src/core/operation.js";
 import { driveOperation, OperationRunner, OperationStore } from "../src/core/operation_runner.js";
+import { expectError } from "./helpers/expected_errors.js";
 
 const sse = (o: unknown, name?: string) => `${name ? `event: ${name}\n` : ""}data: ${JSON.stringify(o)}\n\n`;
 const TOOLS: ToolDefinition[] = [{ type: "function", function: { name: "read_file", description: "Read a file", parameters: { type: "object", properties: { path: { type: "string" } }, required: ["path"] } } }];
@@ -121,7 +122,7 @@ async function mock(protocol: ProviderDefinition["protocol"], scenario: Scenario
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any;
-      try { body = raw ? JSON.parse(raw) : undefined; } catch { body = raw; }
+      body = raw ? JSON.parse(raw) : undefined;
       seen.push({ method: req.method!, url: req.url!, headers: req.headers, body });
       received();
       if (scenario === "cancel-buffered") {
@@ -343,7 +344,8 @@ describe("provider stream cancellation conformance", () => {
               try {
                 await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, () => partialReceived(), "req-cancel", controller.signal);
                 return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
-              } catch {
+              } catch (error) {
+                expectError(error, /Inference request aborted by operator/);
                 return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream cancelled after dispatch", question: "The provider response was interrupted.", options: [] };
               }
             },
@@ -414,7 +416,8 @@ describe("provider stream cancellation conformance", () => {
               try {
                 await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-timeout");
                 return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
-              } catch {
+              } catch (error) {
+                expectError(error, /Total inference timeout of 0\.3s exceeded/);
                 return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream timed out after dispatch", question: "The provider response timed out.", options: [] };
               }
             },
@@ -505,7 +508,8 @@ describe("provider stream cancellation conformance", () => {
               try {
                 await new LocalLlmClient(config).chatCompletionStream(msgs, TOOLS, undefined, "req-malformed-operation");
                 return { kind: "completed", summary: "unexpected success", outcome: "NOT_REQUIRED" };
-              } catch {
+              } catch (error) {
+                expectError(error, /Malformed stream event/);
                 return { kind: "failed", cause: "EXECUTION_FAILED", reason: "provider stream was malformed after dispatch", question: "The provider response was malformed.", options: [] };
               }
             },

@@ -684,8 +684,10 @@ const cancels = (f: ReturnType<typeof fixture>) => f.commands().filter((command)
 const burst = (f: ReturnType<typeof fixture>, events: Array<Record<string, unknown>>) => f.raw(events.map((event) => `${JSON.stringify({ v: 1, ...event })}\n`).join(""));
 const settledWithin = async (promise: Promise<unknown>, ticks = 5): Promise<boolean> => {
   let settled = false;
-  void promise.then(() => { settled = true; }, () => { settled = true; });
+  let failure: { error: unknown } | undefined;
+  void promise.then(() => { settled = true; }, (error: unknown) => { failure = { error }; settled = true; });
   for (let i = 0; i < ticks && !settled; i += 1) await tick();
+  if (failure) throw failure.error;
   return settled;
 };
 const busy = (f: ReturnType<typeof fixture>) => f.client.runTask("busy?").then(() => "ran", (error: unknown) => (error instanceof NexusClientError ? error.code : "other"));
@@ -1071,7 +1073,7 @@ test("an approval handler queued behind a cancellation is never invoked after it
         let invokedAfterEnd = false;
         const options = { signal: abort.signal, onApproval: () => { invokedAfterEnd ||= ended; return "approve" as const; } };
         const iterator = f.client.streamTurns("do work", options)[Symbol.asyncIterator]();
-        const reads = (async () => { while (!(await iterator.next()).done); })().catch(() => {});
+        const reads = (async () => { while (!(await iterator.next()).done); })();
         await tick();
         const prompt = submitted(f);
         f.raw(wire({ type: "approval.request", id: "queued-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } }));

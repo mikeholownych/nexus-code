@@ -43,7 +43,7 @@ test("a provider request with a lost response is recorded as unknown after proce
     req.on("data", (chunk) => { raw += String(chunk); });
     req.on("end", () => {
       if (req.url?.endsWith("/chat/completions")) {
-        try { requests.push(JSON.parse(raw)); } catch { requests.push(raw); }
+        requests.push(raw ? JSON.parse(raw) : raw);
         // The first response is lost when Nexus is killed; a later request gets a deterministic answer.
         if (requests.length > 1) {
           res.setHeader("content-type", "application/json");

@@ -16,6 +16,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { LspBridgeManager, buildLspEnvironment } from "../src/lsp.js";
+import { isAlive } from "./helpers/expected_errors.js";
 
 interface Case {
   /** Why this case is not yet validated on a real run; it then reports as a todo unless NEXUS_LSP_REQUIRE names it. */
@@ -117,8 +118,8 @@ function resolveOnProductPath(cmd: string, workspace: string): { bin: string | n
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
       if (fs.statSync(candidate).isFile()) return { bin: candidate, env };
-    } catch {
-      /* next entry */
+    } catch (error) {
+      if (!["ENOENT", "ENOTDIR", "EACCES"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error; // next entry
     }
   }
   return { bin: null, env };
@@ -244,8 +245,8 @@ for (const c of CASES) {
       process.kill(pid!, "SIGKILL");
       const exitDeadline = Date.now() + 5000;
       while (Date.now() < exitDeadline) {
-        try { process.kill(pid!, 0); await new Promise((r) => setTimeout(r, 25)); }
-        catch { break; }
+        if (!isAlive(pid!)) break;
+      await new Promise((r) => setTimeout(r, 25));
       }
       fs.writeFileSync(path.join(dir, c.bad), c.files[c.bad] ?? c.files["src/main.rs"]);
       const afterCrash = await mgr.diagnostics(c.bad, 5000);

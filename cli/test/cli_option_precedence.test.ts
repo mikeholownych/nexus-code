@@ -32,7 +32,7 @@ async function requestTemperature(argsFor: (endpoint: string) => string[]): Prom
     req.on("end", () => {
       res.setHeader("Content-Type", "application/json");
       if (req.url?.endsWith("/models")) return res.end(JSON.stringify({ data: [{ id: "m" }] }));
-      try { seen.push(JSON.parse(body)); } catch { /* not a completion */ }
+      if (body) seen.push(JSON.parse(body));
       res.end(JSON.stringify({ choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }] }));
     });
   });

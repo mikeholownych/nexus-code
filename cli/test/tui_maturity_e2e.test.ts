@@ -77,10 +77,7 @@ ptyTest("the active TUI end to end through a pseudo-terminal", { timeout: 240_00
     const r = JSON.parse(out.trim().split("\n").pop()!);
     const metricsFile = path.join(EVIDENCE, "nexus_maturity_tui_2026-10-11.metrics.json");
     const runId = randomUUID();
-    let head = "unknown";
-    try {
-      head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-    } catch {}
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
     fs.writeFileSync(metricsFile, JSON.stringify({ run: { id: runId, generatedAt: new Date().toISOString(), gitHead: head, workingTreeDirty: true, tuiSha256: sha256(TUI), sidecarSha256: sha256(SIDECAR) }, ...r }, null, 2) + "\n");
     fs.writeFileSync(
       path.join(EVIDENCE, "nexus_maturity_tui_2026-10-11.manifest.json"),

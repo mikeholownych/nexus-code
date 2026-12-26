@@ -324,7 +324,7 @@ test("a conflicted stash pop is refused before anything is staged or committed",
     fs.writeFileSync(path.join(dir, "a.txt"), "stashed edit\n");
     git(dir, "stash", "push", "-q");
     commitFile(dir, "a.txt", "committed edit\n", "edit a");
-    try { git(dir, "stash", "pop"); } catch { /* the pop conflicts, which is the point */ }
+    assert.throws(() => git(dir, "stash", "pop"), { status: 1 });
     assert.match(git(dir, "status", "--porcelain"), /^UU a\.txt/m);
     const head = git(dir, "rev-parse", "HEAD");
 
@@ -1013,7 +1013,7 @@ test("DR93: remove, preview and prune keep clean checkouts with unfinished opera
       } else {
         git(dir, "commit", "--allow-empty", "-m", "integrated");
         git(f.repo, "merge", "--ff-only", "pending");
-        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"));
+        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"), /Command failed: git rebase --exec false HEAD~1/);
       }
       assert.equal(git(dir, "status", "--porcelain"), "");
       for (const args of [["prune", "--min-age", "0s", "--dry-run"], ["remove", dir], ["prune", "--min-age", "0s"]]) {

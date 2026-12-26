@@ -37,14 +37,10 @@ describe("WP-10: Application Core & CLI/TUI Projection Convergence (INC-11, UI-0
 
   afterEach(() => {
     for (const a of activeApps) {
-      try {
-        a.shutdown();
-      } catch {}
+      a.shutdown();
     }
     activeApps = [];
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   function createTestConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfig {

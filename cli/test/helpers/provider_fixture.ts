@@ -88,7 +88,7 @@ export async function startGateway(script: (n: number, body: any) => Reply, opts
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       const isChat = req.url?.endsWith("/chat/completions") || Array.isArray(body?.messages);
       if (!isChat) {
         res.statusCode = 404;

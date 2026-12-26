@@ -41,6 +41,7 @@ import { DurableStateManager, CURRENT_STATE_SCHEMA_VERSION } from "../src/core/s
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import { SessionDiffTracker } from "../src/core/session_diff.js";
 import { describeChange, snapshot } from "../src/file_diff.js";
+import { signalIfAlive } from "./helpers/expected_errors.js";
 
 function makeTempGitRepo(prefix = "nexus-v132-tc-"): { dir: string; cleanup: () => void } {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -564,7 +565,7 @@ test("forced validation cancellation kills the detached command group if its sup
     assert.equal(fs.existsSync(survivorMarker), false, "a child process must not continue side effects after cancellation returns");
   } finally {
     if (childPgid !== undefined) {
-      try { process.kill(-childPgid, "SIGKILL"); } catch {}
+      signalIfAlive(-childPgid, "SIGKILL");
     }
     repo.cleanup();
     stateDir.cleanup();

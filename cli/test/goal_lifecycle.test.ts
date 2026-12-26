@@ -209,7 +209,7 @@ test("the initial objective ledger and operation publish together before goal wo
       maxInProcessWaitMs: 10_000,
     });
 
-    await assert.rejects(orchestrator.start(objective));
+    await assert.rejects(orchestrator.start(objective), /injected initial goal persistence failure/);
     assert.equal(executorCalls, 0, "failed initial persistence prevents dispatch");
     assert.equal(f.store.list().some((operation) => operation.id.startsWith("goal-")), false, "no half-created goal is visible");
 

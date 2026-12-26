@@ -16,6 +16,7 @@ import { sameProcess } from "../src/core/process_identity.js";
 import { DEFAULT_JOB_BUDGETS, ensureRunnerTree, MAX_QUEUED_JOBS, newJobIds, newJobRecord, parseJobSpecFile, RUNNER_FILE_VERSION, writeJob, writePrivateJson } from "../src/core/runner_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
 import { bench, runnerWorld, stalledGateway, startedJobId, until, type StandIn } from "./helpers/runner_fixture.js";
+import { expectError } from "./helpers/expected_errors.js";
 
 const mode = (file: string) => fs.lstatSync(file).mode & 0o777;
 
@@ -215,7 +216,7 @@ test("bounds and outcomes: jobs run up to --max-jobs, the queue holds 32, a queu
 
     const ids = Array.from({ length: MAX_QUEUED_JOBS + 3 }, () => b.submit());
     runner.tick();
-    const states = () => ids.map((id) => { try { return b.job(id).state; } catch { return "REFUSED"; } });
+    const states = () => ids.map((id) => { try { return b.job(id).state; } catch (error) { expectError(error, /no job job-/); return "REFUSED"; } });
     assert.equal(states().filter((s) => s === "STARTING").length, 2, "two run at once");
     assert.equal(states().filter((s) => s === "QUEUED").length, MAX_QUEUED_JOBS - 2);
     assert.equal(states().filter((s) => s === "REFUSED").length, 3, "the queue holds 32");
@@ -246,7 +247,7 @@ test("bounds and outcomes: jobs run up to --max-jobs, the queue holds 32, a queu
       for (const other of b.workers.filter((w) => w.child.exitCode === null && w.child.signalCode === null)) submitRequest(b.paths, { kind: "stop", jobId: other.jobId });
       for (const other of ids) if (states()[ids.indexOf(other)] === "QUEUED") submitRequest(b.paths, { kind: "stop", jobId: other });
       submitRequest(b.paths, { kind: "start", job, spec });
-      await b.drive(runner, () => { try { return b.job(job.id).outcome !== undefined; } catch { return false; } });
+      await b.drive(runner, () => { return b.job(job.id).outcome !== undefined; });
       return { job: b.job(job.id), receipt: readReceipt(b.paths, job.id)! };
     };
     const complete = await outcome({ operationStatus: "COMPLETE", exit: 0 });
@@ -294,7 +295,7 @@ test("resume is durable and observable: the receipt survives an interrupted or f
     runner.start();
     const blockedJob = async () => {
       const id = b.submit();
-      await b.drive(runner, () => { try { return b.job(id).state === "BLOCKED"; } catch { return false; } });
+      await b.drive(runner, () => b.job(id)?.state === "BLOCKED");
       return id;
     };
     const archiveOf = (id: string, n: number) => path.join(b.paths.jobDir(id), `receipt.blocked-${n}.json`);
@@ -309,7 +310,7 @@ test("resume is durable and observable: the receipt survives an interrupted or f
       reads = 0;
       interruptedAt = call;
       submitRequest(b.paths, { kind: "resume", jobId: first });
-      try { runner.tick(); } catch { /* the interruption */ }
+      try { runner.tick(); } catch (error) { expectError(error, /interrupted at the clock read/); }
       interruptedAt = 0;
       const now = b.job(first);
       const where = now.state === "BLOCKED" ? b.paths.receipt(first) : archiveOf(first, attempts);
@@ -366,7 +367,7 @@ const blockedBench = async (extra: Partial<Parameters<ReturnType<typeof bench>["
   const runner = b.runner({ standIn: () => ({ command: ["true"], result: { operationStatus: "BLOCKED", exit: 2 } }), schedules: false, ...extra });
   runner.start();
   const id = b.submit();
-  await b.drive(runner, () => { try { return b.job(id).state === "BLOCKED"; } catch { return false; } });
+  await b.drive(runner, () => b.job(id)?.state === "BLOCKED");
   runner.abandon();
   const ack = (requestId: string, fields: Record<string, unknown>) => writePrivateJson(path.join(b.paths.accepted, `${requestId}.json`), { format: "nexus-resume-ack", version: RUNNER_FILE_VERSION, requestId, jobId: id, attempts: b.job(id).attempts.length, at: new Date().toISOString(), phase: "prepared", ...fields });
   const request = (requestId: string) => writePrivateJson(b.paths.request(requestId), { format: "nexus-runner-request", version: RUNNER_FILE_VERSION, id: requestId, at: new Date().toISOString(), kind: "resume", jobId: id });
@@ -530,7 +531,7 @@ test("failed startup releases its guard without disturbing a subsequent runner",
     ensureRunnerTree(b.paths.root);
     fs.mkdirSync(b.paths.runnerJson);
     const runner = b.runner();
-    assert.throws(() => runner.start());
+    assert.throws(() => runner.start(), { code: "EISDIR" });
     assert.equal(runnerAlive(b.paths), false);
     fs.rmdirSync(b.paths.runnerJson);
     runner.start();

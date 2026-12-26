@@ -42,6 +42,7 @@ import { defaultSandboxEngineForPlatform } from "../src/sandbox_profile.js";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { ValidationCommandManager, cleanupSandboxFromLaunchConfig } from "../src/core/validation_commands.js";
 import { FAKE_SYSTEM, policyWorld, toml } from "./helpers/policy_enforcement.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 // Profile construction may create state even in pure command-builder tests.
 const previousEnvironment = { HOME: process.env.HOME, NEXUS_STATE_DIR: process.env.NEXUS_STATE_DIR };
@@ -649,7 +650,8 @@ test("Seatbelt masks Nexus state, registered token directories, and credentials 
       path.join(home, ".cargo", "credentials.toml"),
     ]) {
       const pathCandidates = [hiddenPath];
-      try { pathCandidates.push(fs.realpathSync(hiddenPath)); } catch { /* absent protected paths remain lexical masks */ }
+      // Absent protected paths remain lexical masks.
+      pathCandidates.push(onlyCodes(["ENOENT", "ENOTDIR"], () => fs.realpathSync(hiddenPath), hiddenPath));
       const profilePath = pathCandidates.find((candidate) => profile.includes(`(deny file-read* (subpath "${candidate}"))`));
       assert.ok(profilePath, `${hiddenPath} is unreadable`);
       assert.ok(profile.includes(`(deny file-write* (subpath "${profilePath}"))`), `${profilePath} is unwritable`);
@@ -1178,7 +1180,7 @@ describe("named profile network enforcement", () => {
       );
       assert.equal(sandboxNetworkEnabled(), false, "the earlier :network must not outlive the refused build");
       buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: ":network", sandboxNetwork: true }, mergePolicies());
-      assert.throws(() => buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: "nonsense:profile" }, mergePolicies()));
+      assert.throws(() => buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: "nonsense:profile" }, mergePolicies()), /--sandbox "nonsense:profile" is not a sandbox setting\. Valid values/);
       assert.equal(sandboxNetworkEnabled(), false, "a refused profile expansion resets the state too");
     } finally {
       setSandboxNetworkProfile(undefined);

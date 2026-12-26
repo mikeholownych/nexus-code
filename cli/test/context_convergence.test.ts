@@ -55,7 +55,7 @@ async function gateway(script: (req: Req) => Reply, checkpoint: (req: Req) => st
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = {};
-      try { body = JSON.parse(raw); } catch {}
+      if (raw) body = JSON.parse(raw);
       const r: Req = { n: (isCheckpoint(body) ? gw.checkpoints : gw.requests).length + 1, body };
       (isCheckpoint(body) ? gw.checkpoints : gw.requests).push(r);
       const reply: Reply = isCheckpoint(body) ? { text: checkpoint(r) } : script(r);

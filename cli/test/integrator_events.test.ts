@@ -40,7 +40,7 @@ function setup(t: import("node:test").TestContext, mode: string, options: { even
     spine.execute({ invocationId, toolName: "read_file", args }, { workspaceRoot: workspace, ...extra });
   // The peer may be mid-write: a line that is not complete JSON yet is simply not there yet.
   const rows = () => (fs.existsSync(log) ? fs.readFileSync(log, "utf8").split("\n").flatMap(line => {
-    try { return line ? [JSON.parse(line)] : []; } catch { return []; }
+    return line.startsWith("{") ? [JSON.parse(line)] : [];
   }) : []);
   const until = async (done: () => boolean) => { for (let i = 0; i < 100 && !done(); i++) await new Promise(r => setTimeout(r, 50)); };
   return { run, rows, until, integrator, spine, notices };

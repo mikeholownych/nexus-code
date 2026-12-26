@@ -5,6 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
 import { LspBridgeManager, buildLspEnvironment } from "../src/lsp.js";
+import { isAlive } from "./helpers/expected_errors.js";
 
 const FAKE = path.join(path.dirname(fileURLToPath(import.meta.url)), "fixtures", "fake_lsp_server.mjs");
 
@@ -232,7 +233,7 @@ test("an oversized message drops the connection and the result is unavailable", 
     const res = await mgr.diagnostics("h.huge.ts", 5000);
     assert.equal(res.status, "unavailable");
     await new Promise((r) => setTimeout(r, 300));
-    assert.deepEqual(mgr.serverPids().filter((p) => { try { process.kill(p, 0); return true; } catch { return false; } }), []);
+    assert.deepEqual(mgr.serverPids().filter(isAlive), []);
   } finally {
     await mgr.shutdownAll();
   }

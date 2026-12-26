@@ -66,7 +66,7 @@ async function withServer(
     req.on("data", (c) => chunks.push(c));
     req.on("end", () => {
       let body: any = undefined;
-      try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch { /* non-JSON */ }
+      if (chunks.length) body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
       seen.push({ method: req.method, url: req.url, body });
       handler(req, res, body);
     });
@@ -353,7 +353,7 @@ test("V132-02: mid-stream SIGKILL across all 4 native streaming adapters recover
     // Write ONLY partial chunk and leave the stream open (no terminal frame).
     res.write(currentAdapter.partialChunk);
   }, async (base, seen) => {
-    t.after(() => { for (const r of openResponses) { try { r.destroy(); } catch { /* ignore */ } } });
+    t.after(() => { for (const r of openResponses) { r.destroy(); } });
 
     for (const [index, adapter] of adapters.entries()) {
       currentAdapter = adapter;

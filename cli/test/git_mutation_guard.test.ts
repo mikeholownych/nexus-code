@@ -27,7 +27,7 @@ test("Git mutation guard refuses failed locks, redirected paths and unresolved r
     fs.writeFileSync(outside, "preserve");
     fs.symlinkSync(outside, lockPath);
     assert.throws(() => withGitMutationGuard(repo, mutate, { locksDir }), /redirected/);
-    assert.throws(() => withGitMutationGuard(root, mutate, { locksDir }));
+    assert.throws(() => withGitMutationGuard(root, mutate, { locksDir }), /Command failed: git rev-parse --path-format=absolute --git-common-dir/);
     assert.equal(calls, 0);
     assert.equal(fs.readFileSync(outside, "utf8"), "preserve");
   } finally {

@@ -12,6 +12,7 @@ import path from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { hookEnvironment, reduceHookOutput, runHookProcess, HOOK_STDERR_LIMIT, HOOK_STDOUT_LIMIT } from "../src/core/hook_runner.js";
 import { startedAt } from "../src/core/process_identity.js";
+import { onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 function scratch(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), "nx-hook-runner-"));
@@ -38,7 +39,7 @@ async function eventually(check: () => boolean, what: string, timeoutMs = 30_000
 function reap(pids: Array<{ pid: number; started: string | undefined }>): void {
   for (const { pid, started } of pids) {
     if (started !== undefined && startedAt(pid) === started) {
-      try { process.kill(pid, "SIGKILL"); } catch { /* gone */ }
+      signalIfAlive(pid, "SIGKILL");
     }
   }
 }
@@ -227,11 +228,7 @@ test("a hook that exits while something it started holds its output open is a fa
     // The answer was refused, so what the hook left running in its process group is ended, not orphaned.
     // (It may be gone already, so it is recognised by what it runs, not by a start time read now.)
     const stillSleeping = () => {
-      try {
-        return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("sleep");
-      } catch {
-        return false;
-      }
+      return onlyCodes(["ENOENT", "ESRCH"], () => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes("sleep"), false);
     };
     try {
       await eventually(() => !stillSleeping(), "the process the hook left behind to be gone");

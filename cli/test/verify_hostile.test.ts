@@ -28,6 +28,7 @@ import {
   BASE_FILES, GOOD, MATH_BUGGY, MATH_FIXED, PACKAGE, TEST_FILE, TEST_FULL, TEST_HEAD,
   commit, consume, consumeResult, git, head, runCli, verifyInProcess, withRepos, writeFiles,
 } from "./helpers/verify_fixture.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const OPERATOR: VerifyOperatorContext = { approveDiscoveredVerifier: true, deliverables: ["src/math.js"], sandbox: { engine: "none" } };
 const OWN_VERIFIER: VerifyOperatorContext = { verifierCommand: "node --test", deliverables: ["src/math.js"], sandbox: { engine: "none" } };
@@ -78,12 +79,7 @@ function notVerified(result: VerifyJsonResult): void {
 /** The verifier resolves strace at fixed system paths, never through a workspace-controlled PATH. */
 function hasSystemStrace(): boolean {
   return ["/usr/bin/strace", "/bin/strace"].some((candidate) => {
-    try {
-      fs.accessSync(candidate, fs.constants.X_OK);
-      return true;
-    } catch {
-      return false;
-    }
+    return onlyCodes(["ENOENT", "EACCES", "ENOTDIR"], () => { fs.accessSync(candidate, fs.constants.X_OK); return true; }, false);
   });
 }
 
@@ -1038,12 +1034,7 @@ const TRACED_BWRAP = {
 // PREVENTED: a checkout outside HOME and /tmp used to stay visible through the sandbox's read-only bind of /.
 test("WITH --sandbox bwrap product code cannot read the caller's checkout by absolute path from outside HOME and /tmp", TRACED_BWRAP, async () => {
   if (!hasSystemStrace()) return;
-  let repo: string | undefined;
-  try {
-    repo = fs.mkdtempSync(path.join("/var/tmp", "nexus-verify-outside-"));
-  } catch {
-    return; // a host without a writable /var/tmp cannot host this shape
-  }
+  const repo = fs.mkdtempSync(path.join("/var/tmp", "nexus-verify-outside-"));
   try {
     writeFiles(repo, BASE_FILES);
     execFileSync("git", ["init", "-q"], { cwd: repo });

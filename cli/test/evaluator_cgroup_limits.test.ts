@@ -23,6 +23,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "../..");
 const MIB = 1024 * 1024;
@@ -55,7 +56,7 @@ type Final = Record<string, any>;
 type Run = { result: any; final: Final | undefined; sampled: Sampled; marker: string; ms: number; before: Set<string> };
 type Sampled = { scopes: string[]; raw: Record<string, string> };
 
-const read = (file: string) => { try { return fs.readFileSync(file, "utf8"); } catch { return null; } };
+const read = (file: string) => { return onlyCodes(["ENOENT", "ENODEV"], () => fs.readFileSync(file, "utf8"), null); };
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Why this host cannot verify the contract for real, or null. Computed once; the probe is a harmless `true` in a scope. */
@@ -192,7 +193,7 @@ async function assertCleanedUp(run: Run, { mustHaveSeenScope = true } = {}) {
   const deadline = Date.now() + 8000;
   let leftover = leftovers();
   while (leftover.length && Date.now() < deadline) { await sleep(100); leftover = leftovers(); }
-  for (const scope of leftover) { try { fs.writeFileSync(path.join(scope, "cgroup.kill"), "1"); } catch {} }
+  for (const scope of leftover) { onlyCodes(["ENOENT", "ENODEV"], () => fs.writeFileSync(path.join(scope, "cgroup.kill"), "1"), undefined); }
   assert.deepEqual(leftover, [], "a transient scope cgroup outlived its command");
   const pgrep = spawnSync("/usr/bin/pgrep", ["-f", run.marker], { encoding: "utf8" });
   assert.equal(pgrep.status, 1, `a process carrying the run marker survived: ${pgrep.stdout}`);

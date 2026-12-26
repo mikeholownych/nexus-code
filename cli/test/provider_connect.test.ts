@@ -34,7 +34,9 @@ async function mock(respond: (s: Seen, res: http.ServerResponse, n: number) => v
     req.on("data", (c) => (raw += c));
     req.on("end", () => {
       let body: any = raw;
-      try { body = raw ? JSON.parse(raw) : undefined; } catch {}
+      // OAuth token and device requests are form-encoded and stay text.
+      if (!raw) body = undefined;
+      else if (req.headers["content-type"]?.includes("json")) body = JSON.parse(raw);
       const requestPath = req.url?.split("?", 1)[0] ?? "";
       const hostHealthProbe = req.method === "GET" && ["/metrics", "/props", "/get_server_info", "/api/version", "/info"].includes(requestPath);
       if (hostHealthProbe) {
@@ -510,7 +512,7 @@ describe("connecting from the picker", () => {
       operator({ LOCAL_LLM_ENDPOINT: endpoint });
       assert.equal(saveLocalEndpointCredential(endpoint, "redirect-secret"), true);
       const client = new LocalLlmClient(cfg({ endpoint, apiKey: undefined }));
-      await assert.rejects(client.listModels());
+      await assert.rejects(client.listModels(), /^TypeError: fetch failed/);
       assert.equal(source.seen.length, 1);
       assert.equal(source.seen[0].headers.authorization, "Bearer redirect-secret");
       assert.equal(target.seen.length, 0, "the redirect destination must never receive the saved key");

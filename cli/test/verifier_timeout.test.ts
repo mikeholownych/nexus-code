@@ -21,7 +21,7 @@ import { gateway, mute } from "./helpers/capacity_fixture.js";
 /** Count live processes whose command line contains `text` (bracket trick keeps the probe from matching itself). */
 const survivors = (text: string): number => {
   const pattern = `[${text[0]}]${text.slice(1)}`;
-  try { return Number(execSync(`pgrep -f '${pattern}' | wc -l`).toString().trim()); } catch { return 0; }
+  return Number(execSync(`pgrep -f '${pattern}' | wc -l`).toString().trim());
 };
 const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), "nexus-d3-"));
 

@@ -14,6 +14,7 @@ import { SessionSocketServer } from "../src/session_socket.js";
 import { readDescriptor, socketRuntimeDir } from "../src/core/socket_files.js";
 import { isBwrapAvailable } from "../src/sandbox.js";
 import { startGateway, makeRepo, makeHome, waitUntil, type Reply } from "./helpers/fixtures.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const scratch: string[] = [];
@@ -39,7 +40,7 @@ class Client {
       while ((at = this.buffer.indexOf("\n")) >= 0) { this.lines.push(this.buffer.slice(0, at)); this.buffer = this.buffer.slice(at + 1); }
     });
     socket.on("close", () => { this.ended = true; });
-    socket.on("error", () => { this.ended = true; });
+    socket.on("error", (error) => { expectCode(error, "ECONNRESET", "EPIPE"); this.ended = true; });
   }
   get events(): any[] { return this.lines.map((l) => JSON.parse(l)); }
   send(message: Record<string, unknown>): void { this.socket.write(`${JSON.stringify({ v: 1, ...message })}\n`); }

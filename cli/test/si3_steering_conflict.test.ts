@@ -454,7 +454,7 @@ describe("a conflict prompt never outlives its turn", () => {
     await sidecarRig(async ({ server, events, send }) => {
       await send({ type: "prompt.submit", id: "t1", text: OBJECTIVE });
       await waitForEvent(events, (e) => e.type === "activity" && e.phase === "inference");
-      await send({ type: "prompt.submit", id: "t1b", text: "x" }).catch(() => {});
+      await send({ type: "prompt.submit", id: "t1b", text: "x" });
       await server.idle();
       await send({ type: "prompt.submit", id: "t2", text: "write x" });
       const tool = await waitForEvent(events, (e) => e.type === "approval.request" && e.tool === "write_file");

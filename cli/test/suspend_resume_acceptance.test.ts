@@ -55,6 +55,7 @@ import { OperationStore } from "../src/core/operation_runner.js";
 import type { DurableOperationState } from "../src/core/operation.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import { startGateway, type Reply } from "./helpers/fixtures.js";
+import { onlyCodes } from "./helpers/expected_errors.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const srcIndex = path.join(cliRoot, "src/index.ts");
@@ -209,7 +210,7 @@ function sidecarProcess(args: string[], o: { cwd: string; home: string }) {
     while ((nl = buffer.indexOf("\n")) >= 0) {
       const line = buffer.slice(0, nl);
       buffer = buffer.slice(nl + 1);
-      try { events.push(JSON.parse(line)); } catch {}
+      if (line.startsWith("{")) events.push(JSON.parse(line));
     }
   });
   child.stderr.on("data", (d) => (err += d.toString()));
@@ -303,7 +304,8 @@ describe("WP-1306 A1: suspend, restart and resume keep the operation, provider r
       run = cliProcess(["operation", "run", spec, "-w", ws, "-s", "6", "-j"], { cwd: ws, home });
       // The suspend point: the operation document on disk says WAITING (the scheduler is sleeping out the 429).
       const opFile = path.join(read.tasksDir, "a1-op.json");
-      const onDisk = () => { try { return JSON.parse(fs.readFileSync(opFile, "utf-8")).operation as DurableOperationState; } catch { return undefined; } };
+      const onDisk = () => { const text = onlyCodes(["ENOENT"], () => fs.readFileSync(opFile, "utf-8"), undefined);
+    return text === undefined ? undefined : JSON.parse(text).operation as DurableOperationState; };
       await until(() => onDisk()?.status === "WAITING", () => `the operation to wait out the 429 (stderr so far: ${run!.io.err.slice(-300)})`);
       assert.equal(state.limited, 1, "exactly one submission was rate limited before the suspend");
       const waitingOnDisk = onDisk()!;

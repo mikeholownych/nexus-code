@@ -73,15 +73,15 @@ function startServer(repo: string, globals: string[] = [], prepareHome?: (home: 
         const message = JSON.parse(line);
         if (message?.jsonrpc !== "2.0") throw new Error("not JSON-RPC");
         responses.push(message);
-      } catch {
-        notJsonRpc.push(line.slice(0, 200));
+      } catch (error) {
+        notJsonRpc.push(`${String(error)}: ${line.slice(0, 200)}`);
       }
     }
   });
   const closed = new Promise<number | null>((resolve) => child.on("close", (code) => resolve((exitCode = code))));
   const write = (text: string) => void child.stdin!.write(text);
   const response = async (id: number) => {
-    await waitUntil(() => exitCode !== undefined || responses.some((message) => message.id === id), 150_000).catch(() => {});
+    await waitUntil(() => exitCode !== undefined || responses.some((message) => message.id === id), 150_000).catch((error) => { throw new Error(`no response to request ${id}; stderr: ${stderr.slice(-600)}`, { cause: error }); });
     const found = responses.find((message) => message.id === id);
     assert.ok(found, `no response to request ${id}; stderr: ${stderr.slice(-600)}`);
     return found;
@@ -318,7 +318,7 @@ test("SIGTERM to the server stops a verifier that ignores SIGTERM and removes th
     assert.ok(verifier.every(processGone) && running().length === 0, "the verifier and its sandbox are gone when the server exits");
     assert.deepEqual(client.responses.filter((message) => message.id === 700), [], "no verdict was made up for the stopped call");
   } finally {
-    if (exited === undefined) await client.close().catch(() => {});
+    if (exited === undefined) await client.close();
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });

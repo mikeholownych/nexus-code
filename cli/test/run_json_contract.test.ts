@@ -23,6 +23,7 @@ import { generateRunResultSchema, runResultLedgerProblem, runResultSchemaFile, R
 import { validate, type Schema } from "./helpers/json_schema.js";
 import { startGateway, makeRepo, makeHome, type Reply } from "./helpers/fixtures.js";
 import { mute } from "./helpers/capacity_fixture.js";
+import { expectCode } from "./helpers/expected_errors.js";
 
 const CLI_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const MANUAL = path.resolve(CLI_DIR, "..", "docs", "USER_MANUAL.md");
@@ -175,7 +176,7 @@ function runCli(home: string, args: string[], stdin?: string): Promise<CliRun> {
     child.on("error", reject);
     child.on("close", (code) => resolve({ code, stdout, stderr }));
     if (stdin !== undefined) {
-      child.stdin!.on("error", () => {}); // the child may exit (a usage error) before taking all of it
+      child.stdin!.on("error", (error) => expectCode(error, "EPIPE")); // the child may exit (a usage error) before taking all of it
       child.stdin!.end(stdin);
     }
   });

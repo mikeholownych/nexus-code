@@ -46,14 +46,10 @@ describe("WP-11: Decisive Multi-Actor System Journey & Lifecycle Qualification (
 
   afterEach(() => {
     for (const a of activeApps) {
-      try {
-        a.shutdown();
-      } catch {}
+      a.shutdown();
     }
     activeApps = [];
-    try {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    } catch {}
+    fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
   function createConfig(overrides: Partial<HarnessConfig> = {}): HarnessConfig {

@@ -2014,7 +2014,7 @@ test("#1573: a resolved merge of the integration branch is frozen, reviewed as w
   commitIn(p.integrationWorktree, "shared.txt", "theirs\n");
   commitIn(p.integrationWorktree, "extra.txt", "another unit\n");
   commitIn(prep.workspace, "shared.txt", "mine\n");
-  assert.throws(() => git(prep.workspace, [...AS_N, "merge", "-q", "--no-edit", p.integrationBranch]));
+  assert.throws(() => git(prep.workspace, [...AS_N, "merge", "-q", "--no-edit", p.integrationBranch]), { status: 1 });
   commitIn(prep.workspace, "shared.txt", "theirs and mine\n");
   const merged = ops.currentTip();
 

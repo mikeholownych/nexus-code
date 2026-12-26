@@ -161,10 +161,7 @@ ptyTest("diff output in the real TUI: every edit kind, resizing, review, workspa
     const events = lines(plan.env.NEXUS_RECORD_EVENTS);
     const commands = lines(plan.env.NEXUS_RECORD_COMMANDS);
     const metrics = path.join(EVIDENCE, "tui_diff.metrics.json");
-    let head = "unknown";
-    try {
-      head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
-    } catch {}
+    const head = execFileSync("git", ["rev-parse", "HEAD"], { cwd: ROOT, encoding: "utf8" }).trim();
     const summary = { ...r, scrollback_pages: undefined, depths: Object.fromEntries(Object.entries(r.depths).map(([k, v]: [string, any]) => [k, v.lines])) };
     fs.writeFileSync(metrics, JSON.stringify({ run: { id: randomUUID(), generatedAt: new Date().toISOString(), gitHead: head, tuiSha256: sha256(TUI), sidecarSha256: sha256(SIDECAR) }, ...summary }, null, 2) + "\n");
     fs.writeFileSync(path.join(EVIDENCE, "tui_diff.manifest.json"), JSON.stringify({ files: Object.fromEntries([plan.cast, plan.screens, metrics].map((f) => [path.basename(f), sha256(f)])) }, null, 2) + "\n");

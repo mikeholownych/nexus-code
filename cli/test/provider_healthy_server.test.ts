@@ -186,7 +186,7 @@ describe("D-20: safe probes may retry stale connections; inference POSTs do not"
       assert.equal(race.chats - before, 1);
       race.killAll = false;
       race.status503 = true;
-      await assert.rejects(client.chatCompletion(user, []));
+      await assert.rejects(client.chatCompletion(user, []), /Inference error \(HTTP 503\): \{"error":"unavailable"\}/);
       race.status503 = false;
       race.killAll = true;
       const afterProbe = race.chats;

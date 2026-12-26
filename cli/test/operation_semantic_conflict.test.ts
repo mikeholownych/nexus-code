@@ -24,6 +24,7 @@ import {
 } from "../src/core/operation_schema.js";
 import { validateOperationSpec } from "../src/operation_cli.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
+import { exitZero } from "./helpers/expected_errors.js";
 
 const cliDir = fileURLToPath(new URL("..", import.meta.url));
 
@@ -118,12 +119,7 @@ function conflictingExecutor(extra: (unitId: string, ctx: UnitRunContext) => Par
         await both;
         const work = WORK[unit.id];
         work.apply(ctx.workspace!);
-        try {
-          execFileSync("bash", ["-c", work.verifier], { cwd: ctx.workspace!, stdio: "ignore" });
-          alone[unit.id] = true;
-        } catch {
-          alone[unit.id] = false;
-        }
+        alone[unit.id] = exitZero(() => execFileSync("bash", ["-c", work.verifier], { cwd: ctx.workspace!, stdio: "ignore" }));
         return completed(work.verifier, extra(unit.id, ctx));
       },
     },

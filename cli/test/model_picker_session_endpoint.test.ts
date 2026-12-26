@@ -145,7 +145,7 @@ describe("D-11: the picker shows the endpoint the session uses", () => {
       const started = Date.now();
       const pending = buildCatalog(cfg({ endpoint: `${silent.url}/v1` }), { timeoutMs: 60_000, signal: controller.signal });
       setTimeout(() => controller.abort(), 100);
-      await pending.catch(() => {});
+      await pending;
       assert.ok(Date.now() - started < 3000, "cancelling returns promptly");
     } finally { await silent.close(); }
   });

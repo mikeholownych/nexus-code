@@ -67,21 +67,16 @@ describe("project .env allowlist", () => {
 
   test("TLS verification stays on after a project .env asks to disable it (ACC-TRUST-01)", async (t) => {
     let key: string, cert: string;
-    try {
-      const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tls-"));
-      execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path.join(dir, "k.pem"), "-out", path.join(dir, "c.pem"), "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
-      key = fs.readFileSync(path.join(dir, "k.pem"), "utf8");
-      cert = fs.readFileSync(path.join(dir, "c.pem"), "utf8");
-      fs.rmSync(dir, { recursive: true, force: true });
-    } catch {
-      t.skip("openssl unavailable");
-      return;
-    }
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-tls-"));
+    execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", path.join(dir, "k.pem"), "-out", path.join(dir, "c.pem"), "-days", "1", "-subj", "/CN=127.0.0.1"], { stdio: "ignore" });
+    key = fs.readFileSync(path.join(dir, "k.pem"), "utf8");
+    cert = fs.readFileSync(path.join(dir, "c.pem"), "utf8");
+    fs.rmSync(dir, { recursive: true, force: true });
     const server = https.createServer({ key, cert }, (_req, res) => res.end("ok"));
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
     try {
       const port = (server.address() as any).port;
-      await assert.rejects(fetch(`https://127.0.0.1:${port}/`), "a self-signed certificate must still be rejected");
+      await assert.rejects(fetch(`https://127.0.0.1:${port}/`), /^TypeError: fetch failed/, "a self-signed certificate must still be rejected");
     } finally {
       server.close();
     }

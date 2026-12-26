@@ -216,8 +216,8 @@ async function withLiveSidecar(
   } finally {
     await server.handleLine(JSON.stringify({ v: 1, type: "cancel" }));
     await server.idle();
-    await client.shutdown({ graceMs: 200 }).catch(() => {});
-    await lineQueue.catch(() => {});
+    await client.shutdown({ graceMs: 200 });
+    await lineQueue;
     clientToServer.destroy();
     serverToClient.destroy();
     stderr.destroy();

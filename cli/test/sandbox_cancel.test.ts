@@ -6,6 +6,7 @@ import { spawnSync } from "node:child_process";
 import { RustCoreBridge } from "../src/tools.js";
 import { isBwrapAvailable } from "../src/sandbox.js";
 import "./helpers/leak_guard.js";
+import { onlyCodes, signalIfAlive } from "./helpers/expected_errors.js";
 
 // Cancelling or timing out a sandboxed run_command must end the whole sandbox, in both modes. The runner kills by
 // process group, so a sandbox that leaves its group (bwrap --new-session) survives. Survivors are found by pid:
@@ -20,7 +21,7 @@ const NAP = 100_000 + process.pid;
 function bwrapPids(root: string): Set<number> {
   const out = spawnSync("pgrep", ["-x", "bwrap"], { encoding: "utf8" }).stdout;
   const mine = out.split("\n").filter(Boolean).map(Number).filter((pid) => {
-    try { return fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(root); } catch { return false; } // gone already
+    return onlyCodes(["ENOENT", "ESRCH", "EACCES"], () => fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").includes(root), false); // gone already
   });
   return new Set(mine);
 }
@@ -38,7 +39,7 @@ async function sleepSurvivors(before: Set<number>): Promise<number[]> {
     if (!extra.length) return [];
     await new Promise((r) => setTimeout(r, 100));
   }
-  for (const pid of extra) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } }
+  for (const pid of extra) { signalIfAlive(pid, "SIGKILL"); }
   return extra;
 }
 
@@ -49,7 +50,7 @@ async function survivors(before: Set<number>, root: string): Promise<number[]> {
     if (!extra.length) return [];
     await new Promise((r) => setTimeout(r, 100));
   }
-  for (const pid of extra) { try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ } } // do not leak from a failing test
+  for (const pid of extra) { signalIfAlive(pid, "SIGKILL"); } // do not leak from a failing test
   return extra;
 }
 

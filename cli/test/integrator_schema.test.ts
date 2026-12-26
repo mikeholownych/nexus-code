@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { execFileSync } from "node:child_process";
 import { validate } from "./helpers/json_schema.js";
 import { parseRegistration } from "../src/core/integrator_registration.js";
+import { expectError } from "./helpers/expected_errors.js";
 
 test("published integrator schemas, fixtures and version ledgers match the generator", () => {
   execFileSync(process.execPath, ["scripts/gen_integrator_schema.mjs", "--check"]);
@@ -29,7 +30,7 @@ test("registration limits agree with the strict reader", () => {
     ...[999, 1000, 600000, 600001, 4000.5].map(decision_deadline_ms => [{ ...good, decision_deadline_ms }])]) {
     const text = JSON.stringify({ version: 1, integrators: row });
     let accepted = true;
-    try { parseRegistration(Buffer.from(text)); } catch { accepted = false; }
+    try { parseRegistration(Buffer.from(text)); } catch (error) { expectError(error, /Invalid (integrator|registration file)/); accepted = false; }
     assert.equal(validate(JSON.parse(text), schema).length === 0, accepted, text);
   }
 });

@@ -346,7 +346,7 @@ test("failed and interrupted inference manifest states remain unknown rather tha
     getEffectiveTools: () => [], effectiveLimits: () => ({ contextLimit: 1024 }), getContextReserves: () => ({ completion: 64, toolResponse: 32 }),
     persistProgress: () => true,
   });
-  await assert.rejects(agent.submitGuardingLength({ step: 1, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { throw new Error("connection dropped"); }));
+  await assert.rejects(agent.submitGuardingLength({ step: 1, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { throw new Error("connection dropped"); }), /connection dropped/);
   assert.equal(agent.getInferenceContextManifests()[0].status, "unknown_effect");
 
   const persistenceBlocked: any = Object.create(AutonomousAgent.prototype);
@@ -357,7 +357,7 @@ test("failed and interrupted inference manifest states remain unknown rather tha
     persistProgress: () => false,
   });
   let dispatched = false;
-  await assert.rejects(persistenceBlocked.submitGuardingLength({ step: 2, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { dispatched = true; }));
+  await assert.rejects(persistenceBlocked.submitGuardingLength({ step: 2, cutAfterMs: 0 }, [{ role: "user", content: "task" }], async () => { dispatched = true; }), /Inference context could not be recorded before dispatch; the request/);
   assert.equal(dispatched, false, "the provider is not called when a configured durable sink refuses the pre-dispatch manifest");
   assert.equal(persistenceBlocked.getInferenceContextManifests()[0].status, "not_dispatched");
 

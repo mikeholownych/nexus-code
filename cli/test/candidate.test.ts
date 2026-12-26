@@ -246,7 +246,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
     }) as typeof fs;
 
     try {
-      assert.throws(() => resolveFileCandidateDetails(targetFile, raceFs));
+      assert.throws(() => resolveFileCandidateDetails(targetFile, raceFs), { code: "ELOOP" });
       assert.strictEqual(replaced, true, "Fixture must replace the path after lstat and before the open");
     } finally {
       fs.rmSync(targetFile, { force: true });
@@ -283,7 +283,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
     }) as typeof fs;
 
     try {
-      assert.throws(() => openCandidateDirectory(childDirectory, rootDirectory.fd, "directory-race", raceFs));
+      assert.throws(() => openCandidateDirectory(childDirectory, rootDirectory.fd, "directory-race", raceFs), { code: "ENOTDIR" });
       assert.strictEqual(replaced, true, "Fixture must swap the directory after lstat and before open");
       assert.strictEqual(fs.lstatSync(childDirectory).isSymbolicLink(), true);
     } finally {
@@ -743,9 +743,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
       assert.strictEqual(fs.existsSync(path.join(rootGit, "src", "verified_feat.ts")), true);
     } finally {
       // Reset root repo commit back 1 commit to keep repo clean
-      try {
-        execFileSync("git", ["reset", "--hard", "HEAD~1"], { cwd: rootGit, stdio: "ignore" });
-      } catch {}
+      execFileSync("git", ["reset", "--hard", "HEAD~1"], { cwd: rootGit, stdio: "ignore" });
       worktreeManager.discardWorktree(wt.taskId);
     }
   });
@@ -891,11 +889,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
       assert.notStrictEqual(regularFileId.candidateId, symlinkId.candidateId, "Replacing symlink with file must alter candidateId");
       assert.strictEqual(regularFileId.trackedChanges[0].mode, "100644");
     } finally {
-      try {
-        if (fs.existsSync(targetFile) || fs.lstatSync(targetFile).isSymbolicLink()) {
-          fs.unlinkSync(targetFile);
-        }
-      } catch {}
+      fs.rmSync(targetFile, { force: true });
       fs.writeFileSync(targetFile, origContent);
     }
   });
@@ -958,11 +952,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
       assert.notStrictEqual(idRegular.candidateId, idB.candidateId, "Regular file and symlink must have distinct structural identities");
       assert.strictEqual(idRegular.untrackedFiles[0].mode, "100644");
     } finally {
-      try {
-        if (fs.existsSync(testSymlinkPath) || fs.lstatSync(testSymlinkPath).isSymbolicLink()) {
-          fs.unlinkSync(testSymlinkPath);
-        }
-      } catch {}
+      fs.rmSync(testSymlinkPath, { force: true });
     }
   });
 
@@ -990,10 +980,8 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
       const idReverted = tracker.computeCandidateIdentitySync(rootGit);
       assert.strictEqual(idReverted.candidateId, idNonExec.candidateId, "chmod -x must restore original candidateId");
     } finally {
-      try {
-        execFileSync("git", ["rm", "-f", "src/run_script.sh"], { cwd: rootGit, stdio: "ignore" });
-        execFileSync("git", ["commit", "-m", "cleanup script"], { cwd: rootGit, stdio: "ignore" });
-      } catch {}
+      execFileSync("git", ["rm", "-f", "src/run_script.sh"], { cwd: rootGit, stdio: "ignore" });
+      execFileSync("git", ["commit", "-m", "cleanup script"], { cwd: rootGit, stdio: "ignore" });
     }
   });
 
@@ -1022,7 +1010,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
       const id3 = tracker.computeCandidateIdentitySync(nonGitWorkspace);
       assert.notStrictEqual(id2.candidateId, id3.candidateId, "Replacing symlink with regular file in non-git must alter candidateId");
     } finally {
-      try { fs.unlinkSync(symPath); } catch {}
+      fs.rmSync(symPath, { force: true });
     }
   });
 
