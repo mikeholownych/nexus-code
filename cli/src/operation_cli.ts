@@ -318,6 +318,9 @@ export function validateOperationSpec(spec: unknown): asserts spec is OperationS
   for (const unit of s.units) {
     if (!unit || typeof unit !== "object" || Array.isArray(unit)) throw new OperationSpecError("each work unit must be an object");
     if (typeof unit.id !== "string" || !unit.id) throw new OperationSpecError("each work unit needs a non-empty 'id'");
+    // Lone surrogates all encode to U+FFFD, so two such IDs would hash to one branch and worktree name.
+    if (Buffer.from(unit.id, "utf8").toString("utf8") !== unit.id) throw new OperationSpecError("unit ID is not well-formed Unicode; rename the unit");
+    if (unit.id === "__proto__") throw new OperationSpecError("unit ID '__proto__' is not supported; rename the unit");
     rejectUnknown(`unit '${unit.id}'`, unit, UNIT_KEYS);
     if (unitIds.has(unit.id)) throw new OperationSpecError(`duplicate work unit id '${unit.id}'`);
     unitIds.add(unit.id);
@@ -811,7 +814,8 @@ export function registerOperationCommands(program: Command): void {
     .action(operationAction(async (id: string | undefined, options: OperationOptions) => {
       const workspace = path.resolve(options.workspace ?? process.cwd());
       const store = new OperationStore(workspace);
-      if (id?.startsWith("goal-") && !options.dag && !options.replay) {
+      const isGoal = (state: DurableOperationState) => isGoalOperation(state) || Boolean(store.loadGoalJournal(state.id));
+      if (id && !options.dag && !options.replay && isGoal(store.loadForInspection(id))) {
         const { GoalOrchestrator } = await import("./goal.js");
         const { renderGoal } = await import("./goal_command.js");
         const result = new GoalOrchestrator(buildConfig(options)).results(id);
@@ -859,10 +863,11 @@ export function registerOperationCommands(program: Command): void {
       // A record whose driver is not provably alive is shown as drive would leave it: PAUSED, with the reason.
       const ops = (id ? [store.loadForInspection(id)] : store.listForInspection()).map((state) => withDerivedPause(state));
       const goalViews = new Map<string, import("./goal.js").GoalResult>();
-      if (ops.some(state => state.id.startsWith("goal-"))) {
+      const goalStates = ops.filter(isGoal);
+      if (goalStates.length) {
         const { GoalOrchestrator } = await import("./goal.js");
         const goals = new GoalOrchestrator(buildConfig(options));
-        for (const state of ops) if (state.id.startsWith("goal-")) goalViews.set(state.id, goals.results(state.id));
+        for (const state of goalStates) goalViews.set(state.id, goals.results(state.id));
       }
       if (options.json) return void console.log(JSON.stringify(ops.map((state) => ({
         ...state,

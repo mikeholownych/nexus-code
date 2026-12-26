@@ -48,6 +48,16 @@ When Nexus Code initializes, it launches each configured MCP server process over
 - **Dynamic Tool Dispatch**: When the model invokes an MCP tool, Nexus Code serializes arguments, executes `tools/call` over JSON-RPC, and returns the response directly into context.
 - **Graceful Teardown**: Background MCP processes receive `SIGTERM` and close stdio when Nexus Code shuts down, preventing dangling zombie processes.
 
+### Large servers are offered on demand
+
+Each tool offered to the model is sent with every request. When the definitions of all connected MCP tools together take more than a tenth of the context window, Nexus stops sending them and lists each server's tool names in the `enable_tools` tool instead, as the group `mcp:<server>`. A server's tools are offered, for the rest of the conversation, once:
+
+- the model enables its group with `enable_tools`,
+- your request names the server ("find the open bugs in Tracker" for a server called `tracker`), or
+- the model calls one of its tools directly.
+
+Below that size every tool is offered from the start. A subagent whose tool list leaves out `enable_tools` is always offered the MCP tools on its list. `/mcp` shows every connected tool either way.
+
 ---
 
 ## 3. Managing MCP in Nexus Code

@@ -604,7 +604,10 @@ export class GoalOrchestrator {
     let current = operation;
     for (let cycle = 0; cycle < 256; cycle++) {
       if (this.options.signal?.aborted) break;
-      if (current.status === "CANCELLED" || current.status === "COMPLETE" || current.status === "PAUSED") break;
+      // An explicit resume carries a `prepare` that releases the pause under the operation lock, so its first cycle must
+      // reach the driver. A pause raised while driving still ends the loop below.
+      const releasesPause = cycle === 0 && extras.prepare !== undefined;
+      if (current.status === "CANCELLED" || current.status === "COMPLETE" || (current.status === "PAUSED" && !releasesPause)) break;
       if (runtime) {
         const progress = this.loadProgress(operation.id);
         if (progress?.status === "ACTIVE" && progress.retryAuthorized) {
