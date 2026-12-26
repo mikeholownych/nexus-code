@@ -2118,6 +2118,10 @@ export class RustCoreBridge {
     // execute through the host shell environment.
     let clampedNotice = "";
     let commandSandboxCleanup: (() => void) | undefined;
+    if (toolName === "run_command" && args.background &&
+        (args.pty || typeof args.service_name !== "string" || !args.service_name.trim())) {
+      return { success: false, output: "", error: "Background commands require a nonblank service_name and cannot use PTY." };
+    }
     if (toolName === "run_command") {
       if (hasChildMemoryContext() && (this.sandbox === undefined || this.sandbox === false || this.sandbox === "none")) {
         return { success: false, output: "", error: "Child memory isolation requires an enforcing command sandbox; run_command was refused." };
@@ -2274,13 +2278,16 @@ export class RustCoreBridge {
     }
 
     const applyNotice = (res: ExecutionResult): ExecutionResult => {
-      if (clampedNotice && !res.output?.includes("[Notice: timeout_secs clamped")) {
-        return {
-          ...res,
-          output: clampedNotice + (res.output || ""),
-        };
-      }
-      return res;
+      if (!clampedNotice) return res;
+      try {
+        const parsed = JSON.parse(res.output || "");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (!JSON.stringify(parsed).includes("[Notice: timeout_secs clamped")) parsed.timeout_notice = clampedNotice.trimEnd();
+          return { ...res, output: JSON.stringify(parsed) };
+        }
+      } catch {}
+      if (res.output?.includes("[Notice: timeout_secs clamped")) return res;
+      return { ...res, output: clampedNotice + (res.output || "") };
     };
 
     // V132-12: Common optimistic concurrency & advisory claim guard across all file-mutation tools.

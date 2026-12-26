@@ -2798,8 +2798,11 @@
               "type": "string"
             },
             "format": {
-              "description": "\"diff\": colour unified-diff lines.",
-              "const": "diff"
+              "description": "\"diff\": colour unified-diff lines. \"diff_truncated\": the same, cut at the output limit.",
+              "enum": [
+                "diff",
+                "diff_truncated"
+              ]
             },
             "id": {
               "type": "string"

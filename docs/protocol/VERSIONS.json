@@ -148,5 +148,10 @@
     "protocol": 1,
     "schemaSha256": "bb9a6280e8117fe2e28ee7f08cf0346c32fc4bae5e61975a7616effce1fed069",
     "note": "Combine additive goal progress and opaque destination identity fields from the release branch; protocol remains v1."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "68ef3eb803dc5b6227aa784f783c4a5483f58fa80ed477a729f07ce80cf3dc21",
+    "note": "slash.result.format gains the value diff_truncated: unified-diff output cut at the output limit. Additive, so the version stays 1: a client that does not know the value shows the output without diff colouring."
   }
 ]

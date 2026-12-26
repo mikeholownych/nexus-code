@@ -21,7 +21,8 @@ if find "$TMP/nexus" -type l -print -quit | grep -q .; then
 fi
 NEXUS="$TMP/nexus/bin/nexus"
 VERSION=$(cat "$TMP/nexus/VERSION")
-"$NEXUS" --version | grep -F "${VERSION#v}" >/dev/null
+REPORTED_VERSION=$("$NEXUS" --version)
+[ "${REPORTED_VERSION%%[[:space:]]*}" = "${VERSION#v}" ]
 "$NEXUS" --help >/dev/null
 set +e
 mkdir -p "$TMP/doctor-home"

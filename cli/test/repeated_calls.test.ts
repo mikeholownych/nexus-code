@@ -476,3 +476,68 @@ describe("duplicate read guard: a read of something that changed is a new read",
     assert.equal(asked(guard, call("2", "read_file", { path: "c.txt" })), undefined);
   });
 });
+
+test("failed reservations release only their own concurrent call", () => {
+  const guard = new DuplicateReads();
+  const read = (id: string, path: string) => ({ id, type: "function" as const, function: { name: "read_file", arguments: JSON.stringify({ path }) } });
+  const first = read("first", "a"), second = read("second", "b");
+  assert.equal(guard.before(first), undefined);
+  assert.equal(guard.before(second), undefined);
+  guard.failed(first);
+  assert.equal(guard.before(read("retry", "a")), undefined);
+  assert.match(guard.before(read("repeat", "b"))!, /Duplicate/);
+  guard.failed(first);
+  assert.match(guard.before(read("again", "a"))!, /Duplicate/);
+});
+
+test("batch reservations settle using individual delivery evidence", () => {
+  const guard = new DuplicateReads();
+  const call = (id: string) => ({ id, type: "function" as const, function: { name: "batch_read", arguments: '{"paths":["a","b"]}' } });
+  const file = (path: string, success: boolean) => ({ path, success, content: "    1 | text" });
+  for (const files of [[file("a", false), file("b", false)], [file("a", true), file("b", false)], [file("a", true)], [file("b", true), file("a", true)]]) {
+    guard.reset();
+    assert.equal(guard.before(call("first")), undefined);
+    guard.settle(call("first"), true, JSON.stringify({ files }));
+    assert.equal(guard.before(call("retry")), undefined);
+  }
+  guard.reset();
+  guard.before(call("first"));
+  guard.settle(call("first"), true, JSON.stringify({ files: [file("a", true), file("b", true)] }));
+  assert.match(guard.before(call("retry"))!, /Duplicate/);
+});
+
+test("dispatch releases only the failed invocation and retries partial batches", async () => {
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-dispatch-"));
+  try {
+    fs.writeFileSync(path.join(workspace, "a"), "a");
+    fs.writeFileSync(path.join(workspace, "b"), "b");
+    const guard = new DuplicateReads();
+    const read = (id: string, file: string) => ({ id, type: "function" as const, function: { name: "read_file", arguments: JSON.stringify({ path: file }) } });
+    const batch = (id: string) => ({ id, type: "function" as const, function: { name: "batch_read", arguments: '{"paths":["a","b"]}' } });
+    const failure = new Error("dispatch failed");
+    let result: any = failure;
+    const agent = Object.assign(Object.create(AutonomousAgent.prototype), {
+      duplicateReads: guard, turnStartState: "known", config: { workspace },
+      memoryToolObservationPaths: new Map(),
+      workspaceStateIdentity: () => "state",
+      safeStartTraceSpan: () => undefined, safeEndTraceSpan: () => {},
+      dispatchToolCallImpl: async () => {
+        if (result instanceof Error) throw result;
+        return { shouldExit: false, receipt: { success: true, output: JSON.stringify(result) } };
+      },
+    });
+    const dispatch = (call: ReturnType<typeof read>) => agent.dispatchToolCall(call, 1);
+    assert.equal(guard.before(read("other", "b"), () => readFingerprint(read("other", "b"), workspace, () => "state")), undefined);
+    await assert.rejects(dispatch(read("failed", "a")), (error: unknown) => error === failure);
+    result = {};
+    assert.equal((await dispatch(read("retry", "a"))).receipt.success, true);
+    const other = read("other-retry", "b");
+    assert.match(guard.before(other, () => readFingerprint(other, workspace, () => "state"))!, /Duplicate/);
+    guard.reset();
+    result = { files: [{ path: "a", success: true, content: "a" }, { path: "b", success: false }] };
+    await dispatch(batch("partial"));
+    result = { files: [{ path: "a", success: true, content: "a" }, { path: "b", success: true, content: "b" }] };
+    assert.equal((await dispatch(batch("retry-batch"))).receipt.success, true);
+    assert.equal((await dispatch(batch("duplicate"))).receipt.success, false);
+  } finally { fs.rmSync(workspace, { recursive: true, force: true }); }
+});

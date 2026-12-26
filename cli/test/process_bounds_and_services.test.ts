@@ -100,6 +100,11 @@ describe("process bounds, read caps, and background services", { skip: resolveCo
     try {
       const result = await bridge.executeTool("run_command", { command: "echo 'bounded'", timeout_secs: 5000 });
       assert.equal(result.success, true);
+      const parsed = JSON.parse(result.output);
+      assert.equal(parsed.exit_code, 0);
+      assert.equal(parsed.timed_out, false);
+      assert.match(parsed.timeout_notice, /timeout_secs clamped/);
+      assert.equal(JSON.stringify(parsed).split("Notice: timeout_secs clamped").length - 1, 1);
       assert.ok(
         result.output.includes("[Notice: timeout_secs clamped from 5000 to 1800 (NEXUS_MAX_TOOL_TIMEOUT_SECS)]"),
         `Expected clamp notice in output, got: ${result.output}`
@@ -216,7 +221,7 @@ test("persistent worker reaps background children and rejects cancellation after
       send(id, "run_command", {
         command: `echo $$ > child-${id} && exec sleep 0.6`,
         background: true,
-        service_name: id % 2 ? `finite-${id}` : undefined,
+        service_name: `finite-${id}`,
       });
       const { result } = await receive();
       assert.equal(result.exit_code, 0);
@@ -236,4 +241,16 @@ test("persistent worker reaps background children and rejects cancellation after
     fs.rmSync(repo, { recursive: true, force: true });
     assert.equal(code, 0);
   }
+});
+
+test("background requests reject blank names and PTY before execution", async () => {
+  const repo = makeRepo();
+  const bridge = new RustCoreBridge(repo);
+  try {
+    for (const options of [{}, { service_name: " " }, { service_name: "named", pty: true }]) {
+      const result = await bridge.executeTool("run_command", { command: "touch marker", background: true, ...options });
+      assert.equal(result.success, false);
+      assert.equal(fs.existsSync(path.join(repo, "marker")), false);
+    }
+  } finally { bridge.shutdown(); fs.rmSync(repo, { recursive: true, force: true }); }
 });

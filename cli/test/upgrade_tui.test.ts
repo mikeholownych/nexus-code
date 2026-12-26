@@ -63,7 +63,7 @@ describe("TUI /upgrade slash command and deliberate confirmation interaction", (
     fs.chmodSync(path.join(pkgStage, "lib", "core", "nexus-tui"), 0o755);
     fs.writeFileSync(path.join(pkgStage, "lib", "cli", "package.json"), JSON.stringify({ name:"nexus-code", version:"1.0.0" }));
     fs.writeFileSync(path.join(pkgStage, "lib", "cli", "dist", "index.js"), "// dist entry\n");
-    fs.writeFileSync(path.join(pkgStage,"compatibility.json"),JSON.stringify(generateCompatibilityMetadata("v1.0.0","fixture-digest")));
+    fs.writeFileSync(path.join(pkgStage,"compatibility.json"),JSON.stringify(generateCompatibilityMetadata("v1.0.0","0123456789abcdef0123456789abcdef01234567")));
 
     execSync(`tar -C "${path.join(tmpRoot, "stage")}" -czf "${path.join(archiveDir, archiveName)}" nexus`);
     const archiveSum = computeSha256(path.join(archiveDir, archiveName));
@@ -155,7 +155,7 @@ describe("TUI /upgrade slash command and deliberate confirmation interaction", (
   it("exercises deliberate approval interaction when executing /upgrade in TUI", async () => {
     // Setup mock packaged installation
     const prefix = path.join(tmpRoot, "pkg-prefix");
-    const oldVersion = "v0.1.0-alpha.2";
+    const oldVersion = "v0.9.0";
     const verDir = path.join(prefix, "lib", "nexus", oldVersion);
     const binDir = path.join(prefix, "bin");
     fs.mkdirSync(path.join(verDir, "bin"), { recursive: true });
@@ -167,10 +167,10 @@ describe("TUI /upgrade slash command and deliberate confirmation interaction", (
     const oldBin = path.join(verDir, "bin", "nexus");
     fs.writeFileSync(oldBin, `#!/bin/sh\necho "nexus ${oldVersion}"\n`);
     fs.chmodSync(oldBin, 0o755);
-    fs.writeFileSync(path.join(verDir,"lib/cli/package.json"), JSON.stringify({ name:"nexus-code", version:"0.1.0-alpha.2" }));
+    fs.writeFileSync(path.join(verDir,"lib/cli/package.json"), JSON.stringify({ name:"nexus-code", version:"0.9.0" }));
     fs.writeFileSync(path.join(verDir,"lib/cli/dist/index.js"), "// dist entry\n");
-    fs.writeFileSync(path.join(verDir,"lib/core/harness-core"), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "harness-core 0.1.0-alpha.2"; exit 0; fi\nexit 0\n', {mode:0o755});
-    fs.writeFileSync(path.join(verDir,"lib/core/nexus-tui"), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "nexus-tui 0.1.0-alpha.2"; exit 0; fi\necho "NEXUS"\nexit 0\n', {mode:0o755});
+    fs.writeFileSync(path.join(verDir,"lib/core/harness-core"), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "harness-core 0.9.0"; exit 0; fi\nexit 0\n', {mode:0o755});
+    fs.writeFileSync(path.join(verDir,"lib/core/nexus-tui"), '#!/bin/sh\nif [ "$1" = "--version" ]; then echo "nexus-tui 0.9.0"; exit 0; fi\necho "NEXUS"\nexit 0\n', {mode:0o755});
     fs.symlinkSync(oldBin, path.join(binDir, "nexus"));
 
     const prevHome = process.env.NEXUS_HOME;
@@ -224,7 +224,7 @@ describe("TUI /upgrade slash command and deliberate confirmation interaction", (
 
   it("leaves installation untouched when deliberate approval is declined in TUI", async () => {
     const prefix = path.join(tmpRoot, "pkg-declined");
-    const oldVersion = "v0.1.0-alpha.2";
+    const oldVersion = "v0.9.0";
     const verDir = path.join(prefix, "lib", "nexus", oldVersion);
     const binDir = path.join(prefix, "bin");
     fs.mkdirSync(path.join(verDir, "bin"), { recursive: true });

@@ -36,7 +36,7 @@ import { safeOperatorText } from "../protocol.js";
 import { TurnEvidence, TurnReason } from "./turn.js";
 import { DEFAULT_REPEATED_CALL_HARD, DEFAULT_REPEATED_CALL_SOFT, judgeRepeatedCalls, makeCallRecord, pushCall, repeatedCallHistory, type CallClass, type CallRecord } from "./repeated_calls.js";
 import pc from "picocolors";
-import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, stepPosition, triggerNotification } from "./agent_support.js";
+import { ConfirmHandler, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, recoveryDenialMessage, notExecutedMessage, observationPresence, unreacquiredRemovals, STEP_NOTICE, CUT_NOTICE, truncatedReplyNotice, harnessNoteMessage, READ_ONLY_TOOLS, foldVoluminousOutput, withObservationDelivery, stepPosition, triggerNotification } from "./agent_support.js";
 import type { AutonomousAgent } from "../agent.js";
 import { HookLifecycleDeniedError } from "./hooks.js";
 import { humanRequirementForEffect } from "./policy_runtime.js";
@@ -1353,12 +1353,13 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
               content += formatDiagnosticHints(diags);
             }
           }
-          this.messages.push(replayTool({
+          const displayed = item.toolName === "run_command" || item.toolName === "run_tests" ? foldVoluminousOutput(content) : content;
+          this.messages.push(replayTool(withObservationDelivery({
             role: "tool",
             tool_call_id: item.call.id,
             name: item.toolName,
-            content: item.receipt.success ? this.toolResultContent(item.call, content, currentStep, maxTotalSteps) : content,
-          }, item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
+            content: item.receipt.success ? this.toolResultContent(item.call, displayed, currentStep, maxTotalSteps) : displayed,
+          }, displayed === content), item.receipt.status === "DENIED" ? "denied" : item.receipt.success ? "completed" : "failed"));
         }
         this.persistProgress({ messages: true });
         if (reservation.exhausted && !persistenceFailure) stopForToolBudget();
@@ -1464,21 +1465,24 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
           ? receipt.output
           : `Error executing ${toolName}: ${receipt.error || "Unknown error"}`;
 
+        let deliveryComplete = true;
         if (toolName === "run_command" || toolName === "run_tests") {
           const combined = (receipt.output || "") + "\n" + (receipt.error || "");
           const diags = extractCompilerDiagnostics(combined);
           if (diags.length > 0) {
             finalContent += formatDiagnosticHints(diags);
           }
-          finalContent = foldVoluminousOutput(finalContent);
+          const folded = foldVoluminousOutput(finalContent);
+          deliveryComplete = deliveryComplete && folded === finalContent;
+          finalContent = folded;
         }
 
-        this.messages.push(replayTool({
+        this.messages.push(replayTool(withObservationDelivery({
           role: "tool",
           tool_call_id: call.id,
           name: toolName,
           content: receipt.success ? this.toolResultContent(call, finalContent, currentStep, maxTotalSteps) : finalContent,
-        }, receipt.status === "DENIED" ? "denied" : receipt.success ? "completed" : "failed"));
+        }, deliveryComplete), receipt.status === "DENIED" ? "denied" : receipt.success ? "completed" : "failed"));
         this.persistProgress({ messages: true });
 
         if (this.objectiveBudgetPersistenceFailure) {

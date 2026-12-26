@@ -415,15 +415,13 @@ const TRANSIENT = /\b(ECONNREFUSED|ECONNRESET|ETIMEDOUT|EAI_AGAIN|EHOSTUNREACH|E
  * Pipe and PTY both use `exit_code: null` for a signal. That is a failure unless the run timed out.
  */
 export function commandResult(success: boolean, text: string): { success: boolean; timedOut: boolean } {
-  if (!success || !text.trimStart().startsWith("{")) return { success, timedOut: false };
+  if (!text.trimStart().startsWith("{")) return { success, timedOut: false };
   try {
     const parsed = JSON.parse(text);
-    if (parsed && typeof parsed === "object" && "exit_code" in parsed) {
-      const code = parsed.exit_code;
-      if (code === null || typeof code === "number") {
-        const timedOut = parsed.timed_out === true;
-        return { success: typeof code === "number" && code === 0 && !timedOut, timedOut };
-      }
+    if (parsed && typeof parsed === "object") {
+      const timedOut = parsed.timed_out === true;
+      if (timedOut || parsed.cancelled === true) return { success: false, timedOut };
+      if ("exit_code" in parsed) return { success: success && parsed.exit_code === 0, timedOut };
     }
   } catch {}
   return { success, timedOut: false };

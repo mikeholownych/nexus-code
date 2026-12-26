@@ -321,3 +321,16 @@ describe("the ledger carries tracking", () => {
     assert.equal(ledger.verification[ledger.verification.length - 1].n, 60, "last attempt is n=60");
   });
 });
+
+test("command evidence preserves timeout, cancellation and exit status", async () => {
+  const { commandResult } = await import("../src/core/execution_tracking.js");
+  for (const [result, success, timedOut] of [
+    [{ exit_code: null, timed_out: true }, false, true],
+    [{ exit_code: null, signal: 15 }, false, false],
+    [{ exit_code: 0, cancelled: true }, false, false],
+    [{ exit_code: 23, timeout_notice: "clamped" }, false, false],
+    [{ exit_code: 0 }, true, false],
+  ] as const) assert.deepEqual(commandResult(true, JSON.stringify(result)), { success, timedOut });
+  assert.deepEqual(commandResult(true, '{"timed_out":true}'), { success: false, timedOut: true });
+  assert.deepEqual(commandResult(true, '{"files":[]}'), { success: true, timedOut: false });
+});

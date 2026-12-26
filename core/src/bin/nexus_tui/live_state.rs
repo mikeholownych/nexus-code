@@ -90,6 +90,8 @@ pub enum Entry {
         success: bool,
         text: String,
         diff: bool,
+        /// The sidecar clipped the workspace diff for transport.
+        truncated: bool,
     },
     /// A quiet informational line from the sidecar or the view.
     Info(String),
@@ -1193,6 +1195,7 @@ impl LiveState {
             success,
             text: message,
             diff: false,
+            truncated: false,
         });
     }
 
@@ -2080,11 +2083,13 @@ impl LiveState {
                     self.transcript.push(Entry::Info(output));
                     self.session_saved = true;
                 } else if !output.is_empty() || !success {
-                    let diff = format.as_deref() == Some("diff");
+                    let truncated = format.as_deref() == Some("diff_truncated");
+                    let diff = truncated || format.as_deref() == Some("diff");
                     self.transcript.push(Entry::Output {
                         success,
                         text: output,
                         diff,
+                        truncated,
                     });
                     if diff && success {
                         self.last_reviewable = Some(self.transcript.len() - 1);
@@ -2273,6 +2278,7 @@ impl LiveState {
                     success,
                     text: message,
                     diff: false,
+                    truncated: false,
                 });
             }
             Event::Unknown => {}
@@ -3420,6 +3426,7 @@ impl LiveState {
             success: true,
             text,
             diff: false,
+            truncated: false,
         });
     }
 
@@ -4000,10 +4007,12 @@ impl LiveState {
             _ => (DiffViewMode::Unified, false),
         };
         match &self.transcript[index] {
-            Entry::Output { text, .. } => {
+            Entry::Output {
+                text, truncated, ..
+            } => {
                 let patch = diff_view::parse(text);
-                let limit = patch.truncated.as_ref().map(|_| {
-                    "Output limit reached: this is the beginning of the diff. Run `git diff` in the workspace for all of it.".to_string()
+                let limit = truncated.then(|| {
+                    "Output limit reached: this is the beginning of the diff. Inspect the workspace for the rest.".to_string()
                 });
                 let mut content = ReviewContent::new(patch, limit);
                 if compact_context {
@@ -6924,7 +6933,8 @@ mod tests {
             Some(&Entry::Output {
                 success: true,
                 text: "-a\n+b".into(),
-                diff: true
+                diff: true,
+                truncated: false
             })
         );
         assert_eq!(state.pending, None);
@@ -7021,7 +7031,8 @@ mod tests {
             vec![Entry::Output {
                 success: true,
                 text: "Conversation context reset.".into(),
-                diff: false
+                diff: false,
+                truncated: false
             }]
         );
         state.apply(ev(IDLE_STATE));
