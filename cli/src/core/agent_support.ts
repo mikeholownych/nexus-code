@@ -692,8 +692,8 @@ function foldStream(text: string, maxChars: number): string {
  */
 export function foldCommandResult(content: string, maxChars: number = 4000): string {
   if (content.length <= maxChars) return content;
-  let parsed: any;
-  try { parsed = JSON.parse(content); } catch { parsed = undefined; }
+  let parsed: { stdout?: unknown; stderr?: unknown } | null = null;
+  try { parsed = JSON.parse(content); } catch { /* not JSON: folded as plain text below */ }
   if (!parsed || typeof parsed.stdout !== "string") return foldVoluminousOutput(content, 60, maxChars);
   const stderr = typeof parsed.stderr === "string" ? parsed.stderr : "";
   const half = Math.floor(maxChars / 2);
