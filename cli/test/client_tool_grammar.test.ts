@@ -91,10 +91,12 @@ test("client enables vLLM strict mode for allowlisted tool schemas", async () =>
     await client.chatCompletion([{ role: "user", content: "read it" }], [readFileTool, unrelatedTool] as any);
   });
 
-  const sentReadFile = sent.tools.find((tool: any) => tool.function.name === "read_file");
-  const sentUnrelated = sent.tools.find((tool: any) => tool.function.name === "other_tool");
-  assert.equal(sentReadFile?.function.strict, true);
-  assert.equal(sentUnrelated?.function.strict, undefined, "unregistered schemas must not be opted into strict mode");
+  const readFile = sent.tools.find((tool: any) => tool.function.name === "read_file");
+  const unrelated = sent.tools.find((tool: any) => tool.function.name === "other_tool");
+  assert.ok(readFile, "the allowlisted read_file tool is sent");
+  assert.ok(unrelated, "the unregistered other_tool is sent");
+  assert.equal(readFile.function.strict, true);
+  assert.equal(unrelated.function.strict, undefined, "unregistered schemas must not be opted into strict mode");
   assert.equal("response_format" in sent, false, "tool arguments must not be constrained by response-level format");
   assert.equal(versionRequests, 1);
   assert.equal((readFileTool.function as any).strict, undefined, "provider adaptation must not mutate registered schemas");

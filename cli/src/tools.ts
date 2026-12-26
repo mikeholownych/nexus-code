@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { realpathAllowingMissing } from "./core/socket_files.js";
+import { isPathWithin } from "./path_within.js";
 import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
@@ -901,6 +903,20 @@ function warnIfCommandsAreUnsandboxed(sandbox: boolean | string, readOnly: boole
   console.error("nexus: command execution is not sandboxed. Pass --sandbox auto, bwrap, or docker to confine it.");
 }
 
+/**
+ * A delegate sees only its memory snapshot. The sandbox masks `.nexus` from it, but a parent running with
+ * `--sandbox none` has an unconfined worker, so a path into that directory is refused here for every engine.
+ */
+function childMemoryRefusal(workspace: string, target: string): string | undefined {
+  if (!hasChildMemoryContext()) return undefined;
+  const stateDir = path.join(fs.realpathSync(workspace), ".nexus");
+  const resolved = realpathAllowingMissing(path.resolve(workspace, target));
+  // Compared without case: a case-insensitive volume opens the same directory under any spelling.
+  return isPathWithin(resolved.toLowerCase(), stateDir.toLowerCase())
+    || isPathWithin(resolved.toLowerCase(), realpathAllowingMissing(stateDir).toLowerCase())
+    ? "Child memory isolation: a delegate cannot use the workspace's .nexus directory; it works from its inherited snapshot." : undefined;
+}
+
 export class RustCoreBridge {
   private static activeBridges: Set<RustCoreBridge> = new Set();
   private workspace: string;
@@ -1758,13 +1774,8 @@ export class RustCoreBridge {
       const targetPath = args.path || args.target_file || args.file_path || args.path_filter || args.output_path || "";
       if (targetPath) {
         const check = this.securityManager.isPathProtected(targetPath);
-        if (check.protected) {
-          return {
-            success: false,
-            output: "",
-            error: check.reason,
-          };
-        }
+        const refused = check.protected ? check.reason : childMemoryRefusal(this.workspace, String(targetPath));
+        if (refused) return { success: false, output: "", error: refused };
       }
     }
 
@@ -1782,13 +1793,8 @@ export class RustCoreBridge {
     if (toolName === "batch_read" && Array.isArray(args.paths)) {
       for (const p of args.paths) {
         const check = this.securityManager.isPathProtected(p || "");
-        if (check.protected) {
-          return {
-            success: false,
-            output: "",
-            error: check.reason,
-          };
-        }
+        const refused = check.protected ? check.reason : childMemoryRefusal(this.workspace, String(p || ""));
+        if (refused) return { success: false, output: "", error: refused };
       }
     }
 
@@ -1951,6 +1957,8 @@ export class RustCoreBridge {
           ...(res.exitCode !== undefined ? { exitCode: res.exitCode } : {}),
           ...(res.executorFailed ? { executorFailed: true } : {}),
           ...(res.timedOut ? { timedOut: true } : {}),
+          ...(res.cancelled ? { cancelled: true } : {}),
+          ...(res.evidenceMissing ? { evidenceMissing: true } : {}),
           failures: res.failures,
           diagnostics: res.diagnostics,
           // The end of the run's output (where runners report counts): bounded, and what coverage is judged from.
@@ -2116,6 +2124,10 @@ export class RustCoreBridge {
     // execute through the host shell environment.
     let clampedNotice = "";
     let commandSandboxCleanup: (() => void) | undefined;
+    if (toolName === "run_command" && args.background &&
+        (args.pty || typeof args.service_name !== "string" || !args.service_name.trim())) {
+      return { success: false, output: "", error: "Background commands require a nonblank service_name and cannot use PTY." };
+    }
     if (toolName === "run_command") {
       if (hasChildMemoryContext() && (this.sandbox === undefined || this.sandbox === false || this.sandbox === "none")) {
         return { success: false, output: "", error: "Child memory isolation requires an enforcing command sandbox; run_command was refused." };
@@ -2272,13 +2284,16 @@ export class RustCoreBridge {
     }
 
     const applyNotice = (res: ExecutionResult): ExecutionResult => {
-      if (clampedNotice && !res.output?.includes("[Notice: timeout_secs clamped")) {
-        return {
-          ...res,
-          output: clampedNotice + (res.output || ""),
-        };
-      }
-      return res;
+      if (!clampedNotice) return res;
+      try {
+        const parsed = JSON.parse(res.output || "");
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          if (!JSON.stringify(parsed).includes("[Notice: timeout_secs clamped")) parsed.timeout_notice = clampedNotice.trimEnd();
+          return { ...res, output: JSON.stringify(parsed) };
+        }
+      } catch {}
+      if (res.output?.includes("[Notice: timeout_secs clamped")) return res;
+      return { ...res, output: clampedNotice + (res.output || "") };
     };
 
     // V132-12: Common optimistic concurrency & advisory claim guard across all file-mutation tools.

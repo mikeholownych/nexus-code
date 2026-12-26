@@ -484,8 +484,9 @@ describe("Pre-Migration Backups & Migration/Downgrade Safety (REQ-REL-116, ACC-U
     fs.mkdirSync(path.dirname(backupFile), { recursive:true });
     fs.writeFileSync(backupFile, "RESTORED_CONFIG=success\n", { mode: 0o600 });
 
-    const restored = restoreConfigBackup(backupFile, homeDir);
-    assert.equal(restored, true);
+    let refused: unknown;
+    const restored = restoreConfigBackup(backupFile, homeDir, (error) => { refused = error; });
+    assert.equal(restored, true, `restore refused: ${refused instanceof Error ? refused.message : String(refused)}`);
 
     const content = fs.readFileSync(configEnv, "utf8");
     assert.equal(content, "RESTORED_CONFIG=success\n");
@@ -535,7 +536,7 @@ describe("Machine-Readable Compatibility & Downgrade State Rejection (REQ-REL-11
       schemaVersion: 1,
       product: "nexus-code",
       version: "0.0.9",
-      revision: "rev1",
+      revision: "0123456789abcdef0123456789abcdef01234567",
       builtAt: new Date().toISOString(),
       components: { cli: "0.0.9", core: "0.0.9", tui: "0.0.9", harness: "0.0.9" },
       compatibility: {

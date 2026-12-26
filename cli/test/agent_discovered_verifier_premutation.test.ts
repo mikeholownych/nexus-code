@@ -99,7 +99,7 @@ test("captures discovered verifier baseline before a subagent can mutate the wor
       return toolResults === 0
         ? {
             kind: "tools",
-            calls: [{ name: "edit_file", args: { path: "math.js", old_content: "exports.add = (a, b) => a - b;\n", new_content: "exports.add = (a, b) => a + b;\n" } }],
+            calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: { path: "math.js", old_content: "exports.add = (a, b) => a - b;\n", new_content: "exports.add = (a, b) => a + b;\n" } }],
           }
         : { kind: "text", content: "Fixed the addition implementation." };
     }

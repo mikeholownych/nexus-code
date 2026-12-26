@@ -12,7 +12,7 @@ function integrationCheck(check: PlanCheck, unitId?: string) {
     requirement: check.when ? "conditional" as const : check.required ? "required" as const : "advisory" as const,
     cwd: check.cwd,
     timeoutMs: check.timeoutSeconds * 1000,
-    unitId,
+    ...(unitId === undefined ? { finalOnly: true as const } : { unitId }),
     ...(check.when ? { when: check.when } : {}),
     ...(check.materialInputs ? { materialInputs: check.materialInputs } : {}),
   };

@@ -163,6 +163,7 @@ function writeRepo(root, repo) {
 function scriptFor(repo, seedRegression) {
   const change = seedRegression ? repo.bad : repo.fix;
   return [
+    { name: "read_file", args: { path: change.path } },
     { name: "write_file", args: { path: change.path, content: change.content, overwrite: true } },
     { name: "run_command", args: { command: repo.verifier } },
     { name: "task_completed", args: { summary: `Fixed add() in ${change.path}` } },

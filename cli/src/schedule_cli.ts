@@ -15,7 +15,7 @@ import { ensureRunnerTree, isTerminal, listJobs, readJob, runnerPaths, RunnerSto
 import { describeTrigger, nextAfter, parseEvery, parseOnceAt, ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "./core/schedule.js";
 import { submissionFor } from "./core/schedule_engine.js";
 import {
-  SCHEDULE_FILE_VERSION, ensureScheduleDir, listSchedules, MAX_REMAINING_RUNS, MAX_SCHEDULES, newScheduleId, newScheduleState, readSchedule, readSchedulePointer, SCHEDULE_ID, SCHEDULE_ON_MISSED, schedulePaths,
+  SCHEDULE_FILE_VERSION, ensureScheduleDir, jobBelongsToSchedule, listSchedules, newScheduleInstanceId, sameScheduleInstance, MAX_REMAINING_RUNS, MAX_SCHEDULES, newScheduleId, newScheduleState, readSchedule, readSchedulePointer, SCHEDULE_ID, SCHEDULE_ON_MISSED, schedulePaths,
   withScheduleLock, withScheduleLockAsync, writeSchedule, type ScheduleOnMissed, type ScheduleRecord,
 } from "./core/schedule_store.js";
 import { OperationSpecError } from "./operation_cli.js";
@@ -123,14 +123,14 @@ export function registerScheduleCommands(program: Command): void {
       const now = new Date();
       const provider = Object.fromEntries((["endpoint", "model", "provider"] as const).flatMap((key) => (options[key] ? [[key, String(options[key])]] : [])));
       const record: ScheduleRecord = {
-        format: "nexus-schedule", version: SCHEDULE_FILE_VERSION, id, createdAt: now.toISOString(), enabled: true, workspace, trigger,
+        format: "nexus-schedule", version: SCHEDULE_FILE_VERSION, id, instanceId: newScheduleInstanceId(), createdAt: now.toISOString(), enabled: true, workspace, trigger,
         task: { prompt: String(options.prompt) }, policy, verifier, deliverables: [], provider, budgets: budgetsFrom(options), remainingRuns, onMissed: options.onMissed as ScheduleOnMissed,
         state: newScheduleState(null),
       };
       // The job a run would be, checked now with the same rules the run will meet: repository, verifier, deliverables and managed policy.
       const probe = buildJobSubmission({
         workspace, given: promptSpec(record.task.prompt, policy === "worktree-write"), policy, verifier, deliverableFiles: options.deliverableFile, provider, budgets: record.budgets,
-        origin: { kind: "schedule", scheduleId: id, dueAt: now.toISOString() },
+        origin: { kind: "schedule", scheduleId: id, dueAt: now.toISOString(), instanceId: record.instanceId },
       });
       record.deliverables = probe.job.deliverables;
       const first = nextAfter(trigger, now.getTime(), now.getTime());
@@ -145,6 +145,10 @@ export function registerScheduleCommands(program: Command): void {
         const { schedules, invalid } = listSchedules(paths);
         if (schedules.length + invalid.length >= MAX_SCHEDULES) throw new BackgroundUsageError(`There are already ${MAX_SCHEDULES} schedules; remove one first.`);
         if (schedules.some((s) => s.id === id) || invalid.some((s) => s.id === id)) throw new BackgroundUsageError(`There is already a schedule ${id}.`);
+        // An interrupted removal can leave this name's pointer and gap receipts behind; they are not the new schedule's.
+        const leftovers = fs.readdirSync(paths.dir).filter((name) => name === `${id}.latest.json` || name.startsWith(`${id}.missed-`));
+        for (const name of leftovers) fs.rmSync(path.join(paths.dir, name), { force: true });
+        if (leftovers.length) console.error(pc.yellow(`Cleared ${leftovers.length} leftover file${leftovers.length === 1 ? "" : "s"} of an earlier schedule named ${id}; its jobs stay under \`nexus job list\`.`));
         writeSchedule(paths, record);
       });
       if (options.json) {
@@ -183,11 +187,18 @@ export function registerScheduleCommands(program: Command): void {
     .option("-j, --json", "JSON output")
     .action(action((id: string, options: any) => {
       const { record, paths } = readOrFail(id);
-      const jobs = listJobs(runnerPaths()).jobs.filter((job) => job.origin.kind === "schedule" && job.origin.scheduleId === id);
+      const jobs = listJobs(runnerPaths()).jobs.filter((job) => jobBelongsToSchedule(job, record));
       const latestJob = jobs[jobs.length - 1];
       const fired = record.state.lastFire ? jobs.find((job) => job.id === record.state.lastFire!.jobId) : undefined;
       let pointer: ReturnType<typeof readSchedulePointer>;
-      try { pointer = readSchedulePointer(paths, id); } catch { pointer = undefined; }
+      try {
+        const found = readSchedulePointer(paths, id);
+        // The pointer is this schedule's only when it names one of this instance's jobs.
+        if (found?.scheduleId === id && jobs.some((job) => job.id === found.jobId)) pointer = found;
+        else if (found) console.error(pc.yellow(`Ignoring the result pointer: ${safeTerminal(found.jobId)} is not a job of this schedule. It is replaced when a job of this schedule ends.`));
+      } catch (error) {
+        console.error(pc.yellow(`Ignoring the result pointer, which cannot be read: ${safeTerminal(error instanceof Error ? error.message : String(error))}. See \`nexus job list\` for results.`));
+      }
       const receipt = latestJob && isTerminal(latestJob.state) ? readReceipt(runnerPaths(), latestJob.id) : undefined;
       if (options.json) {
         console.log(JSON.stringify({ schedule: record, latest_job: latestJob ?? null, last_fired_job: fired ?? null, pointer: pointer ?? null, receipt: receipt ?? null }, null, 2));
@@ -261,7 +272,9 @@ export function registerScheduleCommands(program: Command): void {
       // The check for a running job and the runner's acceptance of the new one happen under the schedule lock, so two
       // run-now commands cannot both see "nothing running". The runner's own tick takes the same lock briefly.
       const built = await withScheduleLockAsync(schedulePaths(paths), async () => {
-        if (listJobs(paths).jobs.some((job) => job.origin.kind === "schedule" && job.origin.scheduleId === id && !isTerminal(job.state))) {
+        // The record was read before the lock: a schedule removed or replaced since is not the one the operator named.
+        if (!sameScheduleInstance(schedulePaths(paths), record)) throw new BackgroundUsageError(`Schedule ${id} was removed or replaced while this ran; nothing was started.`);
+        if (listJobs(paths).jobs.some((job) => jobBelongsToSchedule(job, record) && !isTerminal(job.state))) {
           throw new BackgroundUsageError(`Schedule ${id} still has a running job; wait for it (\`nexus schedule status ${id}\`).`);
         }
         let made: ReturnType<typeof submissionFor>;

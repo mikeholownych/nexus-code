@@ -1,3 +1,4 @@
+import "./helpers/leak_guard.js";
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { createHash } from "node:crypto";
@@ -207,6 +208,43 @@ test("agent revalidates rules, knowledge, trust and restored system prompts", as
     state.refreshPromptPrefix();
     assert.doesNotMatch(prompt(), /obsolete restored policy/);
     assert.equal(agent.getMessages()[1].content, "resume");
+  } finally {
+    agent.shutdown();
+    setWorkspaceTrusted(workspace, false);
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("a system message rewritten on the way out is measured to its own end", () => {
+  const messages: ChatMessage[] = [system(), { role: "user", content: "hello" }];
+  const sent = [{ role: "system", content: "redacted policy" }, messages[1]];
+  const { payload, evidence } = new PromptPrefixTracker().prepare({ model: route.model, messages: sent }, messages, route);
+  const item = JSON.stringify(sent[0]);
+  assert.equal(evidence.prefixBytes, Buffer.byteLength(payload.slice(0, payload.indexOf(item) + item.length)));
+});
+
+test("rules edited between turns apply from the next turn", async () => {
+  const { AutonomousAgent } = await import("../src/agent.js");
+  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-turn-rules-"));
+  const rulesPath = path.join(workspace, "AGENTS.md");
+  fs.writeFileSync(rulesPath, "Fixture rule alpha.");
+  setWorkspaceTrusted(workspace, true);
+  const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:1234/v1", model: "fixture",
+    workspace, shell: "bash", maxSteps: 1, temperature: 0 } as HarnessConfig);
+  const seen: string[] = [];
+  (agent as any).runTurnImpl = async () => { seen.push(String(agent.getMessages()[0]?.content)); return { execution: "COMPLETED", outcome: "NOT_REQUIRED" }; };
+  try {
+    await agent.runTurn("one");
+    await agent.runTurn("two");
+    fs.writeFileSync(rulesPath, "Fixture rule beta.");
+    await agent.runTurn("three");
+    fs.unlinkSync(rulesPath);
+    await agent.runTurn("four");
+    assert.match(seen[0], /Fixture rule alpha/);
+    assert.equal(seen[1], seen[0], "unchanged rules leave the prompt byte-stable");
+    assert.match(seen[2], /Fixture rule beta/);
+    assert.doesNotMatch(seen[2], /Fixture rule alpha/);
+    assert.doesNotMatch(seen[3], /Fixture rule/);
   } finally {
     agent.shutdown();
     setWorkspaceTrusted(workspace, false);

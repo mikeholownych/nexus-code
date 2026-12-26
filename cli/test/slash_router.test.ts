@@ -12,6 +12,7 @@ import { hasHandler, routeSlash } from "../src/slash/router.js";
 import { receiptSections } from "../src/evidence.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
 import { relocationAfter, runWorktreeCommand } from "../src/worktrunk/command.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -271,10 +272,11 @@ describe("slash router: session commands", () => {
   });
 
   test("init and onboard write project rules into the workspace", async () => {
-    await withRig(async ({ reply }) => {
+    await withRig(async ({ reply, repo }) => {
+      setWorkspaceTrusted(repo, true);
       const init = await reply("init");
-      const file = init.output.replace("Project instructions file ready at: ", "");
-      assert.ok(fs.existsSync(file), init.output);
+      assert.match(init.output, /^created  AGENTS\.md$/m);
+      assert.ok(fs.existsSync(path.join(repo, "AGENTS.md")), init.output);
       assert.match((await reply("onboard")).output, /^Onboarded /);
     });
   });
@@ -638,5 +640,53 @@ describe("slash router: extensions and turns", () => {
 
   test("every catalogue command has a handler", () => {
     for (const spec of [...SLASH_COMMANDS, BANG]) assert.ok(hasHandler(spec.name), spec.name);
+  });
+});
+
+test("Batch 2: validation commands retain quoted spaces and retries require confirmation", async () => {
+  await withRig(async ({ app, host, reply }) => {
+    const agent = app.getAgent() as any;
+    const { createLedger } = await import("../src/core/objective.js");
+    const { validationCommandKey } = await import("../src/core/task_contract.js");
+    agent.objective = createLedger("Check the output");
+    const command = "printf 'a  b'";
+    const calls: any[] = [];
+    const prior = { checkId: "check-1", command, commandKey: validationCommandKey(command), cwd: host.app.getConfig().workspace, outcome: "unknown" };
+    agent.getValidationCommandManager = () => ({
+      loadCheck: () => prior,
+      startCheck: async (opts: any) => { calls.push(opts); return { record: { ...prior, outcome: "running" }, deduplicated: false }; },
+    });
+    assert.equal((await reply("requirements", `check run ${command}`)).success, true);
+    assert.equal(calls[0].command, command);
+    assert.equal((await reply("requirements", "check run echo a\necho b")).success, false);
+    assert.equal((await reply("requirements", `check retry check-1 -- ${command}`)).success, false);
+    host.confirm = () => async (_name, _args, _signal, options) => options?.requireOperatorDecision === true;
+    assert.equal((await reply("requirements", `check retry check-1 -- ${command}`)).success, true);
+    assert.equal(calls[1].command, command);
+    assert.equal(calls[1].retryCheckId, "check-1");
+    assert.equal(calls[1].allowRetryAfterUnknown, true);
+    assert.equal((await reply("requirements", "check retry check-1 -- printf different")).success, false);
+    assert.equal(calls.length, 2);
+  });
+});
+
+test("Batch 2: status refuses cached completion when recovery or saving fails", async () => {
+  await withRig(async ({ app, host, reply }) => {
+    const agent = app.getAgent() as any;
+    const { createLedger } = await import("../src/core/objective.js");
+    agent.objective = createLedger("Check the output");
+    let failRecovery = true;
+    agent.getValidationCommandManager = () => ({ recoverChecks: async () => { if (failRecovery) throw new Error("recovery"); return {}; } });
+    let out = await reply("requirements", "status --json");
+    assert.equal(out.success, false);
+    assert.equal(JSON.parse(out.output).canClaimComplete, false);
+    failRecovery = false;
+    const save = host.saveSession;
+    host.saveSession = () => { throw new Error("save"); };
+    out = await reply("requirements", "status");
+    assert.equal(out.success, false);
+    assert.match(out.output, /could not be saved/);
+    host.saveSession = save;
+    assert.equal((await reply("requirements", "status --json")).success, true);
   });
 });

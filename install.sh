@@ -821,15 +821,27 @@ const fs = require("node:fs");
 const [file, version, archive, platformKey, platformOs, platformArch] = process.argv.slice(2);
 const data = JSON.parse(fs.readFileSync(file, "utf8"));
 const asset = data.platforms?.[platformKey];
-const compatible = data.schemaVersion === 1 && data.product === "nexus-code" &&
+const identities = { "linux-x86_64": ["linux", "x86_64"], "linux-arm64": ["linux", "arm64"], "macos-arm64": ["darwin", "arm64"] };
+const platformsValid = data.platforms && typeof data.platforms === "object" &&
+  Object.keys(data.platforms).length > 0 && Object.entries(data.platforms).every(([key, entry]) => {
+    const identity = Object.hasOwn(identities, key) && identities[key];
+    return identity && entry && entry.os === identity[0] && entry.arch === identity[1] &&
+      [`nexus-${entry.os}-${entry.arch}-v${data.version}.tar.gz`, `nexus-code-v${data.version}-${key}.tar.gz`].includes(entry.archive) &&
+      (entry.libc === undefined || (typeof entry.libc === "string" && entry.libc.trim().length > 0)) &&
+      (entry.sha256 === undefined || (typeof entry.sha256 === "string" && /^[a-f0-9]{64}$/i.test(entry.sha256)));
+  });
+const compatible = data.schemaVersion === 1 && data.product === "nexus-code" && platformsValid &&
   data.version === version.replace(/^v/, "") &&
   typeof data.revision === "string" && /^[a-f0-9]{7,64}$/i.test(data.revision) &&
   typeof data.builtAt === "string" && !Number.isNaN(Date.parse(data.builtAt)) &&
   asset?.archive === archive && asset.os === platformOs && asset.arch === platformArch &&
+  (asset.libc === undefined || (typeof asset.libc === "string" && asset.libc.trim().length > 0)) &&
+  ["cli", "core", "tui", "harness"].every(name => data.components?.[name] === data.version) &&
   data.compatibility && Number.isSafeInteger(data.compatibility.configSchemaVersion) &&
   Number.isSafeInteger(data.compatibility.stateSchemaVersion) &&
   Number.isSafeInteger(data.compatibility.minSupportedConfigVersion) &&
   Number.isSafeInteger(data.compatibility.minSupportedStateVersion) &&
+  ["configSchemaVersion", "stateSchemaVersion", "minSupportedConfigVersion", "minSupportedStateVersion"].every(k => data.compatibility[k] >= 0) &&
   data.compatibility.minSupportedConfigVersion <= data.compatibility.configSchemaVersion &&
   data.compatibility.minSupportedStateVersion <= data.compatibility.stateSchemaVersion;
 if (!compatible) process.exit(1);
@@ -886,5 +898,43 @@ case ":$PATH:" in *":$BIN_DIR:"*) note "PATH already includes $BIN_DIR" ;; *) mo
 if [ "${GITHUB_ACTIONS:-}" = "true" ] && [ -n "${GITHUB_PATH:-}" ]; then
   printf '%s\n' "$BIN_DIR" >> "$GITHUB_PATH"
 fi
-note "Run 'nexus --help' to get started."
+# Report a missing sandbox now rather than at the first session, and offer to install it. The same system directories
+# Nexus trusts are checked. This is the only step that can use sudo, and it runs only after an explicit yes.
+offer_sandbox_install() {
+  for d in /usr/bin /bin /usr/sbin /sbin; do
+    if [ -x "$d/bwrap" ]; then return 0; fi
+  done
+  warn "Bubblewrap (bwrap) is not installed. It is the default sandbox; without it, v1.4.2 and later start only with --sandbox docker or --sandbox none."
+  as_root="sudo "
+  if [ "$(id -u)" -eq 0 ]; then as_root=; fi
+  if command -v apt-get >/dev/null 2>&1; then sandbox_cmd="${as_root}apt-get update && ${as_root}apt-get install -y bubblewrap"
+  elif command -v dnf >/dev/null 2>&1; then sandbox_cmd="${as_root}dnf install -y bubblewrap"
+  elif command -v pacman >/dev/null 2>&1; then sandbox_cmd="${as_root}pacman -S bubblewrap"
+  elif command -v zypper >/dev/null 2>&1; then sandbox_cmd="${as_root}zypper install bubblewrap"
+  else note "Install the bubblewrap package with your package manager."; return 0
+  fi
+  # Ask only a person at a terminal. Under `curl | sh` stdin is this script, so the answer and the package manager's
+  # input come from /dev/tty.
+  if [ -n "${CI:-}" ] || [ ! -t 2 ] || ! (: </dev/tty) 2>/dev/null || { [ -n "$as_root" ] && ! command -v sudo >/dev/null 2>&1; }; then
+    note "Install it: $sandbox_cmd"
+    return 0
+  fi
+  printf '  Install it now? This runs: %s [y/N] ' "$sandbox_cmd" >&2
+  answer=
+  read -r answer </dev/tty || printf '\n' >&2
+  case "$answer" in
+    y|Y|yes|Yes|YES) ;;
+    *) note "Not installed. To install it later: $sandbox_cmd"; return 0 ;;
+  esac
+  # Nexus itself is already installed, so a failure here is reported and does not fail the installer.
+  if sh -c "$sandbox_cmd" </dev/tty >&2; then good "Installed Bubblewrap"
+  else warn "Bubblewrap was not installed. To try again: $sandbox_cmd"
+  fi
+}
+if [ "$PLATFORM_OS" = linux ]; then
+  # Nexus is in place: do not hold the install lock while waiting for an answer.
+  release_install_lock
+  offer_sandbox_install
+fi
+note "Run 'nexus doctor' to check the setup, then 'nexus' to start."
 printf '%s\n' "$VERSION_OUTPUT"

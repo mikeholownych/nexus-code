@@ -94,6 +94,16 @@ Only `VERIFIED` exits 0, and the action does not change that. To treat `BLOCKED`
 
 Outputs: `verdict`, `reason`, `blocked`, `exit-code`, `receipt-path`. The receipt is the JSON result document (schema `docs/protocol/verify-result-v4.schema.json`); keep it as an artifact. Only the verdict and the reason are copied into outputs and the job summary: the document also holds text that came from the repository.
 
+## Project rules and reviews
+
+Add `--ci` to run the checks that the repository's Markdown rules require for the changed files, with the same resolver, runner and eligibility test as an interactive session:
+
+```bash
+nexus verify --base origin/main --head "$SHA" --verifier "npm test" --deliverable-file src/parser.ts --ci --approve-rule-checks --json
+```
+
+`--approve-rule-checks` lets the commands named in rule files run, inside the sandbox; a new rule in the change can therefore add a check, and can never remove one. The runner needs no receipt key. A mandatory review (`--require-review`) can only be shown on the machine that recorded it, so on a hosted runner it ends `BLOCKED` with `REVIEW_EVIDENCE_UNAVAILABLE`. The composite action does not pass these options yet; call the CLI. See [the manual](USER_MANUAL.md#nexus-verify).
+
 ## The sandbox
 
 By default, `nexus verify` uses `--sandbox auto`: on Linux it uses Bubblewrap when usable, then Docker; on macOS it uses Seatbelt. It blocks with `SANDBOX_UNAVAILABLE` if the platform's available engines cannot confine the run; it never silently falls back to executing repository code with the caller's privileges. Every process it starts on repository code runs confined:

@@ -58,3 +58,9 @@ test("batch ids validate their normalized suffix at the shared validation bounda
   assert.equal(validateBatchSpec({ ...base, id: `batch-${"x".repeat(154)}` }).id?.length, 160);
   assert.equal(validateBatchSpec(base).objective, "Work");
 });
+
+test("a refused batch id says which rule it broke and what to do", () => {
+  const base = { objective: "Work", units: [{ id: "one", prompt: "Do work" }] };
+  assert.throws(() => validateBatchSpec({ ...base, id: "batch-" }), /'batch-' has nothing after the 'batch-' prefix.*omit 'id'/);
+  assert.throws(() => validateBatchSpec({ ...base, id: "x".repeat(155) }), /155 characters after the 'batch-' prefix.*maximum 154 characters.*omit it/);
+});

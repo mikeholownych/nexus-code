@@ -104,6 +104,27 @@ test("operator promotion publishes only reviewed, fresh proposals as unverified 
   assert.equal(open().delete(candidate.id, "operator").state, "deleted");
 });
 
+test("a promoted suggestion keeps its path scope", (t) => {
+  const { worktree, open, proposal } = fixture(t);
+  const candidate = open().propose(proposal);
+  open().review(candidate.id, "operator");
+  open().promote(candidate.id, "operator");
+  const entry = new KnowledgeGraph(worktree, { trusted: true, suggestions: open() }).get(proposal.key);
+  assert.deepEqual(entry?.tags, ["path:package.json"]);
+});
+
+test("deduplication never drops new evidence for the same statement", (t) => {
+  const { open, proposal, setEvidence } = fixture(t);
+  const propose = (key: string, revision: string) => {
+    const evidence: KnowledgeEvidence = { source: "tool", revision };
+    setEvidence(evidence);
+    return open().propose({ ...proposal, key }, { scope: open().scopeFingerprint(), evidence: new Map([["session:fixture", evidence]]), deduplicate: true });
+  };
+  const first = propose("first", "a".repeat(64));
+  assert.equal(propose("second", "a".repeat(64)).id, first.id, "the same claim with the same evidence is one record");
+  assert.notEqual(propose("third", "b".repeat(64)).id, first.id);
+});
+
 test("terminal session source references resolve only in the saved workspace", async (t) => {
   const { worktree, root } = fixture(t);
   const { knowledgeSessionExcerpts, resolveKnowledgeSessionEvidence } = await import("../src/knowledge_session_evidence.js");
