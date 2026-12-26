@@ -2273,7 +2273,7 @@ export class AutonomousAgent {
   }
 
   /** Whether a passing, covering run of the discovered `command` is independent evidence of the change. */
-  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason"> {
+  private verifierDefinitionAtCapture(command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason" | "unclassifiedTestImports"> {
     return verifierDefinitionAtCaptureImpl.call(this, command, trustedDeliverables);
   }
 

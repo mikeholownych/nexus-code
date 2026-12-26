@@ -2,7 +2,11 @@
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Command, Stdio};
 
-fn exchange(extra: &[&str], workspace: &std::path::Path, requests: &[&str]) -> Vec<serde_json::Value> {
+fn exchange(
+    extra: &[&str],
+    workspace: &std::path::Path,
+    requests: &[&str],
+) -> Vec<serde_json::Value> {
     let mut args = vec!["--workspace", workspace.to_str().unwrap()];
     args.extend_from_slice(extra);
     args.push("rpc");
@@ -56,7 +60,10 @@ fn workspace() -> Workspace {
 fn files_only_worker_refuses_every_command_method_and_still_serves_files() {
     let ws = workspace();
     let marker = ws.path().join("ran.txt");
-    let run = format!(r#"{{"id":2,"method":"run_command","params":{{"command":"echo ran > {}"}}}}"#, marker.display());
+    let run = format!(
+        r#"{{"id":2,"method":"run_command","params":{{"command":"echo ran > {}"}}}}"#,
+        marker.display()
+    );
     let replies = exchange(
         &["--files-only"],
         ws.path(),
@@ -70,16 +77,40 @@ fn files_only_worker_refuses_every_command_method_and_still_serves_files() {
             r#"{"id":7,"method":"write_file","params":{"path":"b.txt","content":"beta\n"}}"#,
         ],
     );
-    assert_eq!(replies[0]["result"]["files_only"], true, "hello states the mode: {}", replies[0]);
-    for (i, method) in ["run_command", "cancel", "end_background", "list_services"].iter().enumerate() {
+    assert_eq!(
+        replies[0]["result"]["files_only"], true,
+        "hello states the mode: {}",
+        replies[0]
+    );
+    for (i, method) in ["run_command", "cancel", "end_background", "list_services"]
+        .iter()
+        .enumerate()
+    {
         let error = replies[i + 1]["error"].as_str().unwrap_or_default();
-        assert!(error.contains("file tools only"), "{method}: {}", replies[i + 1]);
-        assert!(replies[i + 1]["result"].is_null(), "{method} returned a result");
+        assert!(
+            error.contains("file tools only"),
+            "{method}: {}",
+            replies[i + 1]
+        );
+        assert!(
+            replies[i + 1]["result"].is_null(),
+            "{method} returned a result"
+        );
     }
     assert!(!marker.exists(), "the refused command did not run");
-    assert!(replies[5]["result"]["content"].as_str().unwrap().contains("alpha"), "{}", replies[5]);
+    assert!(
+        replies[5]["result"]["content"]
+            .as_str()
+            .unwrap()
+            .contains("alpha"),
+        "{}",
+        replies[5]
+    );
     assert!(replies[6]["error"].is_null(), "{}", replies[6]);
-    assert_eq!(std::fs::read_to_string(ws.path().join("b.txt")).unwrap(), "beta\n");
+    assert_eq!(
+        std::fs::read_to_string(ws.path().join("b.txt")).unwrap(),
+        "beta\n"
+    );
 }
 
 /// The baseline that makes the refusal test meaningful: without the flag the same command runs.
@@ -87,8 +118,15 @@ fn files_only_worker_refuses_every_command_method_and_still_serves_files() {
 fn a_normal_worker_runs_the_same_command_and_reports_files_only_false() {
     let ws = workspace();
     let marker = ws.path().join("ran.txt");
-    let run = format!(r#"{{"id":2,"method":"run_command","params":{{"command":"echo ran > {}"}}}}"#, marker.display());
-    let replies = exchange(&[], ws.path(), &[r#"{"id":1,"method":"hello","params":{}}"#, &run]);
+    let run = format!(
+        r#"{{"id":2,"method":"run_command","params":{{"command":"echo ran > {}"}}}}"#,
+        marker.display()
+    );
+    let replies = exchange(
+        &[],
+        ws.path(),
+        &[r#"{"id":1,"method":"hello","params":{}}"#, &run],
+    );
     assert_eq!(replies[0]["result"]["files_only"], false);
     assert_eq!(replies[1]["result"]["exit_code"], 0, "{}", replies[1]);
     assert!(marker.exists());
@@ -98,7 +136,16 @@ fn a_normal_worker_runs_the_same_command_and_reports_files_only_false() {
 fn the_one_shot_call_path_honours_files_only_too() {
     let ws = workspace();
     let out = Command::new(env!("CARGO_BIN_EXE_harness-core"))
-        .args(["--workspace", ws.path().to_str().unwrap(), "--files-only", "call", "--tool", "run_command", "--args", r#"{"command":"echo x"}"#])
+        .args([
+            "--workspace",
+            ws.path().to_str().unwrap(),
+            "--files-only",
+            "call",
+            "--tool",
+            "run_command",
+            "--args",
+            r#"{"command":"echo x"}"#,
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
