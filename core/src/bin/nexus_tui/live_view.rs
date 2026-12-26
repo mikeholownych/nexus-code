@@ -661,7 +661,8 @@ fn render_live_inner(
         let posture = format_posture_summary(state);
         let data = InspectorData {
             goal: state.goal.as_ref(),
-            goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
+            // After a restart the retained goal belongs to the previous process until the first session snapshot.
+            goal_stale: state.connecting() || !matches!(state.link, crate::live_state::Link::Ready),
             plan: &plan,
             files: &files,
             gate: &state.gate,
@@ -908,6 +909,9 @@ fn render_checkpoint_choice(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     usize::from(inner.height)
 }
+
+/// Open requests and comments shown in the fixed heading of a session review.
+const MAX_FEEDBACK_ROWS: usize = 3;
 
 /// The complete diff of one operation (or the cumulative workspace diff), with hunk and file/edit navigation,
 /// vertical and horizontal scrolling and a wrap toggle. Returns the body rows, the largest useful `top` and the
@@ -1256,20 +1260,32 @@ fn render_review(
                         inner_width,
                     ));
                 }
-                for item in &session.hunk.feedback {
-                    if item["state"] == "open" || item["kind"] == "comment" {
-                        let msg = format!(
-                            "{} hunk {} {} {}",
-                            item["path"].as_str().unwrap_or(""),
-                            item["index"].as_u64().unwrap_or(0) + 1,
-                            item["kind"].as_str().unwrap_or(""),
-                            item["message"].as_str().unwrap_or("")
-                        );
-                        head.extend(wrap_line(
-                            Line::from(Span::styled(diff_view::safe_text(&msg), muted)),
-                            inner_width,
-                        ));
-                    }
+                // One row each and a few at most: the heading does not scroll, and the diff needs the space.
+                let shown: Vec<_> = session
+                    .hunk
+                    .feedback
+                    .iter()
+                    .filter(|item| item["state"] == "open" || item["kind"] == "comment")
+                    .collect();
+                let earlier = shown.len().saturating_sub(MAX_FEEDBACK_ROWS);
+                if earlier > 0 {
+                    head.push(Line::from(Span::styled(
+                        format!("{earlier} earlier · full text: /diff --json"),
+                        muted,
+                    )));
+                }
+                for item in &shown[earlier..] {
+                    let msg = format!(
+                        "{} hunk {} {} {}",
+                        item["path"].as_str().unwrap_or(""),
+                        item["index"].as_u64().unwrap_or(0) + 1,
+                        item["kind"].as_str().unwrap_or(""),
+                        item["message"].as_str().unwrap_or("")
+                    );
+                    head.push(Line::from(Span::styled(
+                        crate::cards::truncate_label(&diff_view::safe_text(&msg), inner_width),
+                        muted,
+                    )));
                 }
                 if let Some((tone, msg)) = &session.banner {
                     let tone_color = match tone {
@@ -2521,7 +2537,7 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// Draws a tool call's full record; returns the rows available to it and the largest useful scroll.
+/// Draws one delegate's live history and, once it has settled, its recorded report; returns the rows available to it and the largest useful scroll.
 fn render_child_detail(
     frame: &mut Frame,
     area: Rect,
@@ -2599,6 +2615,23 @@ fn render_child_detail(
                 diff_view::safe_text(&event.text)
             )));
         }
+    }
+    if let Loaded::Ready(record) = &detail.record {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            match record.status.as_str() {
+                "cancelled" | "deadline" => "Cancellation reason",
+                "failed" | "invalid" => "Failure reason",
+                _ => "Report",
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.extend(
+            record
+                .output
+                .lines()
+                .map(|row| Line::raw(diff_view::safe_text(row))),
+        );
     }
     scroll_body(frame, body, lines, detail.scroll)
 }

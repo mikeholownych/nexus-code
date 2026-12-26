@@ -165,7 +165,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
                 "unconfirmed"
             };
             let lines = if rows == 1 {
-                vec![Line::raw(format!("Goal {} · {}", turns, goal.status))]
+                vec![Line::raw(format!(
+                    "Goal {} · {}{}",
+                    turns,
+                    goal.status,
+                    if data.goal_stale { " · stale" } else { "" }
+                ))]
             } else {
                 vec![
                     Line::styled(
