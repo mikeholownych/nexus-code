@@ -49,6 +49,7 @@ import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, InferenceAdmissionPersistenceError, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
 import { printable } from "./core/printable.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
@@ -292,6 +293,18 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
 
 /** What the provider reported about the request in progress (for its receipt). */
 interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effectiveModel?: string; endpoint?: string; executions?: number }
+
+/**
+ * State owned by one logical request, from admission to its receipt. Concurrent requests on one client share nothing
+ * here, and the ledger key is ours: two callers may pass the same request id.
+ */
+interface RequestScope {
+  readonly reservation: string;
+  pending?: PendingRequest;
+  prefix?: PrefixAttempt;
+}
+
+interface PrefixAttempt { evidence: PrefixEvidence; started?: number; firstToken?: number }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
 type ModelListEntry = { id?: unknown; slug?: unknown; name?: unknown; visibility?: unknown; supportedGenerationMethods?: unknown };
@@ -746,7 +759,6 @@ export class LocalLlmClient {
   private readonly prefixReadOnly: boolean;
   private readonly prefixRouteRevision?: string;
   private prefixSourceRevision?: string;
-  private prefixAttempt?: { evidence: PrefixEvidence; started?: number; firstToken?: number };
 
   public setPromptSourceRevision(revision: string, workspace?: string): void {
     this.prefixSourceRevision = revision;
@@ -772,8 +784,7 @@ export class LocalLlmClient {
     if (this.prefixAttempt) this.prefixAttempt.started = performance.now();
   }
 
-  private completePrefixAttempt(usage?: UsageReport): void {
-    const attempt = this.prefixAttempt;
+  private completePrefixAttempt(attempt: PrefixAttempt | undefined, usage?: UsageReport): void {
     if (attempt?.started !== undefined) {
       this.prefixTracker.complete(attempt.evidence, performance.now() - attempt.started,
         attempt.firstToken === undefined ? undefined : attempt.firstToken - attempt.started, usage);
@@ -842,9 +853,23 @@ export class LocalLlmClient {
   private readonly askedAgain = new WeakSet<ChatMessage>();
   /** A bounded warning when this connection keeps returning tool-call-shaped text after a required-call request. */
   private warnedToolCallTextOnly = false;
-  private pending?: PendingRequest;
-  /** Ledger reservations taken by the request in progress (released when its receipt is recorded). */
-  private reservations: string[] = [];
+  private readonly scope = new AsyncLocalStorage<RequestScope>();
+  /** What the request running in this async context has learned from the provider. */
+  private get pending(): PendingRequest | undefined {
+    return this.scope.getStore()?.pending;
+  }
+  private set pending(value: PendingRequest | undefined) {
+    const scope = this.scope.getStore();
+    if (scope) scope.pending = value;
+  }
+  private get prefixAttempt(): PrefixAttempt | undefined {
+    return this.scope.getStore()?.prefix;
+  }
+  private set prefixAttempt(value: PrefixAttempt | undefined) {
+    const scope = this.scope.getStore();
+    if (scope) scope.prefix = value;
+  }
+  private lastEffectiveModel?: string;
 
   constructor(
     config: HarnessConfig,
@@ -933,7 +958,7 @@ export class LocalLlmClient {
 
   /** Model identifier reported by the provider for the most recent request, when supplied. */
   public getLastEffectiveModel(): string | undefined {
-    return this.pending?.effectiveModel;
+    return this.lastEffectiveModel;
   }
 
   /** Whether the connection supports native tool calling (Responses, Anthropic, or OpenAI-compatible accepting tools). */
@@ -992,8 +1017,7 @@ export class LocalLlmClient {
     if (this.disclosureOf(url) !== "cloud") return;
     // Spending limits cover provider connections, whose requests are recorded; the legacy endpoint path has no receipts.
     if (this.conn.providerId) {
-      this.reservations.push(requestId);
-      const reason = UsageLedger.global().admit(requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model);
+      const reason = UsageLedger.global().admit(this.scope.getStore()?.reservation ?? requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model);
       if (reason) throw new InferenceError("policy_denied", "client", `Cloud spending limit: ${reason}.`, { requestId, failoverEligible: false });
     }
     const origin = originOf(url) ?? url;
@@ -1011,11 +1035,10 @@ export class LocalLlmClient {
 
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
-    this.pending = undefined;
-    this.prefixAttempt = undefined;
-    this.reservations = [];
-    const pending = (): PendingRequest | undefined => this.pending;
+    const scope: RequestScope = { reservation: randomUUID() };
+    const pending = (): PendingRequest | undefined => scope.pending;
     const base = () => {
+      this.lastEffectiveModel = pending()?.effectiveModel;
       const p = pending();
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);
@@ -1036,16 +1059,13 @@ export class LocalLlmClient {
         costConfidence: p?.usage?.costUsd !== undefined ? ("provider-reported" as const) : ("unknown" as const),
       };
     };
-    const releaseAll = () => {
-      for (const id of this.reservations) UsageLedger.global().release(id);
-      this.reservations = [];
-    };
+    const releaseAll = () => UsageLedger.global().release(scope.reservation);
     try {
-      const result = await run();
+      const result = await this.scope.run(scope, run);
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
-      this.completePrefixAttempt(pending()?.usage);
+      this.completePrefixAttempt(scope.prefix, pending()?.usage);
       UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage ? "provider" : "uncertain" }, this.workspace);
       return result;
     } catch (err: any) {
