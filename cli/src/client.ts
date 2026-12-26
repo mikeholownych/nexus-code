@@ -2856,5 +2856,6 @@ export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole):
     apiKey: route.apiKey,
     credentialOrigin: route.credentialOrigin,
     fallbackEndpoints: undefined,
+    pinEndpoint: true,
   }, { role });
 }

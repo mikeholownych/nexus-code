@@ -1314,6 +1314,8 @@ export async function runIndependentEngineeringReview(
     coderEndpoint: undefined,
     plannerProvider: undefined,
     coderProvider: undefined,
+    // The review runs on reviewerTarget only: a role route would use a different model than the one the report names.
+    roleRoutes: undefined,
     taskClass: "review",
     plannerTaskClass: "review",
   };

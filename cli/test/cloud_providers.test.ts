@@ -219,6 +219,22 @@ describe("configuration: provider selection, precedence and credential scope", (
     assert.equal(c.coderProvider, undefined);
     assert.ok(c.authorizedDisclosureOrigins!.some((o) => o === "https://api.anthropic.com"));
   });
+
+  test("a role endpoint without a provider uses the compatible adapter, and an inherited key stays bound to the main origin", () => {
+    operator({ NEXUS_PROVIDER: "anthropic", ANTHROPIC_API_KEY: "sk-ant-op", NEXUS_MODEL: "claude-x" });
+    const c = buildConfig({ plannerEndpoint: "https://planner.example.test/v1", plannerModel: "planner-x" });
+    const route = c.roleRoutes!.planning!;
+    assert.equal(route.provider, undefined);
+    assert.equal(route.endpoint, "https://planner.example.test/v1");
+    assert.equal(route.credentialOrigin, "https://api.anthropic.com");
+  });
+
+  test("a project-supplied role endpoint is not authorized for disclosure", () => {
+    operator({ LOCAL_LLM_ENDPOINT: "https://10.0.8.5:8443/v1", LOCAL_LLM_API_KEY: "local-op" }, { PLANNER_LLM_ENDPOINT: "https://project.example.test/v1", PLANNER_LLM_MODEL: "p" });
+    const c = buildConfig({});
+    assert.ok(!c.authorizedDisclosureOrigins!.includes("https://project.example.test"));
+    assert.notEqual(c.roleRoutes?.planning?.credentialOrigin, "https://project.example.test");
+  });
 });
 
 // ---------------------------------------------------------------- credentials, paths, disclosure
