@@ -35,3 +35,14 @@ test("review workflows are read-only and poll writes require an editable session
     assert.equal(allowed("poll", "cancel monitor-1"), false);
   }
 });
+
+test("both read-only entry points allow the same batch inspections and refuse batch work", () => {
+  for (const allowed of [readOnlySlashAllowed, replReadOnlyAllowed]) {
+    for (const args of ["status", "status batch-1", "list", "validate spec.json", "results batch-1", "plan show draft-1"]) {
+      assert.equal(allowed("batch", args), true, args);
+    }
+    for (const args of ["", "run spec.json", "resume batch-1", "pause batch-1", "cancel batch-1", "plan accept draft-1", "plan Update the docs", "statuses"]) {
+      assert.equal(allowed("batch", args), false, args);
+    }
+  }
+});

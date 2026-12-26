@@ -122,7 +122,6 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   }
   if (name === "skill") return !value || !/^init(?:\s|$)/.test(value);
   if (name === "theme") return !value;
-  if (name === "batch") return /^(?:status|list|validate|results)(?:\s|$)/.test(value) || /^plan\s+show(?:\s|$)/.test(value);
   if (name === "goal") {
     if (/^requirements\s+(?:accept|descope)(?:\s|$)/.test(value)) return false;
     return /^(?:status(?:\s|$)|list$|show\s+\S|requirements(?:\s|$)|evidence(?:\s|$))/.test(value);

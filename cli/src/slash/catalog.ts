@@ -161,6 +161,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
 
 export function secondaryWorkflowReadOnlyAllowed(name: string, args: string): boolean {
   if (name === "advisor" || name === "simplify" || name === "btw") return true;
+  if (name === "batch") return /^(?:status|list|validate|results|plan\s+show)(?:\s|$)/i.test(args.trim());
   return name === "poll" && /^(?:list|status(?:\s+\S+)?)$/i.test(args.trim());
 }
 
