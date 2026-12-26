@@ -1,0 +1,73 @@
+{
+  "name": "Nexus and Goose on Terminal-Bench 4.1",
+  "harborVersion": "0.31.0",
+  "dataset": {
+    "name": "terminal-bench/terminal-bench",
+    "ref": "sha256:5881c1b1c74a96f07baef00a7c869e09802704bc0dc912c870e7acccc11440da",
+    "tasks": 66
+  },
+  "samples": 3,
+  "concurrency": 2,
+  "maxTurns": 500,
+  "model": {
+    "id": "deepseek/deepseek-v4.1-flash-1214",
+    "upstream": "https://openrouter.ai/api/v1",
+    "apiKeyEnv": "OPENROUTER_API_KEY",
+    "limits": {
+      "context": 262144,
+      "output": 32768
+    },
+    "sampling": {
+      "temperature": 0,
+      "seed": 30
+    },
+    "upstreamBody": {
+      "reasoning": {
+        "effort": "high"
+      },
+      "provider": {
+        "only": [
+          "deepinfra/fp8"
+        ],
+        "allow_fallbacks": false,
+        "require_parameters": true,
+        "max_price": {
+          "prompt": 0.1,
+          "completion": 0.3
+        }
+      }
+    },
+    "prices": {
+      "input": 0.098,
+      "cachedInput": 0.0029,
+      "output": 0.294
+    }
+  },
+  "agents": {
+    "nexus": {
+      "version": "1.4.1",
+      "sandbox": "none",
+      "package": {
+        "url": "https://github.com/mikeholownych/nexus-code/releases/download/v1.4.1/nexus-linux-x86_64-v1.4.1.tar.gz",
+        "sha256": "c1e54309974a10f745d14b6d2b3ea72565ef2204361d10cce3342c0319d2c498"
+      },
+      "node": {
+        "url": "https://nodejs.org/dist/v24.24.0/node-v24.24.0-linux-x64.tar.gz",
+        "sha256": "dde10a3a9dc4b3a942ecd0aef322dd9ed3ad869eebe7988cfba8101efd6ea937"
+      }
+    },
+    "goose": {
+      "version": "1.64.0",
+      "package": {
+        "url": "https://github.com/aaif-goose/goose/releases/download/v1.64.0/goose-x86_64-unknown-linux-gnu.tar.bz2",
+        "sha256": "60d18abe7a93a38b4986192e317e11346761c4d25a5bd6faf831a1fc3246f4ad"
+      }
+    }
+  },
+  "costPerTrialUsd": {
+    "low": 0.3,
+    "expected": 0.68,
+    "high": 1.5,
+    "basis": "low is the Terminal-Bench leaderboard's total for this model divided by 330 trials, expected is the published average per task (vals.ai), high allows about twice that"
+  }
+}
