@@ -1,3 +1,4 @@
+import { childMemoryPrompt } from "./core/child_memory.js";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -103,7 +104,7 @@ export class KnowledgeGraph {
         throw new Error("Unsupported knowledge graph schema version");
       }
       const safeSerialized = JSON.stringify(protectedData, null, 2);
-      if (safeSerialized !== JSON.stringify(data, null, 2)) {
+      if (!this.readOnly && safeSerialized !== JSON.stringify(data, null, 2)) {
         writeProtectedTextFile(this.dbPath, safeSerialized);
       }
       let migrated = protectedData.version !== 2;
@@ -285,6 +286,8 @@ export class KnowledgeGraph {
    * Injected block is annotated with source path and trust state (partial CTX-001).
    */
   public exportPromptSection(): string {
+    const inherited = childMemoryPrompt(this.workspace);
+    if (inherited !== undefined) return inherited;
     if (!this.isTrusted()) {
       return "";
     }
@@ -310,7 +313,7 @@ export class KnowledgeGraph {
     return [];
   }
 
-  private isTrusted(): boolean {
+  public isTrusted(): boolean {
     return this.explicitTrusted ?? isWorkspaceTrusted(this.workspace, this.readOnly);
   }
 

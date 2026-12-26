@@ -10,6 +10,7 @@ import path from "node:path";
 import { ApplicationCore } from "../src/core/app.js";
 import { InteractiveRepl } from "../src/repl.js";
 import { SidecarServer } from "../src/sidecar.js";
+import type { SessionData } from "../src/session.js";
 import { DEFAULT_CONTINUATION, HarnessConfig } from "../src/types.js";
 import { startGateway, makeRepo, makeHome } from "./helpers/fixtures.js";
 
@@ -60,7 +61,11 @@ async function agree(provider: string | undefined, expectedModel: string) {
 
     // The same session through the REPL: it resumes the saved session by id and reports the id it holds itself.
     const repl = new InteractiveRepl(app, "read-only", saved.session);
-    // Resuming reloads the conversation into the shared agent, so the sidecar reports again over what the REPL now holds.
+    // start() performs restoration before the first status display. Exercise that
+    // step without starting the interactive input loop.
+    const session = app.getSessionManager().loadSession(saved.session);
+    assert.ok(session);
+    (repl as unknown as { restoreSavedSession(session: SessionData): void }).restoreSavedSession(session);
     (server as any).emitSessionState();
     const state = events.filter((e) => e.type === "session.state").at(-1);
     const repl_ = replSurface(capture(() => (repl as any).printStatus(true)));

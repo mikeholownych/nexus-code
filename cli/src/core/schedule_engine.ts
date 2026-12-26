@@ -21,7 +21,7 @@ import { buildJobSubmission, promptSpec } from "./job_submission.js";
 import { nextAfter, scanSlots } from "./schedule.js";
 import {
   ensureScheduleDir, listSchedules, parseScheduleMissedReceipt, pruneMissedReceipts, readSchedule, schedulePaths, withScheduleLock, writeSchedule, MAX_MISSED_GAPS,
-  type ScheduleMissedGap, type ScheduleMissedSummary, type ScheduleMissReason, type SchedulePaths, type ScheduleRecord,
+  parseSchedulePointer, type ScheduleMissedGap, type ScheduleMissedSummary, type ScheduleMissReason, type SchedulePaths, type ScheduleRecord,
   SCHEDULE_FILE_VERSION,
 } from "./schedule_store.js";
 
@@ -144,26 +144,31 @@ export class ScheduleEngine {
   /** A job of this schedule ended: its outcome and a pointer to its receipt, once. */
   private deliver(record: ScheduleRecord, job: JobRecord | undefined): ScheduleRecord {
     if (!job || !isTerminal(job.state)) return record;
-    let pointed: string | undefined;
+    let pointer: ReturnType<typeof parseSchedulePointer> | undefined;
     try {
-      const value = readPrivateJson(this.paths.latest(record.id), { label: "Schedule pointer", owner: this.options.owner }) as { jobId?: string } | undefined;
-      pointed = value?.jobId;
-    } catch {
-      pointed = undefined;
-    }
-    if (pointed === job.id) return record;
-    const runner = this.runner;
+      const value = readPrivateJson(this.paths.latest(record.id), { label: "Schedule pointer", owner: this.options.owner });
+      if (value !== undefined) pointer = parseSchedulePointer(value);
+    } catch { /* repair an unreadable pointer */ }
     let integrationBranch: string | null = null;
     try {
-      integrationBranch = (readPrivateJson(runner.receipt(job.id), { label: "Job receipt", limit: 1024 * 1024 }) as { integration_branch?: string | null } | undefined)?.integration_branch ?? null;
-    } catch {
-      integrationBranch = null;
-    }
-    writePrivateJson(this.paths.latest(record.id), {
-      format: "nexus-schedule-latest", version: SCHEDULE_FILE_VERSION, scheduleId: record.id, jobId: job.id, receipt: runner.receipt(job.id), outcome: job.state, integrationBranch, at: this.options.now().toISOString(),
+      integrationBranch = (readPrivateJson(this.runner.receipt(job.id), { label: "Job receipt", limit: 1024 * 1024 }) as { integration_branch?: string | null } | undefined)?.integration_branch ?? null;
+    } catch { /* the job's receipt is unavailable */ }
+    const unchanged = pointer?.scheduleId === record.id && pointer.jobId === job.id
+      && pointer.outcome === job.state && pointer.integrationBranch === integrationBranch
+      && pointer.attempts === job.attempts.length;
+    if (!unchanged) writePrivateJson(this.paths.latest(record.id), {
+      format: "nexus-schedule-latest", version: SCHEDULE_FILE_VERSION, scheduleId: record.id, jobId: job.id,
+      receipt: this.runner.receipt(job.id), outcome: job.state, integrationBranch,
+      attempts: job.attempts.length, at: this.options.now().toISOString(),
     });
+    // A later gap takes precedence over a resumed older job.
+    const dueAt = job.origin.kind === "schedule" ? job.origin.dueAt : undefined;
+    const applicable = record.state.lastFire?.jobId === job.id
+      && (!record.state.lastDueAt || !dueAt || Date.parse(record.state.lastDueAt) <= Date.parse(dueAt)
+        || record.state.lastOutcome === "BLOCKED");
+    if (unchanged && (!applicable || record.state.lastOutcome === job.state)) return record;
     this.options.log(`schedule ${record.id}: job ${job.id} ended ${job.state}`);
-    return { ...record, state: { ...record.state, lastOutcome: job.state } };
+    return applicable ? { ...record, state: { ...record.state, lastOutcome: job.state } } : record;
   }
 
   /**
@@ -194,7 +199,7 @@ export class ScheduleEngine {
     const total = summarize(all)!;
 
     // The newest slot is on time when it is within the grace; every slot before it (or every slot) is late.
-    const current = !all.truncated && now - all.last <= grace ? all.last : undefined;
+    const current = now - all.last <= grace ? all.last : undefined;
     let late: ScheduleMissedSummary | null = total;
     if (current !== undefined) {
       late = summarize(scanSlots(original.trigger, anchor, due - 1, current - 1));

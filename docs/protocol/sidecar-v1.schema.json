@@ -348,6 +348,126 @@
         }
       ]
     },
+    "ChildEvent": {
+      "type": "object",
+      "properties": {
+        "child": {
+          "type": "string"
+        },
+        "kind": {
+          "$ref": "#/$defs/ChildKind"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "session": {
+          "type": "string"
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "child",
+        "kind",
+        "parent",
+        "seq",
+        "session",
+        "text"
+      ]
+    },
+    "ChildKey": {
+      "type": "object",
+      "properties": {
+        "child": {
+          "type": "string"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "child",
+        "parent",
+        "session"
+      ]
+    },
+    "ChildKind": {
+      "enum": [
+        "approval",
+        "gate",
+        "inputs",
+        "progress",
+        "rules",
+        "status",
+        "tool",
+        "waiver"
+      ]
+    },
+    "ChildSnapshot": {
+      "type": "object",
+      "properties": {
+        "child": {
+          "type": "string"
+        },
+        "decisions": {
+          "type": "object",
+          "properties": {
+            "approval": {
+              "type": "string"
+            },
+            "gate": {
+              "type": "string"
+            },
+            "inputs": {
+              "type": "string"
+            },
+            "rules": {
+              "type": "string"
+            },
+            "status": {
+              "type": "string"
+            },
+            "waiver": {
+              "type": "string"
+            }
+          }
+        },
+        "events": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChildEvent"
+          }
+        },
+        "lost": {
+          "type": "boolean"
+        },
+        "parent": {
+          "type": "string"
+        },
+        "seq": {
+          "type": "number"
+        },
+        "session": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "child",
+        "decisions",
+        "events",
+        "lost",
+        "parent",
+        "seq",
+        "session"
+      ]
+    },
     "ConnectMethod": {
       "description": "How an operator can connect a provider from the TUI or `nexus connect`.",
       "type": "object",
@@ -430,6 +550,7 @@
     "GateReason": {
       "enum": [
         "absent",
+        "hunk_feedback_open",
         "key_unavailable",
         "match",
         "not_a_worktree",
@@ -658,6 +779,10 @@
     "ModelRef": {
       "type": "object",
       "properties": {
+        "destination": {
+          "description": "Opaque destination identity for recent selections.",
+          "type": "string"
+        },
         "model": {
           "type": "string"
         },
@@ -1093,6 +1218,46 @@
           "required": [
             "choice",
             "id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.subscribe",
+          "type": "object",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/ChildKey"
+            },
+            "type": {
+              "const": "child.subscribe"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "key",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.unsubscribe",
+          "type": "object",
+          "properties": {
+            "key": {
+              "$ref": "#/$defs/ChildKey"
+            },
+            "type": {
+              "const": "child.unsubscribe"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "key",
             "type",
             "v"
           ]
@@ -1656,6 +1821,46 @@
             "id",
             "message",
             "turn_id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.detail",
+          "type": "object",
+          "properties": {
+            "event": {
+              "$ref": "#/$defs/ChildEvent"
+            },
+            "type": {
+              "const": "child.detail"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "event",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.snapshot",
+          "type": "object",
+          "properties": {
+            "snapshot": {
+              "$ref": "#/$defs/ChildSnapshot"
+            },
+            "type": {
+              "const": "child.snapshot"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "snapshot",
             "type",
             "v"
           ]

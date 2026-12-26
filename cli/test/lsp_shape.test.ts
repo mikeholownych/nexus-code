@@ -220,3 +220,18 @@ test("hover: a secret in the text is redacted, a fence marker in a language tag 
     await s.close();
   }
 });
+
+test("definition limits apply after normalizing URI aliases and ranges", async () => {
+  const at = range(0, 0, 1);
+  const s = open({ definition: { "*": [
+    ...Array.from({ length: 25 }, (_, i) => ({ uri: "$root/" + "./".repeat(i) + "a.ts", range: at })),
+    { uri: "$root/b.ts", range: at },
+    { uri: "$root/a.ts", range: range(1, 0, 1) },
+  ] } }, { "a.ts": "x\ny", "b.ts": "x" });
+  try {
+    const result = await s.mgr.definition("a.ts", 1, 1);
+    assert.equal(result.omitted ?? 0, 0);
+    assert.equal(result.locations?.length, 3);
+    assert.deepEqual(new Set(result.locations?.map(t => t.file)), new Set(["a.ts", "b.ts"]));
+  } finally { await s.close(); }
+});

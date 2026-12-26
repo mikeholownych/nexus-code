@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { delegateProfile } from "./specialist_profiles.js";
+import { activeDelegate } from "./delegation_preflight.js";
 import { ToolCall } from "../types.js";
 import { type ExecutionReceipt } from "./spine.js";
-import { activeDelegate } from "./delegation_preflight.js";
 import { admitToolCall, afterToolCall, confirmToolCall, decideToolCall, executeToolCall, parseToolArguments } from "./tool_pipeline.js";
 import type { ConfirmHandler } from "./agent_support.js";
 
@@ -76,6 +76,8 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
 
   this.ui.printToolCall(toolName, args);
   const dispatch = ++this.toolDispatchSeq;
+  const delegate = activeDelegate.get(this);
+  if (toolName === "spawn_subagent" && delegate) delegate.dispatch = dispatch;
   const { subject, ...metadata } = toolPresentation(toolName, args);
   // One id for this spawn. The handler reads the same slot; it does not mint another.
   let childId: string | undefined;
