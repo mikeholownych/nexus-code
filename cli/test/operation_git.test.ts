@@ -509,6 +509,9 @@ test("a conflicting unit stops the operation with a MERGE_CONFLICT decision", as
   assert.ok(blocked);
   assert.equal(blocked!.blocked?.decision.cause, "MERGE_CONFLICT");
   assert.match(blocked!.blocked!.decision.question, /conflicts/);
+  // A unit branch that merged the integration branch cannot be frozen (#1573), so that recovery must not be advised.
+  assert.doesNotMatch(blocked!.blocked!.decision.question, /Merge .* into the unit's branch|resolve and commit/);
+  assert.match(blocked!.blocked!.decision.question, /revise the unit|stop the operation and rerun the unit from the current integration tip/);
   assert.deepEqual(blocked!.blocked!.decision.options.map((option) => option.action.kind), ["retry", "revise", "cancel_operation"]);
   assert.equal(git(state.git!.integrationWorktree, ["status", "--porcelain"]), "", "the conflicting merge is aborted");
 });
@@ -1878,6 +1881,146 @@ test("DR224 D448: an ID that cannot be stored is refused before anything is crea
   assert.equal(fs.existsSync(path.join(p.baseDir, "units")), false);
   assert.deepEqual(Object.keys(state.units), []);
 });
+
+function commitIn(workspace: string, name: string, content: string): void {
+  fs.writeFileSync(path.join(workspace, name), content);
+  git(workspace, ["add", "-A"]);
+  git(workspace, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", name]);
+}
+
+test("DR225 D449: the review covers every unit commit while the snapshot identity is unchanged", () => {
+  const { ops, state } = freshOps("dr225-range");
+  const prep = ops.prepareUnit(unit("u1"));
+  commitIn(prep.workspace, "first.txt", "committed earlier\n");
+  const before = git(prep.workspace, ["rev-parse", "HEAD"]);
+  fs.writeFileSync(path.join(prep.workspace, "second.txt"), "pending\n");
+
+  const frozen = ops.freezeCandidate("u1");
+  assert.equal(frozen.baseRevision, before);
+  assert.deepEqual(frozen.changedPaths, ["second.txt"]);
+  const covered = ops.reviewCandidate(frozen);
+  assert.equal(covered.baseRevision, state.units.u1.baseCommit);
+  assert.equal(covered.candidateRevision, frozen.candidateRevision);
+  assert.deepEqual(covered.changedPaths, ["first.txt", "second.txt"]);
+  const diff = ops.qualityReviewDiff("u1", covered);
+  assert.match(diff.text, /committed earlier/);
+  assert.match(diff.text, /pending/);
+  assert.equal(diff.patchSha256, covered.patchSha256);
+
+  // Freezing again after more edits still covers all of it; a change undone by a later one drops out.
+  fs.writeFileSync(path.join(prep.workspace, "third.txt"), "later\n");
+  fs.rmSync(path.join(prep.workspace, "first.txt"));
+  const again = ops.reviewCandidate(ops.freezeCandidate("u1"));
+  assert.deepEqual(again.changedPaths, ["second.txt", "third.txt"]);
+  assert.throws(() => ops.qualityReviewDiff("u1", covered), /changed after its quality evidence was frozen/);
+  fs.rmSync(path.join(prep.workspace, "second.txt"));
+  fs.rmSync(path.join(prep.workspace, "third.txt"));
+  assert.deepEqual(ops.reviewCandidate(ops.freezeCandidate("u1")).changedPaths, []);
+});
+
+function precommittingRun() {
+  const root = repo();
+  const state = isolatedState([{ id: "u1" }], root);
+  const reviewed: string[][] = [];
+  const inner = assuranceExecutor({
+    async run(_unit, _resource, ctx) {
+      commitIn(ctx.workspace!, "first.txt", "committed by the unit\n");
+      fs.writeFileSync(path.join(ctx.workspace!, "second.txt"), "pending\n");
+      return completed();
+    },
+  });
+  const executor: WorkUnitExecutor = {
+    integrationPolicy: inner.integrationPolicy,
+    run(current, selected, ctx) {
+      if (ctx.qualityReviewDiff) reviewed.push(ctx.qualityReviewDiff.changedPaths);
+      return inner.run(current, selected, ctx);
+    },
+  };
+  return { state, executor, reviewed };
+}
+
+test("DR225 D449: the runner freezes and reviews the unit's whole delta", async () => {
+  const { state, executor, reviewed } = precommittingRun();
+  await new OperationRunner(state, { executor, clock: clock(), persist: () => {} }).run();
+  assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
+  assert.deepEqual(reviewed, [["first.txt", "second.txt"], ["first.txt", "second.txt"], ["first.txt", "second.txt"]]);
+  assert.deepEqual(state.qualityChanges[0].binding.changedPaths, ["first.txt", "second.txt"]);
+  assert.equal(state.qualityChanges[0].binding.baseRevision, state.git!.units.u1.baseCommit);
+});
+
+test("DR225 D449: evidence that covers only the last commit is not accepted after a restart", async () => {
+  const { state, executor } = precommittingRun();
+  type Internals = { git: { reviewCandidate(frozen: unknown): unknown; integrate(...args: unknown[]): unknown } };
+  const first = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  // What an earlier release recorded: the snapshot alone, with the process ending before the merge.
+  (first as unknown as Internals).git.reviewCandidate = (frozen) => frozen;
+  (first as unknown as Internals).git.integrate = () => { throw new Error("process ended"); };
+  await first.run();
+  assert.match(JSON.stringify(state), /process ended/);
+  assert.deepEqual(state.qualityChanges[0].binding.changedPaths, ["second.txt"]);
+  const resumed = JSON.parse(JSON.stringify(state)) as DurableOperationState;
+  resumed.units[0].status = "RUNNING";
+  delete resumed.units[0].blocked;
+  resumed.status = "RUNNING";
+  await new OperationRunner(resumed, { executor, clock: clock(), persist: () => {} }).run();
+  assert.equal(resumed.integrations?.length ?? 0, 0);
+  assert.match(JSON.stringify(resumed.units[0].blocked), /covers only part of the unit's commits/);
+});
+
+test("DR225 D449: a unit worktree that vanished before a resumed integration is a decision, not a crash", async () => {
+  const { state, executor } = precommittingRun();
+  type Internals = { git: { integrate(...args: unknown[]): unknown } };
+  const first = new OperationRunner(state, { executor, clock: clock(), persist: () => {} });
+  (first as unknown as Internals).git.integrate = () => { throw new Error("process ended"); };
+  await first.run();
+  assert.match(JSON.stringify(state), /process ended/);
+  const resumed = JSON.parse(JSON.stringify(state)) as DurableOperationState;
+  resumed.units[0].status = "RUNNING";
+  delete resumed.units[0].blocked;
+  resumed.status = "RUNNING";
+  fs.rmSync(resumed.git!.units.u1.worktree, { recursive: true, force: true });
+  await new OperationRunner(resumed, { executor, clock: clock(), persist: () => {} }).run();
+  assert.equal(resumed.integrations?.length ?? 0, 0);
+  assert.match(JSON.stringify(resumed.units[0].blocked ?? resumed.blocked), /frozen review packet could not be materialized/);
+});
+
+test("DR225 D449: a unit whose commits net to nothing is integrated without a review", async () => {
+  const root = repo();
+  const state = isolatedState([{ id: "u1" }], root);
+  const reviewed: string[][] = [];
+  const inner = assuranceExecutor({
+    async run(_unit, _resource, ctx) {
+      commitIn(ctx.workspace!, "scratch.txt", "temporary\n");
+      git(ctx.workspace!, ["rm", "-q", "scratch.txt"]);
+      git(ctx.workspace!, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "undo"]);
+      return completed();
+    },
+  });
+  const executor: WorkUnitExecutor = {
+    integrationPolicy: inner.integrationPolicy,
+    run(current, selected, ctx) {
+      if (ctx.qualityReviewDiff) reviewed.push(ctx.qualityReviewDiff.changedPaths);
+      return inner.run(current, selected, ctx);
+    },
+  };
+  await new OperationRunner(state, { executor, clock: clock(), persist: () => {} }).run();
+  assert.equal(state.status, "COMPLETE", JSON.stringify(state.blocked));
+  assert.deepEqual(reviewed, []);
+});
+
+test("DR225 D449: a unit branch that merged the integration branch is not reviewed from its base, which would include other units' files", () => {
+  const { p, ops } = freshOps("dr225-merged-in");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(p.integrationWorktree, "extra.txt"), "another unit\n");
+  git(p.integrationWorktree, ["add", "extra.txt"]);
+  git(p.integrationWorktree, ["-c", "user.name=N", "-c", "user.email=n@l", "commit", "-qm", "another unit"]);
+  commitIn(prep.workspace, "mine.txt", "mine\n");
+  git(prep.workspace, ["-c", "user.name=N", "-c", "user.email=n@l", "merge", "-q", "--no-edit", p.integrationBranch]);
+  fs.writeFileSync(path.join(prep.workspace, "pending.txt"), "pending\n");
+  const frozen = ops.freezeCandidate("u1");
+  assert.throws(() => ops.reviewCandidate(frozen), /merge commits.*another unit's work/);
+});
+
 
 test("DR221 D443: a checkout switched to another branch while integration is under way moves neither branch and returns no receipt", async () => {
   const { root, p, ops } = freshOps("dr221-late-switch");
