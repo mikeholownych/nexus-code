@@ -1,0 +1,13 @@
+{
+  "valid": [
+    {"jsonrpc":"2.0","id":"r1","method":"host.hello","params":{}},
+    {"jsonrpc":"2.0","id":"r2","method":"fs.read","params":{"workspaceId":"w7","generation":"g7","uri":"nexus-fs://w7/src/main.rs"}},
+    {"jsonrpc":"2.0","id":"r2","result":{"uri":"nexus-fs://w7/src/main.rs","revision":"r32","text":"fn main() {}"}}
+  ],
+  "invalid": [
+    {"jsonrpc":"1.0","id":"r1","method":"host.hello","params":{}},
+    {"jsonrpc":"2.0","id":"r1","result":{},"error":{"reason":"denied","message":"Denied"}},
+    {"jsonrpc":"2.0","method":"fs.read","params":{}},
+    {"jsonrpc":"2.0","id":"bad id","method":"host.hello","params":{}}
+  ]
+}

@@ -1,0 +1,15 @@
+import { build } from "esbuild";
+import * as fs from "node:fs/promises";
+const root = new URL("../", import.meta.url);
+process.chdir(root.pathname);
+await fs.mkdir("dist", { recursive: true });
+const common = { bundle: true, sourcemap: false, logLevel: "info" };
+await Promise.all([
+  build({ ...common, entryPoints: ["src/main/index.ts"], outfile: "dist/main.cjs", platform: "node", format: "cjs", external: ["electron"] }),
+  build({ ...common, entryPoints: ["src/preload/index.ts"], outfile: "dist/preload.cjs", platform: "node", format: "cjs", external: ["electron"] }),
+  build({ ...common, entryPoints: ["src/host/host-entry.ts"], outfile: "dist/host.cjs", platform: "node", format: "cjs", target: "node22", external: ["node-pty"] }),
+  build({ ...common, entryPoints: ["src/renderer/index.tsx"], outfile: "dist/renderer.js", platform: "browser", format: "iife", loader: { ".ttf": "file", ".woff": "file", ".woff2": "file" }, define: { "process.env.NODE_ENV": '"production"' } }),
+  build({ ...common, entryPoints: ["src/renderer/editor-worker.ts"], outfile: "dist/editor-worker.js", platform: "browser", format: "iife" }),
+]);
+await fs.copyFile("src/renderer/renderer.html", "dist/renderer.html");
+await fs.copyFile("src/renderer/renderer.css", "dist/shell.css");
