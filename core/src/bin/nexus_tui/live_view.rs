@@ -671,12 +671,16 @@ fn render_live_inner(
             })
             .collect();
         let posture = format_posture_summary(state);
+        let connected = matches!(state.link, crate::live_state::Link::Ready);
         let data = InspectorData {
             settled_turns: state.session.settled_turns,
             children: &state.children,
             goal: state.goal.as_ref(),
             // After a restart the retained goal belongs to the previous process until the first session snapshot.
             goal_stale: state.connecting() || !matches!(state.link, crate::live_state::Link::Ready),
+            // Unlike a goal, these describe only the live connection: a detached one shows nothing.
+            rules: connected.then_some(state.rules.as_ref()).flatten(),
+            memory: connected.then_some(state.memory.as_ref()).flatten(),
             plan: &plan,
             files: &files,
             gate: &state.gate,
@@ -3193,6 +3197,11 @@ fn render_frontier_header(
     let left_label =
         if !inspector_visible && state.goal.as_ref().is_some_and(|g| g.pause_line.is_some()) {
             format!("{left_label} · Goal paused · /goal")
+        } else if !inspector_visible
+            && matches!(state.link, crate::live_state::Link::Ready)
+            && state.rules.as_ref().is_some_and(|r| r.needs_attention())
+        {
+            format!("{left_label} · Rules ! · /rules")
         } else {
             left_label
         };
@@ -4784,6 +4793,66 @@ mod tests {
     }
 
     #[test]
+    fn rules_and_memory_show_only_for_the_live_connection() {
+        let mut state = LiveState::new();
+        let slot = serde_json::json!({"used_tokens":1,"limit_tokens":2000,"omitted":0});
+        let session = serde_json::json!({
+            "v":1, "type":"session.state", "workspace":"/w", "workspace_name":"w", "model":"m", "mode":"auto",
+            "git":null, "busy":false, "session":"session-fixture",
+            "rules":{"session":"session-fixture","sequence":1,"generation":"g","stage":"dev","active":3,
+                "estimated_tokens":920,"warnings":1,"omitted":0,"budget":"ok"},
+            "memory":{"session_id":"session-fixture","revision":1,"estimated":true,"prefix":slot,"recall":slot,
+                "working":slot,"subagent":null,"total_tokens":3,"limit_tokens":6000,"total_bytes":3,"warnings":0}
+        })
+        .to_string();
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"hello","protocol":1,"version":"x","workspace":"/w","session":"s","commands":[],"capabilities":["memory_v1","rules.summary"]}"#,
+                r#"{"v":1,"type":"initialized","id":"tui-goal-initialize","protocol":1,"capabilities":["memory_v1","rules.summary"],"experimental":[]}"#,
+                &session,
+            ],
+        );
+        let header = "Rules ! · /rules";
+        let mut closed_ui = LivePresentation::default();
+        let mut open_ui = LivePresentation::default();
+        open_ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let mut screens = |state: &LiveState| {
+            assert!(!closed_ui.inspector.is_visible(140) && open_ui.inspector.is_visible(140));
+            (
+                draw_with_presentation(state, &mut closed_ui, 140, 40),
+                draw_with_presentation(state, &mut open_ui, 140, 40),
+            )
+        };
+        let (closed, open) = screens(&state);
+        assert!(
+            closed.contains(header) && !closed.contains("Memory ~3"),
+            "{closed}"
+        );
+        assert!(
+            open.contains("Rules 3") && open.contains("Memory ~3/6,000") && !open.contains(header),
+            "{open}"
+        );
+        state.link = Link::Crashed {
+            code: None,
+            reason: "stopped".to_string(),
+            stderr: Vec::new(),
+        };
+        let (closed, open) = screens(&state);
+        assert!(open.contains("Modified Files"), "{open}");
+        for gone in [closed, open] {
+            assert!(
+                !gone.contains(header) && !gone.contains("Rules 3") && !gone.contains("Memory ~3"),
+                "{gone}"
+            );
+        }
+    }
+
+    #[test]
     fn shell_card_keeps_the_command_in_evidence_and_pins_the_timer() {
         use crate::live_state::Action;
         use crate::protocol::Command;
@@ -5105,6 +5174,10 @@ mod tests {
             ("key_unavailable", "Unavailable"),
             ("registry_unreadable", "Unavailable"),
             ("not_a_worktree", "N/A"),
+            ("hunk_feedback_open", "Pending verification"),
+            ("rules_proof_missing", "Pending verification"),
+            ("rules_stale", "Stale receipt"),
+            ("proof_invalid", "Invalid signature"),
         ] {
             let id = request(&mut state);
             let mut invalid = status.clone();

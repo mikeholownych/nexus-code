@@ -19,7 +19,7 @@ import { credentialStorageHome } from "./client.js";
 import { mergeOperationPolicy } from "./config.js";
 import { batchIdSuffix, validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
 import { isolatedOperatorVerificationChecks, normalizeResources, type OperationSpec } from "./operation_cli.js";
-import type { BatchPlanAcceptance, BatchPlanStore } from "./batch_plan.js";
+import { BatchPlanStore, type BatchPlanAcceptance } from "./batch_plan.js";
 import { batchPlanExecution } from "./batch_plan_execution.js";
 import { parseOperationVerificationChecks } from "./core/operation_verification.js";
 import { realpathAllowingMissing } from "./core/socket_files.js";
@@ -40,6 +40,8 @@ export interface BatchRunnerOptions {
   executor?: WorkUnitExecutor;
   resources?: ResourceDescriptor[];
   maxInProcessWaitMs?: number;
+  /** Where accepted plans are kept (default: this workspace's plan store). */
+  plans?: BatchPlanStore;
   now?: () => number;
 }
 
@@ -309,6 +311,7 @@ export class BatchOrchestrator {
       ...newOperationGitState(gitPlan),
       verificationChecks: checks,
       acceptedPlanDigest: acceptance.digest,
+      admissionPending: true,
     };
     try {
       const result = await driveOperation(operation, {
@@ -319,12 +322,10 @@ export class BatchOrchestrator {
         onEvent: this.options.onEvent,
         maxInProcessWaitMs: this.options.maxInProcessWaitMs,
         entry: "new",
-        prepare: () => {
-          this.options.signal?.throwIfAborted();
-          if (realpathAllowingMissing(gitPlan.integrationWorktree) !== gitPlan.integrationWorktree) {
-            throw new Error("Plan execution refuses a redirected integration worktree.");
-          }
+        prepare: (fresh) => {
+          this.assertPlanWorktree(gitPlan.integrationWorktree);
           plans.reserveAdmission(acceptance);
+          delete fresh.git!.admissionPending;
         },
       });
       return { id: result.id, status: batchStatus(result), operation: result };
@@ -332,6 +333,24 @@ export class BatchOrchestrator {
       if (error instanceof OperationExistsError) return existingResult(acceptance);
       throw error;
     }
+  }
+
+  private assertPlanWorktree(integrationWorktree: string): void {
+    this.options.signal?.throwIfAborted();
+    if (realpathAllowingMissing(integrationWorktree) !== integrationWorktree) {
+      throw new Error("Plan execution refuses a redirected integration worktree.");
+    }
+  }
+
+  /** Repeats the admission checks of an accepted plan whose first start was refused or interrupted before them. */
+  private admitPendingPlan(operation: DurableOperationState): void {
+    if (!operation.git?.admissionPending) return;
+    const plans = this.options.plans ?? new BatchPlanStore(this.config.workspace);
+    const acceptance = plans.readAcceptance(operation.id.slice(BATCH_ID_PREFIX.length));
+    if (!acceptance || acceptance.digest !== operation.git.acceptedPlanDigest) throw new Error("The accepted plan of this batch could not be read, so it cannot be admitted.");
+    this.assertPlanWorktree(operation.git.integrationWorktree);
+    if (!plans.hasAdmission(acceptance)) plans.reserveAdmission(acceptance);
+    delete operation.git.admissionPending;
   }
 
   async resume(id?: string): Promise<BatchResult> {
@@ -346,6 +365,7 @@ export class BatchOrchestrator {
       entry: "existing",
       resumeAfterDecision: true,
       prepare: (fresh) => {
+        this.admitPendingPlan(fresh);
         if (fresh.status === "CANCELLED") fresh.status = "RUNNING";
         else if (fresh.status === "PAUSED") {
           fresh.status = fresh.wait ? "WAITING" : "RUNNING";

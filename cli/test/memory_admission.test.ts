@@ -459,3 +459,13 @@ test("route tokenizer slot fit is checked on the complete rendered slot, not sum
   assert.ok(projection.prefix!.factIds.length < facts.length, "items that would push the complete rendered slot over the ceiling are omitted whole");
   assert.ok(projection.omissions.some((item) => item.reason === "slot_budget"));
 });
+
+test("another session's stored working record never replaces the state the caller restored", () => {
+  const state = (session_id: string, active_goal: string): WorkingState => ({ session_id, active_goal, modified_files: [], verified_invariants: [], failed_attempts: [], next_step: null, tokens: 1 });
+  const project = (stored: WorkingState) => projectMemory({
+    workspace: "/tmp/ws", homeDir: "/tmp/home", trusted: true, sessionId: "s1", now: NOW,
+    facts: { user: [], project: [], working: stored, digests: [] }, working: { state: state("s1", "Restored goal"), mirrored: false },
+  });
+  assert.match(project(state("other", "Foreign goal")).working?.text ?? "", /Restored goal/);
+  assert.match(project(state("s1", "Newer stored goal")).working?.text ?? "", /Newer stored goal/);
+});

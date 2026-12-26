@@ -53,7 +53,9 @@ import { invalidateContextEvidence } from "./context_discovery.js";
 import { judgeWithoutCopy, trustedDeliverablesFromBaseline } from "./independent_check.js";
 import { recordTestEdit } from "./regression_obligations.js";
 import { toolGroupOf } from "./tool_groups.js";
-import { MAY_OUTLIVE_COMMAND, logAudit, observationKey, egressOriginOf, READ_ONLY_TOOLS, type ApprovalDecisionContext } from "./agent_support.js";
+import { batchReadDelivered } from "./observation_identity.js";
+import { maskedOutputId } from "./tool_output_mask.js";
+import { MAY_OUTLIVE_COMMAND, logAudit, observationKey, observationsWithOutput, egressOriginOf, READ_ONLY_TOOLS, type ApprovalDecisionContext } from "./agent_support.js";
 import { appendDeniedApprovalRecord, extractApprovalTargetPath, type SessionApprovalSink } from "./denied_approvals.js";
 import { redactForPersistence } from "./persistence_protection.js";
 import { argsFingerprint } from "./operation_identity.js";
@@ -1514,7 +1516,20 @@ export async function afterToolCall(agent: any, state: ExecutedToolCall): Promis
   );
   const childId = toolName === "spawn_subagent" ? activeDelegate.get(agent)?.childId : undefined;
   agent.observer?.onToolEnd?.({ dispatch, callId: call.id, tool: toolName, success: receipt.success, output: receipt.output, error: receipt.error, ...(childId ? { child_id: childId } : {}), ...(toolName === "spawn_subagent" ? { delegate: activeDelegate.get(agent)?.result } : {}) });
-  if (receipt.success) agent.turnRemovedObservations.delete(observationKey(toolName, call.function.arguments));
+  // Only the final receipt says what the model now has in context, so a completion may rest on it again.
+  if (receipt.success) {
+    const shown: string[] = [];
+    // A batch succeeds although some of its files could not be read; those stay missing.
+    if (toolName !== "batch_read" || batchReadDelivered(call.function.arguments, receipt.output)) shown.push(observationKey(toolName, call.function.arguments));
+    if (toolName === "read_tool_output" || toolName === "read_archive") {
+      const id = maskedOutputId(receipt.output);
+      shown.push(...observationsWithOutput(agent.messages, id), ...observationsWithOutput(agent.archiveForReading, id));
+    }
+    for (const key of shown) {
+      agent.turnRemovedObservations.delete(key);
+      agent.maskedObservations?.delete(key);
+    }
+  }
 
   const shouldExit = toolName === "task_completed" && receipt.success;
   return { receipt, shouldExit };

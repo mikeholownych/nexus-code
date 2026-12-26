@@ -404,6 +404,34 @@ const removalNotes = (agent: AutonomousAgent): string[] =>
   agent.getMessages().flatMap((m) => (m.role === "system" ? [...String(m.content).matchAll(/"[A-Z][^"]*no longer in context[^"]*?: (read_file \{\\"path\\":\\"part\d\.txt\\"\})/g)].map((x) => x[1]) : []));
 
 describe("G: compaction never lets a recalled result satisfy completion", () => {
+  for (const readBack of [false, true]) {
+    test(`a result trimmed from the request ${readBack ? "supports completion again once it is read back" : "never satisfies completion"}`, async () => {
+      await withHome(async () => {
+        const gw = await gateway((r) => {
+          if (r.n <= 4) return read(`part${r.n}.txt`);
+          const id = /tool-output:([0-9a-f]{12})/.exec(allText(r.body))?.[1];
+          return readBack && r.n === 5 ? { tools: [{ name: "read_tool_output", args: { id } }] } : done("markers read");
+        });
+        const repo = makeRepo(gFiles());
+        const admissions: string[] = [];
+        const agent = quiet(new AutonomousAgent(cfg(gw, repo, { contextLimit: 74_000, maxSteps: 8 })));
+        try {
+          const turn = await muted(() => agent.runTurn(G_PROMPT), admissions);
+          assert.ok(admissions.some((line) => line.includes("state=outputs_trimmed trimmed=2")), admissions.join("\n"));
+          assert.ok(!admissions.some((line) => line.includes("state=auto_compacted")), admissions.join("\n"));
+          assert.equal(turn.outcome, "UNVERIFIED");
+          assert.equal(turn.reason, "CONTEXT_EVIDENCE_NOT_RETAINED");
+          const missing = readBack ? ["part2.txt"] : ["part1.txt", "part2.txt"];
+          assert.deepEqual(turn.detail?.match(/part\d\.txt/g), missing);
+        } finally {
+          agent.shutdown();
+          await gw.close();
+          fs.rmSync(repo, { recursive: true, force: true });
+        }
+      });
+    });
+  }
+
   test("the qualification workload (4 x 25 KB at a 40k limit) ends UNVERIFIED, not COMPLETED/NOT_REQUIRED", async () => {
     await withHome(async () => {
       const gw = await gateway(honestReader);
@@ -424,7 +452,9 @@ describe("G: compaction never lets a recalled result satisfy completion", () => 
           assert.equal(exitCodeForTurn(turn), 2);
           // The model is told precisely which observations left its context, once each.
           const notes = removalNotes(agent);
-          assert.ok(notes.some((n) => n.includes("part1.txt")) && notes.some((n) => n.includes("part2.txt")), notes.join("\n"));
+          const told = [...notes, ...(allText(gw.requests.at(-1)!.body).match(/Tool output masked: read_file[^\]]*/g) ?? [])];
+          assert.ok(["MARKER-1", "MARKER-2"].every((marker, i) => told.some((n) => n.includes(`part${i + 1}.txt`) || n.includes(marker))), told.join("\n"));
+          assert.match(turn.detail ?? "", /part2\.txt/);
           assert.equal(new Set(notes).size, notes.length, "removal notes are not duplicated across repeated compactions");
           // Repeated compaction stays bounded and fail-closed: never over budget, never blocked, no thrash.
           const compacted = admissions.filter((l) => l.includes("state=auto_compacted"));
