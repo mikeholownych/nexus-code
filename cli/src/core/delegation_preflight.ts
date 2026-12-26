@@ -104,4 +104,4 @@ export function prepareInputs(
 }
 
 // One sequential transient dispatch per parent. Never put prepared evidence into model arguments.
-export const activeDelegate = new WeakMap<object, { snapshot?: string; result?: DelegateResult }>();
+export const activeDelegate = new WeakMap<object, { snapshot?: string; result?: DelegateResult; dispatch?: number }>();

@@ -29,6 +29,7 @@ import {
 import { CorruptStateError, DurableStateManager } from "../src/core/state.js";
 import { WorkspacePath } from "../src/core/workspace_path.js";
 import type { HarnessConfig } from "../src/types.js";
+import { ptyTest } from "./helpers/fixtures.js";
 import { SafePathError, ancestryProblem, chmodVerified, identityOf, mkdirVerified, writeExclusiveVerified } from "../src/safe_fs.js";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
@@ -122,6 +123,69 @@ after(() => {
 const cfg = (o: Partial<HarnessConfig> = {}): HarnessConfig => ({ endpoint: "http://127.0.0.1:9/v1", model: "m", maxSteps: 30, temperature: 0, workspace, shell: "bash", ...o });
 const find = (report: DoctorReport, id: string) => report.findings.find((f) => f.id === id);
 const doctor = (o: Parameters<typeof runDoctor>[0]) => runDoctor({ home, timeoutMs: 1500, ...(o as object) });
+
+if (process.platform !== "win32") ptyTest("doctor confirmation exits on interrupt and declines piped input", { timeout: 45_000 }, async () => {
+  const h = tmp("nexus-doctor-confirm-");
+  const configDir = path.join(h, ".config", "nexus");
+  fs.mkdirSync(configDir, { recursive: true });
+  const configFile = path.join(configDir, "config.env");
+  fs.writeFileSync(configFile, "LOCAL_LLM_MODEL=test-model\n");
+  fs.chmodSync(configFile, 0o644);
+  const script = `
+import os, pty, select, signal, subprocess, time, json
+env = dict(os.environ, HOME=${JSON.stringify(h)}, XDG_CONFIG_HOME=${JSON.stringify(path.join(h, ".config"))})
+cmd = [${JSON.stringify(process.execPath)}, ${JSON.stringify(path.join(ROOT, "cli/dist/index.js"))}, "doctor", "--fix", "-e", "http://127.0.0.1:9/v1", "-m", "m", "-w", ${JSON.stringify(workspace)}, "--timeout", "1000"]
+target = ${JSON.stringify(configFile)}
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+buf = b""
+try:
+    deadline = time.monotonic() + 15
+    while b"Apply them?" not in buf and time.monotonic() < deadline:
+        if select.select([master], [], [], 0.1)[0]:
+            try: buf += os.read(master, 8192)
+            except OSError: break
+    assert b"Apply them?" in buf, buf[-1000:]
+    proc.send_signal(signal.SIGINT)
+    time.sleep(0.15)
+    try: os.write(master, b"y\\n")
+    except OSError: pass
+    code = proc.wait(timeout=5)
+    assert code == 3, code
+    assert os.stat(target).st_mode & 0o777 == 0o644
+finally:
+    if proc.poll() is None: proc.kill(); proc.wait()
+    os.close(master)
+master, slave = pty.openpty()
+proc = subprocess.Popen(cmd, stdin=slave, stdout=slave, stderr=slave, env=env, close_fds=True)
+os.close(slave)
+buf = b""
+try:
+    deadline = time.monotonic() + 15
+    while b"Apply them?" not in buf and time.monotonic() < deadline:
+        if select.select([master], [], [], 0.1)[0]:
+            try: buf += os.read(master, 8192)
+            except OSError: break
+    assert b"Apply them?" in buf, buf[-1000:]
+    os.write(master, b"y\\n")
+    proc.wait(timeout=5)
+    assert os.stat(target).st_mode & 0o777 == 0o600
+finally:
+    if proc.poll() is None: proc.kill(); proc.wait()
+    os.close(master)
+os.chmod(target, 0o644)
+pipe = subprocess.run(cmd, input=b"y\\n", capture_output=True, env=env, timeout=15)
+assert b"none applied without confirmation" in pipe.stderr, pipe.stderr[-1000:]
+assert os.stat(target).st_mode & 0o777 == 0o644
+print(json.dumps({"interrupt": code, "pipe": pipe.returncode}))
+`;
+  try {
+    const result = spawnSync("python3", ["-c", script], { encoding: "utf8", timeout: 40_000 });
+    assert.equal(result.status, 0, result.stderr || result.error?.message || result.stdout);
+    assert.equal(JSON.parse(result.stdout).interrupt, 3);
+  } finally { fs.rmSync(h, { recursive: true, force: true }); }
+});
 
 describe("doctor findings name the actual failure", () => {
   test("sandbox.confinement states the effective containment when no sandbox is configured (CS-1)", async () => {
@@ -394,7 +458,7 @@ describe("doctor findings name the actual failure", () => {
     fs.mkdirSync(tasks, { recursive: true, mode: 0o700 });
     fs.writeFileSync(path.join(sessions, "index.json"), JSON.stringify({ schemaVersion: 1, sessions: [] }));
     savedTask(h, tasks, "task-abc");
-    fs.writeFileSync(path.join(tasks, "task-empty.json"), JSON.stringify({ schemaVersion: 2, taskId: "task-empty", messageLog: null }));
+    fs.writeFileSync(path.join(tasks, "task-empty.json"), JSON.stringify({ schemaVersion: 2, taskId: "task-empty", messageLog: null, status: "pending" }));
     fs.writeFileSync(path.join(tasks, "task-bad.json"), JSON.stringify({ schemaVersion: 2, taskId: "task-bad", messageLog: "not-a-cursor" }));
     try {
       const report = await runDoctor({ home: h, config: cfg() });
@@ -618,8 +682,10 @@ describe("doctor findings name the actual failure", () => {
     const h = tmp("nexus-doctor-batched-state-");
     const tasks = path.join(h, ".nexus", "tasks");
     fs.mkdirSync(tasks, { recursive: true, mode: 0o700 });
-    const record = JSON.stringify({ taskId: "task", messages: [] });
-    for (let i = 0; i < 512; i++) fs.writeFileSync(path.join(tasks, `task-${String(i).padStart(4, "0")}.json`), record);
+    for (let i = 0; i < 512; i++) {
+      const taskId = `task-${String(i).padStart(4, "0")}`;
+      fs.writeFileSync(path.join(tasks, taskId + ".json"), JSON.stringify({ taskId, messages: [] }));
+    }
 
     const originalLstat = fs.promises.lstat;
     let active = 0;
@@ -858,6 +924,30 @@ describe("controlled repairs", () => {
     } finally {
       fs.rmSync(h, { recursive: true, force: true });
     }
+  });
+
+  test("repair verification reuses paid inference evidence and verifies each target", async () => {
+    const { h, sessions, tasks } = prepared();
+    const endpoint = await mock({ models: ["m"] });
+    try {
+      fs.mkdirSync(tasks, { mode: 0o700 });
+      fs.chmodSync(tasks, 0o777);
+      const options = { home: h, config: cfg({ endpoint: endpoint.url }), deep: true };
+      const report = await runDoctor(options);
+      assert.equal(endpoint.chats, 1);
+      const fixed = await runRepairs(report, { ...options, confirm: async () => {
+        fs.chmodSync(tasks, 0o750);
+        return true;
+      } });
+      assert.equal(endpoint.chats, 1, "verification does not send another inference request");
+      const sessionRepair = fixed.repairs!.find(r => r.description.includes(sessions))!;
+      const taskRepair = fixed.repairs!.find(r => r.description.includes(tasks))!;
+      assert.equal(sessionRepair.status, "applied");
+      assert.equal(sessionRepair.verified, "pass");
+      assert.equal(taskRepair.status, "skipped");
+      assert.equal(taskRepair.verified, "warn");
+      assert.equal(fixed.findings.find(f => f.id === "inference.verified")?.status, "pass");
+    } finally { await endpoint.close(); fs.rmSync(h, { recursive: true, force: true }); }
   });
 
   test("confirmed repairs apply, back up previous modes, verify, and are idempotent", async () => {
@@ -1370,3 +1460,13 @@ describe("SPEC-06 PR-6d requirements (ACC-PKG-06..09, REQ-DX-101..104)", () => {
   });
 });
 
+
+test("a signal-only cancelled diagnosis starts no fetch", async (t) => {
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => { throw new Error("unexpected fetch"); });
+  const controller = new AbortController();
+  controller.abort();
+  const report = await runDoctor({ signal: controller.signal });
+  assert.equal(report.cancelled, true);
+  assert.equal(doctorExitCode(report), DOCTOR_EXIT.error);
+  assert.equal(fetchMock.mock.callCount(), 0);
+});

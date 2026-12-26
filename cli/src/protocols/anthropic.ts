@@ -15,6 +15,7 @@ import {
   stateDigest,
   textOf,
   wireToolId,
+  withSystemNotice,
   type NativeFinish,
   type NativeRequest,
   type NativeRequestInput,
@@ -69,7 +70,7 @@ export function buildAnthropicRequest(input: NativeRequestInput): NativeRequest 
     if (m.role === "system") {
       const t = textOf(m.content);
       if (!seenNonSystem) systemParts.push(t);
-      else if (t) push("user", [{ type: "text", text: `[System notice]\n${t}` }]);
+      else if (t) push("user", [{ type: "text", text: withSystemNotice(t) }]);
       continue;
     }
     seenNonSystem = true;

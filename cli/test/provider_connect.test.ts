@@ -15,10 +15,10 @@ import type { AddressInfo } from "node:net";
 import { environmentCredential, InferenceError, LocalLlmClient, mayBindCredential, setCredentialAuthority, storedCredentialFor } from "../src/client.js";
 import { commitLocalEndpointSetup, credentialsPath, localEndpointCredential, removeCredential, resolveCredential, saveCredential, saveLocalEndpointCredential } from "../src/credentials.js";
 import { setOAuthEndpoints, startAuthFlow } from "../src/oauth.js";
-import { readConfigEnvSecret } from "../src/keychain.js";
-import { connectLocalEndpoint, connectWithKey, disconnect, prepareLocalEndpoint } from "../src/provider_connect.js";
+import { readConfigEnvSecret, setKeychainEnvironmentForTests } from "../src/keychain.js";
+import { cancelLocalEndpointSetup, clearLocalEndpointSetup, selectModel, connectLocalEndpoint, connectWithKey, disconnect, prepareLocalEndpoint } from "../src/provider_connect.js";
 import { buildCatalog } from "../src/model_catalog.js";
-import { buildConfig, resetApplianceEndpointOverride, saveLocalEndpointSettings } from "../src/config.js";
+import { activateApplianceEndpoint, applianceEndpointSelection, buildConfig, resetApplianceEndpointOverride, saveLocalEndpointSettings } from "../src/config.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { UsageLedger } from "../src/usage.js";
@@ -78,6 +78,7 @@ beforeEach(() => {
   process.env.NEXUS_NO_BROWSER = "1";
   home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-connect-home-"));
   setCredentialAuthority({}, home);
+  setKeychainEnvironmentForTests({ platform: "win32", env: {}, home });
   UsageLedger.resetGlobal();
   UsageLedger.global().limits = {};
 });
@@ -85,6 +86,7 @@ afterEach(() => {
   resetApplianceEndpointOverride();
   for (const k of ENV) { if (saved[k] === undefined) delete process.env[k]; else process.env[k] = saved[k]; }
   setOAuthEndpoints(null);
+  setKeychainEnvironmentForTests(undefined);
   fs.rmSync(home, { recursive: true, force: true });
 });
 /** Operator settings (credential authority) for this test's home. */
@@ -522,8 +524,8 @@ describe("connecting from the picker", () => {
     const endpoint = await mock((s, res) => json(res, s.headers.authorization === "Bearer existing-valid-key" ? 200 : 401, { data: [{ id: "model-a" }] }));
     const url = `${endpoint.url}/v1`;
     operator({ LOCAL_LLM_ENDPOINT: url });
-    assert.equal(saveLocalEndpointCredential(url, "existing-valid-key"), true);
     try {
+      assert.equal(saveLocalEndpointCredential(url, "existing-valid-key"), true);
       const result = await prepareLocalEndpoint(cfg(), url, "invalid-replacement-key", "invalid-replacement");
       assert.equal(result.ok, false, "verification must reject the newly supplied key, not accept an old key after 401");
       assert.deepEqual(endpoint.seen.map((request) => request.headers.authorization), ["Bearer invalid-replacement-key"]);
@@ -934,8 +936,10 @@ describe("connecting from the picker", () => {
       await send({ type: "models.list", id: "local-models" });
       const catalog = await waitFor((event) => event.type === "models.catalog" && event.id === "local-models");
       assert.deepEqual(catalog.models.filter((model: any) => model.provider === "appliance").map((model: any) => model.id), ["local/selected-model"]);
-      await send({ type: "model.select", id: "local-select", provider: "appliance", model: "local/selected-model" });
-      const selected = await waitFor((event) => event.type === "model.result" && event.id === "local-select");
+      await send({ type: "model.select", id: "wrong-setup", provider: "appliance", model: "local/selected-model" });
+      assert.equal((await waitFor((event) => event.type === "model.result" && event.id === "wrong-setup")).success, false);
+      await send({ type: "model.select", id: "local-connect", provider: "appliance", model: "local/selected-model" });
+      const selected = await waitFor((event) => event.type === "model.result" && event.id === "local-connect");
       assert.equal(selected.success, true, selected.message);
       assert.equal(fs.readFileSync(path.join(home, ".config/nexus/config.env"), "utf8").includes("LOCAL_LLM_MODEL=\"local/selected-model\""), true);
       assert.ok(local.seen.every((request) => request.headers.authorization === "Bearer local-sidecar-key"));
@@ -980,8 +984,8 @@ describe("connecting from the picker", () => {
       await send({ type: "models.list", id: `models-${n}` });
       const catalog = await waitFor((event) => event.type === "models.catalog" && event.id === `models-${n}`);
       assert.ok(catalog.models.some((entry: any) => entry.provider === "appliance" && entry.id === model));
-      await send({ type: "model.select", id: `select-${n}`, provider: "appliance", model });
-      const result = await waitFor((event) => event.type === "model.result" && event.id === `select-${n}`);
+      await send({ type: "model.select", id: `connect-${n}`, provider: "appliance", model });
+      const result = await waitFor((event) => event.type === "model.result" && event.id === `connect-${n}`);
       assert.equal(result.success, false, "the config.env symlink must reject persistence");
     };
     try {
@@ -1125,8 +1129,8 @@ describe("connecting from the picker", () => {
       fs.writeFileSync(credentialsPath(), malformedStore, { mode: 0o640 });
       fs.chmodSync(credentialsPath(), 0o640);
       const credentialMode = fs.statSync(credentialsPath()).mode & 0o777;
-      await send({ type: "model.select", id: "malformed-select", provider: "appliance", model: "pending-model" });
-      const selected = await waitFor((event) => event.type === "model.result" && event.id === "malformed-select");
+      await send({ type: "model.select", id: "malformed-connect", provider: "appliance", model: "pending-model" });
+      const selected = await waitFor((event) => event.type === "model.result" && event.id === "malformed-connect");
       assert.equal(selected.success, false, "the credential store must fail closed before either file is changed");
       assert.equal(fs.readFileSync(credentialsPath(), "utf8"), malformedStore);
       assert.equal(fs.statSync(credentialsPath()).mode & 0o777, credentialMode);
@@ -1186,4 +1190,71 @@ describe("connecting from the picker", () => {
       await local.close();
     }
   });
+});
+
+test("a superseded setup cannot replace the current verified endpoint", async () => {
+  let started!: () => void;
+  let release!: () => void;
+  const entered = new Promise<void>(r => started = r);
+  const a = await mock((_s, res) => { release = () => json(res, 200, { data: [{ id: "old-model" }] }); started(); });
+  const b = await mock((_s, res) => json(res, 200, { data: [{ id: "new-model" }] }));
+  try {
+    const old = prepareLocalEndpoint(cfg(), a.url + "/v1", "", "same");
+    await entered;
+    const current = await prepareLocalEndpoint(cfg(), b.url + "/v1", "", "same");
+    release();
+    assert.equal(current.ok, true);
+    assert.equal((await old).cancelled, true);
+    const agent = { setInferenceTarget() {} } as any;
+    assert.equal(selectModel(agent, cfg(), { provider: "appliance", model: "old-model" }, "same").ok, false);
+    assert.equal(selectModel(agent, cfg(), { provider: "appliance", model: "new-model" }, "same").ok, true);
+    assert.equal(applianceEndpointSelection()?.endpoint, b.url + "/v1");
+  } finally { resetApplianceEndpointOverride(); await a.close(); await b.close(); }
+});
+
+test("cancelled setup restores the previously committed appliance destination", async () => {
+  const b = await mock((_s, res) => json(res, 200, { data: [{ id: "new-model" }] }));
+  try {
+    activateApplianceEndpoint("http://127.0.0.1:9011/v1", "prior-model");
+    assert.equal((await prepareLocalEndpoint(cfg(), b.url + "/v1", "", "setup-b")).ok, true);
+    cancelLocalEndpointSetup("unrelated");
+    assert.equal(applianceEndpointSelection()?.endpoint, b.url + "/v1");
+    clearLocalEndpointSetup("setup-b");
+    assert.equal(applianceEndpointSelection()?.endpoint, "http://127.0.0.1:9011/v1");
+    assert.equal(applianceEndpointSelection()?.model, "prior-model");
+  } finally { resetApplianceEndpointOverride(); await b.close(); }
+});
+
+test("a stale selection cannot commit a newer setup with the same model", async () => {
+  const a = await mock((_s, res) => json(res, 200, { data: [{ id: "shared-model" }] }));
+  const b = await mock((_s, res) => json(res, 200, { data: [{ id: "shared-model" }] }));
+  try {
+    const agent = { setInferenceTarget() {} } as any;
+    assert.equal((await prepareLocalEndpoint(cfg(), a.url + "/v1", "", "identity-a")).ok, true);
+    assert.equal((await prepareLocalEndpoint(cfg(), b.url + "/v1", "", "identity-b")).ok, true);
+    assert.equal(selectModel(agent, cfg(), { provider: "appliance", model: "shared-model" }, "identity-a").ok, false);
+    clearLocalEndpointSetup("identity-a");
+    assert.equal(applianceEndpointSelection()?.endpoint, b.url + "/v1");
+    assert.equal((await prepareLocalEndpoint(cfg(), a.url + "/v1", "", "identity-a")).ok, false);
+    assert.equal(selectModel(agent, cfg(), { provider: "appliance", model: "shared-model" }, "identity-b").ok, true);
+    assert.equal(selectModel(agent, cfg(), { provider: "appliance", model: "shared-model" }, "identity-b").ok, false);
+  } finally { resetApplianceEndpointOverride(); await a.close(); await b.close(); }
+});
+
+test("an HTTP 200 error envelope cannot save a candidate credential", async () => {
+  const endpoint = await mock((_s, res) => json(res, 200, { error: { message: "unavailable" }, data: [{ id: "partial" }] }));
+  try {
+    operator({ NEXUS_COMPATIBLE_BASE_URL: endpoint.url + "/v1" });
+    const result = await connectWithKey(cfg(), "compatible", "synthetic-key");
+    assert.equal(result.ok, false);
+    assert.equal(resolveCredential("compatible", "NEXUS_COMPATIBLE_API_KEY"), undefined);
+    assert.equal(fs.existsSync(credentialsPath()), false);
+  } finally { await endpoint.close(); }
+});
+
+test("keychain tests use explicit successful and failing command doubles", async () => {
+  const { setKeychainSecret, getKeychainSecret } = await import("../src/keychain.js");
+  const backend = { platform: "darwin" as const, env: {}, home, hasExecutable: () => true };
+  assert.equal(setKeychainSecret("test-account", "synthetic-key", { ...backend, runner: () => ({ status: 0, stdout: "", stderr: "" }) }).stored, true);
+  assert.equal(getKeychainSecret("test-account", { ...backend, runner: () => ({ status: 1, stdout: "", stderr: "locked" }) }).status, "error");
 });

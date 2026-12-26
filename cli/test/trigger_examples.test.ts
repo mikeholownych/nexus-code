@@ -112,7 +112,7 @@ case "$1 $2" in
   "runner status") exit 0 ;;
   "triggers status")
     echo "  may run: yes"
-    echo "  armed: yes"
+    echo "  last recorded armed: yes"
     n=$(wc -l < calls 2>/dev/null || echo 0)
     echo x >> calls
     if [[ '${scenario}' == "late listener" && "$n" -lt 2 ]]; then

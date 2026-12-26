@@ -182,10 +182,11 @@ export function decideTriggerTrust(
   workspace: string,
   spec: TriggerSpec | undefined,
   currentSha256: string | undefined,
+  requestedId = spec?.id ?? "",
 ): TriggerTrustDecision {
   const workspaceTrusted = workspaceMayHaveTriggers(workspace);
-  const id: TriggerTrustId = { scope: workspace, key: spec ? spec.id : "" };
-  const status = spec ? triggerTrustStatus(entries, id.key, id.scope, currentSha256) : "ABSENT";
+  const id: TriggerTrustId = { scope: workspace, key: requestedId };
+  const status = triggerTrustStatus(entries, id.key, id.scope, currentSha256);
   const entry = triggerTrustEntry(entries, id);
 
   let reason: string;

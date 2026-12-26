@@ -55,7 +55,7 @@ uncertain() {
 
 read_firing() {
   grep -qx "  may run: yes" <<<"$status" || uncertain "trigger refused"
-  grep -q "^  armed: yes" <<<"$status" || uncertain "trigger disarmed"
+  grep -q "^  last recorded armed: yes" <<<"$status" || uncertain "trigger disarmed"
   local line fired_line="" refused_line=""
   local pattern='^  fired: ([1-9][0-9]{0,14}); last [^ ]+ job (job-[0-9a-f]{12}) event ((fc|wh)-[0-9a-f]{24})$'
   while IFS= read -r line; do
@@ -82,7 +82,7 @@ read_firing() {
 ready=0
 for _ in {1..300}; do
   status="$("$nexus_bin" triggers status "$id")" || uncertain "status unavailable"
-  if grep -q "^  armed: yes" <<<"$status"; then
+  if grep -q "^  last recorded armed: yes" <<<"$status"; then
     if [[ "$mode" != webhook ]] || grep -Eq '^[[:space:]]*webhook: POST /hook/[^ ]+ on ' <<<"$status"; then
       ready=1
       break
@@ -91,7 +91,7 @@ for _ in {1..300}; do
   sleep 0.2
 done
 if [[ "$ready" != 1 ]]; then
-  if [[ "$mode" == webhook ]] && grep -q "^  armed: yes" <<<"$status"; then
+  if [[ "$mode" == webhook ]] && grep -q "^  last recorded armed: yes" <<<"$status"; then
     uncertain "runner did not open the webhook listener"
   fi
   uncertain "runner did not arm the trigger"

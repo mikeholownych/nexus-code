@@ -1346,3 +1346,27 @@ describe("one client's overlapping requests keep their own receipt state (DR177 
     } finally { await m.close(); }
   });
 });
+
+test("explicit provider model names survive automatic model detection", async () => {
+  const { autoDetectModel } = await import("../src/config.js");
+  const cfg = { provider: "openai", model: "local-model" } as HarnessConfig;
+  assert.equal(await autoDetectModel(cfg), cfg);
+});
+
+test("concurrent requests on one client each complete their own prompt prefix measurement", async () => {
+  const m = await mock(async (_s, res, n) => {
+    // The first request answers last, so the second one has started before the first completes.
+    await new Promise((resolve) => setTimeout(resolve, n === 1 ? 200 : 20));
+    json(res, 200, { choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] });
+  });
+  try {
+    const client = new LocalLlmClient(cfg(undefined, `${m.url}/v1`, { apiKey: "local" }));
+    const tracker = (client as any).prefixTracker;
+    const completed: unknown[] = [];
+    const complete = tracker.complete.bind(tracker);
+    tracker.complete = (evidence: unknown, ...rest: unknown[]) => { completed.push(evidence); return complete(evidence, ...rest); };
+    await Promise.all([client.chatCompletion(msgs, [], "one"), client.chatCompletion(msgs, [], "two")]);
+    assert.equal(completed.length, 2);
+    assert.notEqual(completed[0], completed[1], "one request completed the other's measurement");
+  } finally { await m.close(); }
+});
