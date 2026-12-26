@@ -90,7 +90,7 @@ curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/insta
 
 请使用发布安装脚本，而不要使用 npm：npm 仓库中的包仍是 v1.3.2。
 
-在 Linux 上还需要安装 [Bubblewrap](https://github.com/containers/bubblewrap)，Nexus 在该沙箱中运行命令；缺少它时会话不会启动（参见 [Linux 沙箱设置](docs/SANDBOX_PROFILES.md#linux-setup)）：
+在 Linux 上还需要安装 [Bubblewrap](https://github.com/containers/bubblewrap)，Nexus 在该沙箱中运行命令；缺少它时会话不会启动（参见 [Linux 沙箱设置](docs/SANDBOX_PROFILES.md#linux-setup)）。安装脚本会先征求同意，再使用 `sudo` 安装它。也可以自行安装：
 
 ```sh
 sudo apt-get update && sudo apt-get install -y bubblewrap

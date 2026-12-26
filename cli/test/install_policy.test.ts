@@ -318,11 +318,66 @@ for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
   });
 }
 
-test("installer reports a missing Bubblewrap on Linux and never installs it", () => {
-  const start = indexOf('if [ "$PLATFORM_OS" = linux ]; then');
-  const end = indexOf("note \"Run 'nexus doctor'");
-  assert.ok(start > indexOf('good "Installed Nexus Code $VERSION in $VERSION_DIR"'), "reported once the install has succeeded");
-  const notice = lines.slice(start, end);
-  assert.ok(notice.some((line) => line.startsWith("warn ") && line.includes("Bubblewrap (bwrap) is not installed")));
-  for (const line of notice.filter((entry) => entry.includes("sudo "))) assert.match(line, /; then note "|^note "/, "printed, not run");
+/** The installer's sandbox step alone, with stand-in system commands. `answer` types into a pseudo-terminal; without it there is none. */
+function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean }) {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-step-"));
+  try {
+    const bin = path.join(base, "bin");
+    fs.mkdirSync(bin);
+    const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
+    tool("id", "echo 1000");
+    tool("sudo", 'exec "$@"');
+    tool("apt-get", `echo "$*" >> ${base}/apt.log; exit ${options.aptFails ? 1 : 0}`);
+    const from = source.indexOf("offer_sandbox_install() {");
+    // The real directories may hold bwrap on this host; the step must find none.
+    const step = source.slice(from, source.indexOf("\n}\n", from) + 3).replace("/usr/bin /bin /usr/sbin /sbin", base);
+    const script = path.join(base, "step.sh");
+    fs.writeFileSync(script, `set -eu\ngood() { echo "good: $*" >&2; }\nnote() { echo "note: $*" >&2; }\nwarn() { echo "warn: $*" >&2; }\n${step}offer_sandbox_install\necho finished >&2\n`);
+    const { CI: _ci, ...inherited } = process.env;
+    const env = { ...inherited, PATH: `${bin}:/usr/bin:/bin`, ...options.env };
+    // As under `curl | sh`, the shell reads the script from stdin.
+    const python = "import os,pty,sys\ndef typed(fd):\n    global sent\n    data = os.read(fd, 1024)\n    if not sent and b'[y/N]' in data:\n        sent = True\n        os.write(fd, sys.argv[2].encode() + b'\\n')\n    return data\nsent = False\nsys.exit(os.waitstatus_to_exitcode(pty.spawn(['sh', '-c', 'cat \"$0\" | sh', sys.argv[1]], typed)))";
+    const result = options.answer === undefined
+      ? spawnSync("sh", [], { input: fs.readFileSync(script), env, encoding: "utf8", timeout: 20_000 })
+      : spawnSync("python3", ["-c", python, script, options.answer], { env, encoding: "utf8", timeout: 20_000, input: "" });
+    const apt = fs.existsSync(path.join(base, "apt.log")) ? fs.readFileSync(path.join(base, "apt.log"), "utf8").trim().split("\n") : [];
+    return { status: result.status, output: `${result.stdout}${result.stderr}`, apt };
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+}
+
+test("installer offers Bubblewrap only after Nexus is installed and the lock is released", () => {
+  const call = lines.lastIndexOf("offer_sandbox_install");
+  assert.ok(call > indexOf('good "Installed Nexus Code $VERSION in $VERSION_DIR"'));
+  assert.equal(lines[call - 1], "release_install_lock");
+});
+
+test("installer runs the package manager only after an explicit yes", { skip: process.platform !== "linux" }, () => {
+  const yes = sandboxStep({ answer: "y" });
+  assert.equal(yes.status, 0, yes.output);
+  assert.deepEqual(yes.apt, ["update", "install -y bubblewrap"]);
+  assert.match(yes.output, /good: Installed Bubblewrap[\s\S]*finished/);
+  for (const answer of ["", "n", "yellow"]) {
+    const no = sandboxStep({ answer });
+    assert.equal(no.status, 0, no.output);
+    assert.deepEqual(no.apt, [], `"${answer}" is not consent`);
+    assert.match(no.output, /note: Not installed[\s\S]*finished/);
+  }
+});
+
+test("installer never asks in CI or without a terminal, and prints the command instead", { skip: process.platform !== "linux" }, () => {
+  for (const run of [sandboxStep({}), sandboxStep({ answer: "y", env: { CI: "true" } })]) {
+    assert.equal(run.status, 0, run.output);
+    assert.deepEqual(run.apt, []);
+    assert.doesNotMatch(run.output, /\[y\/N\]/);
+    assert.match(run.output, /note: Install it: sudo apt-get update && sudo apt-get install -y bubblewrap/);
+  }
+});
+
+test("a failed Bubblewrap install is reported and does not fail the installer", { skip: process.platform !== "linux" }, () => {
+  const run = sandboxStep({ answer: "yes", aptFails: true });
+  assert.equal(run.status, 0, run.output);
+  assert.match(run.output, /warn: Bubblewrap was not installed[\s\S]*finished/);
+  assert.doesNotMatch(run.output, /good: /);
 });
