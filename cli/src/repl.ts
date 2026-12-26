@@ -129,6 +129,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
   if (name === "rules") return true;
+  if (name === "init") return value === "--preview";
   if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;

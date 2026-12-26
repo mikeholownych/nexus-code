@@ -97,3 +97,28 @@ test("DX2: /rules list shows proposed checks with their sources until a rule req
   fs.writeFileSync(path.join(root, ".nexus/rules/20-tests.md"), "---\nstage: test\nverify: [\"npm --prefix cli run test\"]\n---\nTest.\n");
   assert.doesNotMatch(list(), /npm --prefix cli run test {2}from/);
 }));
+
+test("RULES4: a linked workflows directory is reported and never read", () => {
+  for (const linked of [".github", ".github/workflows"]) workspace({ "outside/workflows/ci.yml": PROJECT[".github/workflows/ci.yml"], "outside/ci.yml": PROJECT[".github/workflows/ci.yml"] }, (root) => {
+    fs.mkdirSync(path.dirname(path.join(root, linked)), { recursive: true });
+    fs.symlinkSync(path.join(root, "outside"), path.join(root, linked));
+    const plan = planInit(root);
+    assert.deepEqual(plan.checks, []);
+    assert.deepEqual(plan.warnings, [`${linked}: not read, because it is a link or not a directory`]);
+  });
+});
+
+test("RULES4: more checks than one header may hold are proposed as several valid headers", () => {
+  const files = Object.fromEntries(Array.from({ length: 6 }, (_, i) => [`p${i}/package.json`, JSON.stringify({ scripts: { test: "t", lint: "l", typecheck: "c" } })]));
+  workspace(files, (root) => {
+    const content = planInit(root).files.find((file) => file.path === ".nexus/rules/20-tests.md")!.content;
+    const lines = content.split("\n").filter((line) => line.startsWith("    verify: ")).map((line) => line.trim());
+    assert.equal(lines.length, 2);
+    const commands = lines.flatMap((line) => {
+      const parsed = parseRuleHeader(`---\nstage: test\n${line}\n---\nTest.\n`, "20-tests.md");
+      assert.ok(parsed.ok, line);
+      return parsed.header.verify ?? [];
+    });
+    assert.equal(new Set(commands).size, 18);
+  });
+});

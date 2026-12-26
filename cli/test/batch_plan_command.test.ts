@@ -41,6 +41,9 @@ test("batch planning saves an inspectable proposal without creating a batch", as
   assert.equal(envelope.plan.checks[0].command, plan.checks[0].command);
   assert.equal(envelope.provenance.model, "test-planner");
   assert.deepEqual(await executeBatchCommand(`plan show ${envelope.id}`, config), outcome);
+  assert.deepEqual(await executeBatchCommand(`plan SHOW ${envelope.id}`, config, undefined, undefined, {
+    async propose(): Promise<never> { return assert.fail("SHOW must not start a proposal"); },
+  }), outcome);
   assert.match((await executeBatchCommand("list", config)).output, /No batches/);
 });
 

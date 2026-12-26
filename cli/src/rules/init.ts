@@ -8,6 +8,7 @@ import * as path from "node:path";
 import { parse as parseToml } from "smol-toml";
 import { redactSecrets } from "../ui.js";
 import { nodeRuleFs } from "./discovery.js";
+import { HEADER_LIMITS } from "./scope.js";
 
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MAX_ROOTS = 32;
@@ -65,6 +66,11 @@ function workflowLines(workspace: string, warnings: string[]): Array<{ file: str
   const dir = ".github/workflows";
   let names: string[];
   try {
+    for (const part of [".github", dir]) {
+      if (fs.lstatSync(path.join(workspace, ...part.split("/"))).isDirectory()) continue;
+      warnings.push(`${part}: not read, because it is a link or not a directory`);
+      return [];
+    }
     names = fs.readdirSync(path.join(workspace, ".github", "workflows")).filter((name) => /\.ya?ml$/.test(name)).sort();
   } catch (error) {
     if (!absent(error)) warnings.push(`${dir}: ${code(error)}`);
@@ -143,10 +149,13 @@ function moduleTemplates(checks: readonly ProposedCheck[], globs: readonly strin
   const paths = globs.length ? `paths: [${globs.map((glob) => JSON.stringify(glob)).join(", ")}]\n` : "";
   const builds = checks.filter((check) => check.kind === "build");
   const tests = checks.filter((check) => check.kind !== "build");
-  const example = tests.length ? `verify: [${tests.map((check) => JSON.stringify(check.command)).join(", ")}]` : `verify: ["<your test command>"]`;
+  const commands = tests.length ? tests.map((check) => JSON.stringify(check.command)) : [`"<your test command>"`];
+  const headers: string[] = [];
+  for (let i = 0; i < commands.length; i += HEADER_LIMITS.verify) headers.push(`    verify: [${commands.slice(i, i + HEADER_LIMITS.verify).join(", ")}]\n`);
+  const more = headers.length > 1 ? `\nOne header holds at most ${HEADER_LIMITS.verify} commands. Give each further line its own rule file with the same stage and paths, such as .nexus/rules/21-tests.md:\n\n${headers.slice(1).join("\n")}` : "";
   return [
     [".nexus/rules/10-development.md", `---\nstage: dev\n${paths}---\n# Development\n\n- Keep each change small and explain why it is needed.\n- Match the style of the file you edit.\n${builds.length ? `\nBuild commands:\n${listed(builds)}\n` : ""}`],
-    [".nexus/rules/20-tests.md", `---\nstage: test\n${paths}---\n# Tests\n\n- Add or update a test for every behaviour change.\n- Never skip or weaken a test to make it pass.\n${tests.length ? `\nProposed checks, not required yet:\n${listed(tests)}\n` : ""}\nTo require checks before a change counts as verified, review them and add this line to the header above:\n\n    ${example}\n`],
+    [".nexus/rules/20-tests.md", `---\nstage: test\n${paths}---\n# Tests\n\n- Add or update a test for every behaviour change.\n- Never skip or weaken a test to make it pass.\n${tests.length ? `\nProposed checks, not required yet:\n${listed(tests)}\n` : ""}\nTo require checks before a change counts as verified, review them and add this line to the header above:\n\n${headers[0]}${more}`],
   ];
 }
 

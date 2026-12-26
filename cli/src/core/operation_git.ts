@@ -781,6 +781,8 @@ export class OperationGit {
         runs: [...(receipt.verificationBinding?.runs ?? []).filter((run) => !rerun.has(run.command)), ...outcome.binding.runs],
       };
       if (outcome.binding.typedChecks?.some((check) => check.status === "WAIVED")) receipt.verification = "WAIVED";
+      // The checks an operator waived earlier passed this time.
+      else if (receipt.verification === "WAIVED") receipt.verification = receipt.tests?.definitionBound === false ? "PASSED_UNBOUND" : "PASSED";
       return undefined;
     } catch (error) {
       return { reason: `The final checks could not run on the integrated tree: ${formatDiagnosticForOutput(error)}.` };

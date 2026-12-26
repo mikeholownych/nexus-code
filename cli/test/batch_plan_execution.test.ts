@@ -8,6 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { BatchOrchestrator, type BatchRunnerOptions } from "../src/batch.js";
 import { BatchPlanStore, validateBatchPlan } from "../src/batch_plan.js";
+import { OperationGit } from "../src/core/operation_git.js";
 import { driveOperation, OperationStore } from "../src/core/operation_runner.js";
 import { recordOperationVerificationWaiver } from "../src/core/operation_verification.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
@@ -281,10 +282,13 @@ test("a plan-level check runs once on the complete tree and is bound to its exac
   const result = await fixture.batch().runAcceptedPlan(fixture.plans, fixture.draft.id, fixture.draft.digest);
   assert.equal(result.status, "COMPLETE", JSON.stringify(result.operation.units.map((unit) => unit.blocked?.decision.question)));
   const [first, last] = result.operation.integrations!;
-  assert.equal(first.verificationBinding?.typedChecks?.some((check) => /whole/.test(check.id)), false, "a partial merge is not judged by the final check");
+  const finalOnly = result.operation.git!.verificationChecks!.find((check) => check.finalOnly)!;
+  assert.equal(finalOnly.command, "test -s left.md -a -s right.md");
+  assert.equal(first.verificationBinding?.typedChecks?.some((check) => check.id === finalOnly.id), false, "a partial merge is not judged by the final check");
   const final = last.verificationBinding!;
   assert.equal(final.typedChecks?.length, 3);
   assert.ok(final.typedChecks!.every((check) => check.status === "PASSED"));
+  assert.ok(final.typedChecks!.some((check) => check.id === finalOnly.id));
   assert.equal(last.integratedCommit, execFileSync("git", ["-C", result.operation.git!.integrationWorktree, "rev-parse", "HEAD"], { encoding: "utf8" }).trim());
 });
 
@@ -348,4 +352,19 @@ test("a refused plan admission stays paused and dispatches nothing until the che
   assert.equal(resumed.operation.git?.admissionPending, undefined);
   assert.equal(fixture.plans.hasAdmission(fixture.plans.readAcceptance(fixture.draft.id)!), true);
   assert.deepEqual([...fixture.dispatched].sort(), ["left", "right"]);
+});
+
+test("final checks that pass replace the waived label of the receipt they re-check", async (t) => {
+  const fixture = disjointPlanFixture(t, "test -s left.md -a -s right.md");
+  const { operation } = await fixture.batch().runAcceptedPlan(fixture.plans, fixture.draft.id, fixture.draft.digest);
+  const receipts = operation.integrations!;
+  const git = new OperationGit({ ...operation.git!, key: operation.git!.integrationBranch.split("/")[1].replace(/^op-/, "") }, operation.git!);
+  for (const [definitionBound, label] of [[true, "PASSED"], [false, "PASSED_UNBOUND"]] as const) {
+    const last = receipts.at(-1)!;
+    last.verification = "WAIVED";
+    last.verificationBinding = undefined;
+    last.tests = { ...last.tests, definitionBound } as typeof last.tests;
+    assert.equal(await git.verifyFinalChecks(receipts, new Set(["left", "right"])), undefined);
+    assert.equal(last.verification, label);
+  }
 });
