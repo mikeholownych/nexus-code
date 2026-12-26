@@ -1,5 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -19,10 +20,7 @@ function jobSection(name: string): string {
 
 test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required gate", () => {
   const macos = jobSection("macos-arm64");
-  assert.match(
-    macos,
-    /^ {4}runs-on: \$\{\{ fromJSON\(github\.event\.pull_request\.head\.repo\.fork && '\["macos-15"\]' \|\| '\["self-hosted","macOS","ARM64"\]'\) \}\}$/m,
-  );
+  assert.match(macos, /^ {4}runs-on: macos-15$/m);
   assert.match(macos, /^ {4}timeout-minutes: \d+$/m);
   assert.match(macos, /CARGO_TARGET_DIR=\$RUNNER_TEMP\/nexus-cargo-target/);
   assert.match(macos, /rustup toolchain install 1\.95\.0/);
@@ -34,9 +32,34 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   assert.doesNotMatch(macos, /continue-on-error|^ {4}if:/m);
 
   const aggregate = jobSection("test-matrix");
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
   assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
-  assert.match(aggregate, /^ {10}test "\$MACOS_RESULT" = success$/m);
+});
+
+test("a macOS retry runs only for a job no runner took, and test-matrix accepts only the deciding attempt", () => {
+  for (const [job, previous] of [["macos-arm64-retry-1", "macos-arm64"], ["macos-arm64-retry-2", "macos-arm64-retry-1"]]) {
+    const retry = jobSection(job);
+    assert.ok(retry.includes(`\n    needs: [${previous}]\n`));
+    assert.ok(retry.includes(`\n    if: \${{ !cancelled() && needs.${previous}.result == 'abandoned' && needs.${previous}.outputs.started != 'true' }}\n`));
+    assert.match(retry, /^ {4}runs-on: macos-15$/m);
+    assert.match(retry, /^ {4}env: \*macos-env$/m);
+    assert.match(retry, /^ {4}steps: \*macos-steps$/m, `${job} runs the same steps`);
+  }
+  assert.match(jobSection("macos-arm64-retry-1"), /^ {4}outputs: \*macos-outputs$/m);
+  const macos = jobSection("macos-arm64");
+  assert.match(macos, /^ {4}steps: &macos-steps\n {6}- name: .+\n {8}id: started\n {8}run: echo "started=true" >> "\$GITHUB_OUTPUT"$/m, "the marker is the first step");
+
+  // Run the real gate script over every combination of results.
+  const script = jobSection("test-matrix").split("        run: |\n")[1].replace(/^ {10}/gm, "");
+  const results = ["success", "failure", "cancelled", "skipped", "abandoned", ""];
+  const accepted: string[] = [];
+  for (const first of results) for (const second of results) for (const third of results) {
+    const run = spawnSync("bash", ["-e", "-c", script], {
+      env: { PATH: process.env.PATH, GATES_RESULT: "success", SHARDS_RESULT: "success", COVERAGE_RESULT: "success", MACOS_RESULT: first, MACOS_RETRY_1_RESULT: second, MACOS_RETRY_2_RESULT: third },
+    });
+    if (run.status === 0) accepted.push([first, second, third].join("/"));
+  }
+  assert.deepEqual(accepted, ["success/skipped/skipped", "abandoned/success/skipped", "abandoned/abandoned/success"]);
 });
 test("macOS CI reuses only compiled dependencies, which only a push run can write", () => {
   const macos = jobSection("macos-arm64");
