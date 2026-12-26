@@ -1,8 +1,8 @@
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { bubblewrapHelp, bubblewrapInstallCommand, sandboxHelp, sandboxRefusalText, type BubblewrapFacts } from "../src/sandbox_guidance.js";
-import { sandboxStartupRefusal } from "../src/sandbox.js";
+import { bubblewrapHelp, bubblewrapInstallCommand, readBubblewrapFacts, sandboxHelp, sandboxRefusalText, type BubblewrapFacts } from "../src/sandbox_guidance.js";
+import { probeBwrapSandbox, sandboxStartupRefusal } from "../src/sandbox.js";
 
 const ubuntu = 'NAME="Ubuntu"\nID=ubuntu\nID_LIKE=debian\n';
 const working: BubblewrapFacts = { installed: true, apparmorRestricted: false, osRelease: ubuntu };
@@ -25,6 +25,10 @@ test("each way Bubblewrap can be unusable gets its own cause and fix", () => {
   assert.match(apparmor.steps.join("\n"), /bwrap-userns-restrict/);
   assert.doesNotMatch(apparmor.steps.join("\n"), /sysctl/, "the fix is for bwrap only, not the whole system");
 
+  const timeout = bubblewrapHelp({ ...working, apparmorRestricted: true, usernsError: "spawnSync /usr/bin/bwrap ETIMEDOUT" });
+  assert.match(timeout.problem, /ETIMEDOUT/);
+  assert.doesNotMatch(timeout.problem + timeout.steps.join(), /AppArmor/i, "only a denial points to AppArmor");
+
   const kernel = bubblewrapHelp({ ...working, usernsError: "bwrap: No permissions to create new namespace" });
   assert.match(kernel.problem, /No permissions to create new namespace/);
   assert.doesNotMatch(kernel.problem, /AppArmor/);
@@ -39,4 +43,16 @@ test("the refusal names the cause, the fix and the explicit opt-out, and only `n
   assert.match(text, /--sandbox none/);
   for (const engine of ["auto", "bwrap", "docker", true]) assert.ok(sandboxStartupRefusal(engine, false), `${engine} still refuses`);
   assert.equal(sandboxStartupRefusal("none", false), undefined);
+});
+
+test("a sandbox check that is refused before bwrap runs keeps its reason", { skip: probeBwrapSandbox() ? false : "needs a working bwrap" }, () => {
+  const saved = process.env.NEXUS_STATE_DIR;
+  try {
+    process.env.NEXUS_STATE_DIR = "/etc/os-release/state"; // below a file: cannot be created
+    assert.equal(probeBwrapSandbox(), false);
+    assert.match(bubblewrapHelp(readBubblewrapFacts()).problem, /state directory \(\/etc\/os-release\/state\) could not be created/);
+  } finally {
+    if (saved === undefined) delete process.env.NEXUS_STATE_DIR; else process.env.NEXUS_STATE_DIR = saved;
+    probeBwrapSandbox(); // clears the recorded reason
+  }
 });

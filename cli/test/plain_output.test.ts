@@ -53,6 +53,9 @@ test("a tool result line says what happened, not the first line of its JSON reco
   lines.length = 0;
   new TerminalUI().printToolResult("list_dir", true, "\nsrc\n");
   assert.match(lines.join("\n"), /src/);
+  lines.length = 0;
+  new TerminalUI().printToolResult("edit_file", true, JSON.stringify({ dry_run: true, path: "add.js", message: "No changes written to disk." }));
+  assert.match(lines.join("\n"), /dry_run/, "a record without an exit code keeps its text");
 });
 
 test("piped `nexus run` output carries no diagnostics; --json keeps them in logs", { skip: isSandboxAvailable() ? false : "no enforcing sandbox on this host" }, async () => {

@@ -927,7 +927,10 @@ export function probeBwrapSandbox(dependencies: {
     fs.mkdirSync(workspace);
     fs.writeFileSync(outside, "protected");
     probe = wrapSandboxedCommand(`printf escaped > ${JSON.stringify(outside)}; printf writable > probe.txt`, workspace, { mode: "bwrap" });
-    if (!probe.sandboxed) return false;
+    if (!probe.sandboxed) {
+      recordBubblewrapProbeError(probe.denial?.reason ?? probe.warning);
+      return false;
+    }
     if (!probe.argv?.length) return false;
     execFileSync(probe.argv[0], probe.argv.slice(1), { stdio: ["ignore", "ignore", "pipe", ...(probe.seccompFd === undefined ? [] : [probe.seccompFd])], timeout: 5000 });
     return fs.readFileSync(outside, "utf8") === "protected"

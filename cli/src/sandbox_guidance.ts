@@ -56,6 +56,9 @@ export function readBubblewrapFacts(): BubblewrapFacts {
   };
 }
 
+/** The kernel refused bwrap, as opposed to bwrap failing to start or timing out. */
+const DENIED = /permission denied|operation not permitted|no permissions/i;
+
 /** Why Bubblewrap cannot confine commands here, then the steps that fix it. */
 export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps: string[] } {
   const install = bubblewrapInstallCommand(facts.osRelease);
@@ -65,7 +68,7 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
       steps: [install ?? "Install the `bubblewrap` package with your package manager."],
     };
   }
-  if (facts.usernsError && facts.apparmorRestricted) {
+  if (facts.usernsError && facts.apparmorRestricted && DENIED.test(facts.usernsError)) {
     return {
       problem: `Bubblewrap (bwrap) is installed, but AppArmor stops it from creating a sandbox (${facts.usernsError}).`,
       // The profile Ubuntu ships for exactly this; it lifts the restriction for bwrap only, not for the whole system.
@@ -78,8 +81,8 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
   }
   if (facts.usernsError) {
     return {
-      problem: `Bubblewrap (bwrap) is installed, but this system does not let it create a sandbox (${facts.usernsError}).`,
-      steps: ["Allow unprivileged user namespaces for your user. Inside a container, the container's own settings must allow them."],
+      problem: `Bubblewrap (bwrap) is installed, but it could not create a sandbox (${facts.usernsError}).`,
+      steps: ["If the message above is a permission error, allow unprivileged user namespaces for your user. Inside a container, the container's own settings must allow them."],
     };
   }
   return {

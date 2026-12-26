@@ -92,7 +92,7 @@ curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/insta
 
 Use the release installer, not npm: the npm registry still serves v1.3.2.
 
-Linux also needs [Bubblewrap](https://github.com/containers/bubblewrap), the sandbox Nexus runs commands in. A session does not start without it (see [Linux sandbox setup](docs/SANDBOX_PROFILES.md#linux-setup)). The installer offers to install it and asks first; it needs `sudo`. To do it yourself:
+Linux also needs [Bubblewrap](https://github.com/containers/bubblewrap), the default sandbox Nexus runs commands in. Without it a session does not start, unless you choose another engine with `--sandbox docker` (see [Linux sandbox setup](docs/SANDBOX_PROFILES.md#linux-setup)). The installer offers to install it and asks first; it needs `sudo`. To do it yourself:
 
 ```sh
 sudo apt-get update && sudo apt-get install -y bubblewrap

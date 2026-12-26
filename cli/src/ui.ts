@@ -172,15 +172,16 @@ export class TerminalUI {
     console.log(highlightCode(sanitized, lang, { showLineNumbers }));
   }
 
-  /** One line that says what a result holds: its first line of text, or for a JSON record the command's exit code. */
+  /** One line that says what a result holds: its first line of text, or for a command record its exit code. */
   private resultLine(compact: string): string {
     if (compact.startsWith("{")) {
       try {
         const code = JSON.parse(compact).exit_code;
-        return typeof code === "number" ? `exit ${code}` : "";
+        if (typeof code === "number") return `exit ${code}`;
       } catch { /* not a JSON record: text that starts with a brace */ }
     }
-    return compact.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "Completed";
+    const first = compact.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "Completed";
+    return first === "{" ? "" : first; // the opening line of an indented record says nothing
   }
 
   private humanActivity(text: string): string {

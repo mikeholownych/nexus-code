@@ -16,7 +16,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ### First run on Linux
 
-- A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints the commands that fix it. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer offers to install a missing Bubblewrap: it asks first, and only prints the command in CI or without a terminal. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).
+- A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints steps to fix it, with commands where they are known. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer offers to install a missing Bubblewrap: it asks first, and only prints the command in CI or without a terminal. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).
 - Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
 - Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
 

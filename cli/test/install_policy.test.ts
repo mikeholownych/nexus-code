@@ -320,17 +320,17 @@ for (const fault of ["move", "interrupt", "provenance", "launcher"] as const) {
 
 /** The installer's sandbox step alone, with stand-in system commands. `answer` types into a pseudo-terminal; without it there is none. */
 function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean }) {
-  const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-step-"));
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox step-"));
   try {
     const bin = path.join(base, "bin");
     fs.mkdirSync(bin);
     const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     tool("id", "echo 1000");
     tool("sudo", 'exec "$@"');
-    tool("apt-get", `echo "$*" >> ${base}/apt.log; exit ${options.aptFails ? 1 : 0}`);
+    tool("apt-get", `echo "$*" >> '${base}/apt.log'; exit ${options.aptFails ? 1 : 0}`);
     const from = source.indexOf("offer_sandbox_install() {");
     // The real directories may hold bwrap on this host; the step must find none.
-    const step = source.slice(from, source.indexOf("\n}\n", from) + 3).replace("/usr/bin /bin /usr/sbin /sbin", base);
+    const step = source.slice(from, source.indexOf("\n}\n", from) + 3).replace("/usr/bin /bin /usr/sbin /sbin", `'${base}'`);
     const script = path.join(base, "step.sh");
     fs.writeFileSync(script, `set -eu\ngood() { echo "good: $*" >&2; }\nnote() { echo "note: $*" >&2; }\nwarn() { echo "warn: $*" >&2; }\n${step}offer_sandbox_install\necho finished >&2\n`);
     const { CI: _ci, ...inherited } = process.env;

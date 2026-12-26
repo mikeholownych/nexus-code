@@ -892,7 +892,7 @@ offer_sandbox_install() {
   for d in /usr/bin /bin /usr/sbin /sbin; do
     if [ -x "$d/bwrap" ]; then return 0; fi
   done
-  warn "Bubblewrap (bwrap) is not installed. Nexus runs commands inside it; v1.4.2 and later do not start without it."
+  warn "Bubblewrap (bwrap) is not installed. It is the default sandbox; without it, v1.4.2 and later start only with --sandbox docker or --sandbox none."
   as_root="sudo "
   if [ "$(id -u)" -eq 0 ]; then as_root=; fi
   if command -v apt-get >/dev/null 2>&1; then sandbox_cmd="${as_root}apt-get update && ${as_root}apt-get install -y bubblewrap"

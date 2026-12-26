@@ -12,7 +12,7 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 |---|---|
 | `bwrap` is not installed | `sudo apt-get install -y bubblewrap` (or your distribution's equivalent) |
 | AppArmor stops it from creating a sandbox | Ubuntu 23.10 and newer restrict unprivileged user namespaces. Load the profile Ubuntu ships for `bwrap` (below). |
-| the system does not let it create a sandbox | Allow unprivileged user namespaces. Inside a container, the container's own settings must allow them. |
+| it could not create a sandbox | If the message is a permission error, allow unprivileged user namespaces. Inside a container, the container's own settings must allow them. |
 
 ```sh
 sudo apt-get install -y apparmor-profiles
