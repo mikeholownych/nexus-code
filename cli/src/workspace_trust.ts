@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
+import { withStoreLock } from "./core/content_trust.js";
 import { writePrivateFile } from "./core/durable_file.js";
 import { clampEnvTrust, type EffectivePolicy } from "./core/managed_policy.js";
 import { ManagedPolicyError } from "./core/managed_policy_load.js";
@@ -78,21 +79,16 @@ function envTrustCounts(policy: EffectivePolicy | undefined): boolean {
   return decision.trusted;
 }
 
-/** The operator's trust store lists the workspace (by its real path). The environment is not consulted. */
+/**
+ * The operator's trust store lists the workspace (by its real path). The environment is not consulted. A store that
+ * cannot be used lists nothing.
+ */
 export function isWorkspaceListed(workspace: string): boolean {
   try {
-    const realWs = realWorkspace(workspace);
-    const storePath = getTrustStorePath();
-    if (!fs.existsSync(storePath)) return false;
-    const content = JSON.parse(fs.readFileSync(storePath, "utf8"));
-    if (Array.isArray(content)) {
-      return content.includes(realWs);
-    }
-    if (content && typeof content === "object" && Array.isArray(content.trustedPaths)) {
-      return content.trustedPaths.includes(realWs);
-    }
-  } catch {}
-  return false;
+    return listTrustedWorkspaces().includes(realWorkspace(workspace));
+  } catch {
+    return false;
+  }
 }
 
 /** The path a workspace is recorded under: its real path, or the resolved path when it does not exist. */
@@ -101,32 +97,48 @@ export function realWorkspace(workspace: string): string {
   return fs.existsSync(resolved) ? fs.realpathSync(resolved) : resolved;
 }
 
-/** The trusted workspaces (real paths), as recorded in the trust store. */
+/**
+ * The trusted workspaces (real paths), as recorded in the trust store; none when there is no store yet. Throws when the
+ * store exists and cannot be used: it may still hold the operator's decisions, so it is neither shown nor replaced as
+ * if it were empty.
+ */
 export function listTrustedWorkspaces(): string[] {
+  const storePath = getTrustStorePath();
+  const unusable = (why: string) => new Error(`the trusted-workspaces list ${storePath} cannot be used (${why}), so no folder in it is trusted. Fix or remove the file, then try again.`);
+  let raw: unknown;
   try {
-    const raw = JSON.parse(fs.readFileSync(getTrustStorePath(), "utf8"));
-    const list = Array.isArray(raw) ? raw : Array.isArray(raw?.trustedPaths) ? raw.trustedPaths : [];
-    return list.filter((p: unknown): p is string => typeof p === "string");
-  } catch {
-    return [];
+    raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+    throw unusable(error instanceof SyntaxError ? "it is not valid JSON" : (error as Error).message);
   }
+  const list = Array.isArray(raw) ? raw : (raw as { trustedPaths?: unknown } | null)?.trustedPaths;
+  if (!Array.isArray(list)) throw unusable("it holds no list of trusted folders");
+  return list.filter((p: unknown): p is string => typeof p === "string");
 }
 
-/** Records (or removes) the operator's trust in a workspace. Returns its real path; throws when the store cannot be written. */
+/**
+ * Records (or removes) the operator's trust in a workspace. Returns its real path; throws when the store cannot be read
+ * or written. The change is made under the store's lock, so that of several Nexus processes none undoes another's: a
+ * lost withdrawal would leave a folder trusted. The project policy approval below is a read and a write of its own
+ * store, made nowhere else, and is covered by the same lock.
+ */
 export function setWorkspaceTrusted(workspace: string, trusted: boolean): string {
   const realWs = realWorkspace(workspace);
   const storePath = getTrustStorePath();
-  const list = listTrustedWorkspaces().filter((p) => p !== realWs);
-  if (trusted) list.push(realWs);
-  writePrivateFile(storePath, JSON.stringify({ trustedPaths: list }, null, 2), { durable: true });
-  // GV-1: trusting a workspace is the operator's decision about its project policy file as it is now. The file's
-  // hash is recorded, so its relaxations apply until the file changes; a changed file needs this decision again.
-  if (trusted) {
-    try {
-      processPolicyHost().approveProjectPolicy(realWs, new Date().toISOString());
-    } catch (error) {
-      emitPolicyNotice(`nexus: the project policy of ${realWs} was not recorded as approved (${error instanceof ManagedPolicyError ? "managed policy error" : (error as Error).message}); its relaxations stay off.`);
+  return withStoreLock(storePath, () => {
+    const list = listTrustedWorkspaces().filter((p) => p !== realWs);
+    if (trusted) list.push(realWs);
+    writePrivateFile(storePath, JSON.stringify({ trustedPaths: list }, null, 2), { durable: true });
+    // GV-1: trusting a workspace is the operator's decision about its project policy file as it is now. The file's
+    // hash is recorded, so its relaxations apply until the file changes; a changed file needs this decision again.
+    if (trusted) {
+      try {
+        processPolicyHost().approveProjectPolicy(realWs, new Date().toISOString());
+      } catch (error) {
+        emitPolicyNotice(`nexus: the project policy of ${realWs} was not recorded as approved (${error instanceof ManagedPolicyError ? "managed policy error" : (error as Error).message}); its relaxations stay off.`);
+      }
     }
-  }
-  return realWs;
+    return realWs;
+  }, "the trusted-workspaces list");
 }

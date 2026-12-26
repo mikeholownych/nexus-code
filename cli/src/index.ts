@@ -1379,9 +1379,19 @@ program
   .option("--list", "List trusted workspaces")
   .action(async (target: string | undefined, options: any) => {
     const { listTrustedWorkspaces, setWorkspaceTrusted } = await import("./workspace_trust.js");
+    // A list that cannot be read or written is the operator's to fix: the reason, not a stack trace.
+    const attempt = <T>(action: () => T): T | undefined => {
+      try {
+        return action();
+      } catch (error) {
+        console.error(pc.red(`Error: ${formatDiagnosticForOutput(error)}`));
+        process.exitCode = 1;
+        return undefined;
+      }
+    };
     if (options.list) {
-      const list = listTrustedWorkspaces();
-      console.log(list.length ? list.join("\n") : "No trusted workspaces.");
+      const list = attempt(listTrustedWorkspaces);
+      if (list) console.log(list.length ? list.join("\n") : "No trusted workspaces.");
       return;
     }
     const ws = path.resolve(target ?? process.cwd());
@@ -1390,7 +1400,8 @@ program
       process.exitCode = 1;
       return;
     }
-    const real = setWorkspaceTrusted(ws, !options.remove);
+    const real = attempt(() => setWorkspaceTrusted(ws, !options.remove));
+    if (real === undefined) return;
     console.log(options.remove ? `No longer trusted: ${real}` : `Trusted: ${real}\nIts .mcp.json servers and plugins will be loaded (they run code from this workspace). Undo with \`nexus trust --remove\`.`);
   });
 

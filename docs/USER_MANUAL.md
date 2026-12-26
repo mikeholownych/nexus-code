@@ -865,7 +865,7 @@ when `approval.disable_yes`, `sandbox.required` or `sandbox.forbid_network` is s
   - Workspace plugins (`.nexus/plugins/`, `plugins/`).
   - Workspace skills (`skills/`, `.nexus/skills/`, `.claude/skills/`).
   - Workspace knowledge graph (`.nexus/knowledge.json`).
-  Trust is managed via `nexus trust [path]` (undo with `nexus trust --remove`, list with `nexus trust --list`; stored in `~/.config/nexus/trusted_workspaces.json`, which the agent's file tools cannot write). In an untrusted workspace:
+  Trust is managed via `nexus trust [path]` (undo with `nexus trust --remove`, list with `nexus trust --list`; stored in `~/.config/nexus/trusted_workspaces.json`, which the agent's file tools cannot write). Several Nexus processes can change the list at once without losing each other's changes. A list that cannot be read trusts nothing: `nexus trust` names the file and the problem, changes nothing and exits 1 until you fix or remove the file. In an untrusted workspace:
   - Project instructions are not injected into the agent prompt.
   - Workspace MCP servers and plugins are not loaded.
   - Workspace skills are not loaded into context; `/skills` lists them as "untrusted (not loaded)". Attempting to use `/skill <name>` or the `activate_skill` tool on an untrusted skill is refused with: `Skill '<name>' belongs to an untrusted workspace. Run 'nexus trust .' to trust this workspace.`.

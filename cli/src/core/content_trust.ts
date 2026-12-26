@@ -145,9 +145,9 @@ const LOCK_UNREADABLE_STALE_MS = 30_000;
  * Runs `change` as the only writer of the store: every change is a read, a modification and an atomic replacement,
  * and two of them interleaved would lose one's entry. The lock is a file beside the store, created exclusively, that
  * names its holder by pid and kernel start time; a lock whose holder is gone is taken over. Throws when the lock
- * cannot be had in time: a change that might lose an approval is not made.
+ * cannot be had in time: a change that might lose an approval is not made. `store` names the file in those errors.
  */
-function withStoreLock<T>(storePath: string, change: () => T): T {
+export function withStoreLock<T>(storePath: string, change: () => T, store = "the approval store"): T {
   const lock = `${storePath}.lock`;
   ensurePrivateDir(path.dirname(storePath));
   const pause = new Int32Array(new SharedArrayBuffer(4));
@@ -155,8 +155,8 @@ function withStoreLock<T>(storePath: string, change: () => T): T {
     // A lock that is there is not tried for: a waiter then changes nothing in the directory.
     const held = !fs.existsSync(lock) && createHeld(lock);
     if (!held) {
-      if (takeOverStaleLock(lock)) continue;
-      if (Date.now() > deadline) throw new Error(`the approval store is locked by another process (${lock})`);
+      if (takeOverStaleLock(lock, store)) continue;
+      if (Date.now() > deadline) throw new Error(`${store} is locked by another process (${lock})`);
       // A short, uneven pause: long enough not to spin, short and varied enough that no waiter is always late.
       Atomics.wait(pause, 0, 0, 1 + Math.floor(Math.random() * 4));
       continue;
@@ -250,7 +250,7 @@ const isStale = (file: string): boolean => {
  * lock is judged again there: while that is held nobody else removes a lock, so the file that is judged is the file
  * that is moved aside. Returns whether the caller should try again to take the lock.
  */
-function takeOverStaleLock(lock: string): boolean {
+function takeOverStaleLock(lock: string, store: string): boolean {
   if (fs.existsSync(lock) && !isStale(lock)) return false;
   const guard = `${lock}.takeover`;
   if (!createHeld(guard)) {
@@ -258,7 +258,7 @@ function takeOverStaleLock(lock: string): boolean {
     // can move a replacement guard belonging to the new taker. Without an OS compare-and-swap primitive, the safe
     // response is to stop and require an operator to inspect the narrowly scoped recovery guard.
     if (isStale(guard)) {
-      throw new Error(`the approval store has an abandoned stale-lock recovery guard (${guard}); inspect that no process is recovering the store, then remove the guard before retrying`);
+      throw new Error(`${store} has an abandoned stale-lock recovery guard (${guard}); inspect that no process is recovering the store, then remove the guard before retrying`);
     }
     // The taker that holds the guard is about to free the lock: wait for it like for any holder.
     return false;
