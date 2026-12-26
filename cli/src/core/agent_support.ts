@@ -667,13 +667,13 @@ export function foldVoluminousOutput(output: string, maxLines: number = 60, maxC
   const lines = output.split(/\r?\n/);
   if (output.length <= maxChars && lines.length <= maxLines) return output;
   if (maxLines < 4) {
-    const marker = "… [TRUNCATED]";
+    const marker = "... [TRUNCATED]";
     if (maxLines === 1 || maxChars <= marker.length + 1) return safePrefix(marker, maxChars);
     return safePrefix(lines.slice(0, maxLines - 1).join("\n"), maxChars - marker.length - 1) + "\n" + marker;
   }
   const notice = lines.length > maxLines
-    ? `… [${lines.length - Math.max(0, maxLines - 1)} or more lines folded for local context optimization] …`
-    : "… [TRUNCATED]";
+    ? `... [${lines.length - Math.max(0, maxLines - 1)} or more lines folded for local context optimization; to see them, rerun with a filter such as grep, or write the output to a file and read the lines you need] ...`
+    : "... [TRUNCATED]";
   if (notice.length >= maxChars) return safePrefix(notice, maxChars);
   const room = maxChars - notice.length - 2;
   if (room <= 0) return safePrefix(notice, maxChars);
@@ -691,6 +691,35 @@ export function foldVoluminousOutput(output: string, maxLines: number = 60, maxC
   let tailStart = Math.max(0, tail.length - allowance);
   if (/[\uDC00-\uDFFF]/.test(tail.charAt(tailStart))) tailStart++;
   return [safePrefix(head, allowance), notice, ...(diag ? [safePrefix(diag, allowance)] : []), tail.slice(tailStart)].join("\n");
+}
+
+/** One stream of a command result: folded by line, then, when long lines keep it over the limit, cut in the middle. */
+function foldStream(text: string, maxChars: number): string {
+  if (text.length <= maxChars) return text;
+  const folded = text.split("\n").length > 60 ? foldVoluminousOutput(text, 60, maxChars) : text;
+  if (folded.length <= maxChars) return folded;
+  // The end of a log says how it finished, so it gets the larger part.
+  const head = Math.floor(maxChars / 4);
+  const tail = maxChars - head;
+  return `${folded.slice(0, head)}\n... [${folded.length - maxChars} characters folded for local context optimization; to see them, rerun with a filter such as grep, or write the output to a file and read the part you need] ...\n${folded.slice(-tail)}`;
+}
+
+/**
+ * Folds a run_command or run_tests result for the model. The core returns run_command as JSON, where all of stdout is one
+ * line, so its streams are folded inside the JSON: folding the text around them would keep only the first characters and
+ * lose the end of the log. Anything else folds as plain text.
+ */
+export function foldCommandResult(content: string, maxChars: number = 4000): string {
+  if (content.length <= maxChars) return content;
+  let parsed: { stdout?: unknown; stderr?: unknown } | null = null;
+  try { parsed = JSON.parse(content); } catch { /* not JSON: folded as plain text below */ }
+  if (!parsed || typeof parsed.stdout !== "string") return foldVoluminousOutput(content, 60, maxChars);
+  const stderr = typeof parsed.stderr === "string" ? parsed.stderr : "";
+  const half = Math.floor(maxChars / 2);
+  // The streams share the limit; one that needs less than half leaves the rest to the other.
+  const forStdout = Math.max(half, maxChars - stderr.length);
+  const forStderr = Math.max(half, maxChars - parsed.stdout.length);
+  return JSON.stringify({ ...parsed, stdout: foldStream(parsed.stdout, forStdout), ...(stderr ? { stderr: foldStream(stderr, forStderr) } : {}) }, null, 2);
 }
 
 /**
