@@ -295,6 +295,11 @@ export async function runRequirementVerifierImpl(this: any, requirement: { id: s
   const deadlineSecs = this.config.verifierTimeoutSecs ?? DEFAULT_VERIFIER_TIMEOUT_SECS;
   this.activity("verifying", { tool: command });
   const run = await runTestSuiteWithExecutor(this.config.workspace, (c) => this.bridge.executeTool("run_command", { command: c, timeout_secs: deadlineSecs }), command);
+  if (run.cancelled || run.evidenceMissing) {
+    return run.cancelled
+      ? `${requirement.id}: verifier was cancelled; partial output was discarded and no candidate failure was recorded`
+      : `${requirement.id}: verifier returned malformed execution evidence; partial output was discarded and no candidate failure was recorded`;
+  }
   // The state after the run: a verifier that writes build output must still be able to verify what it produced.
   const after = this.verifierState();
   if (after) {

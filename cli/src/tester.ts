@@ -18,6 +18,8 @@ export interface TestRunResult {
   exitCode?: number;
   /** The executor itself failed (it returned failure, threw, or gave no exit status): the command may never have run. */
   executorFailed?: boolean;
+  /** The executor returned a malformed envelope, so its partial output cannot classify the candidate. */
+  evidenceMissing?: boolean;
   /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
   cancelled?: boolean;
   rawOutput: string;
@@ -560,6 +562,7 @@ export async function runTypecheck(
   if (run.timedOut) return { ...base, status: "TIMED_OUT" };
   // An interrupted run's partial output says nothing about the candidate: stop before diagnostics or baseline capture.
   if (run.cancelled) return { ...base, status: "ENVIRONMENT", cancelled: true };
+  if (run.evidenceMissing) return { ...base, status: "ENVIRONMENT" };
   if (run.succeeded) return { ...base, status: "PASSED" };
   if (run.exitCode === undefined || run.exitCode === null || run.exitCode === 126 || run.exitCode === 127) return { ...base, status: "ENVIRONMENT" };
   const { status, diagnostics, introducedCount, signatures } = classifyTypecheck(check, run.rawOutput, workspace, modified, baseline);
@@ -924,6 +927,7 @@ export async function runTestSuiteWithExecutor(
       ...(exitCode === undefined ? {} : { exitCode }),
       ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
       ...(cancelled ? { cancelled: true } : {}),
+      ...(evidenceMissing ? { evidenceMissing: true } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {

@@ -17,7 +17,7 @@ import { ensureIntegrationWorktree, newOperationGitState, planOperationGit } fro
 import { ResourceRegistry, type ResourceDescriptor } from "./core/resources.js";
 import { credentialStorageHome } from "./client.js";
 import { mergeOperationPolicy } from "./config.js";
-import { validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
+import { batchIdSuffix, validateBatchSpec, type BatchSpecification } from "./batch_spec.js";
 import { isolatedOperatorVerificationChecks, normalizeResources, type OperationSpec } from "./operation_cli.js";
 import type { BatchPlanAcceptance, BatchPlanStore } from "./batch_plan.js";
 import { batchPlanExecution } from "./batch_plan_execution.js";
@@ -120,9 +120,7 @@ export function readBatchSpecFile(fileName: string, workspace: string): unknown 
 }
 
 function batchId(spec: BatchSpecification): string {
-  const suffix = (spec.id ?? randomUUID().slice(0, 12)).replace(/^batch-/, "");
-  if (!suffix || suffix.length > 154) throw new Error("batch id must leave room for the required 'batch-' prefix (maximum 154 characters)");
-  return `${BATCH_ID_PREFIX}${suffix}`;
+  return `${BATCH_ID_PREFIX}${batchIdSuffix(spec.id ?? randomUUID().slice(0, 12))}`;
 }
 
 function isBatch(operation: DurableOperationState): boolean {

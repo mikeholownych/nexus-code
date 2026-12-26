@@ -16,7 +16,8 @@ import { generateConventionalCommit } from "../src/git.js";
 import { AutonomousAgent, foldVoluminousOutput } from "../src/agent.js";
 import { SecurityManager } from "../src/security.js";
 import { countTokens, calculateContextBudget, isContextAdmissible, renderTokenGauge } from "../src/tokens.js";
-import { selectRelevantFewShots } from "../src/fewshots.js";
+import { validateAgainstJsonSchema } from "../src/core/json_schema.js";
+import { FEW_SHOT_EXEMPLARS, selectRelevantFewShots } from "../src/fewshots.js";
 import { LocalLlmClient } from "../src/client.js";
 import { scanAndOnboardWorkspace } from "../src/onboard.js";
 import { discoverVerifier, runTestSuite } from "../src/tester.js";
@@ -2334,7 +2335,7 @@ error[E0308]: mismatched types
   test("selectRelevantFewShots injects task-specific exemplars", () => {
     const editShot = selectRelevantFewShots("Please edit and refactor the calc function to fix bug");
     assert.ok(editShot.includes("edit_file"));
-    assert.ok(editShot.includes("target_content"));
+    assert.ok(editShot.includes("old_content"));
 
     const testShot = selectRelevantFewShots("We have failing compiler errors and diagnostic cargo test");
     assert.ok(testShot.includes("run_command"));
@@ -2343,6 +2344,46 @@ error[E0308]: mismatched types
     const planShot = selectRelevantFewShots("Formulate a multi-step architecture plan for migration phases");
     assert.ok(planShot.includes("update_plan"));
     assert.ok(planShot.includes("phases"));
+  });
+
+  test("every few-shot tool call is one the tool accepts", () => {
+    let calls = 0;
+    for (const exemplar of FEW_SHOT_EXEMPLARS) {
+      for (const [, body] of exemplar.exemplarText.matchAll(/<tool_call>\n([\s\S]*?)\n<\/tool_call>/g)) {
+        const call = JSON.parse(body);
+        const tool = HARNESS_TOOLS.find((candidate) => candidate.function.name === call.name);
+        assert.ok(tool, `${exemplar.title}: ${call.name} is not a tool`);
+        const parameters = tool.function.parameters as any;
+        const result = validateAgainstJsonSchema(parameters, call.arguments, call.name);
+        assert.ok(result.valid, `${exemplar.title}: ${JSON.stringify(result)}`);
+        // A schema that allows extra properties would accept a misspelled optional name.
+        for (const name of Object.keys(call.arguments)) assert.ok(name in parameters.properties, `${exemplar.title}: ${call.name} has no parameter ${name}`);
+        calls++;
+      }
+    }
+    assert.ok(calls >= FEW_SHOT_EXEMPLARS.length, "every exemplar shows a call");
+  });
+
+  test("the few-shot example in the system prompt does not depend on the workspace path", () => {
+    const parent = fs.mkdtempSync(path.join(os.tmpdir(), "nexus_fewshot_"));
+    try {
+      const prompts = ["app", "latest-migration-plan"].map((name) => {
+        const workspace = path.join(parent, name);
+        fs.mkdirSync(workspace);
+        const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:1/v1", model: "test", maxSteps: 2, temperature: 0, workspace, shell: "bash" });
+        try {
+          (agent as any).client.supportsNativeTools = () => false;
+          return (agent as any).buildSystemPrompt() as string;
+        } finally {
+          agent.shutdown();
+        }
+      });
+      const example = (prompt: string) => /### Recommended Tool Usage[\s\S]*?<\/tool_call>\n\n/.exec(prompt)?.[0];
+      assert.ok(example(prompts[0])?.includes("edit_file"));
+      assert.equal(example(prompts[1]), example(prompts[0]));
+    } finally {
+      fs.rmSync(parent, { recursive: true, force: true });
+    }
   });
 
   test("scanAndOnboardWorkspace discovers stack and writes AGENTS.md with diagram", () => {

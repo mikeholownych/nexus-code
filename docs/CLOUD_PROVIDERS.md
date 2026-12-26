@@ -212,7 +212,8 @@ Provider failures are typed: `AUTH_FAILURE` (401/403), `QUOTA_EXHAUSTED` (402, `
 (context too long), `REQUEST_REJECTED`, transport timeouts/interruptions. Temporary conditions are waited out by the
 existing bounded recovery loop for the same target; auth, quota and request errors stop the turn. A response is used
 only when the provider's terminal event arrives: an incomplete stream, `max_tokens` truncation or an error frame
-discards the partial output and no tool call from it runs. Explicit selections are strict — there is no automatic
+discards the partial output and no tool call from it runs. A refusal or provider filter also fails the request (its text is shown with the
+error); once a stream has stated a refusal, a later error frame or dropped connection does not turn it into a retry. Gemini text that arrives together with its refusal is not streamed (text already streamed before a refusal stays on screen). A Gemini reply with no finish reason counts as incomplete, streamed or not (Anthropic and Bedrock replies without a stop reason are tracked in #1571). Explicit selections are strict — there is no automatic
 switch to another provider or model, including after a refusal.
 
 ## Usage, cost and limits
@@ -232,10 +233,16 @@ without a cost, or the request was interrupted, timed out or failed after the pr
 request is refused with `NEXUS_CLOUD_MAX_COST_USD cannot be enforced: N earlier cloud request(s) have no known cost; restart the
 process or remove NEXUS_CLOUD_MAX_COST_USD, or use NEXUS_CLOUD_MAX_TOKENS`; the message gives only the limit name and a count, and the
 refusal reserves nothing. A reported cost of zero is a known cost; a negative or non-finite cost is treated as unknown. Requests that
-demonstrably did not run do not count: HTTP 4xx and 429 answers (including 408, which the client types as not executed), 503 and
-connection failures before any byte was sent. Aborted requests, 5xx answers, timeouts and failures after response bytes do count.
-Local calls and requests refused before sending are not counted either. The global cap never substitutes a price from the models snapshot. These are budgets, not a
+demonstrably did not run add no unknown cost and no uncertainty: HTTP 4xx and 429 answers (including 408, which the client types as not executed), 503 and
+connection failures before any byte was sent. They are still requests that were sent, so they count in `requests` and toward the request limits. Aborted requests, 5xx answers, timeouts and failures after response bytes also count toward unknown cost.
+Local calls and requests refused before sending are not counted at all. The global cap never substitutes a price from the models snapshot. These are budgets, not a
 guarantee of the provider's invoice.
+
+Each request sent counts toward the request limits, including a resend after a rejected parameter, a refreshed sign-in or
+an empty stream, even when a later attempt is refused. A receipt covering more than one send, or a send followed by a
+refusal, records the number as `executions`. When an empty stream is followed by a successful re-request, the receipt adds the
+usage of both sends (a cost is shown only if both reported one), while the answer's own usage alone sizes the context.
+The re-request is admitted on top of the first send: the tokens and cost the first send reported (its admitted estimate when it reported none, and an unknown cost as one a cost cap cannot enforce) stay committed beside the new estimate, for this request and for concurrent ones. A receipt that may include a send with nothing reported is never priced from its partial tokens for a per-provider cost cap.
 
 Token limits count the input the provider charged, once per protocol. Anthropic and Bedrock report input apart from cache reads
 and cache writes, so base input, cache reads and cache writes are all counted (writes count even when no reads were reported);

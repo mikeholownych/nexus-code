@@ -11,7 +11,7 @@ import { MAX_SKILL_MATCHES, oneLine } from "../skills.js";
 import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
 import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
-import { TOOL_GROUPS } from "./tool_groups.js";
+import { TOOL_GROUPS, mcpGroupName } from "./tool_groups.js";
 import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, describeVerifierDefinitionChange, unclassifiedTestImportChange, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
 import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
@@ -72,7 +72,10 @@ export function reusablePassingAttempt(this: AutonomousAgent): ReturnType<typeof
   if (typecheckMode(self.config.typecheck, Boolean(self.config.authoritativeVerifierCommand?.trim())) !== "enforce") return pass;
   const ledger = self.objective;
   const failing = discoverTypechecks(self.config.workspace).some((check) => {
-    if (check.skipReason || check.missingTool) return false;
+    if (check.skipReason) return false;
+    // Tool availability is recomputed after reload, so the transient lastTypecheck is not needed to keep an
+    // enforced missing compiler from turning a previously passing runtime attempt into reusable verification.
+    if (check.missingTool) return true;
     const status = priorAttempt(ledger, check.command, state)?.status;
     return status === "FAILED" || status === "TIMED_OUT";
   });
@@ -425,6 +428,20 @@ export function setupSpineHandlersImpl(this: any): void {
             (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs }),
             verifierCommand
           );
+          if (testRes.cancelled || testRes.evidenceMissing) {
+            await this.dispatchLifecycleEvent("post-verify", "verify", { command: verifierCommand, source }, {
+              success: false,
+              output: testRes.rawOutput || "",
+              error: testRes.cancelled ? "verifier run was cancelled; partial output was discarded" : "verifier returned malformed execution evidence; partial output was discarded",
+            });
+            return {
+              success: false,
+              output: "",
+              error: testRes.cancelled
+                ? "Verification was cancelled. Partial output was discarded and no candidate failure was recorded."
+                : "Verification returned malformed execution evidence. Partial output was discarded and no candidate failure was recorded.",
+            };
+          }
           await this.dispatchLifecycleEvent("post-verify", "verify", { command: verifierCommand, source }, {
             success: testRes.success,
             output: testRes.rawOutput || "",
@@ -1173,14 +1190,18 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
 
   this.spine.registerHandler("enable_tools", async (args: any) => {
     const asked: unknown[] = Array.isArray(args?.groups) ? args.groups : [];
-    const known = asked.filter((g): g is string => typeof g === "string" && g in TOOL_GROUPS);
-    if (!known.length) return { success: false, output: "", error: `enable_tools: name one or more of: ${Object.keys(TOOL_GROUPS).join(", ")}.` };
+    const groups = new Map<string, readonly string[]>([
+      ...Object.entries(TOOL_GROUPS).map(([group, g]) => [group, g.tools] as const),
+      ...[...this.mcpServerTools()].map(([server, tools]) => [mcpGroupName(server), tools] as const),
+    ]);
+    const known = asked.filter((g): g is string => typeof g === "string" && groups.has(g));
+    if (!known.length) return { success: false, output: "", error: `enable_tools: name one or more of: ${[...groups.keys()].join(", ")}.` };
     const posture = this.getCapabilityPosture();
     const enabledTools: string[] = [];
     const unavailableNotes: string[] = [];
     for (const group of known) {
       let anyAvailable = false;
-      for (const toolName of TOOL_GROUPS[group].tools) {
+      for (const toolName of groups.get(group)!) {
         const cap = this.capabilityRegistry.getByToolName(toolName);
         if (!cap) continue;
         const avail = evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST);
