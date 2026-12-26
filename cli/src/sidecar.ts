@@ -95,6 +95,7 @@ export function readOnlySlashAllowed(command: string, args: string): boolean {
   if (["help", "status", "tokens", "git", "checkpoints", "audit", "receipt", "details", "sessions", "exit", "mode", "clear", "history", "skills"].includes(name)) return true;
   if (name === "diff") return !/^revert(?:\s|$)/.test(value);
   if (name === "review" || name === "rules") return true;
+  if (name === "init") return value === "--preview";
   if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (secondaryWorkflowReadOnlyAllowed(name, value)) return true;
   if (name === "checkpoint") return value === "diff" || value.startsWith("diff ");

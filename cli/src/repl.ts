@@ -21,7 +21,8 @@ import { isNexusDirPermissive } from "./doctor.js";
 import { sandboxPostureText } from "./sandbox_profile.js";
 import { sandboxPostureInputFromConfig } from "./sandbox.js";
 import { surfaceFacts } from "./surface_facts.js";
-import { getGitInfo, scaffoldProjectRules, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
+import { executeInitCommand } from "./rules/init.js";
+import { getGitInfo, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
 import { SessionManager, SessionData } from "./session.js";
 import { formatDiagnosticForOutput } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
@@ -513,7 +514,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/audit [count]"))}       View recent tool execution history and metrics`);
     console.log(`  ${pc.bold(pc.yellow("/export [md|json]"))}    Export session transcript to file in workspace`);
     console.log(`  ${pc.bold(pc.yellow("/tokens"))}             Show context message count and token usage`);
-    console.log(`  ${pc.bold(pc.yellow("/init"))}               Scaffold AGENTS.md rules file in workspace`);
+    console.log(`  ${pc.bold(pc.yellow("/init [--preview | --rules]"))} Create project rule files; --preview shows them first`);
     console.log(`  ${pc.bold(pc.yellow("/rules [list | show <id> | explain <path>]"))} Inspect Markdown rules, scopes and checks`);
     console.log(`  ${pc.bold(pc.yellow("/model [name]"))}       View or switch loaded model`);
     console.log(`  ${pc.bold(pc.yellow("/shell [bash|zsh]"))}   Switch Linux execution shell`);
@@ -1554,8 +1555,11 @@ export class InteractiveRepl {
             }
             continue;
           } else if (cmd === "init") {
-            const file = scaffoldProjectRules(this.config.workspace);
-            console.log(pc.green(`✔ Project instructions file ready at: ${file}\n`));
+            const result = executeInitCommand(arg, {
+              workspace: this.config.workspace, trusted: isWorkspaceTrusted(this.config.workspace),
+              readOnly: Boolean(this.config.readOnly) || this.agent.getApprovalMode() === "read-only",
+            });
+            console.log(`${result.success ? result.output : pc.red(result.output)}\n`);
             continue;
           } else if (cmd === "skills") {
             const skills = this.agent.getSkillManager().listSkills();

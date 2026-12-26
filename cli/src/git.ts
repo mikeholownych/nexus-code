@@ -168,29 +168,6 @@ export function getProjectRules(workspace: string, options: { trusted?: boolean 
   return sections.length ? sections.join("\n\n") : null;
 }
 
-export function scaffoldProjectRules(workspace: string): string {
-  const target = path.join(workspace, "AGENTS.md");
-  if (fs.existsSync(target)) {
-    return target;
-  }
-
-  const template = `# Project Guidelines & Agent Instructions
-
-## Commands
-- Build: \`make build\` or \`cargo build\` or \`npm run build\`
-- Test: \`make test\` or \`cargo test\` or \`npm test\`
-- Lint: \`cargo clippy\` or \`npm run lint\`
-
-## Code Conventions
-- Maintain documentation integrity and keep existing comments.
-- Always run tests after making changes to verify correctness.
-- Keep functions modular and clearly typed.
-`;
-
-  fs.writeFileSync(target, template, "utf-8");
-  return target;
-}
-
 export function generateConventionalCommit(workspace: string): { message: string; files: string[] } {
   try {
     const statusOut = workspaceStatus(workspace, "--porcelain").trimEnd();
