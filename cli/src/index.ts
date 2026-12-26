@@ -731,8 +731,10 @@ program
         emitEvent("result", { ...runJsonResult(result, cloud) });
       } else if (isJson) {
         console.log(JSON.stringify(runJsonResult(result, cloud), null, 2));
-      } else if (cloud.requests) {
-        console.error(pc.dim(UsageLedger.global().summary()!));
+      } else {
+        // `error` is what a thrown failure left behind; no turn output reports it, so plain text would exit silently.
+        if (result.error) console.error(pc.red(`Task failed: ${formatDiagnosticForOutput(result.error)}`));
+        if (cloud.requests) console.error(pc.dim(UsageLedger.global().summary()!));
       }
 
       app.shutdown();
