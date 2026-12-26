@@ -871,7 +871,11 @@ export function registerOperationCommands(program: Command): void {
       }
       if (options.json) return void console.log(JSON.stringify(ops.map((state) => ({
         ...state,
-        ...(goalViews.has(state.id) ? { status: goalViews.get(state.id)!.status, goalReason: goalViews.get(state.id)!.reason } : {}),
+        ...(goalViews.has(state.id) ? {
+          status: goalViews.get(state.id)!.status,
+          ...(goalViews.get(state.id)!.schedulerStatus ? { schedulerStatus: goalViews.get(state.id)!.schedulerStatus } : {}),
+          goalReason: goalViews.get(state.id)!.reason,
+        } : {}),
         tokenUsage: collectOperationUsage(state, (taskId, unitId) => store.manager.loadTokenStats(taskId, operationTaskWorkspace(state, unitId, workspace))),
       })), null, 2));
       if (!ops.length) return void console.log("No operations in this workspace.");

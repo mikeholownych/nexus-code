@@ -39,3 +39,15 @@ test("the event loop keeps running while the inspection is pending, and concurre
     assert.ok(ticks >= 2, `the loop ran ${ticks} times during the inspection`);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+test("a fresh request does not reuse a probe that started before the change", async () => {
+  const dir = repo();
+  try {
+    const running = inspectGateAsync(dir);
+    const fresh = inspectGateAsync(dir, undefined, { fresh: true });
+    assert.notEqual(fresh, running);
+    assert.equal(inspectGateAsync(dir, undefined, { fresh: true }), fresh, "waiting fresh requests share one probe");
+    const [before, after] = await Promise.all([running, fresh]);
+    assert.ok(Date.parse(after.checked_at) >= Date.parse(before.checked_at));
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});

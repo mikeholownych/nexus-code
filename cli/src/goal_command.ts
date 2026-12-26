@@ -142,7 +142,10 @@ async function runSubcommand(name: GoalSubcommandName, operands: readonly string
     return { success: true, output: [`Requirements for ${result.id}:`, ...goalRequirementRows(result)].join("\n") };
   }
   if (first === "pause" || first === "resume" || first === "cancel") {
-    const result = first === "pause" ? await orchestrator.pause(words[1]) : first === "resume" ? await orchestrator.resume(words[1]) : await orchestrator.cancel(words[1]);
+    const result = first === "pause" ? await orchestrator.pause(words[1]) : first === "resume" ? await orchestrator.resume(operands.find((word) => !word.startsWith("--")), {
+      ...(operands.includes("--retry") ? { retry: true } : {}),
+      ...(operands.includes("--rebaseline") ? { rebaseline: true } : {}),
+    }) : await orchestrator.cancel(words[1]);
     return { success: result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED", output: renderGoal(result) };
   }
   throw new Error(`unhandled goal subcommand ${first}`);

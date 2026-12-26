@@ -51,6 +51,8 @@ export interface SocketSession {
    * client may then not start or steer work, because nothing would ask a person before it ran.
    */
   socketMayDriveTurns(): boolean;
+  /** The current `session.state` with its goal, sent once a client has negotiated; undefined without an attached goal. */
+  goalStateLine?(): string | undefined;
 }
 
 export interface SessionSocketOptions {
@@ -145,11 +147,15 @@ export class SessionSocketServer {
     return { socket: socketPath, descriptor: descriptorPath };
   }
 
-  /** Sends one already-formatted protocol line to every attached client. */
-  broadcast(line: string, controllerOnly = false): void {
+  /** Sends one already-formatted protocol line to every attached client, or `negotiatedLine` to those that negotiated. */
+  broadcast(line: string, controllerOnly = false, negotiatedLine = line): void {
     for (const connection of this.connections) {
-      if (connection.role && (!controllerOnly || connection.role === "control")) this.write(connection, line);
+      if (connection.role && (!controllerOnly || connection.role === "control")) this.write(connection, connection.initialized ? negotiatedLine : line);
     }
+  }
+
+  hasNegotiatedClient(): boolean {
+    return [...this.connections].some((connection) => connection.initialized);
   }
 
   /** Stops listening, drops every client and removes the socket and descriptor. Safe to call more than once and from an exit hook. */
@@ -321,5 +327,7 @@ export class SessionSocketServer {
     }
     connection.initialized = true;
     this.write(connection, encodeEvent({ type: "initialized", id: command.id, protocol, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] }));
+    const goalState = this.session.goalStateLine?.();
+    if (goalState) this.write(connection, goalState);
   }
 }

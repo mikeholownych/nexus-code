@@ -197,6 +197,16 @@ test("subcommands dispatch with their operands", async () => {
   p = probe();
   await executeGoalCommand("CANCEL goal-2", baseConfig(), undefined, undefined, p.deps);
   assert.deepEqual(p.calls.map((c) => [c.method, c.args]), [["cancel", ["goal-2"]]]);
+  for (const [line, args] of [
+    ["resume goal-3", ["goal-3", {}]],
+    ["resume goal-3 --retry", ["goal-3", { retry: true }]],
+    ["resume --rebaseline goal-3", ["goal-3", { rebaseline: true }]],
+    ["resume --retry", [undefined, { retry: true }]],
+  ] as const) {
+    p = probe();
+    await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
+    assert.deepEqual(p.calls.map((c) => [c.method, c.args]), [["resume", args]], line);
+  }
 });
 
 test("flags before a subcommand error, and `--` makes the word an objective", async () => {
