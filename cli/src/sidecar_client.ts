@@ -541,7 +541,7 @@ export class SidecarClient {
     }
     if ((raw as { type?: unknown }).type === "approval.request" && !isApprovalRequest(raw as Record<string, unknown>)) {
       const malformed = raw as Record<string, unknown>;
-      this.emitter.emit("protocol-error", "a malformed approval.request event was dropped", typeof malformed.turn_id === "string" ? malformed.turn_id : undefined);
+      this.emitter.emit("protocol-error", "a malformed approval.request event was dropped", typeof malformed.turn_id === "string" && malformed.turn_id.length > 0 ? malformed.turn_id : undefined);
       if (typeof malformed.id === "string" && malformed.id.length > 0) this.write({ type: "deny", id: malformed.id });
       else if (this.activePrompt) this.cancel();
       return;

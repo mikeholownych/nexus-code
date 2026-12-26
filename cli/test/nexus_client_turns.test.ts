@@ -624,6 +624,17 @@ test("a malformed approval for a foreign turn does not fail the active stream", 
   await f.client.close();
 });
 
+test("a malformed approval without a usable turn ID still fails the active stream", async () => {
+  const f = fixture();
+  const { iterator, first } = await activeStream(f);
+  const rejected = assert.rejects(first, isCode("PROTOCOL_ERROR"));
+  await f.say({ type: "approval.request", id: "approval-empty-turn", turn_id: "", tool: "run_command", subject: "x", preview: "{}", review: {} });
+  await rejected;
+  assert.equal(cancelCount(f), 1);
+  await iterator.return?.();
+  await f.client.close();
+});
+
 test("a valid turn.result with additive fields still resolves and is yielded", async () => {
   const f = fixture();
   await f.client.connect();
