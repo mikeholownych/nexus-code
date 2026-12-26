@@ -29,6 +29,10 @@ import { DurableStateManager } from "../src/core/state.js";
 import { summarizeTurn, turnSucceeded } from "../src/core/turn.js";
 import { TOOL_GROUPS } from "../src/core/tool_groups.js";
 import type { HarnessConfig } from "../src/types.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 type Call = { name: string; args: unknown };
 type Reply = { content?: string; tools: Call[] } | { text: string };

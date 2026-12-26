@@ -345,7 +345,7 @@ after inference compares it with the gateway's admitted count and worker (`worke
   - `continuation`: segments, cumulative steps, demonstrated loops, state uncertainty;
   - `tokenAccounting`;
   - `persistence` (only when a write failed).
-- Logs (non-TTY, or `NEXUS_DEBUG=1`): `[provider_capabilities]`, `[context_admission]`, `[token_count]`,
+- Logs (the `logs` of a `--json` result, or any run with `NEXUS_DEBUG=1`; plain-text output omits them otherwise): `[provider_capabilities]`, `[context_admission]`, `[token_count]`,
   `[context_findings]`.
 
 ## Developer reference

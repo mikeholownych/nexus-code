@@ -5,6 +5,7 @@
  * CLI, interactive REPL, and TUI presentations without parallel state machines.
  */
 
+import { setDiagnosticLogCapture } from "../diagnostic_log.js";
 import { answerNote, replyNote, type NeedsInputOption } from "./needs_input.js";
 import { withDurableSync } from "./durable_file.js";
 import { buildSessionContextInventory } from "./context_inventory.js";
@@ -221,6 +222,7 @@ export class ApplicationCore extends EventEmitter {
     const originalStdoutWrite = process.stdout.write.bind(process.stdout);
 
     if (shouldCapture) {
+      setDiagnosticLogCapture(true);
       console.log = (...args: any[]) => {
         capturedLogs.push(args.map((a) => (typeof a === "string" ? a : JSON.stringify(a))).join(" "));
       };
@@ -256,6 +258,7 @@ export class ApplicationCore extends EventEmitter {
     } finally {
       if (options.observer) this.agent.setObserver(undefined);
       if (shouldCapture) {
+        setDiagnosticLogCapture(false);
         console.log = originalLog;
         console.warn = originalWarn;
         console.error = originalError;

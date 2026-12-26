@@ -27,6 +27,10 @@ import { DurableStateManager } from "../src/core/state.js";
 import { exitCodeForTurn, turnSucceeded, type TurnResult } from "../src/core/turn.js";
 import { EXTENSION_HANDLERS } from "../src/slash/extension_commands.js";
 import type { HarnessConfig } from "../src/types.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const srcIndex = path.join(cliRoot, "src/index.ts");

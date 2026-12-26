@@ -29,6 +29,7 @@ import { allProviders, providerSource } from "./providers.js";
 import { effortLevels, snapshotModel } from "./core/models_snapshot.js";
 import { resolveLimits } from "./core/provider_capabilities.js";
 import { mcpConfigFiles } from "./mcp.js";
+import { sandboxHelp } from "./sandbox_guidance.js";
 import { isSandboxAvailable, sandboxHomeMounts, sandboxPostureInputFromConfig, sandboxWorkspaceOverlays, type SandboxMode } from "./sandbox.js";
 import { describeSandboxPosture, parseSandboxValue, sandboxPostureText } from "./sandbox_profile.js";
 import { pluginDirs, skippedOperatorDirs } from "./plugins.js";
@@ -675,7 +676,8 @@ const sandboxCheck: Check = async (ctx) => {
     // docker confines commands on non-Linux hosts but the worker is not inside the container there.
   }
   if (posture.engine !== "none" && !available(posture.engine)) {
-    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available.`, [`source: ${posture.source}`], `Install or enable ${posture.engine}, or explicitly pass --sandbox none to run unconfined.`);
+    const help = sandboxHelp(posture.engine);
+    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available, so a session will not start. ${help.problem}`, [`source: ${posture.source}`], `${help.steps.join("; ")} (or explicitly pass --sandbox none to run unconfined)`);
   }
   const m = sandboxHomeMounts();
   // Read-only mode confines each command with Bubblewrap on Linux or Seatbelt on macOS whether or not --sandbox names an engine; the native worker and
