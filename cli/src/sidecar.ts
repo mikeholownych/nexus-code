@@ -1025,7 +1025,8 @@ export class SidecarServer {
 
   private appendChildDetail(key: ChildKey, kind: ChildKind, text: string): void {
     if (key.session !== this.sessionId) return;
-    if (!this.childStream.has(key) && !(kind === "status" && text === "running")) return;
+    // The first gate and input details arrive before "running"; only a call refused before it started leaves no history.
+    if (!this.childStream.has(key) && kind === "status" && text !== "running" && text !== "needs_input") return;
     const event = this.childStream.append(key, kind, text);
     if (event && this.childSubscriptions.has(childKey(key))) this.emit({ type: "child.detail", event });
   }

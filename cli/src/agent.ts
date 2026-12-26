@@ -292,6 +292,9 @@ function verifiedToolObservationPaths(name: string, args: Record<string, unknown
   return [];
 }
 
+/** Operator text for a running delegate; attached file context is kept apart from what the operator typed. */
+interface OperatorGuidance { id: string; text: string; attachmentContext: string }
+
 export class AutonomousAgent {
   private client: LocalLlmClient;
   private bridge: RustCoreBridge;
@@ -466,10 +469,12 @@ export class AutonomousAgent {
   private steeringDecisions: Promise<void> = Promise.resolve();
   private conflictAborts = new Map<string, AbortController>();
   private readonly delegatedSteerTargets = new Map<number, { child: AutonomousAgent; signal: AbortSignal }>();
-  private readonly childSteers: Array<{ id: string; text: string }> = [];
+  private readonly childSteers: OperatorGuidance[] = [];
   private readonly childSteerSeen = new Set<string>();
   private childSteeringEnabled = false;
-  private childInputWaiter?: (text: string | null) => void;
+  private childInputWaiter?: (answer: OperatorGuidance | null) => void;
+  /** Set when a delegate's loop has returned: guidance sent after that could never be delivered, so it is refused. */
+  private childRunEnded = false;
 
   public registerDelegatedSteerTarget(dispatch: number, child: AutonomousAgent, signal: AbortSignal): void {
     child.childSteeringEnabled = Boolean(this.observer?.onChildDetail);
@@ -483,21 +488,24 @@ export class AutonomousAgent {
   public steerDelegatedChild(dispatch: number, id: string, text: string, attachmentContext = ""): "queued" | "deferred" | "rejected" | "duplicate" {
     const target = this.delegatedSteerTargets.get(dispatch);
     if (!target || target.signal.aborted || !text.trim() || text.length > 2000) return "rejected";
-    return target.child.queueChildSteering(id, text + attachmentContext);
+    return target.child.queueChildSteering({ id, text, attachmentContext });
   }
 
-  private queueChildSteering(id: string, text: string): "queued" | "deferred" | "rejected" | "duplicate" {
-    if (!this.runningAsSubagent) return "rejected";
-    if (this.childSteerSeen.has(id)) return "duplicate";
-    if (this.childSteers.length >= 2 || this.childSteerSeen.size >= 1024) return "rejected";
-    this.childSteerSeen.add(id);
+  private queueChildSteering(guidance: OperatorGuidance): "queued" | "deferred" | "rejected" | "duplicate" {
+    if (!this.runningAsSubagent || this.childRunEnded) return "rejected";
+    if (this.childSteerSeen.has(guidance.id)) return "duplicate";
+    if (this.childSteerSeen.size >= 1024) return "rejected";
+    // An answer to a waiting question is not queued, so the queue limit does not apply to it.
     if (this.childInputWaiter) {
+      this.childSteerSeen.add(guidance.id);
       const resolve = this.childInputWaiter;
       this.childInputWaiter = undefined;
-      resolve(text);
+      resolve(guidance);
       return "queued";
     }
-    this.childSteers.push({ id, text });
+    if (this.childSteers.length >= 2) return "rejected";
+    this.childSteerSeen.add(guidance.id);
+    this.childSteers.push(guidance);
     return this.childSteers.length === 1 ? "queued" : "deferred";
   }
   private activeTurn?: {
@@ -1913,7 +1921,35 @@ export class AutonomousAgent {
       binding: { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() },
       activeTurn: activeTurn || Boolean(this.activeTurn), queuedFollowUp,
       ...(operation ? { operationId: operation.invocationId } : {}),
+      release: () => this.releaseWorktreeBindingForExit(),
     }]);
+  }
+
+  /** Clears the session's worktree binding before its checkout is removed, so a resume never points at a deleted path. */
+  private releaseWorktreeBindingForExit(): () => void {
+    const activeWorktree = this.activeWorktree;
+    const originalWorkspace = this.originalWorkspace;
+    if (!activeWorktree || !originalWorkspace) throw new Error("the worktree's original workspace is unavailable");
+    const restore = () => {
+      this.activeWorktree = activeWorktree;
+      this.originalWorkspace = originalWorkspace;
+      this.switchWorktreeWorkspace(activeWorktree.worktreePath);
+    };
+    this.activeWorktree = undefined;
+    this.originalWorkspace = undefined;
+    this.switchWorktreeWorkspace(originalWorkspace);
+    if (this.durable) {
+      try {
+        this.checkpointDurableState("worktree binding cleared before exit sweep");
+      } catch (error) {
+        restore();
+        throw error;
+      }
+    }
+    return () => {
+      restore();
+      if (this.durable) this.checkpointDurableState("worktree binding restored after exit sweep refusal");
+    };
   }
 
   public shutdown(): void {
@@ -6187,6 +6223,30 @@ export class AutonomousAgent {
     return tail.length === 1 || (tail.length === 2 && isSkillNote(tail[1]));
   }
 
+  /** Generation of the project rules in the last built system prompt; undefined when their configuration was invalid. */
+  private promptRulesGeneration?: string;
+
+  /** Rules edited since the system prompt was built apply from the next turn, not only after a restart. */
+  private refreshRulesForTurn(): void {
+    const first = this.messages[0];
+    if (this.isolatedSystemPrompt !== undefined || first?.role !== "system" || typeof first.content !== "string") return;
+    if (this.config.rulesFlags !== undefined) reloadRulesConfigForWorkspace(this.config);
+    if (!this.config.rulesConfigError && !this.rulesStartupError) {
+      const reserves = this.getContextReserves();
+      const rules = resolveTrustedProjectRules(this.config.workspace, undefined, {
+        ...(this.config.rules ? { rules: this.config.rules } : {}),
+        readOnly: Boolean(this.config.readOnly),
+        availableInputTokens: Math.max(0, this.contextLimit() - reserves.completion - reserves.toolResponse),
+      });
+      const unchanged = rules.generation === this.promptRulesGeneration;
+      // Unchanged rules that no longer fit a window which shrank stay as they are; admission decides on the request.
+      if (unchanged && rules.contextLimitReached) return;
+      const current = rules.prompt ? first.content.includes(`\n${rules.prompt}\n`) : !GENERATED_RULES_HEADER.test(first.content);
+      if (unchanged && current) return;
+    }
+    this.installSystemPromptContent(first, this.buildSystemPrompt());
+  }
+
   private prefixSourceRevision?: string;
   private prefixPromptDigest?: string;
 
@@ -6242,6 +6302,7 @@ export class AutonomousAgent {
     const reserves = this.getContextReserves();
     const availableInputTokens = Math.max(0, limit - reserves.completion - reserves.toolResponse);
     this.rulesStartupError = undefined;
+    this.promptRulesGeneration = undefined;
     let projectRules: string | null = null;
     if (this.config.rulesConfigError) {
       const issue = this.config.rulesConfigError;
@@ -6254,6 +6315,7 @@ export class AutonomousAgent {
       });
       if (rulesStartup.contextLimitReached) throw new RulesContextLimitError(rulesStartup.warnings);
       projectRules = rulesStartup.prompt;
+      this.promptRulesGeneration = rulesStartup.generation;
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
     const memoryPrefix = this.currentMemoryPrefix();
@@ -6772,6 +6834,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
   }
 
   async runTurn(taskPrompt: string | any[], onConfirm?: ConfirmHandler, options?: { signal?: AbortSignal; resume?: boolean; tddRed?: boolean; step?: boolean }): Promise<TurnResult> {
+    this.refreshRulesForTurn();
     if (this.rulesStartupError) throw this.rulesStartupError;
     const ownsWorktreeDelegation = this.config.worktree && !this.worktreeRunTurnAuthorized;
     const delegatedWorktreeCall = this.worktreeRunTurnAuthorized && this.worktreeDelegatedTurnInProgress;
@@ -7087,6 +7150,19 @@ ${NEXUS_RUNTIME_IDENTITY}`;
    * not use this path: it runs as scheduled work units.
    */
   public async runSubagent(prompt: string, onConfirm?: ConfirmHandler, signal?: AbortSignal): Promise<SubagentResult> {
+    this.childRunEnded = false;
+    try {
+      const result = await this.runSubagentLoop(prompt, onConfirm, signal);
+      const undelivered = this.childSteers.splice(0);
+      if (result.completed || !undelivered.length) return result;
+      const guidance = undelivered.map((item) => `[${item.id}] ${item.text}`).join("; ");
+      return { ...result, reason: `${result.reason ?? "the subagent stopped"}; operator guidance not delivered to the subagent: ${guidance}` };
+    } finally {
+      this.childRunEnded = true;
+    }
+  }
+
+  private async runSubagentLoop(prompt: string, onConfirm?: ConfirmHandler, signal?: AbortSignal): Promise<SubagentResult> {
     if (this.config.worktree && !this.activeWorktree && !this.inheritedWorktreeScope) {
       throw new Error("Cannot run a worktree-enabled subagent without an established worktree authority.");
     }
@@ -7122,7 +7198,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     for (;;) {
       if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
       const steering = this.childSteers.shift();
-      if (steering) this.messages.push({ role: "user", content: `[Operator steering ${steering.id}]: ${steering.text}` });
+      if (steering) this.messages.push({ role: "user", content: `[Operator steering ${steering.id}]: ${steering.text}${steering.attachmentContext}` });
       if (this.delegatedBudget && this.delegatedBudget.steps >= this.delegatedBudget.maxInferenceSteps) {
         return { completed: false, summary: finalSummary, reason: `delegated inference budget exhausted (${this.delegatedBudget.steps}/${this.delegatedBudget.maxInferenceSteps})` };
       }
@@ -7247,6 +7323,13 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
       if (parsed.toolCalls.length === 0) {
         const report = parsed.thoughtText || (typeof assistantMessage.content === "string" ? assistantMessage.content : "");
+        if (report.trim() && this.childSteers.length > 0 && !signal?.aborted) {
+          // Guidance accepted while this report was being written still has to reach the subagent.
+          finalSummary = report;
+          tracker.evaluateStep(cumulativeStep, { stateBefore: state, stateAfter: state, verdicts: [] });
+          currentStep++;
+          continue;
+        }
         if (report.trim()) return this.subagentResult("FINAL_TEXT", report, currentStep);
         return { completed: false, summary: "", reason: "the subagent stopped without a report" };
       }
@@ -7285,7 +7368,15 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         }
 
         const completed = this.subagentTaskCompleted(call, shouldExit, currentStep);
-        if (completed) return completed;
+        if (completed && (this.childSteers.length === 0 || signal?.aborted)) return completed;
+        if (completed) {
+          finalSummary = completed.summary;
+          this.messages.push({ role: "tool", tool_call_id: call.id, name: toolName, content: "Not finished yet: new operator guidance arrived. Address it, then call task_completed again." });
+          for (const pending of parsed.toolCalls.slice(callIndex + 1)) {
+            this.messages.push({ role: "tool", tool_call_id: pending.id, name: pending.function.name, content: "Skipped for new operator guidance. No action was taken." });
+          }
+          break;
+        }
 
         const verdict = tracker.observe(cumulativeStep, {
           name: toolName,
@@ -7356,19 +7447,21 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     }
     if (question.kind === "unavailable") return { kind: "return", result: { completed: false, summary, reason: `needs an operator decision: ${question.question.prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] } };
     if (question.kind === "cancelled") return { kind: "return", result: { completed: false, summary, reason: "cancelled with the parent turn", needsInput: [question.question] } };
+    // Providers require every tool result before the next user message.
+    this.messages.push({ role: "user", content: question.message });
     return { kind: "answered" };
   }
 
   private async awaitSubagentQuestion(signal?: AbortSignal): Promise<
-    | { kind: "answered" }
+    | { kind: "answered"; message: string }
     | { kind: "cancelled"; question: NeedsInputQuestion }
     | { kind: "unavailable"; question: NeedsInputQuestion }
   > {
     const question = this.subagentQuestions[0];
     if (!this.childSteeringEnabled || !signal) return { kind: "unavailable", question };
     this.observer?.onSubagentStatus?.("needs_input");
-    const answer = await new Promise<string | null>((resolve) => {
-      const finish = (value: string | null) => {
+    const answer = await new Promise<OperatorGuidance | null>((resolve) => {
+      const finish = (value: OperatorGuidance | null) => {
         signal.removeEventListener("abort", abort);
         this.childInputWaiter = undefined;
         resolve(value);
@@ -7380,12 +7473,12 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     });
     if (answer === null) return { kind: "cancelled", question };
     this.subagentQuestions.shift();
-    const choice = answer.trim().toLowerCase();
+    // Attached files are context for the answer, never part of the approve/decline choice.
+    const choice = answer.text.trim().toLowerCase();
     if ((choice === "approve" || choice === "decline") && question.options.some((option) => option.id === choice))
       this.setOperatorAnswers(new Map([[question.id, choice]]));
-    this.messages.push({ role: "user", content: `[Operator answer to ${question.id}]: ${answer}` });
     this.observer?.onSubagentStatus?.("running");
-    return { kind: "answered" };
+    return { kind: "answered", message: `[Operator answer to ${question.id}]: ${answer.text}${answer.attachmentContext}` };
   }
 
   private getTraceRecorder(): LocalTraceRecorder | undefined {

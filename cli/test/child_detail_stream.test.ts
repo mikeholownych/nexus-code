@@ -100,3 +100,76 @@ test("DX3 forwards actual child tool activity under the parent dispatch", { time
     fs.rmSync(repo, { recursive: true, force: true });
   }
 });
+
+/** A parent that delegates once, and a child scripted by its own reply count. */
+async function steeredChild(t: { after: (fn: () => void | Promise<void>) => void }, child: (turn: number, body: any, steer: (id: string, text: string, context?: string) => string) => any,
+  options: { approvalMode?: "auto" | "review"; onStatus?: (text: string, steer: (id: string, text: string, context?: string) => string) => void } = {}) {
+  const repo = makeRepo({ "notes.txt": "A note.\n" });
+  let dispatch = 0, turns = 0;
+  const bodies: any[] = [];
+  let parentResult = "";
+  const steer = (id: string, text: string, context = "") => agent.steerDelegatedChild(dispatch, id, text, context);
+  const gateway = await startGateway((_n, request) => {
+    const messages = request.messages ?? [];
+    if (messages.some((m: any) => String(m.content ?? "").includes("[Subagent Objective]"))) {
+      bodies.push(messages);
+      return child(++turns, messages, steer);
+    }
+    const result = messages.find((m: any) => m.role === "tool");
+    if (result) parentResult = String(result.content);
+    return result ? { kind: "text", content: "Done." } : { kind: "tools", calls: [{ name: "spawn_subagent", args: { prompt: "Read notes.txt.", profile: options.approvalMode ? "implementer" : "researcher" } }] };
+  });
+  const agent = new AutonomousAgent({ endpoint: gateway.url, model: "m", maxSteps: 6, temperature: 0, workspace: repo, shell: "bash",
+    approvalMode: options.approvalMode ?? "auto", ...(options.approvalMode ? { worktree: true } : { fullAccess: true }) });
+  agent.setObserver({
+    onToolStart: e => { if (e.tool === "spawn_subagent") dispatch = e.dispatch; },
+    onChildDetail: e => { if (e.kind === "status") options.onStatus?.(e.text, steer); },
+  });
+  t.after(async () => { agent.shutdown(); await gateway.close(); fs.rmSync(repo, { recursive: true, force: true }); });
+  await agent.runTurn("Delegate it.");
+  return { bodies, parentResult: () => parentResult, steer };
+}
+
+test("guidance that arrives while a delegate finishes is delivered before its report is accepted", { timeout: 60_000 }, async t => {
+  for (const finish of [{ kind: "text", content: "First report." }, { kind: "tools", calls: [{ name: "task_completed", args: { summary: "First report." } }] }]) {
+    const acks: string[] = [];
+    const run = await steeredChild(t, (turn, _messages, steer) => {
+      if (turn > 1) return { kind: "text", content: "Second report." };
+      acks.push(steer("s1", "Also check the title."));
+      return finish;
+    });
+    assert.deepEqual(acks, ["queued"]);
+    assert.equal(run.bodies.length, 2);
+    assert.match(JSON.stringify(run.bodies[1]), /\[Operator steering s1\]: Also check the title\./);
+    assert.match(run.parentResult(), /Second report\./);
+    assert.equal(run.steer("late", "Too late."), "rejected");
+  }
+});
+
+test("guidance a stopped delegate never read is named in its result", { timeout: 60_000 }, async t => {
+  const run = await steeredChild(t, (_turn, _messages, steer) => {
+    steer("s1", "Also check the title.");
+    return { kind: "text", content: "" };
+  });
+  assert.match(run.parentResult(), /operator guidance not delivered to the subagent: \[s1\] Also check the title\./);
+});
+
+test("an answer with attached files still counts as approval and follows every tool result", { timeout: 60_000 }, async t => {
+  const acks: string[] = [];
+  const run = await steeredChild(t, (turn, _messages, steer) => {
+    if (turn === 1) {
+      // The queue is already full when the question is raised: the answer must still get through.
+      acks.push(steer("q1", "First."), steer("q2", "Second."), steer("q3", "Third."));
+      return { kind: "tools", calls: [{ name: "write_file", args: { path: "a.txt", content: "x" } }, { name: "read_file", args: { path: "notes.txt" } }] };
+    }
+    return turn === 2 ? { kind: "tools", calls: [{ name: "write_file", args: { path: "a.txt", content: "x" } }] } : { kind: "text", content: "Written." };
+  }, { approvalMode: "review", onStatus: (text, steer) => { if (text === "needs_input") setImmediate(() => acks.push(steer("answer", "approve", "\n\n[Attached file: plan.txt]\nThe plan."))); } });
+  assert.deepEqual(acks, ["queued", "deferred", "rejected", "queued"]);
+  const lastTool = run.bodies[2].filter((m: any) => m.role === "tool").at(-1);
+  assert.match(String(lastTool.content), /a\.txt/);
+  assert.doesNotMatch(String(lastTool.content), /^Error/);
+  const second = run.bodies[1];
+  const at = second.findIndex((m: any) => m.role === "user" && String(m.content).startsWith("[Operator answer to "));
+  assert.ok(at > 0 && String(second[at].content).includes("The plan."));
+  assert.deepEqual(second.slice(at - 2, at).map((m: any) => m.role), ["tool", "tool"]);
+});

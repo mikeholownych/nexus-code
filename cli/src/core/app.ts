@@ -239,7 +239,6 @@ export class ApplicationCore extends EventEmitter {
       };
     }
 
-    const cancelledBeforeRun = options.signal?.aborted === true;
     let taskError: Error | undefined;
     let turn: TurnResult | undefined;
     if (options.observer) this.agent.setObserver(options.observer);
@@ -275,8 +274,8 @@ export class ApplicationCore extends EventEmitter {
 
     // Persist session envelope synchronously
     const messages = this.agent.getMessages();
-    const previousSettledTurns = this.sessionManager.loadSession(taskId)?.contextInventory?.settledTurns ?? 0;
-    const settledTurns = previousSettledTurns + (turn && !cancelledBeforeRun ? 1 : 0);
+    // The agent counts settled turns itself, including the ones a restored session already had.
+    const settledTurns = this.agent.getSettledTurns();
     withDurableSync(() => this.sessionManager.saveSession({
       id: taskId,
       taskId,
