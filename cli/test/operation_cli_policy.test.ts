@@ -789,10 +789,10 @@ test("operation status treats an ordinary operation whose id starts with goal- a
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-op-goal-prefix-"));
   t.after(() => fs.rmSync(workspace, { recursive: true, force: true }));
   const store = new OperationStore(workspace);
-  const state = newOperation("goal-fixture", "ordinary work", [{ id: "only", title: "only", prompt: "do it" }], [], Date.now());
+  const state = newOperation("goal-prefixed-status", "ordinary work", [{ id: "only", title: "only", prompt: "do it" }], [], Date.now());
   state.status = "COMPLETE";
   store.save(state);
-  for (const args of [["goal-fixture"], []]) {
+  for (const args of [["goal-prefixed-status"], []]) {
     const lines: string[] = [];
     const log = console.log;
     console.log = (...values: unknown[]) => { lines.push(values.join(" ")); };
