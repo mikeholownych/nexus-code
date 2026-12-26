@@ -27,6 +27,7 @@ import { createManageKnowledgeHandler } from "./core/spine_handlers.js";
 import { egressOriginOf, logAudit } from "./core/agent_support.js";
 import { effectiveSearchBackendHosts } from "./search_web.js";
 import { getBuildIdentity } from "./build_identity.js";
+import { readResponseBodyWithSignal } from "./protocols/common.js";
 import pc from "picocolors";
 
 export interface McpServerConfig {
@@ -512,7 +513,7 @@ export class McpConnection {
         }
         let data: any;
         try {
-          data = await res.json();
+          data = await readResponseBodyWithSignal(res, () => res.json(), requestController.signal);
         } catch (err: any) {
           if (method === "tools/call") {
             throw new McpOutcomeUnknownError(`tools/call to '${this.serverName}' returned an unreadable response (${err?.message ?? err})`);

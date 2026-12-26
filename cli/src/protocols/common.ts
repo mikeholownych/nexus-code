@@ -63,6 +63,46 @@ export interface StreamParser {
 }
 
 /**
+ * Makes an abort end a pending `reader.read()` and release the connection. Aborting the `fetch` is not enough: on
+ * Node 22 a request made with `redirect: "error"` can lose its link to the signal once garbage collection runs, and a
+ * read waiting on a quiet stream then never ends. Call the returned function when reading is over.
+ */
+export function cancelOnAbort(reader: ReadableStreamDefaultReader<Uint8Array>, signal: AbortSignal | undefined): () => void {
+  if (!signal) return () => {};
+  const onAbort = () => {
+    reader.cancel(signal.reason).catch(() => {});
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => signal.removeEventListener("abort", onAbort);
+}
+
+/** Read a Fetch Response body while enforcing an AbortSignal bound even if the runtime stream stalls on abort. */
+export async function readResponseBodyWithSignal<T>(res: Response, read: () => Promise<T>, signal: AbortSignal): Promise<T> {
+  const abortError = () => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
+  if (signal.aborted) {
+    res.body?.cancel(abortError()).catch(() => {});
+    throw abortError();
+  }
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      const reason = abortError();
+      res.body?.cancel(reason).catch(() => {});
+      reject(reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  const pending = read();
+  // Prevent unhandled rejection if the abort promise settles first and `read()` rejects later.
+  pending.catch(() => {});
+  try {
+    return await Promise.race([pending, aborted]);
+  } finally {
+    if (onAbort) signal.removeEventListener("abort", onAbort);
+  }
+}
+
+/**
  * Finish consuming a stream after a provider-reported error event before surfacing the error. A provider error is
  * terminal for the stream's application data, but the HTTP response may still be sending its final frame; canceling
  * mid-response tears down a keep-alive connection that a recovery replay could otherwise reuse cleanly. Returns true
@@ -94,6 +134,7 @@ export async function readSse(
   signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
+  const stopCancelling = cancelOnAbort(reader, signal);
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   let name: string | undefined;
@@ -148,6 +189,8 @@ export async function readSse(
       try { await reader.cancel(); } catch {}
     }
     throw err;
+  } finally {
+    stopCancelling();
   }
 }
 

@@ -12,6 +12,7 @@
 import { createSign } from "node:crypto";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
+import { readResponseBodyWithSignal } from "./common.js";
 
 export const GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token";
 export const GOOGLE_SCOPE = "https://www.googleapis.com/auth/cloud-platform";
@@ -109,6 +110,7 @@ export class GcpTokenSource {
     const url = this.o.tokenUrl ?? GOOGLE_TOKEN_URL;
     const started = this.now();
     const assertion = signAssertion(key, Math.floor(started / 1000), url);
+    const signal = AbortSignal.timeout(15_000);
     let res: Response;
     try {
       res = await (this.o.fetchFn ?? fetch)(url, {
@@ -116,13 +118,13 @@ export class GcpTokenSource {
         headers: { "Content-Type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ grant_type: "urn:ietf:params:oauth:grant-type:jwt-bearer", assertion }).toString(),
         redirect: "error",
-        signal: AbortSignal.timeout(15_000),
+        signal,
       });
     } catch {
       throw new GcpAuthError("the Google token endpoint could not be reached");
     }
     let body: any;
-    try { body = await res.json(); } catch { body = undefined; }
+    try { body = await readResponseBodyWithSignal(res, () => res.json(), signal); } catch { body = undefined; }
     if (!res.ok) {
       const code = typeof body?.error === "string" && /^[a-z_]{1,40}$/.test(body.error) ? ` (${body.error})` : "";
       throw new GcpAuthError(`the Google token endpoint refused the service-account assertion: HTTP ${res.status}${code}`);

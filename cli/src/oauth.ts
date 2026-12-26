@@ -15,6 +15,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import { chatgptAccountId, jwtExpiry, type StoredCredential } from "./credentials.js";
 import { boundedProviderText } from "./client.js";
+import { readResponseBodyWithSignal } from "./protocols/common.js";
 
 export const CHATGPT_CLIENT_ID = "app_EMoamEEZ73f0CkXaXp7hrann";
 export const COPILOT_CLIENT_ID = "Iv1.b507a08c87ecfe98";
@@ -82,14 +83,15 @@ const savedAt = () => new Date().toISOString();
 const MAX_BODY = 1 << 20;
 
 async function postForm(url: string, form: Record<string, string>, headers: Record<string, string> = {}, signal?: AbortSignal): Promise<any> {
+  const bounded = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/x-www-form-urlencoded", Accept: "application/json", ...headers },
     body: new URLSearchParams(form).toString(),
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+    signal: bounded,
     redirect: "error",
   });
-  const text = (await res.text()).slice(0, MAX_BODY);
+  const text = (await readResponseBodyWithSignal(res, () => res.text(), bounded)).slice(0, MAX_BODY);
   let body: any;
   try { body = JSON.parse(text); } catch { body = undefined; }
   if (!res.ok) throw new Error(`HTTP ${res.status} from ${new URL(url).host}: ${boundedProviderText(String(body?.error_description ?? body?.error ?? text))}`);
@@ -143,14 +145,15 @@ async function openrouterFlow(ep: OAuthEndpoints, signal: AbortSignal): Promise<
   const result = (async (): Promise<StoredCredential> => {
     const code = (await lb.params).get("code");
     if (!code) throw new Error("OpenRouter did not return an authorization code.");
+    const bounded = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
     const res = await fetch(ep.openrouterKeys, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ code, code_verifier: pkce.verifier, code_challenge_method: "S256" }),
-      signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]),
+      signal: bounded,
       redirect: "error",
     });
-    const body: any = await res.json().catch(() => ({}));
+    const body: any = await readResponseBodyWithSignal(res, () => res.json(), bounded).catch(() => ({}));
     if (!res.ok || typeof body.key !== "string") throw new Error(`OpenRouter key exchange failed (HTTP ${res.status}): ${boundedProviderText(JSON.stringify(body))}`);
     return { type: "api", key: body.key, label: "OpenRouter sign-in", savedAt: savedAt() };
   })();
@@ -209,13 +212,14 @@ async function chatgptFlow(ep: OAuthEndpoints, signal: AbortSignal): Promise<Aut
 
 /** Exchanges a GitHub OAuth token for a short-lived Copilot API token. Nothing rotates. */
 export async function copilotToken(githubToken: string, ep: OAuthEndpoints = endpoints, signal?: AbortSignal): Promise<StoredCredential> {
+  const bounded = signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000);
   const res = await fetch(ep.copilotToken, {
     headers: { Accept: "application/json", Authorization: `Bearer ${githubToken}`, ...COPILOT_HEADERS },
-    signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(30_000)]) : AbortSignal.timeout(30_000),
+    signal: bounded,
     redirect: "error",
   });
   if (res.status === 401 || res.status === 403) throw new Error("This GitHub account has no Copilot access (or the token was revoked).");
-  const body: any = await res.json().catch(() => ({}));
+  const body: any = await readResponseBodyWithSignal(res, () => res.json(), bounded).catch(() => ({}));
   if (!res.ok || typeof body.token !== "string") throw new Error(`Copilot token exchange failed (HTTP ${res.status}): ${boundedProviderText(JSON.stringify(body))}`);
   return {
     type: "oauth",

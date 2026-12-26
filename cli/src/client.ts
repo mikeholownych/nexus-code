@@ -36,7 +36,7 @@ import { redactSecrets } from "./ui.js";
 import { readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
-import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
+import { ProviderStreamError, readResponseBodyWithSignal, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
 import { serializedOutputTokenLimit, wireProtocol } from "./protocols/index.js";
 import { GcpAuthError, gcpTokenSource, resolveVertexTarget, vertexPath } from "./protocols/gcp_adc.js";
 import { buildChatRequest, chatStreamParser, chatUsage, ChatErrorFrame, parseChatResponse, readChatStream } from "./protocols/openai_chat.js";
@@ -443,32 +443,6 @@ const MAX_TIMER_MS = 2_147_483_647;
 /** Whole-inference deadline, including streams that continue sending chunks and never become idle. */
 export const DEFAULT_INFERENCE_TOTAL_TIMEOUT_MS = 900_000;
 export const MAX_INFERENCE_TOTAL_TIMEOUT_MS = 3_600_000;
-
-/** Read a Fetch Response body while enforcing an AbortSignal bound even if the runtime stream stalls on abort. */
-async function readResponseBodyWithSignal<T>(res: Response, read: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  const abortError = () => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-  if (signal.aborted) {
-    res.body?.cancel(abortError()).catch(() => {});
-    throw abortError();
-  }
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      const reason = abortError();
-      res.body?.cancel(reason).catch(() => {});
-      reject(reason);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  const pending = read();
-  // Prevent unhandled rejection if the abort promise settles first and `read()` rejects later.
-  pending.catch(() => {});
-  try {
-    return await Promise.race([pending, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
 
 export function inferenceTotalTimeoutMs(raw: string | undefined = process.env.LOCAL_LLM_TIMEOUT_MS): number {
   const configured = raw === undefined || raw === "" ? Number.NaN : Number(raw);
