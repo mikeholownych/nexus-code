@@ -581,9 +581,9 @@ test("Python black-box oracle uses only pinned offline Go and Rust toolchains, o
   const workflow = fs.readFileSync(path.join(ROOT, ".github/workflows/ci.yml"), "utf8");
   assert.equal(toolchainPolicy.go, "1.22.12");
   assert.equal(toolchainPolicy.rust, /^channel = "([^"]+)"$/m.exec(rustToolchain)?.[1]);
-  // test-gates, test-shard and linux-x86_64: every CI job that sets up the evaluator environment.
-  assert.equal((workflow.match(/go-version: '([^']+)'/g) ?? []).length, 3);
-  assert.equal((workflow.match(/go-version: '1\.22\.12'/g) ?? []).length, 3, "all three CI jobs install the exact approved Go version");
+  // test-gates, test-shard and linux-x86_64 set up the evaluator environment; diff coverage needs Go to install gopls.
+  assert.equal((workflow.match(/go-version: '([^']+)'/g) ?? []).length, 4);
+  assert.equal((workflow.match(/go-version: '1\.22\.12'/g) ?? []).length, 4, "every CI job that installs Go installs the exact approved version");
   assert.equal((workflow.match(/run: bash scripts\/install-evaluator-toolchains\.sh/g) ?? []).length, 3, "all three CI jobs use the same exact-version installer");
   assert.equal(oracleToolchainVersionProblem({
     goVersion: "go version go1.22.12 linux/amd64",

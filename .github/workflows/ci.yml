@@ -150,7 +150,7 @@ jobs:
         with:
           fetch-depth: 0 # full history, as the suite has always had
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install --yes acl make bubblewrap build-essential meson ninja-build pkg-config libcap-dev
+      - run: sudo apt-get update && sudo apt-get install --yes acl make bubblewrap build-essential meson ninja-build pkg-config libcap-dev zsh fish python3-pytest
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.22.12'
@@ -194,6 +194,8 @@ jobs:
           sudo ln -sfn /usr/lib/nexus-ci/npm/bin/npm-cli.js /usr/bin/npm
           test "$(/usr/bin/node --version)" = "$(node --version)"
           test "$(env PATH=/usr/bin:/bin /usr/bin/npm --version)" = "$(npm --version)"
+      - name: Install the tools the tests need
+        run: bash scripts/install-test-prerequisites.sh
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
       # Every leg builds the same release core. The dependency build is restored from a cache that only a push run
@@ -450,6 +452,13 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: cli/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install --yes zsh fish python3-pytest
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Install the tools the tests need
+        run: bash scripts/install-test-prerequisites.sh
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
       - run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core
