@@ -596,7 +596,7 @@ function computeGitCandidateIdentity(
     try {
       diffTokens = decodeGitTokens(execFileSync(
         "git",
-        ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff", "--name-status", "-z", options.baseRef, "HEAD"],
+        ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "diff", "--relative", "--name-status", "-z", options.baseRef, "HEAD"],
         {
           cwd: workspacePath,
           stdio: ["ignore", "pipe", "ignore"],
@@ -669,11 +669,17 @@ function computeGitCandidateIdentity(
 
   // 2. Query git status for working tree modifications, type changes, and untracked files
   try {
+    // `git status` names files from the repository root. In a workspace below it, only the workspace's own files count, as
+    // they do for `ls-files` and `diff --relative`, and the prefix is removed so each name is relative to the workspace.
+    const prefix = fs.existsSync(path.join(workspacePath, ".git")) ? "" : execFileSync(
+      "git", ["-c", "core.fsmonitor=false", "rev-parse", "--show-prefix"],
+      { cwd: workspacePath, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: gitTimeoutMs() },
+    ).replace(/\n$/, "");
     // `-z`: records are "XY path" NUL, and for a rename or copy "XY new" NUL "old" NUL. Never quoted, so every file name
     // is read exactly as stored (the default quoting turned café.ts into "caf\303\251.ts", a path naming no file).
     const statusTokens = decodeGitTokens(execFileSync(
       "git",
-      ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z", "--untracked-files=all"],
+      ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "status", "--porcelain=v1", "-z", "--untracked-files=all", "--", "."],
       {
         cwd: workspacePath,
         stdio: ["ignore", "pipe", "ignore"],
@@ -743,7 +749,8 @@ function computeGitCandidateIdentity(
         const record = statusTokens[i];
         if (record.length < 4 || record[2] !== " ") throw new Error(`unrecognised git status record: ${JSON.stringify(record.slice(0, 12))}`);
         const code = record.slice(0, 2);
-        const rawFile = record.slice(3);
+        if (!record.startsWith(prefix, 3)) throw new Error(`git status named a file outside the workspace: ${JSON.stringify(record.slice(3, 83))}`);
+        const rawFile = record.slice(3 + prefix.length);
         // The original name of a rename or copy follows as its own record; the new name is the candidate path.
         if (code[0] === "R" || code[0] === "C" || code[1] === "R" || code[1] === "C") i++;
 

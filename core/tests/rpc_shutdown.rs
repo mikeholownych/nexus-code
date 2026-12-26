@@ -5,7 +5,10 @@ use std::time::{Duration, Instant};
 fn count_processes(pattern: &str) -> usize {
     // Exact command lines only, so the `bash -c` that started a command is not counted.
     let escaped = pattern.replace('.', "\\.");
-    let out = Command::new("pgrep").args(["-x", "-f", &escaped]).output().unwrap();
+    let out = Command::new("pgrep")
+        .args(["-x", "-f", &escaped])
+        .output()
+        .unwrap();
     String::from_utf8_lossy(&out.stdout).lines().count()
 }
 
@@ -30,13 +33,21 @@ fn closing_stdin_ends_running_commands() {
     let mut stdin = engine.stdin.take().unwrap();
     writeln!(stdin, r#"{{"id":1,"method":"run_command","params":{{"command":"({marker} &); {marker}","timeout_secs":120}}}}"#).unwrap();
     wait_for(marker, 2);
-    assert_eq!(count_processes(marker), 2, "one background and one foreground sleep are running");
+    assert_eq!(
+        count_processes(marker),
+        2,
+        "one background and one foreground sleep are running"
+    );
     drop(stdin);
     let started = Instant::now();
     let status = engine.wait().unwrap();
     assert!(status.success(), "{status:?}");
     assert!(started.elapsed() < Duration::from_secs(6));
-    assert_eq!(count_processes(marker), 0, "commands survived the engine's shutdown");
+    assert_eq!(
+        count_processes(marker),
+        0,
+        "commands survived the engine's shutdown"
+    );
 }
 
 /// REQ-SEC-106: SIGTERM to the engine ends its commands too.
@@ -56,7 +67,11 @@ fn sigterm_ends_running_commands() {
     unsafe { libc_kill(engine.id() as i32, 15) };
     let _ = engine.wait().unwrap();
     std::thread::sleep(Duration::from_millis(200));
-    assert_eq!(count_processes(marker), 0, "commands survived SIGTERM to the engine");
+    assert_eq!(
+        count_processes(marker),
+        0,
+        "commands survived SIGTERM to the engine"
+    );
     drop(stdin);
 }
 
@@ -73,9 +88,17 @@ fn cancel_request_ends_the_named_command() {
         .unwrap();
     let mut stdin = engine.stdin.take().unwrap();
     let mut out = BufReader::new(engine.stdout.take().unwrap());
-    writeln!(stdin, r#"{{"id":7,"method":"run_command","params":{{"command":"{marker}","timeout_secs":120}}}}"#).unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":7,"method":"run_command","params":{{"command":"{marker}","timeout_secs":120}}}}"#
+    )
+    .unwrap();
     wait_for(marker, 1);
-    writeln!(stdin, r#"{{"id":8,"method":"cancel","params":{{"request_id":7}}}}"#).unwrap();
+    writeln!(
+        stdin,
+        r#"{{"id":8,"method":"cancel","params":{{"request_id":7}}}}"#
+    )
+    .unwrap();
     let mut lines = Vec::new();
     for _ in 0..2 {
         let mut line = String::new();

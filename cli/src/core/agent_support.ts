@@ -17,6 +17,7 @@ import { auditCompaction, fullTranscript, insertedBlockPresent, isCompactionReco
 import { type CountSource } from "./provider_capabilities.js";
 import { ELIDED_FINDINGS_PREFIX, findingId, isCondensedFinding } from "./findings.js";
 import { FileChange, type FileSnapshot } from "../file_diff.js";
+import { maskedOutputId, resultKey } from "./tool_output_mask.js";
 
 /**
  * A shell command that may leave a process running after it returns: a lone `&` (not `&&`, `&>` or `2>&1`), nohup,
@@ -58,11 +59,12 @@ export interface SubagentResult {
 
 export interface AgentObserver {
   /** Display only, bound to the parent's unique dispatch number. */
+  onSubagentStatus?(status: "running" | "needs_input"): void;
   onChildDetail?(event: { dispatch: number; kind: import("../protocol.js").ChildKind; text: string }): void;
   onAssistantDelta?(text: string): void;
   /** `dispatch` is unique per call within this agent; model call ids can repeat, even within one step. */
-  onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string }): void;
-  onToolEnd?(event: { dispatch: number; callId: string; tool: string; success: boolean; output: string; error?: string; denied?: boolean; delegate?: import("./delegation_preflight.js").DelegateResult }): void;
+  onToolStart?(event: { dispatch: number; callId: string; tool: string; args: Record<string, any>; profile?: string; child_id?: string }): void;
+  onToolEnd?(event: { dispatch: number; callId: string; tool: string; success: boolean; output: string; error?: string; denied?: boolean; child_id?: string; delegate?: import("./delegation_preflight.js").DelegateResult }): void;
   /** A tool result was labelled and fenced as suspected prompt injection (CS-7); `signals` are rule ids, never content. */
   onInjectionSuspected?(event: { tool: string; step: number; signals: string[] }): void;
   /** The loop is waiting out (or has finished waiting out) a provider failure. `discardedPartialOutput`: deltas already sent for the failed submission are void. */
@@ -268,8 +270,16 @@ export function unseenTruncationNotice(shown: number, total: number): string {
 // Only a well-formed trailing notice marks a truncated result; file text that quotes the template does not.
 export const UNSEEN_TRUNCATION = /\n\[Nexus: output truncated to fit the context window; showed the first \d+ of \d+ characters\.[^\]\n]*\]$/;
 
+/** Record delivery independently of the text, which may itself contain notice-like strings. */
+export function withObservationDelivery(message: ChatMessage, complete: boolean): ChatMessage {
+  return Object.assign(message, { observationComplete: complete });
+}
+
 export function isTruncatedObservation(message: ChatMessage): boolean {
-  return message.role === "tool" && UNSEEN_TRUNCATION.test(normalizeMessageContent(message.content).text.join(""));
+  if (message.role !== "tool") return false;
+  const complete = (message as ChatMessage & { observationComplete?: boolean }).observationComplete;
+  if (typeof complete === "boolean") return !complete;
+  return UNSEEN_TRUNCATION.test(normalizeMessageContent(message.content).text.join(""));
 }
 
 /** Arguments longer than this are keyed by a preview and a digest instead of in full (see observationKey). */
@@ -372,6 +382,41 @@ export function observationPresence(messages: ChatMessage[]): { present: Set<str
   }
   for (const key of present) truncated.delete(key);
   return { present, truncated, presentCalls };
+}
+
+/**
+ * Observations that masking took out of a request: `shown` is `messages` as the request carries it. One is left out when
+ * the request still shows a full result of the same call. `counted` holds the results already reported and is updated.
+ */
+export function newlyMaskedObservations(messages: ChatMessage[], shown: ChatMessage[], counted: Set<string>): string[] {
+  const visible = presentObservations(shown.filter((message, index) => message === messages[index]));
+  const callKeys = new Map<string, string>();
+  const masked: string[] = [];
+  messages.forEach((message, index) => {
+    for (const call of message.tool_calls ?? []) {
+      if (typeof call?.id === "string" && typeof call.function?.name === "string") callKeys.set(call.id, observationKey(call.function.name, call.function.arguments));
+    }
+    if (shown[index] === message || typeof message.tool_call_id !== "string" || typeof message.content !== "string") return;
+    const result = resultKey(message, message.content);
+    if (counted.has(result)) return;
+    counted.add(result);
+    const key = callKeys.get(message.tool_call_id);
+    if (key && !visible.has(key)) masked.push(key);
+  });
+  return masked;
+}
+
+/** The observations whose masked result has this content id: reading it back puts them in context again. */
+export function observationsWithOutput(messages: readonly ChatMessage[], id: string): string[] {
+  const callKeys = new Map<string, string>();
+  return messages.flatMap((message) => {
+    for (const call of message.tool_calls ?? []) {
+      if (typeof call?.id === "string" && typeof call.function?.name === "string") callKeys.set(call.id, observationKey(call.function.name, call.function.arguments));
+    }
+    const key = message.role === "tool" && typeof message.tool_call_id === "string" && typeof message.content === "string" && maskedOutputId(message.content) === id
+      ? callKeys.get(message.tool_call_id) : undefined;
+    return key ? [key] : [];
+  });
 }
 
 /** Observations whose output is present in full as a tool message. */
@@ -647,31 +692,42 @@ export const READ_ONLY_TOOLS = new Set([
 /**
  * Folds voluminous terminal outputs to conserve local LLM context window while preserving critical error signals.
  */
+/** Slice at a UTF-16 boundary without leaving a high surrogate behind. */
+function safePrefix(text: string, limit: number): string {
+  const prefix = text.slice(0, Math.max(0, limit));
+  return /[\uD800-\uDBFF]$/.test(prefix) ? prefix.slice(0, -1) : prefix;
+}
+
 export function foldVoluminousOutput(output: string, maxLines: number = 60, maxChars: number = 4000): string {
-  if (!output || (output.length <= maxChars && output.split("\n").length <= maxLines)) {
-    return output;
-  }
-
+  maxLines = Math.max(1, Math.floor(maxLines));
+  maxChars = Math.max(0, Math.floor(maxChars));
   const lines = output.split(/\r?\n/);
-  if (lines.length <= maxLines) {
-    return output.slice(0, maxChars) + "\n... [TRUNCATED]";
+  if (output.length <= maxChars && lines.length <= maxLines) return output;
+  if (maxLines < 4) {
+    const marker = "... [TRUNCATED]";
+    if (maxLines === 1 || maxChars <= marker.length + 1) return safePrefix(marker, maxChars);
+    return safePrefix(lines.slice(0, maxLines - 1).join("\n"), maxChars - marker.length - 1) + "\n" + marker;
   }
-
-  const head = lines.slice(0, 15);
-  const tail = lines.slice(-25);
-  const middle = lines.slice(15, -25);
-
-  const errorLinePattern = /error|fail|panic|exception|assert|traceback|warning|cannot|undefined|syntax/i;
-  const criticalMiddle = middle.filter((line) => errorLinePattern.test(line)).slice(0, 15);
-
-  const omittedCount = lines.length - head.length - tail.length - criticalMiddle.length;
-
-  return [
-    ...head,
-    `\n... [${omittedCount} lines folded for local context optimization; to see them, rerun with a filter such as grep, or write the output to a file and read the lines you need] ...\n`,
-    ...(criticalMiddle.length > 0 ? ["[Critical diagnostic excerpts from folded section]:", ...criticalMiddle, ""] : []),
-    ...tail,
-  ].join("\n");
+  const notice = lines.length > maxLines
+    ? `... [${lines.length - Math.max(0, maxLines - 1)} or more lines folded for local context optimization; to see them, rerun with a filter such as grep, or write the output to a file and read the lines you need] ...`
+    : "... [TRUNCATED]";
+  if (notice.length >= maxChars) return safePrefix(notice, maxChars);
+  const room = maxChars - notice.length - 2;
+  if (room <= 0) return safePrefix(notice, maxChars);
+  if (lines.length <= maxLines) return safePrefix(output, room) + "\n" + notice;
+  const headCount = Math.min(15, Math.floor((maxLines - 1) / 3));
+  const tailCount = Math.min(25, Math.floor((maxLines - 1) / 2));
+  const middle = lines.slice(headCount, lines.length - tailCount);
+  const diagnostic = middle.filter(line => /error|fail|panic|exception|assert|traceback|warning|cannot|undefined|syntax/i.test(line))
+    .slice(0, Math.max(0, maxLines - headCount - tailCount - 2));
+  const head = lines.slice(0, headCount).join("\n");
+  const tail = lines.slice(-tailCount).join("\n");
+  const diag = diagnostic.length ? ["[Critical diagnostic excerpts from folded section]", ...diagnostic].join("\n") : "";
+  const parts = diag ? 3 : 2;
+  const allowance = Math.floor((room - (diag ? 2 : 0)) / parts);
+  let tailStart = Math.max(0, tail.length - allowance);
+  if (/[\uDC00-\uDFFF]/.test(tail.charAt(tailStart))) tailStart++;
+  return [safePrefix(head, allowance), notice, ...(diag ? [safePrefix(diag, allowance)] : []), tail.slice(tailStart)].join("\n");
 }
 
 /** One stream of a command result: folded by line, then, when long lines keep it over the limit, cut in the middle. */

@@ -354,7 +354,7 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
     assert.strictEqual(receivedArgs.content, "key is [SECRET_QUARANTINED]");
   });
 
-  test("Integration Test: AutonomousAgent executes turn through ExecutionSpine", async () => {
+  test("Integration Test: AutonomousAgent executes turn through ExecutionSpine", async (t) => {
     const config: HarnessConfig = {
       endpoint: "http://localhost:1234/v1",
       model: "mock-model",
@@ -364,12 +364,16 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
       shell: "bash",
     };
 
+    // The variable adds or removes read_tool_output, so the count below needs its default.
+    const previousMask = process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
+    delete process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
+    t.after(() => { if (previousMask !== undefined) process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = previousMask; });
     const agent = new AutonomousAgent(config);
     assert.ok(agent.getSpine(), "Agent must instantiate ExecutionSpine");
     assert.ok(agent.getCapabilityRegistry(), "Agent must instantiate CapabilityRegistry");
-    // The 36 baseline capabilities, read_findings, read_archive and enable_tools (every agent's), and the top-level agent's own
+    // The 36 baseline capabilities, read_findings, read_archive, read_tool_output and enable_tools (every agent's), and the top-level agent's own
     // orchestration tools: update_requirements, read_objective.
-    assert.strictEqual(agent.getCapabilityRegistry().listCapabilities().length, 41);
+    assert.strictEqual(agent.getCapabilityRegistry().listCapabilities().length, 42);
     assert.ok(agent.getCapabilityRegistry().getByToolName("update_requirements"));
     assert.ok(agent.getCapabilityRegistry().getByToolName("read_objective"));
     assert.ok(agent.getCapabilityRegistry().getByToolName("read_findings"));
@@ -427,4 +431,53 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
       agent.shutdown();
     }
   });
+});
+
+test("Batch 2: registered completion handler enforces review, decisions and required checks", async () => {
+  const { makeRepo } = await import("./helpers/fixtures.js");
+  const { createLedger } = await import("../src/core/objective.js");
+  const { registerPlannedCheck, recordValidationCheck, recordHumanReviewDecision, setHumanReviewRequirement,
+    recordTaskDecision, resolveTaskDecision, computeValidationFingerprint } = await import("../src/core/task_contract.js");
+  const fs = await import("node:fs");
+  const repo = makeRepo();
+  const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:9/v1", model: "m", maxSteps: 5,
+    temperature: 0, workspace: repo, shell: "bash", operationVerificationOwned: true } as HarnessConfig);
+  try {
+    const l = createLedger("1. Feature one\n2. Feature two");
+    for (const r of l.requirements) r.status = "verified";
+    (agent as any).objective = l;
+    const handler = agent.getSpine().getHandler("task_completed")! as any;
+    const complete = () => handler({ summary: "done" }, {});
+    assert.equal((await complete()).success, true);
+    setHumanReviewRequirement(l, true);
+    assert.equal((await complete()).success, false);
+    recordHumanReviewDecision(l, "changes_requested", "fix");
+    assert.equal((await complete()).success, false);
+    recordHumanReviewDecision(l, "approved");
+    assert.equal((await complete()).success, true);
+    setHumanReviewRequirement(l, true);
+    assert.equal((await complete()).success, false);
+    recordHumanReviewDecision(l, "approved");
+    const decision = recordTaskDecision(l, "Choose mode");
+    assert.equal((await complete()).success, false);
+    resolveTaskDecision(l, decision.id, "A");
+    const plan = registerPlannedCheck(l, { command: "verify", required: true, source: "operator" });
+    assert.equal((await complete()).success, false);
+    const fp = computeValidationFingerprint(repo).diffFingerprint;
+    const base = { command: "verify", cwd: repo, worktreePath: repo, environmentProfile: "test",
+      startedAt: new Date().toISOString(), required: true, stale: false, diffFingerprint: fp, attemptNumber: 1, plannedCheckId: plan.id };
+    for (const outcome of ["failed", "cancelled", "timed_out", "unknown", "skipped", "running"] as const) {
+      l.validationChecks = [];
+      recordValidationCheck(l, { ...base, checkId: outcome, outcome });
+      assert.equal((await complete()).success, false, outcome);
+    }
+    l.validationChecks = [];
+    recordValidationCheck(l, { ...base, checkId: "unknown", outcome: "unknown" });
+    recordValidationCheck(l, { ...base, checkId: "pass", outcome: "passed" });
+    assert.equal((await complete()).success, false, "uninspected unknown remains");
+    recordValidationCheck(l, { ...base, checkId: "pass", outcome: "passed", retryOf: "unknown" });
+    assert.equal((await complete()).success, true);
+    l.validationChecks![1].stale = true;
+    assert.equal((await complete()).success, false);
+  } finally { agent.shutdown(); fs.rmSync(repo, { recursive: true, force: true }); }
 });

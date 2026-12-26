@@ -29,20 +29,35 @@ const detail = (text: string | undefined): string | undefined =>
   text === undefined ? undefined : redactSecrets(text).slice(0, MAX_DETAIL_CHARS);
 
 /** Maps the agent's live callbacks onto stream events. Tool arguments and outputs are not streamed (the result has the evidence). */
-export function streamObserver(emit: StreamEventSink): AgentObserver {
+export function streamObserver(emit: StreamEventSink): AgentObserver & { incomplete(): boolean } {
+  // `dispatch` is unique per call. Model `callId`s can repeat within one step.
+  const open = new Set<number>();
   return {
+    incomplete: () => open.size > 0,
     onAssistantDelta: (text) => emit("assistant.delta", { text }),
-    onToolStart: ({ callId, tool }) => emit("tool.start", { call_id: callId, tool }),
+    onToolStart: ({ dispatch, callId, tool, profile, child_id }) => {
+      open.add(dispatch);
+      emit("tool.start", {
+        call_id: callId,
+        tool,
+        ...(profile ? { profile } : {}),
+        ...(child_id ? { child_id } : {}),
+      });
+    },
     onInjectionSuspected: ({ tool, step, signals }) => emit("security.injection_suspected", { tool, step, signals }),
-    onToolEnd: ({ callId, tool, success, output, error, denied }) =>
+    onToolEnd: ({ dispatch, callId, tool, success, output, error, denied, child_id, delegate }) => {
+      open.delete(dispatch);
       emit("tool.end", {
         call_id: callId,
         tool,
         success,
         output_chars: output.length,
+        ...(delegate?.outcome ? { status: delegate.outcome } : {}),
+        ...(child_id ? { child_id } : {}),
         ...(error ? { error: detail(error) } : {}),
         ...(denied ? { denied: true } : {}),
-      }),
+      });
+    },
     onNotice: (text) => emit("notice", { text: detail(text) }),
   };
 }

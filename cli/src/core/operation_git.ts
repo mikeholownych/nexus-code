@@ -287,6 +287,14 @@ export interface UnitGitPreparation {
   snapshotReplaced?: boolean;
 }
 
+/** Why the final checks did not pass, with the evidence of what ran when any of it ran. */
+export interface FinalCheckFailure {
+  reason: string;
+  unitId?: string;
+  checks?: MergedCheck[];
+  binding?: IntegrationVerificationBinding;
+}
+
 export class OperationGit {
   /** Empty directory used as `core.hooksPath` for mechanical integration commits/merges. */
   private readonly hooksDir: string;
@@ -343,43 +351,68 @@ export class OperationGit {
     if (!entry || !fs.existsSync(entry.worktree)) throw new Error(`unit ${unitId}'s worktree is not available to freeze`);
     const { pin, commit: candidateRevision } = this.commitUnitCandidate(unitId, `${unitId} candidate`);
 
-    const run = (args: string[], raw = false): string => {
-      const output = execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
-        cwd: entry.worktree,
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: GIT_TIMEOUT_MS,
-        env: safeGitEnv(undefined),
-        maxBuffer: 256 * 1024 * 1024,
-      });
-      return raw ? output : output.trim();
-    };
-    const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
-    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision : parents[1];
-    if (!baseRevision || (candidateRevision !== entry.baseCommit && parents.length !== 2)) {
-      throw new Error(`unit ${unitId}'s candidate must have exactly one parent`);
-    }
-    if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
-    const baseTree = run(["rev-parse", "--verify", `${baseRevision}^{tree}`]);
-    const candidateTree = run(["rev-parse", "--verify", `${candidateRevision}^{tree}`]);
-    const pathsRaw = run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", baseRevision, candidateRevision], true);
-    const changedPaths = nulPaths(pathsRaw);
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", baseRevision, candidateRevision], {
+    const run = (args: string[]): string => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
       cwd: entry.worktree,
-      encoding: "buffer",
+      encoding: "utf8",
       stdio: ["ignore", "pipe", "pipe"],
       timeout: GIT_TIMEOUT_MS,
       env: safeGitEnv(undefined),
       maxBuffer: 256 * 1024 * 1024,
-    });
+    }).trim();
+    const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
+    // A resolved merge (#1573) has no one parent to measure from: it is measured from where integration would start.
+    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision
+      : parents.length > 2 ? this.integrationBase(unitId, candidateRevision) : parents[1];
+    if (!baseRevision) throw new Error(`unit ${unitId}'s candidate has no parent`);
+    if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
     // This commit pins the reviewed content identity, but the agent can continue editing its worktree afterwards.
+    return this.candidateRange(unitId, pin, baseRevision, candidateRevision);
+  }
+
+  /** Everything integrating the frozen commit would bring in; `freezeCandidate` identifies the last snapshot only. */
+  reviewCandidate(frozen: FrozenOperationCandidate): FrozenOperationCandidate {
+    const entry = this.unitState(frozen.unitId);
+    if (!entry) throw new Error(`unit ${frozen.unitId} has no worktree recorded for quality review`);
+    // A debugger snapshot starts from another unit's unintegrated candidate and is never integrated.
+    const base = entry.snapshotOf ? entry.baseCommit : this.integrationBase(frozen.unitId, frozen.candidateRevision);
+    if (base === frozen.baseRevision) return frozen;
+    return this.candidateRange(frozen.unitId, trustedGitArgs(entry.worktree), base, frozen.candidateRevision);
+  }
+
+  /**
+   * The starting point of the three-way merge that integrates `candidate`: its merge base with the integration branch
+   * as it stood without it, so the answer is the same before and after integration.
+   */
+  private integrationBase(unitId: string, candidate: string): string {
+    const run = (args: string[]) => gitResult(this.plan.repoRoot, ["--no-replace-objects", ...args]);
+    const history = run(["rev-list", "--first-parent", `refs/heads/${this.plan.integrationBranch}`, "--"]);
+    const tips = history.stdout.split("\n").filter(Boolean);
+    if (!history.ok) throw new Error(`the integration branch ${this.plan.integrationBranch} cannot be read; restore it, then retry`);
+    if (tips.includes(candidate)) return candidate;
+    const before = tips.find((tip) => !run(["merge-base", "--is-ancestor", candidate, tip]).ok);
+    const bases = before ? run(["merge-base", "--all", before, candidate]).stdout.split("\n").filter(Boolean) : [];
+    if (bases.length !== 1) {
+      throw new Error(`unit ${unitId}'s branch and ${this.plan.integrationBranch} have ${bases.length ? "more than one" : "no"} common starting point, so what integrating it changes cannot be shown; stop the operation and rerun the unit from the current integration tip`);
+    }
+    return bases[0]!;
+  }
+
+  private candidateRange(unitId: string, pin: string[], baseRevision: string, candidateRevision: string): FrozenOperationCandidate {
+    const cwd = this.unitState(unitId)!.worktree;
+    const run = (args: string[]): Buffer => execFileSync("git", [...pin, ...GIT_SAFE, ...args], {
+      cwd, encoding: "buffer", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
+      env: safeGitEnv(undefined), maxBuffer: 256 * 1024 * 1024,
+    });
+    const tree = (revision: string) => run(["rev-parse", "--verify", `${revision}^{tree}`]).toString("utf8").trim();
+    const paths = run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--name-only", "-z", baseRevision, candidateRevision]);
+    const patch = run(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", baseRevision, candidateRevision]);
     return {
       unitId,
       baseRevision,
       candidateRevision,
-      baseTree,
-      candidateTree,
-      changedPaths,
+      baseTree: tree(baseRevision),
+      candidateTree: tree(candidateRevision),
+      changedPaths: nulPaths(paths.toString("utf8")),
       patchSha256: createHash("sha256").update(patch).digest("hex"),
     };
   }
@@ -562,13 +595,15 @@ export class OperationGit {
     text: string; omitted: number; omittedNew: number; omittedNested: number;
   } {
     const actual = this.freezeCandidate(unitId);
-    if (!sameFrozenCandidate(expected, actual)) {
+    // Either the snapshot or the whole unit delta may be reviewed; the diff returned is the one that was named.
+    const reviewed = [actual, this.reviewCandidate(actual)].find((candidate) => sameFrozenCandidate(expected, candidate));
+    if (!reviewed) {
       throw new Error(`unit ${unitId}'s candidate changed after its quality evidence was frozen`);
     }
     const entry = this.unitState(unitId);
     if (!entry) throw new Error(`unit ${unitId} has no worktree recorded for quality review`);
     const pin = trustedGitArgs(entry.worktree);
-    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", actual.baseRevision, actual.candidateRevision], {
+    const patch = execFileSync("git", [...pin, ...GIT_SAFE, "diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--binary", reviewed.baseRevision, reviewed.candidateRevision], {
       cwd: entry.worktree,
       encoding: "buffer",
       stdio: ["ignore", "pipe", "pipe"],
@@ -576,7 +611,7 @@ export class OperationGit {
       env: safeGitEnv(undefined),
       maxBuffer: 2 * 1024 * 1024,
     });
-    if (createHash("sha256").update(patch).digest("hex") !== actual.patchSha256) {
+    if (createHash("sha256").update(patch).digest("hex") !== reviewed.patchSha256) {
       throw new Error(`unit ${unitId}'s candidate patch no longer matches its frozen digest`);
     }
     if (patch.length > 256 * 1024) throw new Error(`unit ${unitId}'s complete candidate diff exceeds the 256 KiB reviewer context bound`);
@@ -585,10 +620,10 @@ export class OperationGit {
     const text = redactForPersistence(rawText);
     if (typeof text !== "string" || !text.trim()) throw new Error(`unit ${unitId}'s candidate diff is empty or could not be safely filtered`);
     return {
-      baseRevision: actual.baseRevision,
-      candidateRevision: actual.candidateRevision,
-      patchSha256: actual.patchSha256,
-      changedPaths: [...actual.changedPaths],
+      baseRevision: reviewed.baseRevision,
+      candidateRevision: reviewed.candidateRevision,
+      patchSha256: reviewed.patchSha256,
+      changedPaths: [...reviewed.changedPaths],
       text,
       omitted: 0,
       omittedNew: 0,
@@ -707,7 +742,51 @@ export class OperationGit {
   private activeVerificationChecks(receipts: readonly IntegrationReceipt[], integrating?: string): OperationVerificationCheck[] {
     const units = new Set(receipts.map((receipt) => receipt.unitId));
     if (integrating !== undefined) units.add(integrating);
-    return (this.state.verificationChecks ?? []).filter((check) => !check.unitId || units.has(check.unitId));
+    return (this.state.verificationChecks ?? []).filter((check) =>
+      (!check.unitId || units.has(check.unitId)) && !(integrating !== undefined && check.finalOnly));
+  }
+
+  /**
+   * Runs the final-only checks, with every other check of the operation, on the complete integrated tree and binds the
+   * result to the receipt of its tip. Does nothing when that tip already has the evidence, so a restart repeats only what is missing.
+   */
+  async verifyFinalChecks(receipts: readonly IntegrationReceipt[], requiredUnitIds: ReadonlySet<string>, signal?: AbortSignal): Promise<FinalCheckFailure | undefined> {
+    if (!this.state.verificationChecks?.some((check) => check.finalOnly)) return undefined;
+    if (!this.completionVerificationProblem(receipts, requiredUnitIds)) return undefined;
+    try {
+      this.pin = trustedGitArgs(this.plan.integrationWorktree);
+      const tip = this.currentTip();
+      const receipt = [...receipts].reverse().find((entry) => entry.integratedCommit === tip);
+      const before = this.integrationIntegrity(tip, tip);
+      // Without a receipt for a clean tip there is nothing to bind to; the completion check reports why.
+      if (!receipt || !before.ok) return undefined;
+      const operator = (this.state.integrationVerifiers ?? []).map((command) => ({ command, owners: ["operator"] }));
+      const outcome = await this.runChecks(operator, this.activeVerificationChecks(receipts), receipt.unitId, tip, tip, signal);
+      const after = this.integrationIntegrity(tip, tip);
+      const problem = outcome.integrityFailure ?? (after.ok ? undefined : after.reason) ?? outcome.typedFailure ?? outcome.failed?.detail;
+      if (problem) {
+        const restoration = this.restoreIntegration(tip);
+        const retained = !restoration && after.ok && outcome.typedFailure && !signal?.aborted
+          ? this.retainFailedVerification(receipt.unitId, tip, receipt.commit, outcome.binding) : "";
+        return {
+          reason: `The final checks did not pass on the integrated tree: ${problem}${restoration ? `; ${restoration}` : ""}.${retained}`,
+          unitId: receipt.unitId, checks: outcome.ran, binding: outcome.binding,
+        };
+      }
+      this.cleanIntegrationWorktree();
+      const rerun = new Set(operator.map((check) => check.command));
+      receipt.mergedChecks = [...(receipt.mergedChecks ?? []).filter((check) => !rerun.has(check.command)), ...outcome.ran];
+      receipt.verificationBinding = {
+        ...outcome.binding,
+        runs: [...(receipt.verificationBinding?.runs ?? []).filter((run) => !rerun.has(run.command)), ...outcome.binding.runs],
+      };
+      if (outcome.binding.typedChecks?.some((check) => check.status === "WAIVED")) receipt.verification = "WAIVED";
+      // The checks an operator waived earlier passed this time.
+      else if (receipt.verification === "WAIVED") receipt.verification = receipt.tests?.definitionBound === false ? "PASSED_UNBOUND" : "PASSED";
+      return undefined;
+    } catch (error) {
+      return { reason: `The final checks could not run on the integrated tree: ${formatDiagnosticForOutput(error)}.` };
+    }
   }
 
   private verificationCandidateRef(unitId: string): string {
@@ -1241,8 +1320,12 @@ export class OperationGit {
   /** True only when the unit worktree directory and its own `.git` entry exist AND resolve as a valid Git worktree. */
   private isUsableWorktree(worktree: string): boolean {
     if (!fs.existsSync(worktree) || !fs.existsSync(path.join(worktree, ".git"))) return false;
-    const probe = gitResult(worktree, ["rev-parse", "--is-inside-work-tree"]);
-    return probe.ok && probe.stdout.trim() === "true";
+    try {
+      const probe = gitResult(worktree, [...trustedGitArgs(worktree), ...GIT_SAFE, "rev-parse", "--is-inside-work-tree"]);
+      return probe.ok && probe.stdout.trim() === "true";
+    } catch {
+      return false; // a Git directory that cannot be pinned (missing, corrupted, or pointing elsewhere) is not usable
+    }
   }
 
   /** A missing or gitdir-corrupted worktree is recoverable only when its retained branch is already merged. */
@@ -1329,9 +1412,13 @@ export class OperationGit {
       const forwarded = detached(["merge", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", "--no-verify", commit]);
       if (!forwarded.ok) {
         const collision = /would be overwritten|would lose untracked/i.test(forwarded.stderr);
-        return collision
-          ? { reason: why(forwarded.stderr), collision }
-          : { reason: `the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${why(forwarded.stderr)}` };
+        if (collision) return { reason: why(forwarded.stderr), collision };
+        // Git can stop after writing some of the files; the next integration would then refuse them without saying where they came from.
+        const left = detached(STATUS_UNTRACKED);
+        const partial = !left.ok
+          ? "; the integration worktree could not be inspected, check it before resuming"
+          : left.stdout.trim() ? `; the integration worktree holds partly written files, clean it before resuming:\n${why(left.stdout)}` : "";
+        return { reason: `the integration branch moved or could not be advanced while the merge was applied; retry (nothing was merged)\n${why(forwarded.stderr)}${partial}` };
       }
       if (detached(["rev-parse", "HEAD"]).stdout.trim() !== commit) {
         return restore("the integration branch did not advance to the merge (a squash or other inherited merge setting); nothing was published");

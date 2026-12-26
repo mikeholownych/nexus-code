@@ -8,7 +8,7 @@ const cases: { kind: MemoryKind; valid: boolean; wire: string }[] = JSON.parse(
 );
 
 test("memory_v1 matches the Rust byte fixtures", () => {
-  assert.equal(cases.length, 35);
+  assert.equal(cases.length, 36);
   for (const [i, { kind, valid, wire }] of cases.entries()) {
     const bytes = Buffer.from(wire);
     if (valid) assert.deepEqual(encodeMemory(kind, decodeMemory(kind, bytes)), bytes, String(i));

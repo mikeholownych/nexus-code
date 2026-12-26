@@ -852,6 +852,7 @@ describe("D. optional provider capabilities and truthful token accounting", () =
           kind: "tools",
           calls: [
             { name: "read_file", args: { path: "src/tariff_table.ts" } },
+            { name: "read_file", args: { path: "src/quota_ledger.ts" } },
             {
               name: "edit_file",
               args: {

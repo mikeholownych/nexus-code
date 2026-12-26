@@ -45,20 +45,13 @@ export function parseSha256File(filePath, expectedFilename) {
     throw new Error(`SHA-256 file is empty: ${filePath}`);
   }
 
-  if (expectedFilename) {
-    for (const line of lines) {
-      const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
-      if (match && match[2].trim() === expectedFilename) {
-        return match[1].toLowerCase();
-      }
-    }
-  }
-
-  const single = /^([0-9a-fA-F]{64})(?:\s+\*?.+)?$/.exec(lines[0]);
-  if (!single) {
-    throw new Error(`Could not parse SHA-256 digest from ${filePath}`);
-  }
-  return single[1].toLowerCase();
+  if (lines.length === 1 && /^[0-9a-fA-F]{64}$/.test(lines[0])) return lines[0].toLowerCase();
+  const matches = lines.flatMap((line) => {
+    const match = /^([0-9a-fA-F]{64})\s+\*?(.+)$/.exec(line);
+    return match && match[2] === expectedFilename ? [match[1].toLowerCase()] : [];
+  });
+  if (matches.length !== 1) throw new Error(`Expected one checksum for ${expectedFilename} in ${filePath}`);
+  return matches[0];
 }
 
 export function renderHomebrewFormula({

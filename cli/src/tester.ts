@@ -22,6 +22,8 @@ export interface TestRunResult {
   evidenceMissing?: boolean;
   /** The run was cancelled (operator interrupt or abort). Distinct from a timeout; never passing evidence. */
   cancelled?: boolean;
+  /** Digest and completeness of the whole output, when the executor captured it. `rawOutput` may be shortened. */
+  streams?: OutputStreams;
   rawOutput: string;
   failures: string[];
   diagnostics: Diagnostic[];
@@ -864,9 +866,24 @@ export interface ParsedExecution {
   cancelled?: boolean;
   /** The executor returned no usable execution evidence (malformed output, or an exit-less result that was neither a timeout nor a cancellation). */
   evidenceMissing?: boolean;
+  /** Present when the executor hashed the whole output itself; `complete` is false when it could not read all of it. */
+  streams?: OutputStreams;
   /** Undefined when the runner returned no execution envelope (the command's exit status is then unknown). */
   exitCode?: number | null;
   rawOutput: string;
+}
+
+/** Digest of both output streams as the process wrote them, whatever was cut for display. */
+export interface OutputStreams { sha256: string; complete: boolean }
+
+function outputStreams(streams: unknown): OutputStreams | undefined {
+  if (typeof streams !== "object" || streams === null) return undefined;
+  const parts = ["stdout", "stderr"].map((name) => (streams as Record<string, { sha256?: unknown; end?: unknown; capture_truncated?: unknown } | undefined>)[name]);
+  if (!parts.every((part) => typeof part?.sha256 === "string")) return undefined;
+  return {
+    sha256: createHash("sha256").update(JSON.stringify(parts.map((part) => part?.sha256))).digest("hex"),
+    complete: parts.every((part) => part?.end === "eof" && part.capture_truncated === false),
+  };
 }
 
 /**
@@ -878,6 +895,7 @@ export function parseExecution(result: { success: boolean; output: string; error
   let timedOut = result.timedOut === true;
   let cancelled = result.cancelled === true;
   let evidenceMissing = false;
+  let streams: OutputStreams | undefined;
   let exitCode: number | null | undefined;
   let rawOutput = [result.output, result.error].filter(Boolean).join("\n");
   if (result.success) {
@@ -896,6 +914,7 @@ export function parseExecution(result: { success: boolean; output: string; error
         succeeded = valid && exitCode === 0 && !timedOut && !cancelled;
         evidenceMissing = !timedOut && !cancelled && (!valid || exitCode === null || exitCode === undefined);
         rawOutput = [execution.stdout, execution.stderr, result.error].filter(Boolean).join("\n");
+        streams = outputStreams(execution.streams);
       }
     } catch {
       // Unknown executor output is not proof that the command exited successfully.
@@ -905,6 +924,7 @@ export function parseExecution(result: { success: boolean; output: string; error
     succeeded, timedOut, exitCode, rawOutput,
     ...(cancelled ? { cancelled } : {}),
     ...(evidenceMissing ? { evidenceMissing } : {}),
+    ...(streams ? { streams } : {}),
   };
 }
 
@@ -918,7 +938,7 @@ export async function runTestSuiteWithExecutor(
   if (command === "none") return summarizeTestRun("none", false, "no verifier: no verification command is configured or discovered in this workspace.");
   try {
     const result = await execute(command);
-    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, exitCode: parsedExit, rawOutput } = parseExecution(result);
+    const { succeeded: commandSucceeded, timedOut, cancelled, evidenceMissing, streams, exitCode: parsedExit, rawOutput } = parseExecution(result);
     // A cancelled run's exit status describes the interrupted process, not the candidate: it is not carried.
     const exitCode = typeof parsedExit === "number" && !cancelled ? parsedExit : undefined;
     const summary = summarizeTestRun(command, commandSucceeded, rawOutput);
@@ -928,6 +948,7 @@ export async function runTestSuiteWithExecutor(
       ...(!result.success || (evidenceMissing && !timedOut) || cancelled ? { executorFailed: true } : {}),
       ...(cancelled ? { cancelled: true } : {}),
       ...(evidenceMissing ? { evidenceMissing: true } : {}),
+      ...(streams ? { streams } : {}),
     };
     return timedOut ? { ...withExit, success: false, timedOut: true } : withExit;
   } catch (error: any) {
@@ -2445,10 +2466,11 @@ export function workspaceRuntimeFiles(root: string): Set<string> {
     }
     return candidates;
   };
-  const collectEntries = (value: unknown, entries: Set<string>) => {
-    if (typeof value === "string" && value.startsWith(".")) entries.add(value);
-    else if (Array.isArray(value)) value.forEach((item) => collectEntries(item, entries));
-    else if (value && typeof value === "object") Object.values(value).forEach((item) => collectEntries(item, entries));
+  // Only `exports` targets must start with "./"; npm resolves the other fields from the package root either way.
+  const collectEntries = (value: unknown, entries: Set<string>, requireDotPrefix = false) => {
+    if (typeof value === "string" && value && (!requireDotPrefix || value.startsWith("."))) entries.add(value);
+    else if (Array.isArray(value)) value.forEach((item) => collectEntries(item, entries, requireDotPrefix));
+    else if (value && typeof value === "object") Object.values(value).forEach((item) => collectEntries(item, entries, requireDotPrefix));
   };
   const pending: string[] = [];
   for (const manifest of manifests) {
@@ -2456,15 +2478,16 @@ export function workspaceRuntimeFiles(root: string): Set<string> {
     try { pkg = JSON.parse(fs.readFileSync(manifest, "utf8")); } catch { continue; }
     const packageRoot = path.dirname(manifest);
     const entries = new Set<string>();
-    for (const key of ["main", "module", "source", "browser", "exports", "bin"]) collectEntries(pkg[key], entries);
+    for (const key of ["main", "module", "source", "browser", "exports", "bin"]) collectEntries(pkg?.[key], entries, key === "exports");
+    // Without `main` or `exports`, Node loads the package's index.js.
+    if (pkg && pkg.main === undefined && pkg.exports === undefined) entries.add("index.js");
     for (const key of ["start", "serve", "dev"]) {
-      const script = pkg.scripts?.[key];
+      const script = pkg?.scripts?.[key];
       if (typeof script === "string") {
         for (const match of script.matchAll(/(?:node|tsx|ts-node)\s+([^\s;&|]+)/g)) entries.add(match[1]);
       }
     }
     for (const entry of entries) {
-      if (!entry.startsWith(".")) continue;
       for (const candidate of mapBuiltEntryToSource(packageRoot, entry)) {
         const resolved = resolveModule(path.resolve(packageRoot, candidate));
         if (resolved) pending.push(resolved);

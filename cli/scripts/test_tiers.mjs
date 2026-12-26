@@ -9,6 +9,7 @@ const cli = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const runner = path.join(cli, "scripts", "run_tests.mjs");
 
 export const UNIT_FILES = [
+  "test/file_guard.test.ts",
   "test/protocol.test.ts",
   "test/session_bound_resume_save.test.ts",
   "test/protocol_golden.test.ts",
@@ -35,6 +36,7 @@ export const UNIT_FILES = [
   "test/rules_config.test.ts",
   "test/rules_resolution.test.ts",
   "test/project_rules_imports.test.ts",
+  "test/stop_reason.test.ts",
   "test/rules_imports.test.ts",
   "test/rules_scope.test.ts",
   "test/goal_options.test.ts",

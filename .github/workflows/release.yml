@@ -129,7 +129,8 @@ jobs:
           path: ${{ runner.temp }}/dist/*
 
   package-linux-arm64:
-    runs-on: ubuntu-24.04-arm
+    # Build against the oldest supported glibc on a native ARM runner.
+    runs-on: ubuntu-22.04-arm
     permissions:
       contents: read
     steps:
@@ -140,6 +141,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 22.22.1
+      - name: Verify ARM64 glibc baseline
+        run: test "$(getconf GNU_LIBC_VERSION)" = "glibc 2.35"
       - name: Package Linux ARM64
         env:
           NEXUS_TARGET_ARCH: aarch64

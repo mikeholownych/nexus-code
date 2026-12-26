@@ -5,19 +5,23 @@ import { execFileSync, spawn } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { defaultSessionsDir } from "../src/session.js";
 import { executeGoalCommand, type GoalCommandDeps } from "../src/goal_command.js";
 import { GOAL_USAGE, type GoalStartOptions } from "../src/goal_options.js";
 import { GoalOrchestrator, type GoalRunnerOptions } from "../src/goal.js";
 import { OperationStore, type WorkUnitExecutor } from "../src/core/operation_runner.js";
 import type { ResourceDescriptor } from "../src/core/resources.js";
+import type { InferenceFailure } from "../src/core/turn.js";
 import { projectGoal, type GoalContract, type GoalRecord } from "../src/goal_reducer.js";
 import { processStartTicks } from "../src/core/process_identity.js";
 import { InformationFlowBoundary } from "../src/core/egress.js";
 import { staleDriver } from "../src/core/driver_identity.js";
 import { verificationMaterialDigest } from "../src/core/operation_verification_material.js";
 import { TeamOrchestrator } from "../src/team.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { createLedger } from "../src/core/objective.js";
-import { admitVerifiedGoal, captureGoalSnapshot } from "../src/goal_runtime.js";
+import { authenticatedProof } from "../src/worktrunk/verification.js";
+import { admitVerifiedGoal, captureGoalSnapshot, currentGoalReceipt } from "../src/goal_runtime.js";
 import {
   normalizeGoalDiagnosticText,
   buildGoalFailureSignature,
@@ -171,7 +175,7 @@ test("subcommand arity messages are unchanged and never construct an orchestrato
     ["show", "Usage: /goal show <id>"],
     ["show a b", "Usage: /goal show <id>"],
     ["pause a b", "Usage: /goal pause [id]"],
-    ["resume a b", "Usage: /goal resume [id]"],
+    ["resume a b", "Usage: /goal resume [id] [--retry | --rebaseline]"],
     ["cancel a b", "Usage: /goal cancel [id]"],
     ["requirements a b c", "Usage: /goal requirements [goal-id [unit-id]]"],
     ["requirements accept g", "Usage: /goal requirements accept <goal-id> <requirement-id> [<unit-id>]"],
@@ -195,6 +199,16 @@ test("subcommands dispatch with their operands", async () => {
   p = probe();
   await executeGoalCommand("CANCEL goal-2", baseConfig(), undefined, undefined, p.deps);
   assert.deepEqual(p.calls.map((c) => [c.method, c.args]), [["cancel", ["goal-2"]]]);
+  for (const [line, args] of [
+    ["resume goal-3", ["goal-3", {}]],
+    ["resume goal-3 --retry", ["goal-3", { retry: true }]],
+    ["resume --rebaseline goal-3", ["goal-3", { rebaseline: true }]],
+    ["resume --retry", [undefined, { retry: true }]],
+  ] as const) {
+    p = probe();
+    await executeGoalCommand(line, baseConfig(), undefined, undefined, p.deps);
+    assert.deepEqual(p.calls.map((c) => [c.method, c.args]), [["resume", args]], line);
+  }
 });
 
 test("flags before a subcommand error, and `--` makes the word an objective", async () => {
@@ -272,7 +286,9 @@ function makeGoalRepo(parent: string = os.tmpdir()): string {
   execFileSync("git", ["config", "user.email", "fixture@example.invalid"], { cwd: repo });
   execFileSync("git", ["add", "."], { cwd: repo });
   execFileSync("git", ["commit", "-qm", "base"], { cwd: repo });
-  return repo;
+  const linked = repo + "-linked";
+  execFileSync("git", ["worktree", "add", "-q", "-b", "fixture-goal", linked], { cwd: repo });
+  return linked;
 }
 
 function capture(text: string) {
@@ -333,6 +349,7 @@ function wiringFixture(options: { highEntropyParent?: boolean } = {}) {
     cleanup: () => {
       fs.rmSync(root, { recursive: true, force: true });
       fs.rmSync(workspace, { recursive: true, force: true });
+      fs.rmSync(workspace.slice(0, -"-linked".length), { recursive: true, force: true });
     },
   };
 }
@@ -373,6 +390,10 @@ function orchestratorOptions(f: ReturnType<typeof wiringFixture>, executor: Work
 
 test("GOAL1 live wiring: --verify runs the deterministic plan, journals before dispatch, gates independent review and seals COMPLETE", async () => {
   const f = wiringFixture();
+  const journalDir = path.join(defaultSessionsDir(), "hunk-feedback");
+  fs.mkdirSync(journalDir, { recursive: true, mode: 0o700 });
+  const journalPath = path.join(journalDir, createHash("sha256").update(fs.realpathSync(f.workspace)).digest("hex") + ".json");
+  fs.writeFileSync(journalPath, JSON.stringify({ version: 1, workspace: fs.realpathSync(f.workspace), feedback: [], edits: [], epoch: "fixture-epoch" }), { mode: 0o600 });
   const requests: GoalRunCommandRequest[] = [];
   const runCommand = async (request: GoalRunCommandRequest) => {
     requests.push(request);
@@ -411,7 +432,33 @@ test("GOAL1 live wiring: --verify runs the deterministic plan, journals before d
     assert.equal(persisted.lastCheck?.outcome, "PASSED");
     assert.equal(persisted.review.state, "PASSED");
     assert.equal(persisted.seal?.receiptDigest?.length, 64);
+    assert.ok(result.ledger);
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), true);
+    const changedLedger = structuredClone(result.ledger);
+    changedLedger.requirements[0]!.text += " changed";
+    assert.equal(currentGoalReceipt(f.workspace, persisted, changedLedger), false, "changed scope cannot reuse the signed receipt");
+    const journal = JSON.parse(fs.readFileSync(journalPath, "utf8")) as { qualifiedEpoch?: string };
+    assert.equal(journal.qualifiedEpoch, "fixture-epoch");
+    delete journal.qualifiedEpoch; // Simulate a crash after the seal was persisted.
+    fs.writeFileSync(journalPath, JSON.stringify(journal));
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), false);
+    const file = path.join(f.workspace, "base.txt");
+    const exact = fs.readFileSync(file, "utf8");
+    fs.writeFileSync(file, "changed after seal\n");
+    const status = () => executeGoalCommand(`status ${result.id}`, f.config, undefined, undefined, { createOrchestrator: () => orchestrator });
+    const drifted = await status();
+    assert.equal(drifted.success, false, "a completed goal whose receipt no longer matches is not reported as success");
+    assert.match(drifted.output, /Historical completion is recorded/);
+    await orchestrator.resume(result.id);
+    assert.equal(JSON.parse(fs.readFileSync(journalPath, "utf8")).qualifiedEpoch, undefined, "drift cannot qualify");
+    fs.writeFileSync(file, exact);
+    const callCount = calls.length;
+    await orchestrator.resume(result.id);
+    assert.equal(calls.length, callCount, "recovery must not redispatch");
+    assert.equal(currentGoalReceipt(f.workspace, persisted, result.ledger), true);
+    assert.equal((await status()).success, true);
   } finally {
+    fs.rmSync(journalPath, { force: true });
     f.cleanup();
   }
 });
@@ -468,6 +515,182 @@ test("verification material digest: path fallback matches Linux descriptor trave
     const descriptor = verificationMaterialDigest(f.workspace, checks);
     assert.equal(verificationMaterialDigest(f.workspace, checks, { forcePathTraversal: true }), descriptor);
     assert.match(descriptor, /^[0-9a-f]{64}$/);
+  } finally {
+    f.cleanup();
+  }
+});
+
+/** A committed rule in the goal's worktree that requires a check for base.txt, in a workspace whose rules are trusted. */
+function addGoalRule(workspace: string): string {
+  const file = path.join(workspace, ".nexus", "rules", "20-tests.md");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "---\npaths: [\"base.txt\"]\nstage: test\nverify: [\"npm run lint\"]\n---\nLint every change.\n");
+  execFileSync("git", ["add", "-f", "."], { cwd: workspace });
+  execFileSync("git", ["commit", "-qm", "rules"], { cwd: workspace });
+  setWorkspaceTrusted(workspace, true);
+  return file;
+}
+
+test("RULES3 goal: a rule's check runs after the operator's checks and its proof is signed into the seal", async () => {
+  const f = wiringFixture();
+  try {
+    const rule = addGoalRule(f.workspace);
+    const requests: string[] = [];
+    const { executor } = wiringExecutor(f.workspace);
+    const result = await new GoalOrchestrator({ ...f.config, approvalMode: "auto" }, orchestratorOptions(f, executor, async (request) => {
+      requests.push(request.command);
+      return commandResult(nodeReport(1), 0);
+    })).start("Change the base file", { verify: ["npm test"], maxTurns: 1 });
+    assert.equal(result.status, "COMPLETE", result.reason);
+    assert.deepEqual(requests, ["npm test", "npm run lint"]);
+    const record = f.store.loadGoalJournal(result.id)!;
+    const proof = () => authenticatedProof(f.workspace)?.checks.map((check) => [check.command, check.obligations.length]);
+    assert.deepEqual(proof(), [["npm test", 1], ["npm run lint", 1]], "the proof lists the check only the rule asked for");
+    assert.match(record.lastCheck?.rules ?? "", /^rules-v1:test:/);
+    assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), true);
+    const forged = structuredClone(record);
+    delete forged.lastCheck!.rules;
+    assert.equal(currentGoalReceipt(f.workspace, forged, result.ledger), false, "the proof cannot be removed from the journal");
+    // An ignored local rule leaves the Git tree unchanged and still makes the proof out of date.
+    fs.appendFileSync(path.join(execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-common-dir"], { cwd: f.workspace, encoding: "utf8" }).trim(), "info", "exclude"), "\n90-local.md\n");
+    const local = path.join(path.dirname(rule), "90-local.md");
+    fs.writeFileSync(local, "---\nverify: [\"npm run extra\"]\n---\nExtra.\n");
+    assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), false);
+    fs.rmSync(local);
+    assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), true);
+  } finally { f.cleanup(); }
+});
+
+test("RULES3 goal: a failing or unapproved rule check never reaches review or a seal", async () => {
+  for (const approvalMode of ["auto", "review"] as const) {
+    const f = wiringFixture();
+    try {
+      addGoalRule(f.workspace);
+      const requests: string[] = [];
+      const { calls, executor } = wiringExecutor(f.workspace);
+      const result = await new GoalOrchestrator({ ...f.config, approvalMode }, orchestratorOptions(f, executor, async (request) => {
+        requests.push(request.command);
+        return request.command === "npm test" ? commandResult(nodeReport(1), 0) : commandResult("lint error", 1);
+      })).start("Change the base file", { verify: ["npm test"] });
+      assert.notEqual(result.status, "COMPLETE");
+      assert.equal(calls.includes("review"), false);
+      const record = f.store.loadGoalJournal(result.id)!;
+      assert.equal(record.seal, null);
+      assert.equal(record.lastCheck?.outcome, approvalMode === "auto" ? "FAILED" : "INCOMPLETE");
+      assert.deepEqual(requests.slice(0, 2), approvalMode === "auto" ? ["npm test", "npm run lint"] : [], "an unapproved command never runs");
+      if (approvalMode === "review") assert.equal(record.lastCheck?.failureKind, "RULE_CHECK_UNAPPROVED");
+    } finally { f.cleanup(); }
+  }
+});
+
+test("RULES3 goal: a command rule that forbids or asks about a rule's command stops it in auto mode", async () => {
+  const previousHome = process.env.HOME;
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-home-")));
+  const file = path.join(home, ".config/nexus/command_rules.json");
+  process.env.HOME = home;
+  try {
+    for (const decision of ["forbidden", "prompt"]) {
+      const f = wiringFixture();
+      try {
+        addGoalRule(f.workspace);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ version: 1, rules: [{ prefix: ["npm", "run", "lint"], decision, match: ["npm run lint"] }] }));
+        const requests: string[] = [];
+        const { executor } = wiringExecutor(f.workspace);
+        const result = await new GoalOrchestrator({ ...f.config, approvalMode: "auto" }, orchestratorOptions(f, executor, async (request) => {
+          requests.push(request.command);
+          return commandResult(nodeReport(1), 0);
+        })).start("Change the base file", { verify: ["npm test"], maxTurns: 1 });
+        assert.notEqual(result.status, "COMPLETE");
+        assert.deepEqual(requests, []);
+        assert.equal(f.store.loadGoalJournal(result.id)!.lastCheck?.failureKind, "RULE_CHECK_UNAPPROVED");
+      } finally { f.cleanup(); }
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test("RULES3 goal: naming the rule's command with --verify is the operator's approval, and removing the rule blocks", async () => {
+  for (const removeRule of [false, true]) {
+    const f = wiringFixture();
+    try {
+      const rule = addGoalRule(f.workspace);
+      const requests: string[] = [];
+      const { executor } = wiringExecutor(f.workspace, () => { if (removeRule) fs.rmSync(rule); });
+      const result = await new GoalOrchestrator({ ...f.config, approvalMode: "review" }, orchestratorOptions(f, executor, async (request) => {
+        requests.push(request.command);
+        return commandResult(nodeReport(1), 0);
+      })).start("Change the base file", { verify: ["npm test", "npm run lint"] });
+      if (removeRule) {
+        assert.notEqual(result.status, "COMPLETE");
+        assert.equal(f.store.loadGoalJournal(result.id)!.lastCheck?.failureKind, "RULE_PLAN_CHANGED");
+        assert.deepEqual(requests, []);
+      } else {
+        assert.equal(result.status, "COMPLETE", result.reason);
+        assert.deepEqual(requests, ["npm test", "npm run lint"], "one run answers both");
+        assert.deepEqual(authenticatedProof(f.workspace)?.checks.map((check) => [check.command, check.obligations.length]), [["npm test", 1], ["npm run lint", 2]]);
+      }
+    } finally { f.cleanup(); }
+  }
+});
+
+test("RULES3 goal: a resumed goal cannot pass after its last rule with a check was removed", async () => {
+  for (const removed of ["before", "after"] as const) {
+    const f = wiringFixture();
+    try {
+      const rule = addGoalRule(f.workspace);
+      const config = { ...f.config, approvalMode: "auto" as const };
+      const first = programmableGoalExecutor(f.workspace, () => fs.writeFileSync(path.join(f.workspace, "base.txt"), "same-content\n"));
+      const stalled = await new GoalOrchestrator(config, orchestratorOptions(f, first.executor, async () => commandResult(nodeReport(0, 1), 1)))
+        .start("Change the base file", { verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true });
+      assert.equal(stalled.status, "PAUSED", stalled.reason);
+      if (removed === "before") fs.rmSync(rule);
+      const requests: string[] = [];
+      // A new process has no record of the rules the goal started with.
+      const second = programmableGoalExecutor(f.workspace, () => {
+        fs.writeFileSync(path.join(f.workspace, "base.txt"), "fixed-content\n");
+        fs.rmSync(rule, { force: true });
+      });
+      const resumed = await new GoalOrchestrator(config, orchestratorOptions(f, second.executor, async (request) => {
+        requests.push(request.command);
+        return commandResult(nodeReport(1), 0);
+      })).resume(stalled.id, { correctiveInstruction: "use the fixed content" });
+      assert.notEqual(second.attempts(), 0, `nothing was dispatched: ${resumed.status} ${resumed.reason ?? ""}`);
+      assert.notEqual(resumed.status, "COMPLETE");
+      const record = f.store.loadGoalJournal(stalled.id)!;
+      assert.equal(record.lastCheck?.failureKind, "RULE_PLAN_CHANGED");
+      assert.equal(record.seal, null);
+      assert.deepEqual(requests, []);
+    } finally { f.cleanup(); }
+  }
+});
+
+test("GOAL1 live wiring: resuming an operator-paused verified goal dispatches the remaining work", async () => {
+  const f = wiringFixture();
+  const runCommand = async () => commandResult(nodeReport(1), 0);
+  // Every connection is down, so the goal parks before implementation and can be paused.
+  const offline: WorkUnitExecutor = {
+    async run(_unit, _resource, ctx) {
+      const failure: InferenceFailure = {
+        kind: "network_error", origin: "transport", message: "fetch failed (cause: ECONNREFUSED)", condition: "TEMPORARILY_UNAVAILABLE", execution: "NOT_EXECUTED",
+      };
+      const condition = ctx.observeFailure(failure);
+      assert.ok(condition);
+      return { kind: "resource_unavailable", failure, condition };
+    },
+  };
+  try {
+    const started = await new GoalOrchestrator(f.config, orchestratorOptions(f, offline, runCommand, { maxInProcessWaitMs: 0 }))
+      .start("Implement the verified feature", { verify: ["npm test"], checkTimeoutMs: 120_000 });
+    const paused = await new GoalOrchestrator(f.config, orchestratorOptions(f, offline, runCommand)).pause(started.id);
+    assert.equal(paused.status, "PAUSED", paused.reason);
+    assert.equal(f.store.load(started.id).status, "PAUSED");
+    const second = wiringExecutor(f.workspace);
+    const resumed = await new GoalOrchestrator(f.config, orchestratorOptions(f, second.executor, runCommand)).resume(started.id);
+    assert.notEqual(second.calls.length, 0, `nothing was dispatched: ${resumed.status} ${resumed.reason ?? ""}`);
+    assert.notEqual(resumed.operation.status, "PAUSED");
   } finally {
     f.cleanup();
   }
@@ -669,7 +892,7 @@ test("GOAL1 live wiring: empty implementer model identity fails closed as non-in
 
 test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromoted and the journal unsealed", async () => {
   const f = wiringFixture();
-  const { executor } = wiringExecutor(f.workspace);
+  const { executor, calls } = wiringExecutor(f.workspace);
   const original = f.store.saveGoalSeal.bind(f.store);
   let attempted = false;
   try {
@@ -683,14 +906,21 @@ test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromot
     });
     assert.equal(attempted, true);
     assert.equal(result.status, "BLOCKED");
-    assert.equal(result.journal?.phase, "EVALUATE");
+    assert.equal(result.journal?.phase, "SEAL");
     assert.equal(result.journal?.status, "ACTIVE");
-    assert.equal(result.journal?.seal, null);
+    assert.ok(result.journal?.seal?.intentId);
+    assert.equal(result.journal?.seal?.receiptDigest, null, "the durable intent has no committed receipt");
     const persisted = f.store.manager.loadTaskState(result.id, f.workspace);
     assert.equal(persisted.objective?.requirements.every((requirement) => requirement.status === "open"), true, "no requirement is promoted without a committed seal");
     const persistedJournal = f.store.loadGoalJournal(result.id);
-    assert.equal(persistedJournal?.phase, "EVALUATE");
-    assert.equal(persistedJournal?.seal, null);
+    assert.equal(persistedJournal?.phase, "SEAL");
+    assert.equal(persistedJournal?.seal?.receiptDigest, null);
+    const priorCalls = [...calls];
+    f.store.saveGoalSeal = original;
+    const recovered = await orchestrator.resume(result.id);
+    assert.equal(recovered.status, "COMPLETE", recovered.reason);
+    assert.equal(recovered.journal?.seal?.intentId, persistedJournal?.seal?.intentId);
+    assert.deepEqual(calls, priorCalls, "recovery authenticates the existing receipt without redispatch");
   } finally {
     f.store.saveGoalSeal = original;
     f.cleanup();
@@ -828,8 +1058,7 @@ test("GOAL2 fingerprints: a hidden modification makes the candidate uncertifiabl
     const contract = progressContract(f.workspace);
     execFileSync("git", ["update-index", "--assume-unchanged", "base.txt"], { cwd: f.workspace });
     fs.writeFileSync(path.join(f.workspace, "base.txt"), "hidden change\n");
-    const snapshot = captureGoalSnapshot(f.workspace, contract);
-    assert.throws(() => captureGoalProgressBaseline(f.workspace, contract, snapshot, 0), /cannot be certified|hidden/i);
+    assert.throws(() => captureGoalSnapshot(f.workspace, contract), /not a certifiable linked checkout/);
   } finally {
     f.cleanup();
   }

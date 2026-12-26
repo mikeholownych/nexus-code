@@ -370,6 +370,8 @@ export interface OperationGitState {
     recoveryDecisions: Array<{ unitId: string; decisionId: string; optionId: string }>;
   };
   acceptedPlanDigest?: string;
+  /** The accepted plan has not passed its admission checks yet; nothing may run until it does. */
+  admissionPending?: true;
   /** The most recent declared-check failure retained per integrating unit. */
   retainedVerificationCandidates?: RetainedVerificationCandidate[];
   /** Deliberate operator exceptions tied to exact failed candidates. */
@@ -690,11 +692,19 @@ export interface QualityChangeRecord {
   deliveryAttempts: QualityDeliveryAttempt[];
 }
 
+/** Versioned goal state lives in the operation document and shares its driver lock. */
+export interface DurableGoalPayload {
+  version: 1;
+  journal: import("../goal_reducer.js").GoalRecord;
+  progress: import("./goal_progress.js").GoalProgressState | null;
+}
+
 export interface DurableOperationState {
   /** Operation document version; see `operation_schema.ts`. Independent of the task-store envelope version. */
   schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION;
   id: string;
   objective: string;
+  goalPayload?: DurableGoalPayload;
   status: OperationStatus;
   createdAt: string;
   updatedAt: string;

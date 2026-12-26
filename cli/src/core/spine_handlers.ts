@@ -10,10 +10,11 @@ import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { MAX_SKILL_MATCHES, oneLine } from "../skills.js";
 import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
-import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
+import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand, type TestRunResult } from "../tester.js";
+import { proofChecks } from "./composite_proof.js";
 import { TOOL_GROUPS, mcpGroupName } from "./tool_groups.js";
-import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
-import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
+import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, describeVerifierDefinitionChange, unclassifiedTestImportChange, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
+import { VerificationEvidence, TypecheckEvidence, type RuleCheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
 import { canonicalJson } from "./hash_chain.js";
@@ -39,6 +40,8 @@ import { evaluateCapabilityAvailability } from "./capability_availability.js";
 import { READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST, type AuthorityGrant } from "./authority.js";
 import {
   buildEnvironmentProfile,
+  completionObligationBlockers,
+  validationExecutionContext,
   computeValidationFingerprint,
   invalidateValidationChecks,
   recordValidationCheck,
@@ -233,21 +236,6 @@ export function setupSpineHandlersImpl(this: any): void {
             `a blocked task is not completed — end with a final message stating the blocker instead of calling task_completed.`,
         };
       }
-      // V132-13: block completion while required validation checks are still running or unknown,
-      // or while open task-level user decisions or required human review remain unresolved.
-      const activeOrUnknownChecks = (this.objective.validationChecks ?? []).filter(
-        (c: any) => c.outcome === "starting" || c.outcome === "running" || c.outcome === "unknown",
-      );
-      if (activeOrUnknownChecks.length > 0) {
-        const list = activeOrUnknownChecks.map((c: any) => `${c.checkId} [${c.outcome}] ${c.command}`).join("\n  ");
-        return {
-          success: false,
-          output: "",
-          error:
-            `Not complete: validation check(s) are still running or have an unknown outcome:\n  ${list}\n` +
-            `Poll running checks to completion or inspect/reconcile unknown checks before calling task_completed.`,
-        };
-      }
       const openDecisions = (this.objective.contract?.decisions ?? []).filter((d: any) => d.status === "open");
       if (openDecisions.length > 0) {
         const list = openDecisions.map((d: any) => `${d.id}: ${d.question}`).join("\n  ");
@@ -265,6 +253,7 @@ export function setupSpineHandlersImpl(this: any): void {
       ? this.worktreeManager.bindingHasChanges(this.activeWorktree)
       : false;
     let verifierSucceeded = false;
+    let verifierRun: TestRunResult | undefined;
     let hasExecuted = false;
     // The linked worktree's state before the verifier runs: a receipt covers that state only.
     let verificationStateBefore: ReturnType<typeof captureVerificationState>;
@@ -329,7 +318,9 @@ export function setupSpineHandlersImpl(this: any): void {
             : recoveredUnbound && !recoveredUnbound.verifier ? recoveredUnbound.reason : undefined;
           const unboundDetail = unboundReason
             ? `the verifier's definition could not be bound (${unboundReason}), so it was not verified unchanged (the candidate could have edited it) and the pass is regression evidence only`
-            : undefined;
+            : matchingBaseline && verifierDefinitionChanged && !hasTddRedVerifier
+              ? unclassifiedTestImportChange(this.config.workspace, this.changeBaseline!)
+              : undefined;
           if (
             bindsWorkspaceDefinition &&
             (!matchingBaseline || verifierDefinitionChanged) &&
@@ -339,7 +330,7 @@ export function setupSpineHandlersImpl(this: any): void {
             const detail = !matchingBaseline
             ? "The workspace-resolved verifier has no matching pre-change baseline. Its current output cannot establish verification; start a fresh task from an operator-reviewed trusted workspace baseline."
               : this.changeBaseline?.verifier
-                ? "The workspace-resolved verifier definition changed after its baseline. Restore it or start a fresh task from a trusted baseline; its output cannot establish verification."
+                ? "The workspace-resolved verifier definition changed after its baseline. Restore it or start a fresh task from a trusted baseline; its output cannot establish verification." + describeVerifierDefinitionChange(this.config.workspace, this.changeBaseline)
                 : "The workspace-resolved verifier definition was not captured before this work. Its current output cannot establish verification; start a fresh task from an operator-reviewed trusted workspace baseline.";
             this.verificationEvidence = {
               status: "FAILED",
@@ -423,7 +414,7 @@ export function setupSpineHandlersImpl(this: any): void {
           const verifierStartedAt = Date.now();
           const testRes = await runTestSuiteWithExecutor(
             this.config.workspace,
-            (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs }),
+            (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs, capture_streams: true }),
             verifierCommand
           );
           if (testRes.cancelled || testRes.evidenceMissing) {
@@ -515,7 +506,10 @@ export function setupSpineHandlersImpl(this: any): void {
           this.verificationEvidenceRawOutput = testRes.rawOutput || "";
           this.turnVerifierRuns.push({ command: verifierCommand, phase: "completion", passed: testsAndTypesPass });
           if (configured) this.turnConfiguredVerifier = testsAndTypesPass ? "PASSED" : "FAILED";
-          if (this.objective && candidateId) {
+          // A compiler that ran and failed makes the combined result FAILED. A type-check that was refused, unavailable
+          // or timed out is not recorded: the verifier passed, and a retry must be able to ask for the check again.
+          const typecheckInconclusive = typecheckBlock !== undefined && typecheck?.status !== "FAILED";
+          if (this.objective && candidateId && !typecheckInconclusive) {
             recordAttempt(this.objective, {
               command: verifierCommand,
               inputs: candidateId,
@@ -523,7 +517,8 @@ export function setupSpineHandlersImpl(this: any): void {
               // Read after the run: the verifier's own command is not a change to its inputs.
               mutationSeq: this.mutationSeq,
               external: externalInputsFingerprint(this.config.workspace),
-              status: testRes.success ? "PASSED" : testRes.timedOut ? "TIMED_OUT" : "FAILED",
+              status: testsAndTypesPass ? "PASSED" : testRes.timedOut ? "TIMED_OUT" : "FAILED",
+              ...(testRes.timedOut ? { deadlineSecs } : {}),
               isDeliverableBound,
               ...(independence ? { independent: independence.independent } : {}),
               filtered: isFilteredVerifierCommand(verifierCommand),
@@ -538,9 +533,10 @@ export function setupSpineHandlersImpl(this: any): void {
                 ? undefined
                 : attemptEvidence(testRes.rawOutput || "", testRes.exitCode, { timedOut: testRes.timedOut, executorFailed: testRes.executorFailed });
               const boundCheck = recordValidationCheck(this.objective, {
-                checkId: `chk-verify-${Date.now().toString(36)}-${(this.objective.validationChecks?.length ?? 0) + 1}`,
+                checkId: `chk-verify-${randomUUID()}`,
                 ...(this.currentTaskId ? { taskId: this.currentTaskId } : {}),
                 command: verifierCommand,
+                executionContextKey: validationExecutionContext(this.config.shell, this.getEffectiveSandboxSetting?.() ?? this.config.sandbox),
                 cwd: this.config.workspace,
                 environmentProfile: buildEnvironmentProfile({
                   shell: this.config.shell,
@@ -550,6 +546,7 @@ export function setupSpineHandlersImpl(this: any): void {
                 startedAt: new Date(verifierStartedAt).toISOString(),
                 endedAt: new Date().toISOString(),
                 durationMs: Math.max(0, Date.now() - verifierStartedAt),
+                ...(testRes.timedOut ? { deadlineSecs } : {}),
                 ...(typeof testRes.exitCode === "number" ? { exitCode: testRes.exitCode } : {}),
                 outcome: testsAndTypesPass ? "passed" : testRes.timedOut ? "timed_out" : "failed",
                 required: true,
@@ -636,6 +633,7 @@ export function setupSpineHandlersImpl(this: any): void {
             };
           }
           verifierSucceeded = true;
+          verifierRun = testRes;
           if (this.activeWorktree && !configured) {
             console.log(
               pc.yellow(
@@ -653,6 +651,29 @@ export function setupSpineHandlersImpl(this: any): void {
       }
     }
 
+    // Checks that project rules require for what this work changed. They are due whatever verifier ran, and also when
+    // the repository has none; a refusal here leaves the change unverified.
+    let ruleReceipt: string | undefined;
+    let ruleEvidence: RuleCheckEvidence | undefined;
+    if (
+      (this.hasPendingModifications || worktreeHasChanges || this.configuredVerifierGatesCompletion()) &&
+      !this.config.dryRun && !this.config.diagnosticRun && !this.config.operationVerificationOwned && !this.isReadOnly()
+    ) {
+      // A pass whose output was cut is no evidence for a rule either, so the rule's own run decides.
+      const passed = verifierSucceeded && verifierRun?.streams?.complete === true && this.verificationEvidence?.command && this.verificationEvidence.outputSha256
+        ? { command: this.verificationEvidence.command, outputSha256: this.verificationEvidence.outputSha256 } : undefined;
+      const rules = await this.runRuleChecks(passed);
+      if (rules.evidence && this.verificationEvidence) {
+        this.verificationEvidence = {
+          ...this.verificationEvidence, ruleChecks: rules.evidence,
+          ...(rules.ok || this.verificationEvidence.status !== "PASSED" ? {} : { status: "FAILED" as const, exitSuccess: false }),
+        };
+      }
+      if (!rules.ok) return { success: false, output: "", error: rules.error };
+      ruleReceipt = rules.binding;
+      ruleEvidence = rules.evidence;
+    }
+
     // The obligation is discharged only by a passing run of the selected verifier (never by command text).
     // Zero executed tests does not discharge the obligation.
     if (!noApplicableVerifier && hasExecuted && verifierSucceeded && isDeliverableBound && this.verificationEvidence?.definitionBound !== false) {
@@ -660,6 +681,9 @@ export function setupSpineHandlersImpl(this: any): void {
       // A trusted pre-change baseline must be established by a fresh task or a future authenticated verifier.
       if (this.verificationBaselineInvalidated) this.verificationBaselineInvalidated = false;
       this.setUnverifiedChanges(false);
+      // This candidate's rule checks passed with it; the next change is judged against the rules in effect then.
+      this.ruleBaseline = undefined;
+      this.scopedRules.resetCandidate();
     }
     // A passing deliverable-bound run inside a named (linked) worktree is recorded for `nexus worktree merge`, which
     // needs a verification for the exact state it merges. Recording never affects the task outcome. Recording runs
@@ -680,12 +704,12 @@ export function setupSpineHandlersImpl(this: any): void {
       verified: isVerified,
       verifier: this.verificationEvidence?.command || this.config.authoritativeVerifierCommand?.trim() || "verifier",
       before: verificationStateBefore,
+      ...(ruleReceipt ? { rules: ruleReceipt } : {}),
+      ...(verifierRun ? { proof: {
+        goal: null, reviews: [],
+        checks: proofChecks({ command: verifierRun.command, status: "PASSED", exitCode: verifierRun.exitCode ?? null, evidenceSha256: verifierRun.streams?.sha256 ?? null, complete: verifierRun.streams?.complete === true }, ruleEvidence),
+      } } : {}),
     });
-    // Files a passing run covered are verified; ones it did not cover stay for a later run to cover.
-    if (verifierSucceeded && hasExecuted && this.verificationEvidence?.isDeliverableBound && this.verificationEvidence.definitionBound !== false) {
-      this.modifiedFiles.clear();
-      this.changeBaseline = undefined;
-    }
     if (this.activeWorktree) {
       const canValidate =
         verifierSucceeded &&
@@ -788,6 +812,15 @@ export function setupSpineHandlersImpl(this: any): void {
     if (this.objective && (this.depth === 0 || this.role === "implementer" || this.role === "tester")) {
       const unmet = unmetObligationsMessage(this.objective);
       if (unmet) return { success: false, output: "", error: unmet };
+      const blockers = completionObligationBlockers({
+        ledger: this.objective, workspace: this.config.workspace, tracker: this.candidateTracker,
+      });
+      if (blockers.length) return { success: false, output: "", error: `Not complete: ${blockers.join("\n")}` };
+    }
+    // Files a passing run covered are verified; ones it did not cover stay for a later run to cover.
+    if (verifierSucceeded && hasExecuted && this.verificationEvidence?.isDeliverableBound && this.verificationEvidence.definitionBound !== false) {
+      this.modifiedFiles.clear();
+      this.changeBaseline = undefined;
     }
     this.completionSummary = { summary: args.summary || "Task completed.", notes: args.notes };
     return {
@@ -839,6 +872,10 @@ export function setupSpineHandlersImpl(this: any): void {
     }, limits.maxDurationMs);
     deadlineTimer?.unref?.();
 
+    const childSlot = activeDelegate.get(this);
+    const subagentId = childSlot?.childId ?? randomUUID();
+    if (childSlot && !childSlot.childId) childSlot.childId = subagentId;
+
     this.ui.startSpinner(`Delegate · ${profile}`);
     let subagent: any;
     const delegatedStartedAt = Date.now();
@@ -852,9 +889,17 @@ export function setupSpineHandlersImpl(this: any): void {
         inheritedWorktreeScope,
         { durable: false, role: profile as AgentRole, delegatedToolAllowList, delegatedAuthorityGrants, delegatedBudget: this.delegatedBudget }
       );
+      if (dispatch?.dispatch !== undefined) {
+        this.registerDelegatedSteerTarget(dispatch.dispatch, subagent, delegatedController.signal);
+        this.childMemoryUse.set(dispatch.dispatch, { used_tokens: memory.usedTokens, limit_tokens: memory.allowance.maxTokens, omitted: memory.omitted });
+      }
       subagent.inheritObjectiveBudget(this);
       subagent.inheritTraceContext(this);
       subagent.setOperatorAnswers(this.operatorAnswers);
+      const child = randomUUID(), attempt = randomUUID();
+      const binding = { child, attempt, snapshot: memory.id };
+      const instruction = memory.entries.length ? `
+Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall), scope_paths, statement (400 characters maximum), and evidence_ref (a parent recorded operation reference). Return [] if none.` : "";
       const dispatchId = dispatch?.dispatch;
       const detail = (kind: import("../protocol.js").ChildKind, text: string) => {
         if (dispatchId !== undefined) this.observer?.onChildDetail?.({ dispatch: dispatchId, kind, text });
@@ -864,6 +909,7 @@ export function setupSpineHandlersImpl(this: any): void {
       detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
       detail("status", "running");
       subagent.addObserver({
+        onSubagentStatus: (status: "running" | "needs_input") => detail("status", status),
         onToolStart: (e: { tool: string; args: Record<string, unknown> }) => {
           const subject = e.args.path ?? e.args.file_path;
           detail("tool", `${e.tool}${typeof subject === "string" ? " · " + subject : ""} · running`);
@@ -881,10 +927,6 @@ export function setupSpineHandlersImpl(this: any): void {
         detail("approval", `${approved ? "Approved" : "Declined"}: ${args[0]}`);
         return approved;
       });
-      const child = randomUUID(), attempt = randomUUID();
-      const binding = { child, attempt, snapshot: memory.id };
-      const instruction = memory.entries.length ? `
-Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (400 characters maximum), and evidence_ref (a parent recorded operation reference). Return [] if none.` : "";
       const reportPromise = withChildMemory(memory, () => subagent.runSubagent(subPrompt + instruction, childConfirm, delegatedController.signal));
       // These references describe the actual child system message and its inclusion reasons.
       const sources = subagent.getSystemPromptContextSources?.() as import("./context_inventory.js").ContextSourceItemInput[] | undefined;
@@ -896,13 +938,12 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
       }
       const subResult = delegatedController.signal.aborted ? { ...report, completed: false, reason: timedOut ? "Deadline exceeded" : "Cancelled with parent turn" } : report;
       completed = subResult.completed;
-      detail("status", subResult.completed ? "completed" : subResult.reason ?? "failed");
       needsInput = !!subResult.needsInput?.length;
+      detail("status", timedOut ? "deadline" : parentSignal?.aborted ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed");
       this.ui.stopSpinner(subResult.completed);
       if (subResult.needsInput?.length) this.acceptSubagentQuestions(subResult.needsInput);
       console.log(pc.cyan(`\n🤖 [Subagent Report Received]\n`));
       const stats = subagent.getTokenStats();
-      const subagentId = randomUUID();
       // V132-12: Attribute delegated subagent file mutations back to the parent session diff tracker
       // (clean attribution on completion; explicit unknown/partial provenance on cancel or failure).
       const subagentTouchedFiles: string[] = typeof subagent.getSessionDiffTracker === "function" && this.sessionDiff
@@ -947,8 +988,12 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
         error: `Subagent failed with error: ${subErr.message}`,
       };
     } finally {
+      if (dispatch?.dispatch !== undefined) {
+        this.unregisterDelegatedSteerTarget(dispatch.dispatch);
+        this.childMemoryUse.delete(dispatch.dispatch);
+      }
       if (dispatch) dispatch.result = {
-        profile, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
+        profile, child_id: subagentId, duration_ms: Math.max(0, (stoppedAt ?? Date.now()) - delegatedStartedAt),
         outcome: timedOut ? "deadline" : stoppedAt !== undefined ? "cancelled" : needsInput ? "needs_input" : completed ? "completed" : "failed",
         effects_unknown: !completed && subagent?.turnMutations > 0,
       };

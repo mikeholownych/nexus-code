@@ -267,7 +267,7 @@ async function goal({ host, args, signal }: SlashContext): Promise<SlashOutcome>
   const events: OperationEvent[] = [];
   const result = await executeGoalCommand(args, host.app.getConfig(), signal, (event) => {
     if (events.length < 200) events.push(event);
-  });
+  }, { sessionId: host.sessionId?.(), onProgress: host.onGoalProgress });
   const log = events.map((event) => `◆ ${event.message}`);
   return reply("goal", [...log, ...(log.length ? [""] : []), result.output].join("\n"), result.success);
 }
