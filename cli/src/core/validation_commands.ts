@@ -36,12 +36,18 @@ import {
   recordValidationCheck,
   recordValidationFailureAndPlanCorrection,
   sanitizeDiagnosticText,
+  isOutsideWorkspace,
+  validationCommandKey,
+  validationExecutionContext,
+  activeValidationChecks,
   type ValidationCheckRecord,
   type ValidationFailureClassification,
 } from "./task_contract.js";
 import { attemptEvidence, failedCheckFrom, type ObjectiveLedger } from "./objective.js";
 import { CandidateTracker } from "./candidate.js";
 import { stateRoot } from "./state_restore.js";
+import { redactDiagnosticForOutput } from "./persistence_protection.js";
+import { safeTerminal } from "../ui.js";
 
 const MAX_LOG_BYTES = 4 * 1024 * 1024; // 4 MiB hard cap per validation command log
 const DEFAULT_POLL_CHUNK_BYTES = 64 * 1024;
@@ -95,6 +101,21 @@ export interface ValidationCommandExitReceipt {
   lostBytes?: number;
 }
 
+function validExitReceipt(value: unknown, checkId: string): value is ValidationCommandExitReceipt {
+  if (!value || typeof value !== "object") return false;
+  const r = value as ValidationCommandExitReceipt;
+  return r.version === 1 && r.checkId === checkId &&
+    (r.exitCode === null || Number.isSafeInteger(r.exitCode)) &&
+    (r.signal === null || (typeof r.signal === "string" && /^SIG[A-Z0-9]+$/.test(r.signal))) &&
+    typeof r.timedOut === "boolean" && typeof r.cancelled === "boolean" &&
+    typeof r.endedAt === "string" && Number.isFinite(Date.parse(r.endedAt)) &&
+    Number.isSafeInteger(r.durationMs) && r.durationMs >= 0 &&
+    typeof r.outputSha256 === "string" && /^[a-f0-9]{64}$/.test(r.outputSha256) &&
+    !(r.cancelled && r.timedOut) &&
+    !(r.exitCode !== null && (r.exitCode < 0 || r.signal !== null)) &&
+    (r.exitCode !== null || r.signal !== null || r.timedOut || r.cancelled);
+}
+
 export interface StartValidationCommandOptions {
   taskId: string;
   sessionId?: string;
@@ -112,6 +133,7 @@ export interface StartValidationCommandOptions {
   waitMs?: number;
   /** Must be explicitly set after inspecting an `unknown` prior outcome before retrying. */
   allowRetryAfterUnknown?: boolean;
+  retryCheckId?: string;
   /** Force rerun even when the exact same command already failed deterministically on the same diff. */
   forceRerun?: boolean;
   /** Optional ledger to keep automatically synchronized with check records and correction plans. */
@@ -399,7 +421,7 @@ export class ValidationCommandManager {
   private persistRecord(taskId: string, record: ValidationCheckRecord, ledger?: ObjectiveLedger): ValidationCheckRecord {
     const dir = this.checkDir(taskId, record.checkId);
     ensurePrivateDir(dir);
-    const saved = ledger ? recordValidationCheck(ledger, record) : {
+    const saved = ledger ? recordValidationCheck(ledger, { ...record, commandKey: record.commandKey ?? `legacy-unverified:${record.checkId}` }) : {
       ...record,
       command: sanitizeDiagnosticText(record.command, 600),
       ...(record.outputExcerpt !== undefined ? { outputExcerpt: sanitizeDiagnosticText(record.outputExcerpt) } : {}),
@@ -432,7 +454,7 @@ export class ValidationCommandManager {
     const workspace = path.resolve(options.workspace);
     const cwd = options.cwd ? path.resolve(workspace, options.cwd) : workspace;
     const relCwd = path.relative(workspace, cwd);
-    if (relCwd.startsWith("..") || path.isAbsolute(relCwd)) {
+    if (isOutsideWorkspace(relCwd)) {
       throw new Error(`Validation command cwd escapes workspace: ${options.cwd}`);
     }
     const realWorkspace = (() => {
@@ -447,7 +469,7 @@ export class ValidationCommandManager {
     if (fs.existsSync(cwdAncestor)) {
       const realCwd = fs.realpathSync(cwdAncestor);
       const realRel = path.relative(realWorkspace, realCwd);
-      if (realRel.startsWith("..") || path.isAbsolute(realRel)) {
+      if (isOutsideWorkspace(realRel)) {
         throw new Error(`Validation command cwd traverses a symlink outside workspace: ${options.cwd}`);
       }
     }
@@ -459,11 +481,26 @@ export class ValidationCommandManager {
     //    and prevents blind retries after unknown outcomes!).
     const existing = await this.recoverChecks(options.taskId, workspace, options.ledger);
     const fingerprint = computeValidationFingerprint(workspace, options.relevantFiles, this.tracker);
+    if (!fingerprint.available) throw new Error("Validation workspace fingerprint is unavailable; inspect the workspace before running checks.");
+    const commandKey = validationCommandKey(options.command);
+    const executionContextKey = validationExecutionContext(shell, options.sandbox);
     const cleanCommand = sanitizeDiagnosticText(options.command, 600);
 
     const matchingChecks = existing.checks.filter(
-      (c) => c.command === cleanCommand && path.resolve(c.cwd) === cwd,
+      (c) => c.commandKey === commandKey && c.executionContextKey === executionContextKey && path.resolve(c.cwd) === cwd,
     );
+    const uncertainOrLive = activeValidationChecks(existing.checks).find((c) =>
+      path.resolve(c.cwd) === cwd &&
+      (!c.commandKey || c.commandKey.startsWith("legacy-unverified:") || c.commandKey === commandKey) &&
+      (c.outcome === "starting" || c.outcome === "running" ||
+        (c.outcome === "unknown" && (!c.commandKey || c.commandKey.startsWith("legacy-unverified:") || !options.allowRetryAfterUnknown || options.retryCheckId !== c.checkId))));
+    if (uncertainOrLive) {
+      return {
+        record: uncertainOrLive,
+        deduplicated: true,
+        blockedReason: `Check ${uncertainOrLive.checkId} is live or has an UNKNOWN outcome; inspect it before retrying.`,
+      };
+    }
 
     // 1a. If an identical check is currently running (still alive), deduplicate — never spawn twice.
     const alreadyRunning = matchingChecks.find(
@@ -479,7 +516,17 @@ export class ValidationCommandManager {
 
     // 1b. If the latest run ended in `unknown`, block blind retry unless operator explicitly authorized retry after inspection.
     const latestMatch = matchingChecks.at(-1);
-    if (latestMatch && latestMatch.outcome === "unknown" && !options.allowRetryAfterUnknown) {
+    if (options.retryCheckId && (!latestMatch || latestMatch.checkId !== options.retryCheckId)) {
+      throw new Error("The inspected check no longer matches this command and execution context; inspect it again.");
+    }
+    if (options.retryCheckId && latestMatch &&
+        (latestMatch.required !== required || latestMatch.plannedCheckId !== options.plannedCheckId ||
+         JSON.stringify([...(latestMatch.criteriaIds ?? [])].sort()) !== JSON.stringify([...(options.criteriaIds ?? [])].sort()) ||
+         JSON.stringify([...(latestMatch.relevantFiles ?? [])].sort()) !== JSON.stringify([...(options.relevantFiles ?? [])].sort()))) {
+      throw new Error("The inspected check scope differs from the requested retry.");
+    }
+    if (latestMatch && latestMatch.outcome === "unknown" &&
+        (!options.allowRetryAfterUnknown || (options.retryCheckId && options.retryCheckId !== latestMatch.checkId))) {
       return {
         record: latestMatch,
         deduplicated: true,
@@ -583,6 +630,8 @@ export class ValidationCommandManager {
         taskId: options.taskId,
         ...(options.sessionId ? { sessionId: options.sessionId } : {}),
         command: cleanCommand,
+        commandKey,
+        executionContextKey,
         cwd,
         environmentProfile: effectiveEnvironmentProfile,
         startedAt,
@@ -618,6 +667,8 @@ export class ValidationCommandManager {
       taskId: options.taskId,
       ...(options.sessionId ? { sessionId: options.sessionId } : {}),
       command: cleanCommand,
+      commandKey,
+      executionContextKey,
       cwd,
       environmentProfile: effectiveEnvironmentProfile,
       startedAt,
@@ -749,10 +800,11 @@ export class ValidationCommandManager {
     }
     const workspace = opts.workspace ?? existing.worktreePath;
     const record = this.reconcileSingleCheck(taskId, existing, workspace, opts.ledger);
-    const { chunk, nextOffset } = this.readRedactedLogChunk(
+    const { chunk, nextOffset, drained } = this.readRedactedLogChunk(
       record.logRef,
       opts.fromOffset ?? 0,
       opts.maxBytes ?? DEFAULT_POLL_CHUNK_BYTES,
+      isTerminalOutcome(record.outcome),
     );
     const alive =
       !isTerminalOutcome(record.outcome) &&
@@ -761,7 +813,7 @@ export class ValidationCommandManager {
       record,
       chunk,
       nextOffset,
-      eof: isTerminalOutcome(record.outcome),
+      eof: isTerminalOutcome(record.outcome) && drained,
       alive,
     };
   }
@@ -901,7 +953,7 @@ export class ValidationCommandManager {
       checks.push(updated);
       if (updated.outcome === "running" || updated.outcome === "starting") {
         stillRunning.push(updated.checkId);
-      } else if (wasActive && updated.outcome === "unknown") {
+      } else if (updated.outcome === "unknown") {
         unknown.push(updated.checkId);
       } else if (wasActive && isTerminalOutcome(updated.outcome)) {
         settled.push(updated.checkId);
@@ -928,7 +980,13 @@ export class ValidationCommandManager {
         ? readJsonIfExists<ValidationCommandExitReceipt>(record.exitReceiptPath)
         : undefined;
 
-      if (exitReceipt) {
+      if (record.exitReceiptPath && fs.existsSync(record.exitReceiptPath) && !validExitReceipt(exitReceipt, record.checkId)) {
+        record.outcome = "unknown";
+        record.failureClassification = "unknown";
+        record.failedCheck = "Invalid or mismatched validation exit receipt; inspect before retrying.";
+        record.endedAt = this.now().toISOString();
+        dirty = true;
+      } else if (exitReceipt) {
         const rawLog = this.readRedactedLogTail(record.logRef);
         const endFp = computeValidationFingerprint(workspace, record.relevantFiles, this.tracker);
         const mutatedDuringRun = endFp.diffFingerprint !== record.diffFingerprint;
@@ -950,9 +1008,13 @@ export class ValidationCommandManager {
           record.outcome = "timed_out";
           record.failureClassification = "timeout";
           record.failedCheck = `Timed out after ${Math.round(exitReceipt.durationMs / 1000)}s`;
+        } else if (exitReceipt.signal) {
+          record.outcome = "unknown";
+          record.failureClassification = "unknown";
+          record.failedCheck = `Validation interrupted by ${exitReceipt.signal}; inspect before retrying.`;
         } else if (exitReceipt.exitCode === 0) {
           record.outcome = "passed";
-          if (mutatedDuringRun) {
+          if (mutatedDuringRun || !endFp.available) {
             record.stale = true;
             record.staleReason = `Workspace diff mutated during validation execution (start ${record.diffFingerprint.slice(0, 12)}, end ${endFp.diffFingerprint.slice(0, 12)}).`;
             record.invalidatedAt = this.now().toISOString();
@@ -994,7 +1056,7 @@ export class ValidationCommandManager {
         record.relevantFiles && record.relevantFiles.length > 0
           ? computeValidationFingerprint(workspace, record.relevantFiles, this.tracker).diffFingerprint
           : knownLiveDiffFingerprint ?? computeValidationFingerprint(workspace, undefined, this.tracker).diffFingerprint;
-      if (currentFp !== record.diffFingerprint) {
+      if (currentFp === "unavailable" || currentFp !== record.diffFingerprint) {
         record.stale = true;
         record.staleReason = `Workspace diff changed after validation passed (validated ${record.diffFingerprint.slice(0, 12)}, current ${currentFp.slice(0, 12)}).`;
         record.invalidatedAt = this.now().toISOString();
@@ -1027,41 +1089,66 @@ export class ValidationCommandManager {
     logRef: string | undefined,
     fromOffset: number,
     maxBytes: number,
-  ): { chunk: string; nextOffset: number } {
-    if (!logRef || !fs.existsSync(logRef)) return { chunk: "", nextOffset: fromOffset };
-    const stat = fs.statSync(logRef);
-    const start = Math.max(0, Math.min(fromOffset, stat.size));
-    const toRead = Math.min(Math.max(0, maxBytes), stat.size - start);
-    if (toRead === 0) return { chunk: "", nextOffset: start };
-    const fd = fs.openSync(logRef, "r");
-    try {
-      const buf = Buffer.allocUnsafe(toRead);
-      const bytesRead = fs.readSync(fd, buf, 0, toRead, start);
-      const text = buf.subarray(0, bytesRead).toString("utf8");
-      return {
-        chunk: sanitizeDiagnosticText(text, Math.max(4096, maxBytes)),
-        nextOffset: start + bytesRead,
-      };
-    } finally {
-      fs.closeSync(fd);
+    terminal: boolean,
+  ): { chunk: string; nextOffset: number; drained: boolean } {
+    const offset = Number.isSafeInteger(fromOffset) ? Math.max(0, fromOffset) : 0;
+    if (!logRef || !fs.existsSync(logRef)) return { chunk: "", nextOffset: offset, drained: true };
+    // Redact the entire bounded log before slicing. The cursor addresses the UTF-8
+    // bytes of that safe view, so secrets split across pages cannot be exposed.
+    const bytes = this.safeLogBytes(logRef, terminal);
+    let start = Math.min(offset, bytes.length);
+    // An externally supplied cursor in the middle of a character advances to
+    // the next character boundary. Returned cursors always land on boundaries.
+    while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+    let end = Math.min(bytes.length, start + Math.max(1, Math.floor(maxBytes) || 1));
+    while (end > start && end < bytes.length && (bytes[end] & 0xc0) === 0x80) end--;
+    if (end === start && start < bytes.length) {
+      end++;
+      while (end < bytes.length && (bytes[end] & 0xc0) === 0x80) end++;
     }
+    return { chunk: bytes.subarray(start, end).toString("utf8"), nextOffset: end, drained: end >= bytes.length };
+  }
+
+  private safeLogBytes(logRef: string, terminal: boolean): Buffer {
+    if (fs.statSync(logRef).size > MAX_LOG_BYTES) return Buffer.from("[validation log exceeds storage limit]");
+    let raw = fs.readFileSync(logRef).toString("utf8");
+    if (!terminal) {
+      raw = raw.slice(0, raw.lastIndexOf("\n") + 1);
+      // Only an unfinished multiline construct can change the redaction of an
+      // already complete line. Keep that suffix private until it is resolved.
+      const tail = raw.trimEnd();
+      const pending = [
+        /Bearer$/i,
+        /(?:authorization|password|passwd|secret|token|api[_-]?key|access_key)["']?$/i,
+        /(?:authorization|password|passwd|secret|token|api[_-]?key|access_key)["']?\s*[:=]\s*["']?$/i,
+        /(?:proxy-)?authorization["']?\s*[:=]\s*["']?(?:basic|bearer|token)$/i,
+      ];
+      let hold = tail.length;
+      for (const pattern of pending) {
+        const match = pattern.exec(tail);
+        if (match) hold = Math.min(hold, match.index);
+      }
+      const pem = /-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
+      let open = -1;
+      for (const match of raw.matchAll(pem)) {
+        if (match[0].startsWith("-----BEGIN")) open = match.index!;
+        else open = -1;
+      }
+      if (open >= 0) hold = Math.min(hold, open);
+      if (hold < tail.length) raw = raw.slice(0, raw.lastIndexOf("\n", hold) + 1);
+    }
+    raw = raw.replace(/-----BEGIN (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:RSA |EC |DSA |OPENSSH |ENCRYPTED )?PRIVATE KEY-----|$)/g,
+      "[REDACTED_PRIVATE_KEY]");
+    return Buffer.from(safeTerminal(redactDiagnosticForOutput(raw)), "utf8");
   }
 
   private readRedactedLogTail(logRef: string | undefined, maxBytes = 8192): string {
     if (!logRef || !fs.existsSync(logRef)) return "";
     try {
-      const stat = fs.statSync(logRef);
-      if (stat.size === 0) return "";
-      const start = Math.max(0, stat.size - maxBytes);
-      const len = stat.size - start;
-      const fd = fs.openSync(logRef, "r");
-      try {
-        const buf = Buffer.allocUnsafe(len);
-        const bytesRead = fs.readSync(fd, buf, 0, len, start);
-        return sanitizeDiagnosticText(buf.subarray(0, bytesRead).toString("utf8"));
-      } finally {
-        fs.closeSync(fd);
-      }
+      const bytes = this.safeLogBytes(logRef, true);
+      let start = Math.max(0, bytes.length - maxBytes);
+      while (start < bytes.length && (bytes[start] & 0xc0) === 0x80) start++;
+      return sanitizeDiagnosticText(bytes.subarray(start).toString("utf8"));
     } catch {
       return "";
     }

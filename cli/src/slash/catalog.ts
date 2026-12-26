@@ -28,7 +28,7 @@ export interface SlashHost {
   setSessionId(id: string): void;
   checkpoints(): CheckpointManager;
   setWorkspace(dir: string): void;
-  saveSession(title?: string): void;
+  saveSession(title?: string): boolean | void;
   resumeSession(id?: string): { ok: boolean; message: string };
   /** Earlier prompts, oldest first: the REPL history file, then this session's prompts. */
   history(): string[];
