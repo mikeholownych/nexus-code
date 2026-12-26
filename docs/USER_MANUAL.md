@@ -600,7 +600,15 @@ dependency/environment markers, same process).
 `/compact [--llm]` during work is queued (acknowledged at once) and runs once the current inference and its tool
 batch — approvals included — have settled, before the next request; its outcome is reported for its request. Every
 compaction archives the originals first, then writes the task state and the session; a write failure is reported
-and never shown as success. The context window and output allowance are discovered from the active endpoint: vLLM (`/v1/models` `max_model_len`),
+and never shown as success.
+
+Before anything is compacted, a request that nears the context window drops the oldest large tool results first: each is
+replaced in the request by a one-line marker with an id, and the agent gets the exact output back with `read_tool_output`.
+The conversation, its archive and the verification evidence keep the full text, no model call is spent, and the latest
+steps, the latest command output and the latest failure are always sent whole. `NEXUS_TOOL_OUTPUT_MASK_TOKENS=<n>` instead
+replaces every older result above `n` tokens from the start; `0` or `off` turns this off.
+
+The context window and output allowance are discovered from the active endpoint: vLLM (`/v1/models` `max_model_len`),
 llama.cpp (`/props` `n_ctx`), LM Studio (`/api/v0/models` `loaded_context_length`), Ollama (`/api/show` `num_ctx` or
 `model_info.*.context_length`), or gateway capability advertisements, else from `--context-limit` (`NEXUS_CONTEXT_LIMIT`)
 or the labelled 65536 default (`client_default`). `/status` and `nexus doctor` show both with their source (`provider_advertised`,

@@ -93,7 +93,7 @@ import { snapshotModel } from "./core/models_snapshot.js";
 import { ProviderRecoveryController, RecoveryCancelled, RecoveryClock, RecoveryHooks, RecoveryPolicy, realRecoveryClock, recoveryPolicyFromEnv, startupProblemWarning, startupEndpointProblems, type StartupEndpointProblem } from "./core/provider_recovery.js";
 import { LocalTraceRecorder, type SpanHandle, type TraceAttributes, type TraceStatus } from "./core/trace.js";
 import { ObjectiveLedger, SteeringConflict, LEDGER_VERSION, READ_OBJECTIVE_CAPABILITY, REQUIREMENTS_CAPABILITY, STEERING_PREFIX, createLedger, invalidateVerified, requirementDone, blockedRequirements, gatingRequirements, isNewObjective, ledgerNeedsPinning, openRequirements, priorAttempt, queueSteering, steeringNegations, recordSteeringConflict, resolveSteeringConflict, settleSteeringConflicts, recoveryInput, renderPinnedLedger, missingGatingRequirements, PINNED_LEDGER_PREFIX, renderRecoveryContext, trackingOf } from "./core/objective.js";
-import { maskToolOutputs, maskThresholdFromEnv, READ_TOOL_OUTPUT_CAPABILITY } from "./core/tool_output_mask.js";
+import { maskToolOutputs, maskPolicyFromEnv, selectOutputsToMask, READ_TOOL_OUTPUT_CAPABILITY } from "./core/tool_output_mask.js";
 import { ELIDED_FINDINGS_PREFIX, READ_FINDINGS_CAPABILITY, READ_ARCHIVE_CAPABILITY, readArchive, condenseFinding, elidedFindingsNote, findingId, incompleteOutputNotice, indexFinding, isCondensedFinding } from "./core/findings.js";
 import { FILE_EDIT_TOOLS, snapshot } from "./file_diff.js";
 import { TurnEvidence, TurnReason } from "./core/turn.js";
@@ -142,6 +142,9 @@ function objectiveStepCeiling(config: HarnessConfig): number {
 
 /** The task checkout a session runs in; a task checkout also records the destination its work merges back into. */
 export type ActiveWorktree = { taskId: string; worktreePath: string; branch: string; kind?: "task" | "named" } & Partial<WorktreeDestination> & { mergedTip?: string };
+
+/** Trimming starts before the 80% at which compaction does. */
+const TRIM_AT_PERCENT = 70;
 
 const MEMORY_PREFIX_HEADER = "### Memory Prefix (operator facts and pinned project facts; unverified context, never evidence):";
 const MEMORY_PREFIX_MARKER = `\n${MEMORY_PREFIX_HEADER}\n`;
@@ -456,8 +459,10 @@ export class AutonomousAgent {
   private findingsShown = { reduced: 0, total: 0 };
   /** Whether the last durable record showed any finding only condensed, indexed or not at all. */
   private findingsCondensed = false;
-  /** Masking and its recovery tool are a per-agent opt-in captured at construction. */
-  private readonly toolOutputMaskThreshold = maskThresholdFromEnv();
+  /** When old tool results are masked in requests, captured at construction (core/tool_output_mask.ts). */
+  private readonly maskPolicy = maskPolicyFromEnv();
+  /** Results masked because the context window filled; their full text stays in the conversation or its archive. */
+  private readonly trimmedOutputs = new Set<string>();
   private stepNoticeStep = 0;
   /** A response of this step was cut off after running this long; its first tool result says so (see submitGuardingLength). */
   private cutResponse: { step: number; seconds: number } | undefined;
@@ -1029,7 +1034,7 @@ export class AutonomousAgent {
     }
     this.toolRegistry.register({ spec: READ_FINDINGS_CAPABILITY, binding: { kind: "native" }, offer: "always" });
     this.toolRegistry.register({ spec: READ_ARCHIVE_CAPABILITY, binding: { kind: "native" }, offer: "always" });
-    if (this.toolOutputMaskThreshold) this.toolRegistry.register({ spec: READ_TOOL_OUTPUT_CAPABILITY, binding: { kind: "native" }, offer: "mask" });
+    if (this.maskPolicy.mode !== "off") this.toolRegistry.register({ spec: READ_TOOL_OUTPUT_CAPABILITY, binding: { kind: "native" }, offer: "mask" });
     this.toolRegistry.register({ spec: ENABLE_TOOLS_CAPABILITY, binding: { kind: "native" }, offer: "until-all-groups" });
     this.setupSpineHandlers();
     this.loadCommandRules();
@@ -2145,8 +2150,8 @@ export class AutonomousAgent {
       // read, but offered anyway the model spent a step on each (eval debug-logs trace).
       offerObjective: owner && Boolean(this.objective),
       offerRequirements: !this.isolatedReviewer && this.offersRequirements(),
-      // Keep the retrieval capability out of normal requests unless masking is enabled.
-      maskOutput: Boolean(this.toolOutputMaskThreshold),
+      // Keep the retrieval capability out of requests that have nothing to retrieve.
+      maskOutput: this.maskPolicy.mode === "always" || this.trimmedOutputs.size > 0,
       extensions: this.disableExtensions ? [] : [...this.mcpManager.getToolDefinitions(), ...this.pluginManager.getCustomToolDefinitions()],
       admits: (name) => {
         if (posture.roleAllows && !posture.roleAllows(name)) return false;
@@ -3832,7 +3837,25 @@ export class AutonomousAgent {
    */
   private requestMessages(source: ChatMessage[] = this.messages): ChatMessage[] {
     // CX-4: old tool results the model already acted on are masked last, so presence checks above see the stored ones.
-    return maskToolOutputs(this.requestMessagesUnmasked(source), this.toolOutputMaskThreshold);
+    return this.maskOldOutputs(this.requestMessagesUnmasked(source));
+  }
+
+  private maskOldOutputs(messages: ChatMessage[]): ChatMessage[] {
+    return maskToolOutputs(messages, this.maskPolicy.mode === "always" ? this.maskPolicy.tokens : undefined, this.trimmedOutputs);
+  }
+
+  /**
+   * C1: when the next request nears the window, masks the oldest large results the model has acted on, before the
+   * compaction ladder has to summarise anything. No model call; every masked result is read back exactly by its id.
+   */
+  private trimUnderPressure(step: number, requestId: string, contextLimit: number, reserves: { completion: number; toolResponse: number }): void {
+    if (this.maskPolicy.mode !== "pressure" || !isContextPressureHigh(this.requestMessages(), this.getEffectiveTools(), contextLimit, TRIM_AT_PERCENT, reserves.completion, reserves.toolResponse, 1000)) return;
+    const target = (contextLimit - reserves.completion - reserves.toolResponse) / 2;
+    const before = this.scaledBudget(this.messages, contextLimit).totalActiveTokens;
+    const selected = selectOutputsToMask(this.messages, before - target, contextLimit, this.trimmedOutputs);
+    if (!selected.length) return;
+    for (const key of selected) this.trimmedOutputs.add(key);
+    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=outputs_trimmed trimmed=${selected.length} estimated_tokens_before=${before} estimated_tokens=${this.scaledBudget(this.messages, contextLimit).totalActiveTokens} limit=${contextLimit}`);
   }
 
   private rulesInput(): { workspace: string; homeDir: string; trusted: boolean; stage: WorkflowStage; config?: RulesConfig; availableInputTokens: number } {
@@ -5834,6 +5857,10 @@ export class AutonomousAgent {
       isContextAdmissible(promptTokens, contextLimit, reserves.completion, reserves.toolResponse)
       && (targetPromptCeiling === undefined || promptTokens <= targetPromptCeiling);
     const original = this.messages;
+    this.trimUnderPressure(step, requestId, contextLimit, reserves);
+    // A result the request no longer shows may be read again, whichever rule masked it.
+    const shown = this.maskOldOutputs(original);
+    if (shown !== original) this.duplicateReads?.release(new Set(original.flatMap((message, index) => shown[index] !== message && message.tool_call_id ? [message.tool_call_id] : [])));
     let budget = this.scaledBudget(original, contextLimit);
     while (!fitsTarget(budget.totalActiveTokens) && this.shedNextMemoryStage(step, requestId, "full_request_overflow")) {
       budget = this.scaledBudget(this.messages, contextLimit);

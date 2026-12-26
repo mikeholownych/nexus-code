@@ -120,6 +120,11 @@ export class DuplicateReads {
     }
   }
 
+  /** The model no longer sees these results in full, so reading the same thing again is not a duplicate. */
+  release(calls: ReadonlySet<string>): void {
+    for (const [key, id] of this.seen) if (calls.has(id)) { this.seen.delete(key); this.keyOf.delete(id); }
+  }
+
   /** `fingerprint` is asked for only by a read: see `readFingerprint`. */
   before(call: ToolCall, fingerprint: () => string | undefined = () => ""): string | undefined {
     const { name, arguments: args } = call.function;
