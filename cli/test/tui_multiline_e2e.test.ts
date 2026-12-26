@@ -205,10 +205,13 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     assert.equal(proc.signalCode, null);
     assert.equal(commandLines().length, 1, diag());
     // Allow the idle-session gate refresh to complete before shutting down the sidecar.
+    // Startup may ask twice, so the check that follows the turn is awaited by its place after the submit, not by a count.
     await waitUntil(() => {
-      const checks = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "gate.status");
+      const sent = recordedLines().map(line => JSON.parse(line));
+      const checks = sent.filter(c => c.type === "gate.status");
+      const submitted = sent.findIndex(c => c.type === "prompt.submit");
       const replies = events();
-      return checks.length >= 2 && checks.every(c => replies.some(e => e.type === "gate.status.result" && e.id === c.id));
+      return sent.some((c, i) => c.type === "gate.status" && i > submitted) && checks.every(c => replies.some(e => e.type === "gate.status.result" && e.id === c.id));
     }, 20_000).catch(() => { throw new Error(`gate status did not settle before shutdown${diag()}`); });
 
     // 6. Ctrl-C on an idle, empty composer quits through a graceful shutdown.
