@@ -179,6 +179,7 @@ test("SI-7 / G-AI-5: a SIGKILL during a non-idempotent tool call is never silent
     assert.equal(JSON.parse(fs.readFileSync(taskFile(), "utf8")).unverifiedChangesPending, true);
   } finally {
     for (const child of children) await reap(child);
+    try { process.kill(Number(fs.readFileSync(commandPid, "utf8").trim()), "SIGKILL"); } catch {}
     await gw.close();
     fs.rmSync(workspace, { recursive: true, force: true });
     fs.rmSync(root, { recursive: true, force: true });
