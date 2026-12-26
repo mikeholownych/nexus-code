@@ -8,8 +8,9 @@ import { createNexusClientWithSpawner, NexusClient, NexusClientError, type TurnE
 
 const tick = () => new Promise<void>((resolve) => setImmediate(resolve));
 
+type Say = (event: Record<string, unknown>) => Promise<void>;
 type CommandHook = (command: { type: string; id: string }, raw: (text: string) => void) => void;
-function fixture(initialized: Record<string, unknown> = {}, hello: Record<string, unknown> = {}, onCommand?: CommandHook) {
+function fixture(initialized: Record<string, unknown> = {}, hello: Record<string, unknown> = {}, onInit?: (command: { type: string; id: string }, say: Say, raw: (text: string) => void) => void, onCommand?: CommandHook) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const stderr = new PassThrough();
@@ -36,7 +37,8 @@ function fixture(initialized: Record<string, unknown> = {}, hello: Record<string
     for (const line of commandText.split("\n").slice(0, -1)) {
       const command = JSON.parse(line);
       onCommand?.(command, (text) => { stdout.write(text); });
-      if (command.type === "initialize") void say({ type: "initialized", id: command.id, protocol: 1, capabilities: [], experimental: [], ...initialized });
+      if (command.type === "initialize" && onInit) onInit(command, say, (text) => { stdout.write(text); });
+      else if (command.type === "initialize") void say({ type: "initialized", id: command.id, protocol: 1, capabilities: [], experimental: [], ...initialized });
       if (command.type === "shutdown") setImmediate(() => process_.emit("exit", 0, null));
     }
     commandText = commandText.slice(commandText.lastIndexOf("\n") + 1);
@@ -51,6 +53,10 @@ function fixture(initialized: Record<string, unknown> = {}, hello: Record<string
     say,
     raw: (text: string) => { stdout.write(text); },
     sidecar,
+    listeners: () => {
+      const emitter = (sidecar as unknown as { emitter: EventEmitter }).emitter;
+      return { event: emitter.listenerCount("event"), protocolError: emitter.listenerCount("protocol-error") };
+    },
     exit: async () => { process_.emit("exit", 1, null); await tick(); },
   };
 }
@@ -479,11 +485,184 @@ test("gate inspection replies and errors reach only their caller and use no stre
   }
 });
 
+const goodResult = (turnId: string) => resultEvent(turnId, { execution: "COMPLETED", outcome: "VERIFIED" });
+const badLines: Array<[string, () => string]> = [
+  ["invalid JSON", () => "this is not json\n"],
+  ["a line without a type", () => "{\"v\":1,\"text\":\"x\"}\n"],
+  ["an event of another protocol version", () => "{\"v\":2,\"type\":\"notice\",\"text\":\"x\"}\n"],
+];
+
+test("runTask rejects with PROTOCOL_ERROR when a line is discarded, even if a valid result follows", async (t) => {
+  for (const [name, line] of badLines) {
+    await t.test(name, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const running = f.client.runTask("do work");
+      const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+      await tick();
+      const prompt = submitted(f);
+      f.raw(line());
+      await rejected;
+      assert.equal(f.commands().filter((command) => command.type === "cancel").length, 1);
+      assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+      await f.say(goodResult(prompt.id));
+      const next = f.client.runTask("after");
+      await tick();
+      const submits = f.commands().filter((command) => command.type === "prompt.submit");
+      assert.equal(submits.length, 2, "the settled turn frees the slot");
+      await f.say(goodResult(submits[1].id));
+      assert.equal((await next).execution, "COMPLETED");
+      await f.client.close();
+    });
+  }
+});
+
+test("runTask rejects when an oversized line is discarded", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const rejected = assert.rejects(f.client.runTask("do work"), isCode("PROTOCOL_ERROR"));
+  await tick();
+  const chunk = Buffer.alloc(1024 * 1024, 0x61);
+  for (let sent = 0; sent <= 16 * 1024 * 1024; sent += chunk.length) f.raw(chunk.toString());
+  f.raw("\n");
+  await rejected;
+  await f.say(goodResult(submitted(f).id));
+  await f.client.close();
+});
+
+test("streamTurns settles a pending read with PROTOCOL_ERROR on a discarded line and cleans up", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const read = iterator.next();
+  const rejected = assert.rejects(read, isCode("PROTOCOL_ERROR"));
+  await tick();
+  f.raw("not json\n");
+  await rejected;
+  assert.equal(f.commands().filter((command) => command.type === "cancel").length, 1);
+  assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+  await f.say(goodResult(submitted(f).id));
+  await f.client.close();
+});
+
+test("streamTurns yields the events before a discarded line, then fails", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+  const first = iterator.next();
+  await tick();
+  const prompt = submitted(f);
+  await f.say(delta(prompt.id, "kept"));
+  assert.equal((await first).value?.type, "assistant.delta");
+  f.raw("not json\n");
+  await assert.rejects(iterator.next(), isCode("PROTOCOL_ERROR"));
+  await f.say(goodResult(prompt.id));
+  await f.client.close();
+});
+
+const brokenResults: Array<[string, Record<string, unknown>]> = [
+  ["an empty object for the turn", { turn: {} }],
+  ["a missing turn", { turn: undefined }],
+  ["a non-object turn", { turn: "COMPLETED" }],
+  ["a missing execution", { turn: { outcome: "VERIFIED" } }],
+  ["a missing outcome", { turn: { execution: "COMPLETED" } }],
+  ["a wrong-typed execution", { turn: { execution: 3, outcome: "VERIFIED" } }],
+  ["an unsupported outcome", { turn: { execution: "COMPLETED", outcome: "MOSTLY_VERIFIED" } }],
+  ["an unsupported execution", { turn: { execution: "PAUSED", outcome: "VERIFIED" } }],
+  ["a non-string line", { line: 7 }],
+  ["a non-string receipt id", { receipt_id: 7 }],
+  ["a non-object usage", { usage: "lots" }],
+  ["a null heading", { heading: null }],
+  ["a missing heading", { heading: undefined }],
+  ["a non-boolean saved", { saved: "yes" }],
+  ["a numeric model_summary", { model_summary: 5 }],
+  ["a model_summary without text", { model_summary: { notes: "n" } }],
+  ["string token counts", { usage: { inputTokens: "1", outputTokens: 2 } }],
+  ["an array for output tokens", { usage: { inputTokens: 1, outputTokens: [2] } }],
+  ["a non-numeric cost", { usage: { costUsd: "free" } }],
+];
+
+test("runTask rejects a turn.result whose required fields are missing or unsupported", async (t) => {
+  for (const [name, patch] of brokenResults) {
+    await t.test(name, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const running = f.client.runTask("do work");
+      const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+      await tick();
+      await f.say({ ...goodResult(submitted(f).id), ...patch });
+      await rejected;
+      await f.client.close();
+    });
+  }
+});
+
+test("streamTurns never yields a malformed turn.result", async (t) => {
+  for (const [name, patch] of brokenResults) {
+    await t.test(name, async () => {
+      const f = fixture();
+      await f.client.connect();
+      const iterator = f.client.streamTurns("do work")[Symbol.asyncIterator]();
+      const read = iterator.next();
+      const rejected = assert.rejects(read, isCode("PROTOCOL_ERROR"));
+      await tick();
+      await f.say({ ...goodResult(submitted(f).id), ...patch });
+      await rejected;
+      await f.client.close();
+    });
+  }
+});
+
+test("a valid turn.result with additive fields still resolves and is yielded", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  await tick();
+  await f.say({ ...goodResult(submitted(f).id), receipt_id: "r-1", usage: { inputTokens: 1 }, future_field: { a: 1 }, turn: { execution: "COMPLETED", outcome: "VERIFIED", future: true } });
+  const result = await running;
+  assert.equal(result.receiptId, "r-1");
+  assert.equal(result.execution, "COMPLETED");
+  await f.client.close();
+});
+
+test("connect rejects with PROTOCOL_ERROR and stops the child when initialization input is discarded", async (t) => {
+  const inputs: Array<[string, (raw: (text: string) => void) => void]> = [
+    ["invalid JSON", (raw) => raw("not json\n")],
+    ["another protocol version", (raw) => raw("{\"v\":2,\"type\":\"initialized\",\"protocol\":1}\n")],
+    ["an oversized line", (raw) => { const chunk = "a".repeat(1024 * 1024); for (let sent = 0; sent <= 16 * 1024 * 1024; sent += chunk.length) raw(chunk); raw("\n"); }],
+  ];
+  for (const [name, send] of inputs) {
+    await t.test(name, async () => {
+      const f = fixture({}, {}, (_command, _say, raw) => send(raw));
+      await assert.rejects(f.client.connect(), isCode("PROTOCOL_ERROR"));
+      assert.ok(f.commands().some((command) => command.type === "shutdown"), "the child is stopped");
+      assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+    });
+  }
+});
+
+test("a discarded line rejects a pending gate inspection or receipt request", async () => {
+  const f = fixture({}, { capabilities: ["gate.status"] });
+  await f.client.connect();
+  const gate = f.client.gateStatus({ cwd: "/w" });
+  const rejectedGate = assert.rejects(gate, isCode("PROTOCOL_ERROR"));
+  await tick();
+  f.raw("not json\n");
+  await rejectedGate;
+  const receipt = f.client.receipt();
+  const rejectedReceipt = assert.rejects(receipt, isCode("PROTOCOL_ERROR"));
+  await tick();
+  f.raw("{\"v\":2,\"type\":\"receipt\"}\n");
+  await rejectedReceipt;
+  assert.deepEqual(f.listeners(), { event: 0, protocolError: 0 });
+  await f.client.close();
+});
+
 const wire = (event: Record<string, unknown>) => `${JSON.stringify({ v: 1, ...event })}\n`;
 const cancelCount = (f: ReturnType<typeof fixture>) => f.commands().filter((command) => command.type === "cancel").length;
 
 test("a stream sees events a transport delivers while the prompt is still being written", async () => {
-  const f = fixture({}, {}, (command, raw) => {
+  const f = fixture({}, {}, undefined, (command, raw) => {
     if (command.type === "prompt.submit") raw(wire(delta(command.id, "early")) + wire(resultEvent(command.id, { execution: "COMPLETED", outcome: "VERIFIED" })));
   });
   await f.client.connect();
@@ -534,4 +713,115 @@ test("an error answering the prompt stays terminal when a result follows in the 
   await f.say(resultEvent(submits[1].id, { execution: "COMPLETED", outcome: "VERIFIED" }));
   assert.equal((await next).execution, "COMPLETED");
   await f.client.close();
+});
+
+const pendingCount = (f: ReturnType<typeof fixture>) => (f.sidecar as unknown as { pending: Map<string, unknown> }).pending.size;
+const gateIds = (f: ReturnType<typeof fixture>) => f.commands().filter((command) => command.type === "gate.status").map((command) => command.id as string);
+const gateOk = (id: string) => ({ type: "gate.status.result", id, status: { schema_version: 1, valid: false, reason: "absent", branch: null, head: null, tree: null, checked_at: "now" } });
+
+test("a malformed result for another turn fails neither the live task nor a concurrent gate inspection", async () => {
+  const f = fixture({}, { capabilities: ["gate.status"] });
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  await tick();
+  const prompt = submitted(f);
+  const gate = f.client.gateStatus({ cwd: "/w" });
+  await tick();
+  await f.say({ ...goodResult("lib-99"), turn: {} });
+  await f.say(gateOk(gateIds(f)[0]));
+  await f.say(goodResult(prompt.id));
+  assert.equal((await running).execution, "COMPLETED");
+  assert.deepEqual(await gate, gateOk("").status);
+  assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
+test("a malformed result for the active turn fails that turn only", async () => {
+  const f = fixture({}, { capabilities: ["gate.status"] });
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+  await tick();
+  const gate = f.client.gateStatus({ cwd: "/w" });
+  await tick();
+  await f.say({ ...goodResult(submitted(f).id), turn: {} });
+  await rejected;
+  await f.say(gateOk(gateIds(f)[0]));
+  assert.deepEqual(await gate, gateOk("").status);
+  await f.client.close();
+});
+
+test("a valid result followed by a bad line in the same chunk is still the turn's outcome", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  await tick();
+  f.raw(wire(goodResult(submitted(f).id)) + "not json\n");
+  assert.equal((await running).execution, "COMPLETED");
+  assert.equal(cancelCount(f), 0);
+  await f.client.close();
+});
+
+test("failed requests are retired at once and a rejected turn can no longer be approved", async () => {
+  const f = fixture({}, { capabilities: ["gate.status"] });
+  await f.client.connect();
+  for (let i = 0; i < 5; i += 1) {
+    const gate = f.client.gateStatus({ cwd: "/w" });
+    const rejected = assert.rejects(gate, isCode("PROTOCOL_ERROR"));
+    await tick();
+    f.raw("not json\n");
+    await rejected;
+  }
+  assert.equal(pendingCount(f), 0, "no abandoned request stays registered");
+
+  let asked = 0;
+  const running = f.client.runTask("do work", { onApproval: () => { asked += 1; return "approve"; } });
+  const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+  await tick();
+  const prompt = submitted(f);
+  f.raw("not json\n");
+  await rejected;
+  await f.say({ type: "approval.request", id: "late-1", turn_id: prompt.id, tool: "run_command", subject: "x", preview: "x", review: { kind: "command", command: "echo x" } });
+  assert.equal(asked, 0, "the handler is not called after the turn failed");
+  assert.ok(f.commands().some((command) => command.type === "deny" && command.id === "late-1"));
+  assert.equal(await busyProbe(f), "BUSY", "the prompt keeps the slot until the sidecar settles it");
+  await f.say(goodResult(prompt.id));
+  await tick();
+  assert.equal(await busyProbe(f, true), "ran");
+  await f.client.close();
+});
+
+async function busyProbe(f: ReturnType<typeof fixture>, finish = false): Promise<string> {
+  const attempt = f.client.runTask("probe");
+  if (!finish) return attempt.then(() => "ran", (error: unknown) => (error instanceof NexusClientError ? error.code : "other"));
+  await tick();
+  const submits = f.commands().filter((command) => command.type === "prompt.submit");
+  await f.say(goodResult(submits[submits.length - 1].id));
+  return attempt.then(() => "ran", (error: unknown) => (error instanceof NexusClientError ? error.code : "other"));
+}
+
+test("a line discarded before or beside the greeting fails connect() with PROTOCOL_ERROR and stops the child", async (t) => {
+  for (const [name, bad] of [["before", "not json\n"], ["wrong version", "{\"v\":2,\"type\":\"notice\",\"text\":\"x\"}\n"]] as const) {
+    await t.test(name, async () => {
+      const f = fixture();
+      f.raw(bad);
+      await tick();
+      await assert.rejects(f.client.connect(), isCode("PROTOCOL_ERROR"));
+      assert.ok(f.commands().some((command) => command.type === "shutdown"));
+    });
+  }
+});
+
+test("a turn.result whose turn id cannot be read ends the connection instead of leaving the client busy", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+  await tick();
+  await f.say({ type: "turn.result", heading: "x", line: "", turn: {} });
+  await rejected;
+  assert.ok(f.commands().some((command) => command.type === "shutdown"), "ownership of the reply is unknown: the child is stopped");
+  await tick();
+  await tick();
+  await assert.rejects(f.client.runTask("after"), (error: unknown) => error instanceof NexusClientError && error.code !== "BUSY");
 });
