@@ -223,8 +223,8 @@ export class McpConnection {
       if (generation !== this.generation) return false;
       this.connected = ok;
       return ok;
-    } catch (err: any) {
-      this.lastConnectError = String(err?.message ?? err).replace(/[\r\n]/g, " ").slice(0, 200);
+    } catch (err) {
+      this.lastConnectError = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200);
       return false;
     } finally {
       if (generation === this.generation && !this.connected) this.disconnect();
@@ -842,8 +842,8 @@ export class McpClientManager {
               }
             }
           }
-        } catch (err: any) {
-          this.configProblems.push(`${file}: not valid JSON (Nexus ignores the whole file): ${String(err?.message ?? err).replace(/[\r\n]/g, " ").slice(0, 200)}`);
+        } catch (err) {
+          this.configProblems.push(`${file}: not valid JSON (Nexus ignores the whole file): ${(err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200)}`);
         }
       }
     }

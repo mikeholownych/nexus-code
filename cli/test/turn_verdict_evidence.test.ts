@@ -72,7 +72,7 @@ function auditRepo(): string {
 }
 
 const write = { kind: "tools" as const, calls: [{ name: "write_file", args: { path: "src/new.ts", content: "export const a = 1;\n" } }] };
-const del = { kind: "tools" as const, calls: [{ name: "delete_file", args: { path: "base.txt" } }] };
+const del = { kind: "tools" as const, calls: [{ name: "read_file", args: { path: "base.txt" } }, { name: "delete_file", args: { path: "base.txt" } }] };
 const echo = { kind: "tools" as const, calls: [{ name: "run_command", args: { command: "for i in 1 2 3; do echo step $i; done" } }] };
 const touch = { kind: "tools" as const, calls: [{ name: "run_command", args: { command: "echo made > made.txt" } }] };
 const hello = { kind: "text" as const, content: "Hello." };
@@ -181,7 +181,7 @@ describe("D-04: the verdict follows this turn's evidence", () => {
 
   test("deleting a tracked file and writing it back unchanged still ends UNVERIFIED (a write tool ran)", async () => {
     const { results: [r], repo } = await turns([[
-      { kind: "tools", calls: [{ name: "delete_file", args: { path: "base.txt" } }] },
+      { kind: "tools", calls: [{ name: "read_file", args: { path: "base.txt" } }, { name: "delete_file", args: { path: "base.txt" } }] },
       { kind: "tools", calls: [{ name: "write_file", args: { path: "base.txt", content: "base\n" } }] },
     ]]);
     try {
@@ -414,7 +414,7 @@ describe("D-04: the verdict follows this turn's evidence", () => {
     });
 
     test("delete_file of a gitignored file stays UNVERIFIED", async () => {
-      const { r, repo } = await ignoredTurn({ kind: "tools", calls: [{ name: "delete_file", args: { path: "build/old.js" } }] });
+      const { r, repo } = await ignoredTurn({ kind: "tools", calls: [{ name: "read_file", args: { path: "build/old.js" } }, { name: "delete_file", args: { path: "build/old.js" } }] });
       try {
         assert.equal(fs.existsSync(path.join(repo, "build", "old.js")), false);
         assert.equal(r.outcome, "UNVERIFIED", `got ${r.outcome}/${r.reason}`);

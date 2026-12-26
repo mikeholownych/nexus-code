@@ -738,11 +738,11 @@ program
 
       app.shutdown();
       exitAfterFlush(result.exitCode);
-    } catch (err: any) {
+    } catch (err) {
       if (emitEvent) {
         emitEvent("error", {
           taskId: app.getTaskId(),
-          message: redactDiagnosticForOutput(String(err?.message ?? err)),
+          message: redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)),
           ...(live?.incomplete() ? { partial: true } : {}),
         });
       } else if (isJson) {
@@ -758,12 +758,12 @@ program
           validationReceipts: [],
           tokenStats: { prompt: 0, completion: 0, total: 0 },
           durationMs: 0,
-          error: redactDiagnosticForOutput(String(err?.message ?? err)),
+          error: redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)),
         }, null, 2));
       } else {
         console.error(pc.red(`\nTask failed: ${formatDiagnosticForOutput(err)}`));
       }
-      const exitCode = runExitCode((err instanceof TaskStateNotFoundError || err?.name === "TaskStateNotFoundError") ? "task_not_found" : "failed");
+      const exitCode = runExitCode((err instanceof Error && (err instanceof TaskStateNotFoundError || err.name === "TaskStateNotFoundError")) ? "task_not_found" : "failed");
       app.shutdown();
       exitAfterFlush(exitCode);
     }

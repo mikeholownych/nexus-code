@@ -48,6 +48,7 @@ const cfg = (
 const write = (name: string, content: string): Reply => ({
   kind: "tools",
   calls: [
+    { name: "read_file", args: { path: name } },
     { name: "write_file", args: { path: name, content, overwrite: true } },
   ],
 });
@@ -529,6 +530,7 @@ describe("VERIFIED needs evidence Nexus did not write", () => {
       const changeAndBackground: Reply = {
         kind: "tools",
         calls: [
+          { name: "read_file", args: { path: "math.js" } },
           { name: "write_file", args: { path: "math.js", content: ADD_FIXED, overwrite: true } },
           { name: "run_command", args: { command: "sleep 0.2; true", background: true } },
         ],
