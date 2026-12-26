@@ -12,7 +12,7 @@ import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
 import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
 import { TOOL_GROUPS } from "./tool_groups.js";
-import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
+import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, describeVerifierDefinitionChange, unclassifiedTestImportChange, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
 import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
@@ -329,7 +329,9 @@ export function setupSpineHandlersImpl(this: any): void {
             : recoveredUnbound && !recoveredUnbound.verifier ? recoveredUnbound.reason : undefined;
           const unboundDetail = unboundReason
             ? `the verifier's definition could not be bound (${unboundReason}), so it was not verified unchanged (the candidate could have edited it) and the pass is regression evidence only`
-            : undefined;
+            : matchingBaseline && verifierDefinitionChanged && !hasTddRedVerifier
+              ? unclassifiedTestImportChange(this.config.workspace, this.changeBaseline!)
+              : undefined;
           if (
             bindsWorkspaceDefinition &&
             (!matchingBaseline || verifierDefinitionChanged) &&
@@ -339,7 +341,7 @@ export function setupSpineHandlersImpl(this: any): void {
             const detail = !matchingBaseline
             ? "The workspace-resolved verifier has no matching pre-change baseline. Its current output cannot establish verification; start a fresh task from an operator-reviewed trusted workspace baseline."
               : this.changeBaseline?.verifier
-                ? "The workspace-resolved verifier definition changed after its baseline. Restore it or start a fresh task from a trusted baseline; its output cannot establish verification."
+                ? "The workspace-resolved verifier definition changed after its baseline. Restore it or start a fresh task from a trusted baseline; its output cannot establish verification." + describeVerifierDefinitionChange(this.config.workspace, this.changeBaseline)
                 : "The workspace-resolved verifier definition was not captured before this work. Its current output cannot establish verification; start a fresh task from an operator-reviewed trusted workspace baseline.";
             this.verificationEvidence = {
               status: "FAILED",
