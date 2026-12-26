@@ -8,10 +8,13 @@ import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { SidecarClient, SidecarClientError, spawnSidecar, type SidecarChild, type SidecarExit } from "../src/lib.js";
+import { hasDiscardedLine } from "../src/sidecar_client.js";
 import type { SidecarEvent } from "../src/protocol.js";
 import { ACP_MAX_CHILD_LINE_BYTES } from "../src/acp/types.js";
 import { startGateway, makeRepo, makeHome, processGone, waitUntil, type Reply } from "./helpers/fixtures.js";
@@ -48,7 +51,8 @@ function fakeChild() {
   };
 }
 
-const turnResult = (id: string, outcome = "VERIFIED") => ({ type: "turn.result", turn_id: id, heading: outcome, line: "", turn: { outcome }, model_summary: null, saved: true });
+// A caller may name an interrupted turn by passing the execution state as the outcome.
+const turnResult = (id: string, outcome = "VERIFIED") => ({ type: "turn.result", turn_id: id, heading: outcome, line: "", turn: outcome === "INTERRUPTED" ? { execution: "INTERRUPTED", outcome: "NOT_ESTABLISHED" } : { execution: "COMPLETED", outcome }, model_summary: null, saved: true });
 const approvalRequest = (id: string, turn: string, tool = "run_command") => ({ type: "approval.request", id, turn_id: turn, tool, subject: "x", preview: "{}", review: { kind: "command", command: "echo x" } });
 const isClientError = (code: string) => (error: unknown) => error instanceof SidecarClientError && error.code === code;
 
@@ -209,7 +213,7 @@ test("a checkpoint choice is never made for the embedder: the turn is cancelled"
 
 test("the client has no raw send: its public methods are the documented ones", () => {
   const methods = Object.getOwnPropertyNames(SidecarClient.prototype).filter((name) => name !== "constructor").sort();
-  const internal = ["answerApproval", "failInput", "failOutput", "keepStderr", "nextId", "onExit", "request", "runPrompt", "settle", "takeLine", "write"];
+  const internal = ["answerApproval", "discard", "dropMalformedResult", "failInput", "failOutput", "keepStderr", "nextId", "onExit", "request", "runPrompt", "settle", "takeLine", "write"];
   assert.deepEqual(methods.filter((name) => !internal.includes(name)), ["cancel", "gateStatus", "hello", "initialize", "off", "on", "pid", "prompt", "receipt", "resumeSession", "shutdown", "stderrTail", "verifyReceiptChain"]);
 });
 
@@ -353,7 +357,7 @@ test("spawnSidecar rejects, with the stderr tail, when the child exits before he
       `import fs from "node:fs";\nprocess.on("SIGTERM", () => {});\nfs.writeFileSync(${JSON.stringify(pidFile)}, String(process.pid));\nsetInterval(() => {}, 1000);\n`,
     );
     const started = Date.now();
-    const timedOut = await spawnSidecar({ workspace: silent, sidecarScript: `${silent}/silent-pid.mjs`, readyTimeoutMs: 400 }).catch((error) => error);
+    const timedOut = await spawnSidecar({ workspace: silent, sidecarScript: `${silent}/silent-pid.mjs`, readyTimeoutMs: 10_000 }).catch((error) => error);
     assert.ok(isClientError("TIMEOUT")(timedOut), String(timedOut));
     assert.ok(Date.now() - started < 60_000);
     const pid = Number(fs.readFileSync(pidFile, "utf8").trim());
@@ -476,6 +480,55 @@ test("the same project with no approval handler: the command is denied, nothing 
   assert.ok(run.written.some((command) => command.type === "deny"));
   assert.equal(run.written.some((command) => command.type === "approve"), false);
   assert.deepEqual(run.exit, { code: 0, signal: null });
+});
+
+test("a turn.result without the fields a client reads is dropped with a protocol-error and rejects its prompt", async () => {
+  const fake = fakeChild();
+  const client = new SidecarClient(fake.child);
+  const events: SidecarEvent[] = [];
+  const problems: string[] = [];
+  client.on("event", (event) => events.push(event)).on("protocol-error", (message) => problems.push(message));
+  const pending = client.prompt("do it");
+  const rejected = assert.rejects(pending, isClientError("PROTOCOL_ERROR"));
+  await tick();
+  await fake.say({ type: "turn.result", turn_id: "lib-1", turn: {} });
+  await rejected;
+  assert.deepEqual(events, []);
+  assert.equal(problems.length, 1);
+  // The same client then runs a well-formed turn, additive fields included.
+  const next = client.prompt("again");
+  await tick();
+  await fake.say({ ...turnResult("lib-2"), future_field: 1, turn: { execution: "FAILED", outcome: "NOT_ESTABLISHED", extra: true } });
+  assert.equal((await next).turn.execution, "FAILED");
+});
+
+const hello = JSON.stringify({ v: 1, type: "hello", protocol: 1, pid: 1, commands: [] });
+function startupScript(name: string, source: string): { script: string; cleanup: () => void } {
+  const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-startup-")));
+  const script = path.join(dir, `${name}.mjs`);
+  fs.writeFileSync(script, `${source}\nsetInterval(() => {}, 1000);`);
+  return { script, cleanup: () => fs.rmSync(dir, { recursive: true, force: true }) };
+}
+
+test("a real child whose first output is malformed, or malformed before its greeting, is refused with PROTOCOL_ERROR, not TIMEOUT", async (t) => {
+  const cases: Array<[string, string]> = [
+    ["sole", `process.stdout.write("not json\\n");`],
+    ["before", `process.stdout.write("not json\\n" + ${JSON.stringify(hello)} + "\\n");`],
+  ];
+  for (const [name, source] of cases) {
+    const { script, cleanup } = startupScript(name, source);
+    t.after(cleanup);
+    // The default wait is 30 s: a refusal that needs the timer would run this test out.
+    await assert.rejects(spawnSidecar({ workspace: path.dirname(script), sidecarScript: script, readyTimeoutMs: 20_000, env: { PATH: process.env.PATH } }), isClientError("PROTOCOL_ERROR"), name);
+  }
+});
+
+test("a malformed line right after the greeting is remembered so connect() can refuse the sidecar", async (t) => {
+  const { script, cleanup } = startupScript("after", `process.stdout.write(${JSON.stringify(hello)} + "\\nnot json\\n");`);
+  t.after(cleanup);
+  const client = await spawnSidecar({ workspace: path.dirname(script), sidecarScript: script, readyTimeoutMs: 20_000, env: { PATH: process.env.PATH } });
+  assert.equal(hasDiscardedLine(client), true);
+  await client.shutdown({ graceMs: 100 });
 });
 
 test("checkpoint cancellation belongs to the active prompt and happens once", async () => {

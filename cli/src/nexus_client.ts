@@ -10,6 +10,8 @@ import type { ChainVerdict } from "./core/hash_chain.js";
 import {
   SidecarClient,
   SidecarClientError,
+  activeTurnIdOf,
+  hasDiscardedLine,
   promptWithTurnId,
   spawnSidecar,
   validReply,
@@ -100,12 +102,16 @@ export class NexusClient implements AsyncDisposable {
   private sidecarShutdownPromise?: Promise<void>;
   private closePromise?: Promise<void>;
   private userAbortCleanup?: () => void;
-  private activeTurn = false;
   private resuming = false;
   private sessionUnconfirmed = false;
   private negotiatedExperimental = new Set<string>();
   private readonly spawner: SidecarSpawner;
   private deliverableFiles: string[] = [];
+
+  /** A turn owns the sidecar from when its prompt is registered until the sidecar settles it, a failed turn included. */
+  private get activeTurn(): boolean {
+    return this.sidecar !== undefined && activeTurnIdOf(this.sidecar) !== undefined;
+  }
 
   constructor(private readonly options: NexusClientOptions, spawner: SidecarSpawner = spawnSidecar) {
     this.spawner = spawner;
@@ -132,8 +138,6 @@ export class NexusClient implements AsyncDisposable {
       };
     } catch (error) {
       throw this.fromTurn(error);
-    } finally {
-      this.activeTurn = false;
     }
   }
 
@@ -193,9 +197,7 @@ export class NexusClient implements AsyncDisposable {
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.
       // After a completed turn, wait for that settlement so `for await (...) {}` followed by runTask() is not BUSY.
       // promptPromise never rejects: both outcomes are handled where it is created.
-      const release = (): void => { this.activeTurn = false; };
-      if (resultSeen) await promptPromise.then(release);
-      else void promptPromise.then(release);
+      if (resultSeen) await promptPromise;
     }
   }
 
@@ -277,7 +279,6 @@ export class NexusClient implements AsyncDisposable {
     if (this.sessionUnconfirmed) throw new NexusClientError("PROTOCOL_ERROR", "session identity has not been confirmed");
     if (signal?.aborted) throw new NexusClientError("ABORTED", "the turn was aborted before it was sent");
     if (this.phase !== "connected" || !this.sidecar) throw this.phaseError();
-    this.activeTurn = true;
     return this.sidecar;
   }
 
@@ -374,6 +375,14 @@ export class NexusClient implements AsyncDisposable {
 
     this.startupAbort = undefined;
     this.startupPromise = undefined;
+
+    if ((this.phase as Phase) === "connecting" && hasDiscardedLine(sidecar)) {
+      // A line was dropped around the greeting: this sidecar is not one the client can trust, so stop it.
+      this.sidecar = sidecar;
+      await this.shutdownSidecar();
+      this.cleanupUserSignal();
+      throw new NexusClientError("PROTOCOL_ERROR", "the sidecar sent output the client could not use while starting");
+    }
 
     if ((this.phase as Phase) !== "connecting") {
       this.sidecar ??= sidecar;

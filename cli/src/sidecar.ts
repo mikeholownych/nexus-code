@@ -141,7 +141,7 @@ import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
 import { SessionSocketServer, listeningLine } from "./session_socket.js";
-import { AmbiguousSessionResumeError, type SessionData } from "./session.js";
+import { AmbiguousSessionResumeError, SessionIdentityMismatchError, type SessionData } from "./session.js";
 import { realpathAllowingMissing, socketRuntimeDir, socketRuntimeDirPath } from "./core/socket_files.js";
 import { hideDirectoryFromSandbox, isPathWithin, sandboxPostureInputFromConfig, sandboxStartupRefusal } from "./sandbox.js";
 import { describeSandboxPosture, sandboxPostureText } from "./sandbox_profile.js";
@@ -275,8 +275,8 @@ export class SidecarServer {
     } catch (err) {
       resumed = { ok: false, message: `Could not resume ${this.resume ?? "latest"}: ${errorText(err)}` };
     }
-    // A resume that found nothing to restore is a fresh start: the model detection it skipped runs now.
-    if (this.resume && !resumed?.ok) void this.app.getAgent().detectPlaceholderModel();
+    // A failed requested resume remains blocked instead of silently creating a replacement conversation.
+    if (this.resume && !resumed?.ok) this.resumeRecoveryRequired = true;
     this.emitSessionState();
     if (resumed) this.emit({ type: "notice", text: resumed.message });
     if (isNexusDirPermissive()) {
@@ -1655,6 +1655,8 @@ export class SidecarServer {
     } catch (err) {
       if (err instanceof AmbiguousSessionResumeError) {
         this.emit({ type: "error", id: requestId, code: "NOT_FOUND", message: `Session id is ambiguous: ${sessionId}` });
+      } else if (err instanceof SessionIdentityMismatchError) {
+        this.emit({ type: "error", id: requestId, code: "NOT_PERMITTED", message: errorText(err) });
       } else {
         this.emit({ type: "error", id: requestId, code: "INTERNAL", message: `Could not read session ${sessionId}: ${errorText(err)}` });
       }
