@@ -28,8 +28,9 @@ if (missing.length) {
   process.exit(2);
 }
 // Tests make directories under the temp directory and do not all remove them. Each run gets its own, removed at the
-// end. The name is short because socket paths made below it have a length limit.
-const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nxt-"));
+// end. The name is short because socket paths made below it have a length limit. The dot keeps the secret detector from
+// reading a fixture's path, two random names long, as a credential: a background job refuses to start under such a path.
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nxt."));
 
 const env = {
   ...process.env,
@@ -56,8 +57,30 @@ function killGroup(child) {
   try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
 }
 
+/** Gives this user full access to every directory below `dir`, so what a test left read-only can be removed. */
+function unlockDirectories(dir) {
+  fs.chmodSync(dir, 0o700);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) unlockDirectories(path.join(dir, entry.name));
+  }
+}
+
+/** Removes the run's temp directory. What cannot be removed is named, and never changes the result of the tests. */
+function removeTemp() {
+  try {
+    fs.rmSync(temp, { recursive: true, force: true });
+  } catch {
+    try {
+      unlockDirectories(temp);
+      fs.rmSync(temp, { recursive: true, force: true });
+    } catch (error) {
+      console.error(`test temp directory not removed: ${temp} (${error.code ?? error.message})`);
+    }
+  }
+}
+
 function cleanup() {
-  fs.rmSync(temp, { recursive: true, force: true });
+  removeTemp();
   if (process.env.NEXUS_KEEP_TEST_HOME === "1") console.error(`test home kept at ${home}`);
   else fs.rmSync(home, { recursive: true, force: true });
 }
