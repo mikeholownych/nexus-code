@@ -70,7 +70,7 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
   }
   if (facts.usernsError && facts.apparmorRestricted && DENIED.test(facts.usernsError)) {
     return {
-      problem: `Bubblewrap (bwrap) is installed, but AppArmor stops it from creating a sandbox (${facts.usernsError}).`,
+      problem: `Bubblewrap (bwrap) is installed, but it was denied permission to create a sandbox, most likely by AppArmor (${facts.usernsError}).`,
       // The profile Ubuntu ships for exactly this; it lifts the restriction for bwrap only, not for the whole system.
       steps: [
         "sudo apt-get install -y apparmor-profiles",

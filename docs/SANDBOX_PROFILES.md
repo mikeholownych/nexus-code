@@ -11,7 +11,7 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 | What the refusal says | Fix |
 |---|---|
 | `bwrap` is not installed | `sudo apt-get install -y bubblewrap` (or your distribution's equivalent) |
-| AppArmor stops it from creating a sandbox | Ubuntu 23.10 and newer restrict unprivileged user namespaces. Load the profile Ubuntu ships for `bwrap` (below). |
+| it was denied permission to create a sandbox, most likely by AppArmor | Ubuntu 23.10 and newer restrict unprivileged user namespaces. Load the profile Ubuntu ships for `bwrap` (below). |
 | it could not create a sandbox | If the message is a permission error, allow unprivileged user namespaces. Inside a container, the container's own settings must allow them. |
 
 ```sh
