@@ -107,3 +107,38 @@ test("RH-UNDO records REPL turn-owned paths through the agent observer", async (
     fs.rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("RH-UNDO refuses a turn whose recorded paths replaced a directory with a link", { skip: process.platform === "win32" }, () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "rh-undo-link-"));
+  const workspace = path.join(root, "workspace");
+  const outside = path.join(root, "outside");
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(outside);
+  const oldHome = process.env.HOME;
+  process.env.HOME = path.join(root, "home");
+  fs.mkdirSync(process.env.HOME);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: workspace, encoding: "utf8" }).trim();
+  try {
+    git("init", "-q");
+    git("config", "user.email", "test@example.invalid");
+    git("config", "user.name", "Test");
+    // The checkpoint holds `dir` as a link out of the workspace; the turn then replaces it with a real directory.
+    fs.symlinkSync(outside, path.join(workspace, "dir"));
+    git("add", ".");
+    git("commit", "-qm", "base");
+    fs.writeFileSync(path.join(outside, "file"), "not ours");
+    const manager = new CheckpointManager(workspace);
+    const cp = manager.createCheckpoint("turn", { turnId: "turn_1" });
+    fs.unlinkSync(path.join(workspace, "dir"));
+    manager.recordTurnPaths(cp.id, "turn_1", ["dir", "dir/file"]);
+    const result = manager.restore(cp.id);
+    assert.equal(result.success, false);
+    assert.match(result.message, /parent directory/);
+    assert.equal(fs.readFileSync(path.join(outside, "file"), "utf8"), "not ours");
+    assert.equal(fs.existsSync(path.join(workspace, "dir")), false, "nothing was changed before the refusal");
+  } finally {
+    if (oldHome === undefined) delete process.env.HOME;
+    else process.env.HOME = oldHome;
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});

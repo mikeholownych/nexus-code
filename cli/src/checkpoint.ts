@@ -1489,6 +1489,8 @@ export class CheckpointManager {
     const paths = cp.turnPaths!;
     if (cp.workspace !== this.workspace) throw new Error("Checkpoint belongs to another workspace");
     this.assertUntrackedDestinationSafe(paths, this.workspace);
+    if (paths.some(name => paths.some(other => other.startsWith(name + "/"))))
+      throw new Error("Scoped restore refuses a path that is also a parent directory of another path");
     for (const name of paths) {
       if (lstatOrAbsent(path.join(this.workspace, name))?.isDirectory())
         throw new Error("Scoped restore refuses to replace a directory");
@@ -1516,6 +1518,8 @@ export class CheckpointManager {
         throw new Error("Scoped restore refuses a directory pathspec");
       const currentSet = new Set(current);
       for (const name of paths) {
+        // Restoring an earlier path can turn a parent into a symlink or a file, so check again right before each change.
+        this.assertUntrackedDestinationSafe([name], this.workspace);
         const git = (source: string, mode: "--worktree" | "--staged") =>
           execFileSync("git", ["--literal-pathspecs", "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
             "restore", `--source=${source}`, mode, "--", name], { cwd: this.workspace, env, stdio: "ignore" });
@@ -1525,6 +1529,7 @@ export class CheckpointManager {
       }
     } else {
       for (const name of paths) {
+        this.assertUntrackedDestinationSafe([name], this.workspace);
         if (lstatOrAbsent(path.join(this.workspace, name))) fs.rmSync(path.join(this.workspace, name), { force: true });
       }
     }
