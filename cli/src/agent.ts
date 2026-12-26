@@ -127,7 +127,7 @@ import { buildTurnResultImpl, runTurnImpl } from "./core/run_turn.js";
 import { DuplicateReads, readFingerprint } from "./core/duplicate_reads.js";
 import { dispatchToolCallImpl } from "./core/dispatch_tool_call.js";
 import type { NeedsInputOption, NeedsInputQuestion } from "./core/needs_input.js";
-import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runRuleChecksImpl, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
+import { captureChangeBaselineImpl, ensureVerifierApprovedImpl, judgeIndependenceImpl, runRequirementVerifierImpl, runCandidateRuleChecks, runTypecheckOracleImpl, verifierDefinitionAtCaptureImpl } from "./core/completion_oracle.js";
 export { DEFAULT_VERIFIER_TIMEOUT_SECS, CompactionCommitError, ContextBudgetError, LedgerNotRetainedError, observationKey, foldVoluminousOutput } from "./core/agent_support.js";
 export type { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, CompactionOutcome } from "./core/agent_support.js";
 
@@ -7068,15 +7068,24 @@ ${NEXUS_RUNTIME_IDENTITY}`;
     return runTurnImpl.call(this, taskPrompt, onConfirm, options);
   }
 
+  public async runRuleChecks(verifierPass?: { command: string; outputSha256: string }): Promise<RuleCheckOutcome> {
+    return runCandidateRuleChecks({
+      config: this.config,
+      baseline: this.ruleBaseline,
+      touched: () => this.scopedRules.candidateTargets(),
+      approve: (command, origin, binding) => this.ensureVerifierApproved(command, undefined, origin, binding),
+      identity: () => this.verifierState()?.inputs,
+      onStart: (command) => this.activity("verifying", { tool: command }),
+      execute: (command, timeoutSecs) => this.bridge.executeTool("run_command", { command, timeout_secs: timeoutSecs, capture_streams: true }),
+      onResult: (command, passed) => { this.turnVerifierRuns.push({ command, phase: "completion", passed }); },
+    }, verifierPass);
+  }
+
   /**
    * Whether the operator-configured verifier must pass before this agent can complete. Team research, architecture,
    * and review roles produce non-mutating reports, so a workspace verifier cannot establish those reports. Mutating
    * work units have no parent turn to verify them; their configured verifier remains a completion gate.
    */
-  public async runRuleChecks(verifierPass?: { command: string; outputSha256: string }): Promise<RuleCheckOutcome> {
-    return runRuleChecksImpl.call(this, verifierPass);
-  }
-
   private configuredVerifierGatesCompletion(): boolean {
     // Read-only roles (researcher, reviewer, the read-only specialists) cannot write or run a verifier; the architect
     // plans without writing. A role that can write (implementer, tester, failure_debugger) is never exempt.
