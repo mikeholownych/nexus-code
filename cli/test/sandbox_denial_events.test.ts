@@ -63,7 +63,6 @@ test("structured sandbox denials become typed receipt and flight events through 
     hasPendingModifications: false,
     objective: null,
     getEffectiveTools() { return []; },
-    groupOfTool() { return undefined; },
     recordSandboxDenialEvent(event: any) { recorded.push(event); },
   };
   const receipt = {
@@ -132,7 +131,6 @@ test("ordinary errors with sandbox-like text do not become sandbox denial events
     hasPendingModifications: false,
     objective: null,
     getEffectiveTools() { return []; },
-    groupOfTool() { return undefined; },
     recordSandboxDenialEvent(event: any) { recorded.push(event); },
   };
   agent.spine = {

@@ -50,6 +50,7 @@ import {
 import { invalidateContextEvidence } from "./context_discovery.js";
 import { judgeWithoutCopy, trustedDeliverablesFromBaseline } from "./independent_check.js";
 import { recordTestEdit } from "./regression_obligations.js";
+import { toolGroupOf } from "./tool_groups.js";
 import { MAY_OUTLIVE_COMMAND, logAudit, observationKey, egressOriginOf, READ_ONLY_TOOLS, type ApprovalDecisionContext } from "./agent_support.js";
 import { appendDeniedApprovalRecord, extractApprovalTargetPath, type SessionApprovalSink } from "./denied_approvals.js";
 import { redactForPersistence } from "./persistence_protection.js";
@@ -1187,7 +1188,7 @@ export async function executeToolCall(agent: any, input: ToolExecutionInput): Pr
     await agent.captureChangeBaseline(onConfirm);
   }
   // A tool of a group not offered yet still runs (the model may know it from earlier); offer its group from now on.
-  const calledGroup = agent.groupOfTool(toolName);
+  const calledGroup = toolName.startsWith("mcp__") ? agent.groupOfTool(toolName) : toolGroupOf(toolName);
   if (calledGroup) agent.enabledToolGroups.add(calledGroup);
   const workspaceAvailableBeforeBytes = toolName === "run_command" && process.env.NEXUS_EVAL_TOOL_RECEIPTS === "1"
     ? agent.workspaceAvailableBytes()
