@@ -1086,6 +1086,244 @@ describe("each live submission owns its reservation (DR177)", () => {
   });
 });
 
+// ---------------------------------------------------------------- evidence across streams and retries (DR178)
+
+describe("each receipt carries its own request's evidence (DR178/D357)", () => {
+  const chunk = (o: object) => `data: ${JSON.stringify(o)}\n\n`;
+  const opening = (id: string | undefined, model: string) => chunk({ ...(id ? { id } : {}), model, choices: [{ index: 0, delta: { content: "ok" } }] });
+  const closing = (input: number) => chunk({ choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: input, completion_tokens: 1 } }) + "data: [DONE]\n\n";
+
+  for (const firstDone of [0, 1]) {
+    for (const ids of [true, false]) {
+      for (const interrupted of [false, true]) {
+        test(`call ${firstDone + 1} finishes first, ${ids ? "with" : "without"} response ids, ${interrupted ? "one stream interrupted" : "both complete"}`, async () => {
+          const open: http.ServerResponse[] = [];
+          const m = await mock((_s, res) => {
+            const i = open.push(res) - 1;
+            res.writeHead(200, { "Content-Type": "text/event-stream" });
+            res.write(opening(ids ? `resp-${i}` : undefined, `model-${i}`));
+          });
+          try {
+            const client = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`));
+            const calls: Array<Promise<unknown>> = [];
+            for (const i of [0, 1]) {
+              let seen!: () => void;
+              const token = new Promise<void>((r) => { seen = r; });
+              calls.push(client.chatCompletionStream(msgs, [], () => seen(), `req-${i}`).catch((e) => e));
+              await token;
+            }
+            const second = 1 - firstDone;
+            if (interrupted) open[firstDone].destroy();
+            else open[firstDone].end(closing(10 + firstDone));
+            await calls[firstDone];
+            open[second].end(closing(10 + second));
+            await calls[second];
+            const receipts = new Map(UsageLedger.global().all().map((r) => [r.requestId, r]));
+            for (const i of [0, 1]) {
+              const r = receipts.get(`req-${i}`)!;
+              const cut = interrupted && i === firstDone;
+              assert.equal(r.outcome, cut ? "failed" : "completed");
+              assert.equal(r.effectiveModel, `model-${i}`);
+              assert.equal(r.providerRequestId, ids ? `resp-${i}` : undefined);
+              assert.equal(r.usage?.inputTokens, cut ? undefined : 10 + i);
+            }
+          } finally { await m.close(); }
+        });
+      }
+    }
+  }
+});
+
+describe("every sent attempt stays accounted (DR178/D358)", () => {
+  const rejectTemperature = (s: Seen, res: http.ServerResponse) =>
+    s.body?.temperature !== undefined
+      ? json(res, 400, { detail: "Unsupported parameter: temperature" })
+      : sendSse(res, r.text("ok") + r.completed([{ type: "message", content: [{ type: "output_text", text: "ok" }] }]));
+  const openai = (url: string) => new LocalLlmClient(cfg("openai", `${url}/v1`, { model: "acme-reasoner-2" }));
+  const limit: Array<[string, (maxRequests: number) => void]> = [
+    ["process-wide", (maxRequests) => { UsageLedger.global().limits = { maxRequests }; }],
+    ["per-provider", (maxRequests) => { UsageLedger.global().providerLimits = { openai: { maxRequests } }; }],
+  ];
+  for (const [scope, apply] of limit) {
+    for (const receipts of [true, false]) {
+      const suffix = `${scope} cap, receipts ${receipts ? "on" : "off"}`;
+      for (const cap of [1, 2]) {
+        test(`${suffix}: a cap of ${cap} admits exactly ${cap} POST(s) across a parameter retry`, async () => {
+          const saved = process.env.NEXUS_RECEIPTS;
+          if (!receipts) process.env.NEXUS_RECEIPTS = "0";
+          const m = await mock(rejectTemperature);
+          const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-dr178-ws-")));
+          try {
+            apply(cap);
+            const client = new LocalLlmClient(cfg("openai", `${m.url}/v1`, { model: "acme-reasoner-2", workspace }));
+            const first = client.chatCompletionStream(msgs, [], undefined, "first");
+            if (cap === 1) assert.equal((await rejects(first)).kind, "policy_denied");
+            else assert.equal((await first).content, "ok");
+            const next = await rejects(new LocalLlmClient(cfg("openai", `${m.url}/v1`, { model: "acme-reasoner-2", workspace })).chatCompletionStream(msgs, [], undefined, "next"));
+            assert.equal(next.kind, "policy_denied");
+            assert.equal(m.seen.length, cap);
+            if (receipts) {
+              const [sent, refused] = UsageLedger.global().all();
+              assert.equal(sent.executions ?? 1, cap);
+              assert.equal(sent.usageConfidence, cap === 1 ? "none" : "provider", "a rejected attempt is not a charge");
+              assert.equal(refused.executions, undefined, "a refusal before any send is not a request");
+              assert.equal(UsageLedger.global().cloudTotals().requests, cap);
+
+              // The send is on disk even when its request ended in a refusal; the refusal that sent nothing is not.
+              const lines = fs.readFileSync(path.join(workspace, ".nexus", "inference_receipts.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+              assert.deepEqual(lines.map((l) => l.requestId), ["first"]);
+            }
+          } finally {
+            await m.close();
+            fs.rmSync(workspace, { recursive: true, force: true });
+            if (saved === undefined) delete process.env.NEXUS_RECEIPTS;
+            else process.env.NEXUS_RECEIPTS = saved;
+          }
+        });
+      }
+    }
+  }
+
+  test("a retry's slot stays held while it is in flight", async () => {
+    let held: http.ServerResponse | undefined;
+    const m = await mock((s, res, n) => {
+      if (s.body?.temperature !== undefined) return json(res, 400, { detail: "Unsupported parameter: temperature" });
+      if (n === 2) held = res;
+      else return sendSse(res, r.completed([{ type: "message", content: [{ type: "output_text", text: "ok" }] }]));
+    });
+    try {
+      UsageLedger.global().limits = { maxRequests: 2 };
+      const first = openai(m.url).chatCompletionStream(msgs, [], undefined);
+      for (let i = 0; !held && i < 500; i++) await new Promise((done) => setTimeout(done, 10));
+      assert.equal((await rejects(openai(m.url).chatCompletionStream(msgs, [], undefined))).kind, "policy_denied");
+      await sendSse(held!, r.completed([{ type: "message", content: [{ type: "output_text", text: "ok" }] }]));
+      await first;
+      assert.equal(m.seen.length, 2);
+    } finally { await m.close(); }
+  });
+
+  const emptyStream = (usage: object) => `data: ${JSON.stringify({ id: "gen-1", model: "m1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage })}\n\ndata: [DONE]\n\n`;
+  const chatAnswer = (usage: object) => ({ id: "gen-2", model: "m1", choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage });
+  for (const [name, first, second, cost] of [
+    ["both report cost", { prompt_tokens: 700, completion_tokens: 0, cost: 0.01 }, { prompt_tokens: 5, completion_tokens: 2, cost: 0.02 }, 0.03],
+    ["only the answer reports cost", { prompt_tokens: 700, completion_tokens: 0 }, { prompt_tokens: 5, completion_tokens: 2, cost: 0.02 }, undefined],
+  ] as const) {
+    test(`an empty stream and its successful re-request are both on the receipt (${name})`, async () => {
+      const m = await mock((_s, res, n) => (n === 1 ? sendSse(res, emptyStream(first)) : json(res, 200, chatAnswer(second))));
+      try {
+        const client = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`));
+        assert.equal((await client.chatCompletionStream(msgs, [], undefined)).content, "ok");
+        assert.equal(m.seen.length, 2);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.executions, 2);
+        assert.equal(receipt.usage?.inputTokens, 705);
+        assert.equal(receipt.usage?.outputTokens, 2);
+        assert.equal(receipt.usage?.costUsd, cost, "a cost is known only when every send reported one");
+        assert.equal(receipt.costConfidence, cost === undefined ? "unknown" : "provider-reported");
+        assert.equal(UsageLedger.global().cloudTotals().inputTokens, 705, "token limits see both sends");
+        assert.equal(client.getLastUsage()?.inputTokens, 5, "the answering request alone sizes the context");
+      } finally { await m.close(); }
+    });
+  }
+
+  for (const how of ["fails with HTTP 500", "is aborted mid-flight"] as const) {
+    test(`an empty stream that reported cost 0, then a re-request that ${how}, is uncertain and unpriced`, async () => {
+      let second: http.ServerResponse | undefined;
+      const m = await mock((_s, res, n) => {
+        if (n === 1) return sendSse(res, emptyStream({ prompt_tokens: 700, completion_tokens: 0, cost: 0 }));
+        if (how === "fails with HTTP 500") return json(res, 500, { error: { message: "boom" } });
+        second = res;
+      });
+      try {
+        UsageLedger.global().limits = { maxCostUsd: 1 };
+        const stop = new AbortController();
+        const call = new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined, "req", stop.signal);
+        if (how !== "fails with HTTP 500") {
+          for (let i = 0; !second && i < 500; i++) await new Promise((done) => setTimeout(done, 10));
+          stop.abort();
+        }
+        await rejects(call);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.executions, 2);
+        assert.equal(receipt.usageConfidence, "uncertain", "the second send may have been billed with nothing reported");
+        assert.equal(receipt.costConfidence, "unknown");
+        assert.equal(receipt.usage?.costUsd, undefined);
+        assert.equal(receipt.usage?.inputTokens, 700, "what the first send reported still counts");
+        const totals = UsageLedger.global().cloudTotals();
+        assert.equal(totals.uncertainRequests, 1);
+        assert.equal(totals.unpricedRequests, 1);
+        const next = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+        assert.match(next.message, /cannot be enforced/, "a cost cap stops admitting");
+      } finally { await m.close(); }
+    });
+  }
+
+  test("a re-request after an empty stream is admitted on top of what the first send used (DR178 review)", async () => {
+    const m = await mock((_s, res, n) => (n === 1 ? sendSse(res, emptyStream({ prompt_tokens: 5_000_000, completion_tokens: 0, cost: 0 })) : json(res, 200, chatAnswer({ prompt_tokens: 1, completion_tokens: 1, cost: 0 }))));
+    try {
+      UsageLedger.global().limits = { maxTokens: 5_000_100 };
+      const e = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+      assert.equal(e.kind, "policy_denied", "5M tokens already used leave no room for another estimated send");
+      assert.equal(m.seen.length, 1, "the re-request was never sent");
+    } finally { await m.close(); }
+  });
+
+  test("a re-request's earlier send stays reserved, in tokens and cost, for concurrent callers (DR178 review)", () => {
+    const l = new UsageLedger();
+    l.limits = { maxTokens: 5_150, maxCostUsd: 1 };
+    assert.equal(l.admit("a", 100, true, undefined, undefined, 0), undefined);
+    assert.equal(l.admit("a", 100, true, undefined, undefined, 1, { tokens: 5_000, costUsd: 0.4 }), undefined, "its own retry fits");
+    assert.match(l.admit("b", 100, true) ?? "", /token limit would be exceeded/, "the earlier 5000 tokens plus the retry's 100 are held");
+    l.release("a");
+    assert.equal(l.admit("b", 100, true), undefined);
+
+    // An earlier send that reported nothing keeps the estimate it was admitted with.
+    const u = new UsageLedger();
+    u.limits = { maxTokens: 250 };
+    assert.equal(u.admit("a", 100, true), undefined);
+    assert.equal(u.admit("a", 100, true, undefined, undefined, 1, {}), undefined, "100 held + 100 new fits 250");
+    assert.match(u.admit("b", 100, true) ?? "", /token limit would be exceeded/, "200 held + 100 asked passes 250");
+
+    const c = new UsageLedger();
+    c.limits = { maxCostUsd: 1 };
+    assert.equal(c.admit("a", 1, true, undefined, undefined, 1, { tokens: 10, costUsd: 0.6 }), undefined);
+    assert.match(c.admit("b", 1, true, undefined, undefined, 1, { tokens: 10, costUsd: 0.6 }) ?? "", /cost limit reached/, "0.6 held for a plus 0.6 for b reaches the 1 USD cap");
+    assert.match(c.admit("a2", 1, true, undefined, undefined, 1, { tokens: 10 }) ?? "", /cannot be enforced/, "an earlier send of unknown cost blocks a cost cap");
+  });
+
+  test("a partially reported uncertain receipt is unpriced for a provider cap, not priced from its partial tokens (DR178 review)", () => {
+    const l = new UsageLedger();
+    l.limits = {};
+    l.providerLimits = { "302ai": { maxCostUsd: 1 } };
+    l.record({
+      at: new Date().toISOString(), requestId: "r1", role: "main", providerId: "302ai", selectedModel: "MiniMax-M1", endpointOrigin: "https://x", protocol: "openai-chat",
+      disclosure: "cloud", outcome: "failed", failureKind: "http_error", executions: 2, usage: { inputTokens: 700, outputTokens: 0 }, usageConfidence: "uncertain", costConfidence: "unknown",
+    } as InferenceReceipt);
+    assert.equal(l.cloudTotals("302ai").unpricedRequests, 1);
+    assert.match(l.admit("r2", 1, false, "302ai", "MiniMax-M1") ?? "", /cannot be enforced/);
+  });
+
+  for (const cost of [0, undefined]) {
+    test(`an empty stream keeps its ${cost === 0 ? "reported zero cost" : "unknown cost"} when the re-request is refused`, async () => {
+      const m = await mock((_s, res) => sendSse(res,
+        `data: ${JSON.stringify({ id: "gen-1", model: "m1", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage: { prompt_tokens: 7, completion_tokens: 0, ...(cost === undefined ? {} : { cost }) } })}\n\ndata: [DONE]\n\n`));
+      try {
+        UsageLedger.global().limits = { maxRequests: 1 };
+        const e = await rejects(new LocalLlmClient(cfg("openrouter", `${m.url}/api/v1`)).chatCompletionStream(msgs, [], undefined));
+        assert.equal(e.kind, "policy_denied");
+        assert.equal(m.seen.length, 1);
+        const [receipt] = UsageLedger.global().all();
+        assert.equal(receipt.usageConfidence, "provider");
+        assert.equal(receipt.executions ?? 1, 1, "the refused re-request was not sent");
+        const totals = UsageLedger.global().cloudTotals();
+        assert.equal(totals.requests, 1);
+        assert.equal(totals.inputTokens, 7);
+        assert.equal(totals.unpricedRequests, cost === 0 ? 0 : 1);
+      } finally { await m.close(); }
+    });
+  }
+});
+
 describe("one client's overlapping requests keep their own receipt state (DR177 review)", () => {
   test("a request that fails after another finished does not inherit its id, model or usage", async () => {
     const answer = { id: "msg-A", model: "model-A", content: [{ type: "text", text: "ok" }], stop_reason: "end_turn", usage: { input_tokens: 7, output_tokens: 3 } };
