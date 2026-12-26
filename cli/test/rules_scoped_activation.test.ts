@@ -133,3 +133,32 @@ test("targets stay inside the workspace", () => {
   assert.equal(ruleTarget(root, path.join("..", "other")), undefined);
   assert.equal(ruleTarget(root, "..notes.md"), "..notes.md");
 });
+
+test("a rule edited after it was shown holds the next edit once and is shown again, startup rules included", () => {
+  const base = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-scoped-rules-"));
+  try {
+    const file = path.join(base, ".nexus/rules/10-all.md");
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, "First version.\n");
+    const input = { workspace: base, homeDir: path.join(base, "home"), trusted: true };
+    const hold = (rules: ScopedRules) => rules.holdEdit("write_file", { path: "a.txt" }, base, () => input);
+    const show = (rules: ScopedRules) => { const { text } = rules.project(input); rules.admitted(); return text ?? ""; };
+    const scoped = new ScopedRules();
+    show(scoped);
+    assert.match(hold(scoped) ?? "", /RULES_CONTEXT_UPDATED/);
+    assert.match(show(scoped), /First version/);
+    const startup = new ScopedRules();
+    startup.setStartup(new Map(scoped.project(input).resolution!.entries.map((entry) => [entry.id, entry.digest])));
+    show(startup);
+    for (const rules of [scoped, startup]) assert.equal(hold(rules), undefined);
+    assert.doesNotMatch(show(startup), /First version/, "the startup prompt already holds it");
+    fs.writeFileSync(file, "Second version.\n");
+    for (const rules of [scoped, startup]) {
+      assert.match(hold(rules) ?? "", /RULES_CONTEXT_UPDATED/);
+      assert.match(show(rules), /Second version/);
+      assert.equal(hold(rules), undefined);
+    }
+  } finally {
+    fs.rmSync(base, { recursive: true, force: true });
+  }
+});

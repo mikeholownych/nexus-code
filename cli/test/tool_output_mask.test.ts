@@ -270,3 +270,56 @@ describe("through the agent", () => {
     }
   });
 });
+
+test("only what the final receipt returned counts as shown again", async () => {
+  const { afterToolCall } = await import("../src/core/tool_pipeline.js");
+  const { observationKey } = await import("../src/core/agent_support.js");
+  const workspace = makeRepo();
+  const source = observationKey("read_file", JSON.stringify({ path: "c1.txt" }));
+  const batchArgs = JSON.stringify({ paths: ["a.txt", "b.txt"] });
+  const batch = observationKey("batch_read", batchArgs);
+  const messages = [
+    { role: "assistant", content: "", tool_calls: [{ id: "c1", type: "function", function: { name: "read_file", arguments: JSON.stringify({ path: "c1.txt" }) } }] },
+    { role: "tool", tool_call_id: "c1", content: big },
+  ];
+  const left = async (toolName: string, args: string, receipt: { success: boolean; output: string }) => {
+    const agent: any = {
+      config: { workspace, shell: "bash" }, messages, archiveForReading: [], modifiedFiles: new Set(),
+      turnRemovedObservations: new Set([source, batch]), maskedObservations: new Set([source, batch]),
+      pluginManager: { notifyToolResult: async () => {} }, ui: new Proxy({}, { get: () => () => {} }), syncVerificationAttempts: () => {},
+    };
+    await afterToolCall(agent, { call: { id: "x", function: { arguments: args } }, currentStep: 1, toolName, args: JSON.parse(args), dispatch: 1, receipt } as any);
+    assert.deepEqual([...agent.maskedObservations], [...agent.turnRemovedObservations]);
+    return [...agent.turnRemovedObservations];
+  };
+  const files = (second: boolean) => JSON.stringify({ files: [{ path: "a.txt", success: true, content: "a" }, second ? { path: "b.txt", success: true, content: "b" } : { path: "b.txt", success: false, error: "gone" }] });
+  try {
+    for (const tool of ["read_tool_output", "read_archive"]) {
+      assert.deepEqual(await left(tool, "{}", { success: true, output: big }), [batch], tool);
+      assert.deepEqual(await left(tool, "{}", { success: false, output: big }), [source, batch], `${tool} refused after its handler ran`);
+      assert.deepEqual(await left(tool, "{}", { success: true, output: big.slice(0, 100) }), [source, batch], `${tool} cut before the model saw it`);
+    }
+    assert.deepEqual(await left("batch_read", batchArgs, { success: true, output: files(true) }), [source]);
+    assert.deepEqual(await left("batch_read", batchArgs, { success: true, output: files(false) }), [source, batch]);
+  } finally {
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});
+
+test("a new conversation forgets which outputs were trimmed, and a memory summary keeps the prefix it was measured with", () => {
+  const workspace = makeRepo();
+  const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:9/v1", model: "m", maxSteps: 1, temperature: 0, workspace, shell: "bash" });
+  try {
+    const trimmed = Reflect.get(agent, "trimmedOutputs") as Set<string>;
+    trimmed.add("c1");
+    agent.resetConversation();
+    assert.equal(trimmed.size, 0);
+    const memory = { prefix: null, recall: null, working: null, omissions: [], warnings: [], tokens: 7, bytes: 7, estimated: true };
+    Reflect.set(agent, "lastMemoryProjection", { memory, prefix: { factIds: [], factTargets: [], tokens: 7, bytes: 7 } });
+    Reflect.set(agent, "memoryPrefixEpoch", { factIds: [], factTargets: [], tokens: 0, bytes: 0 });
+    assert.equal(agent.getMemorySummary()?.prefix.used_tokens, 7);
+  } finally {
+    agent.shutdown();
+    fs.rmSync(workspace, { recursive: true, force: true });
+  }
+});

@@ -105,6 +105,7 @@ import { ConfirmHandler, SubagentResult, AgentObserver, AgentActivity, Compactio
 import { setupSpineHandlersImpl } from "./core/spine_handlers.js";
 import { NO_COMMAND_RULES, decideCommand, readCommandRulesFile, type CommandRuleDecision, type CommandRuleSet } from "./core/command_rules.js";
 import { clampRuntimeApprovalMode, decideManagedCommand } from "./core/managed_policy.js";
+import { commandGate } from "./core/verifier_check.js";
 import { splitSubcommands } from "./security.js";
 import {
   deriveTaskCompletionReport,
@@ -643,7 +644,8 @@ export class AutonomousAgent {
   /** Why the project-memory copy of the working state is out of date. */
   private memoryMirrorProblem?: string;
   /** What the last request carried. */
-  private lastMemoryProjection?: MemoryProjection;
+  /** What the last request carried, with the prefix measurement it was made against. */
+  private lastMemoryProjection?: { readonly memory: MemoryProjection; readonly prefix: FrozenMemoryPrefix };
   protected readonly childMemoryUse = new Map<number, MemorySlotUse>();
   /** Mutating tool calls so far (edits, writes, shell commands): a verifier failure is reused only while this is unchanged. */
   private mutationSeq = 0;
@@ -2792,7 +2794,7 @@ export class AutonomousAgent {
   }
 
   public getMemorySummary(): MemorySummaryCounts | undefined {
-    return this.lastMemoryProjection && summarizeMemory(this.lastMemoryProjection, this.memoryPrefixEpoch, this.memoryMirrorProblem !== undefined);
+    return this.lastMemoryProjection && summarizeMemory(this.lastMemoryProjection.memory, this.lastMemoryProjection.prefix, this.memoryMirrorProblem !== undefined);
   }
 
   /** Memory admitted for the delegated children that are running, by dispatch number. */
@@ -2807,6 +2809,7 @@ export class AutonomousAgent {
 
   public resetConversation(): void {
     this.maskedObservations.clear();
+    this.trimmedOutputs.clear();
     this.countedMasks.clear();
     this.workingSet = undefined;
     this.workingSetRestored = false;
@@ -4049,7 +4052,7 @@ export class AutonomousAgent {
           working: this.memoryShedding.working,
         },
       });
-      this.lastMemoryProjection = projection;
+      this.lastMemoryProjection = { memory: projection, prefix: this.memoryPrefixEpoch };
       memoryDigest = `${rulesDigest}|${projection.digest}|${this.memoryShedding.recall ? 1 : 0}:${this.memoryShedding.working}:${this.memoryShedding.prefix ? 1 : 0}`;
       // Eligible scoped facts not present in the frozen startup Prefix are added ephemerally after the stable
       // system prompt; messages[0] and the stored Prefix bytes stay unchanged across ordinary turns.
@@ -6615,7 +6618,7 @@ export class AutonomousAgent {
     this.rulesStartupError = undefined;
     this.promptRulesGeneration = undefined;
     let projectRules: string | null = null;
-    this.scopedRules.setStartup([]);
+    this.scopedRules.setStartup(new Map());
     if (this.config.rulesConfigError) {
       const issue = this.config.rulesConfigError;
       this.rulesStartupError = new RulesConfigurationError(issue.field, issue.source, issue.message);
@@ -6628,7 +6631,7 @@ export class AutonomousAgent {
       });
       if (rulesStartup.contextLimitReached) throw new RulesContextLimitError(rulesStartup.warnings);
       projectRules = rulesStartup.prompt;
-      this.scopedRules.setStartup(rulesStartup.sourceIds);
+      this.scopedRules.setStartup(rulesStartup.sources);
       this.promptRulesGeneration = rulesStartup.generation;
     }
     const rulesSection = projectRules ? `\n${projectRules}\n` : "";
@@ -7208,12 +7211,20 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       config: this.config,
       baseline: this.ruleBaseline,
       touched: () => this.scopedRules.candidateTargets(),
-      approve: (command, origin, binding) => this.ensureVerifierApproved(command, undefined, origin, binding),
+      approve: (command, origin, binding) => this.approveRuleCommand(command, origin, binding),
       identity: () => this.verifierState()?.inputs,
       onStart: (command) => this.activity("verifying", { tool: command }),
       execute: (command, timeoutSecs) => this.bridge.executeTool("run_command", { command, timeout_secs: timeoutSecs, capture_streams: true }),
       onResult: (command, passed) => { this.turnVerifierRuns.push({ command, phase: "completion", passed }); },
     }, verifierPass);
+  }
+
+  /** A command a Markdown rule asks for meets the same command rules as one the model asks for, then the verifier's approval. */
+  private async approveRuleCommand(command: string, origin: string, binding: string): Promise<boolean | { readonly refused: string }> {
+    const gate = commandGate(this.bridge.getSecurityManager().getEffectivePolicy(), this.commandRules, command);
+    if (gate.decision === "forbidden") return { refused: gate.message };
+    const mustAsk = gate.decision === "prompt";
+    return ensureVerifierApprovedImpl.call(this, command, undefined, mustAsk ? `${origin}; ${gate.message}` : origin, binding, true, mustAsk);
   }
 
   /**

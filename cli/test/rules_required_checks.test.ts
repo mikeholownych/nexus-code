@@ -8,6 +8,9 @@ import path from "node:path";
 import { execFileSync } from "node:child_process";
 import { AutonomousAgent } from "../src/agent.js";
 import { planCandidateRuleChecks, captureRuleBaseline, checkoutRuleInventory } from "../src/core/rule_checks.js";
+import { commandGate } from "../src/core/verifier_check.js";
+import { parseCommandRules } from "../src/core/command_rules.js";
+import { mergePolicies } from "../src/core/managed_policy.js";
 import { planRuleChecks, readRuleInventory, ruleReceiptBinding, ruleReceiptProblem } from "../src/rules/check_plan.js";
 import { DEFAULT_CONTINUATION } from "../src/types.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
@@ -117,11 +120,36 @@ test("without a recorded baseline, a rule file that differs from its commit bloc
   }
 });
 
+test("without a recorded baseline, removing the last rule that required a check blocks; prose rules do not", () => {
+  const previousHome = process.env.HOME;
+  const home = tempDir("nexus-rule-home-");
+  process.env.HOME = home;
+  const repo = makeRepo({ ".nexus/rules/10-api.md": API, ".nexus/rules/20-prose.md": "Write short sentences.\n", "src/api/a.js": "1\n" });
+  try {
+    setWorkspaceTrusted(repo, true);
+    const codes = () => planCandidateRuleChecks({ workspace: repo, homeDir: home, stage: "test", baseline: undefined, touched: { targets: [], complete: true } }).problems.map((item) => item.code);
+    const file = path.join(repo, ".nexus/rules/10-api.md");
+    for (const weakened of [undefined, "Only prose now.\n"]) {
+      if (weakened) fs.writeFileSync(file, weakened); else fs.rmSync(file);
+      assert.deepEqual(codes(), ["RULE_PLAN_CHANGED"]);
+    }
+    execFileSync("git", ["rm", "-qf", ".nexus/rules/10-api.md"], { cwd: repo });
+    execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-qm", "drop the rule"], { cwd: repo });
+    fs.appendFileSync(path.join(repo, ".nexus/rules/20-prose.md"), "More.\n");
+    fs.writeFileSync(path.join(repo, ".nexus/rules/30-new.md"), "New prose.\n");
+    assert.deepEqual(codes(), []);
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(repo, { recursive: true, force: true });
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 const READ: Reply = { kind: "tools", calls: [{ name: "read_file", args: { path: "src/api/a.js" } }] };
 const EDIT = (content: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: "src/api/a.js", content, overwrite: true } }] });
 const DONE: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] };
 
-async function complete(script: Reply[], options: { files?: Record<string, string>; config?: Record<string, unknown>; confirm?: (tool: string, args: any) => Promise<boolean> } = {}) {
+async function complete(script: Reply[], options: { files?: Record<string, string>; config?: Record<string, unknown>; commandRules?: unknown[]; confirm?: (tool: string, args: any) => Promise<boolean> } = {}) {
   const previousHome = process.env.HOME;
   const home = tempDir("nexus-rule-home-");
   process.env.HOME = home;
@@ -132,6 +160,10 @@ async function complete(script: Reply[], options: { files?: Record<string, strin
     ...options.files,
   });
   setWorkspaceTrusted(repo, true);
+  if (options.commandRules) {
+    fs.mkdirSync(path.join(home, ".config/nexus"), { recursive: true });
+    fs.writeFileSync(path.join(home, ".config/nexus/command_rules.json"), JSON.stringify({ version: 1, rules: options.commandRules }));
+  }
   const requests: any[] = [];
   const gateway = await startGateway((n, body) => { requests.push(structuredClone(body)); return script[n - 1] ?? { kind: "text", content: "stopping" }; });
   const agent = new AutonomousAgent({
@@ -228,4 +260,47 @@ test("a worktree receipt without current rule proof does not open the merge gate
     if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
     fs.rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("the operator's command rules apply to rule checks in every approval mode", { timeout: 60_000 }, async () => {
+  const commandRule = (decision: string) => [{ prefix: ["node", "check-api.mjs"], decision, match: ["node check-api.mjs"] }];
+  const asked: string[] = [];
+  const confirm = async (tool: string, args: any) => { if (tool === "verifier") asked.push(args.command); return true; };
+
+  const forbidden = await complete([READ, EDIT("good\n"), DONE], { commandRules: commandRule("forbidden"), confirm });
+  assert.match(forbidden.tools, /RULE_CHECK_UNAPPROVED[\s\S]*command rule 1 forbids it/);
+  assert.deepEqual(forbidden.evidence?.ruleChecks?.checks.map((check) => check.status), ["UNAPPROVED"]);
+  assert.deepEqual(asked, [], "a forbidden command is not offered for approval");
+
+  const prompted = await complete([READ, EDIT("good\n"), DONE], { commandRules: commandRule("prompt"), confirm });
+  assert.deepEqual(asked, ["node check-api.mjs"], "a full-access run still asks");
+  assert.equal(prompted.evidence?.ruleChecks?.status, "PASSED");
+
+  const unattended = await complete([READ, EDIT("good\n"), DONE], { commandRules: commandRule("prompt") });
+  assert.equal(unattended.evidence?.ruleChecks?.reason, "RULE_CHECK_UNAPPROVED", "with nobody to ask it does not run");
+});
+
+test("a verifier pass whose output was not read to its end does not stand in for a rule's own run", { timeout: 60_000 }, async () => {
+  const config = { authoritativeVerifierCommand: "node check-api.mjs" };
+  const quiet = await complete([READ, EDIT("good\n"), DONE], { files: { "check-api.mjs": 'console.log("ok");\n' }, config });
+  assert.deepEqual(quiet.evidence?.ruleChecks?.checks.map((check) => check.reused), [true], quiet.tools);
+  // A process left behind keeps the output open, so it is never read to its end.
+  const open = await complete([READ, EDIT("good\n"), DONE], {
+    files: { "check-api.mjs": 'import { spawn } from "node:child_process"; console.log("ok"); spawn("sleep", ["20"], { stdio: ["ignore", "inherit", "inherit"], detached: true }).unref();\n' }, config,
+  });
+  assert.notEqual(open.evidence?.ruleChecks?.checks[0]?.reused, true);
+  assert.notEqual(open.evidence?.ruleChecks?.status, "PASSED");
+});
+
+test("the stricter of managed policy and the operator's command rules decides a rule check", () => {
+  const open = mergePolicies();
+  const managed = (kind: "forbid" | "prompt") => ({ ...open, commands: { ...open.commands, [kind]: { values: ["npm run lint"], items: [{ value: "npm run lint", source: { tier: "system" as const, key: `commands.${kind}` } }] } } });
+  const operator = (decision: string) => parseCommandRules({ version: 1, rules: [{ prefix: ["npm", "run"], decision, match: ["npm run lint"] }] });
+  const gate = (policy: typeof open, decision: string) => commandGate(policy, operator(decision), "true && npm run lint").decision;
+  assert.equal(gate(open, "allow"), "none");
+  assert.equal(gate(open, "prompt"), "prompt");
+  assert.equal(gate(open, "forbidden"), "forbidden");
+  assert.equal(gate(managed("prompt"), "allow"), "prompt");
+  assert.equal(gate(managed("prompt"), "forbidden"), "forbidden");
+  assert.equal(gate(managed("forbid"), "allow"), "forbidden");
 });

@@ -34,8 +34,9 @@ export function isUnattendedOperatorVerifier(agent: any, command: string): boole
 /**
  * `askHeadless`: with no operator present, record the decision as a NEEDS_INPUT question (VC-9) instead of only
  * refusing. The baseline captures pass false: they run before any change and a refusal there ends nothing.
+ * `mustAsk`: a command rule or managed policy asks for this command in every approval mode.
  */
-export async function ensureVerifierApprovedImpl(this: any, command: string, confirmHandler?: ConfirmHandler, origin?: string, binding?: string, askHeadless = true): Promise<boolean> {
+export async function ensureVerifierApprovedImpl(this: any, command: string, confirmHandler?: ConfirmHandler, origin?: string, binding?: string, askHeadless = true, mustAsk = false): Promise<boolean> {
   const isTrusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
   const mode = this.getApprovalMode();
   const policyContext: PolicyContext = {
@@ -46,10 +47,10 @@ export async function ensureVerifierApprovedImpl(this: any, command: string, con
     fullAccess: Boolean(this.config.fullAccess) && !this.isReadOnly(),
   };
 
-  if (!this.approvalPolicy.requiresDecision("exec", policyContext)) {
+  if (!mustAsk && !this.approvalPolicy.requiresDecision("exec", policyContext)) {
     return true;
   }
-  if (isUnattendedOperatorVerifier(this, command)) return true;
+  if (!mustAsk && isUnattendedOperatorVerifier(this, command)) return true;
 
   const desc = describeVerifier(this.config.workspace, command);
   const verifierCmd = desc?.command || command;
@@ -352,7 +353,7 @@ interface RuleCheckHost {
   config: HarnessConfig;
   baseline: RuleBaseline | undefined;
   touched: () => ReturnType<ScopedRules["candidateTargets"]>;
-  approve: (command: string, origin: string, binding: string) => Promise<boolean>;
+  approve: (command: string, origin: string, binding: string) => Promise<boolean | { readonly refused: string }>;
   identity: () => string | undefined;
   onStart: (command: string) => void;
   execute: (command: string, timeoutSecs: number) => ReturnType<TestCommandExecutor>;

@@ -30,17 +30,18 @@ export interface ScopedRulesSection {
 }
 
 export class ScopedRules {
-  private startup: ReadonlySet<string> = new Set();
+  /** Each rule by source id, with the digest of the version the model was given. */
+  private startup: ReadonlyMap<string, string> = new Map();
   private readonly turnTargets = new Set<string>();
   private readonly candidate = new Set<string>();
   /** Rules in the last admitted request; undefined until one was admitted this turn. */
-  private shown: ReadonlySet<string> | undefined;
-  private projected: ReadonlySet<string> = new Set();
+  private shown: ReadonlyMap<string, string> | undefined;
+  private projected: ReadonlyMap<string, string> = new Map();
   private readonly held = new Set<string>();
   private targetsIncomplete = false;
 
-  setStartup(sourceIds: readonly string[]): void {
-    this.startup = new Set(sourceIds);
+  setStartup(sources: ReadonlyMap<string, string>): void {
+    this.startup = sources;
   }
 
   /** A new turn keeps the candidate's verification targets and drops the previous turn's prompt targets. */
@@ -79,7 +80,7 @@ export class ScopedRules {
   }
 
   private resolve(input: RuleInput, targets: readonly string[]): RulesResolution {
-    return resolveRules({ ...input, targets, admittedFirst: this.startup });
+    return resolveRules({ ...input, targets, admittedFirst: new Set(this.startup.keys()) });
   }
 
   /** The rules that apply to the paths this turn has touched, whether or not a request carried them yet. */
@@ -94,9 +95,12 @@ export class ScopedRules {
       return { text: null, omittedMandatory: [], resolution: null };
     }
     const resolution = this.resolve(input, [...this.turnTargets]);
-    const blocks = resolution.blocks.filter((block) => !this.startup.has(block.sourceId));
-    this.projected = new Set([...this.startup, ...blocks.map((block) => block.sourceId)]);
-    const scoped = resolution.entries.filter((entry) => !this.startup.has(entry.id) && resolution.selection.active.includes(entry.id));
+    const digests = new Map(resolution.entries.map((entry) => [entry.id, entry.digest]));
+    // A startup rule edited since then is shown again: the prompt still holds its earlier text.
+    const current = (id: string): boolean => this.startup.has(id) && this.startup.get(id) === digests.get(id);
+    const blocks = resolution.blocks.filter((block) => !current(block.sourceId));
+    this.projected = new Map([...this.startup, ...blocks.map((block): [string, string] => [block.sourceId, digests.get(block.sourceId) ?? ""])]);
+    const scoped = resolution.entries.filter((entry) => !current(entry.id) && resolution.selection.active.includes(entry.id));
     const cut = scoped.filter((entry) => entry.projectionStatus === "PARTIAL" || entry.projectionStatus === "OMITTED");
     const notes = cut.map((entry) => `Rules warning: ${entry.relPath} applies here but was ${entry.projectionStatus === "PARTIAL" ? "shortened" : "left out"} to fit the rules budget; read it before editing.`);
     const omittedMandatory = resolution.contextLimitReached
@@ -118,7 +122,7 @@ export class ScopedRules {
     const resolution = this.resolve(input(), [...this.turnTargets, target]);
     const unseen = resolution.entries.filter((entry) =>
       resolution.selection.active.includes(entry.id) && entry.projectionStatus !== "INACTIVE" && entry.bytes > 0
-      && !this.shown!.has(entry.id) && !this.held.has(`${entry.id}\0${entry.digest}\0${target}`));
+      && this.shown!.get(entry.id) !== entry.digest && !this.held.has(`${entry.id}\0${entry.digest}\0${target}`));
     this.note([target]);
     if (!unseen.length) return undefined;
     for (const entry of unseen) this.held.add(`${entry.id}\0${entry.digest}\0${target}`);

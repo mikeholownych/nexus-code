@@ -125,8 +125,8 @@ export interface TrustedProjectRulesResult {
   readonly blocksCertification: boolean;
   readonly warnings: readonly string[];
   readonly generation: string;
-  /** Sources whose text is in `prompt`. */
-  readonly sourceIds: readonly string[];
+  /** Sources whose text is in `prompt`, each with the digest of the version it was taken from. */
+  readonly sources: ReadonlyMap<string, string>;
 }
 
 export class RulesContextLimitError extends Error {
@@ -168,7 +168,7 @@ export function resolveTrustedProjectRules(
     blocksCertification: resolution.blocksCertification,
     warnings: resolution.warnings,
     generation: resolution.generation,
-    sourceIds: resolution.includeSourceIds,
+    sources: new Map(resolution.entries.filter((entry) => resolution.includeSourceIds.includes(entry.id)).map((entry) => [entry.id, entry.digest])),
   };
 }
 

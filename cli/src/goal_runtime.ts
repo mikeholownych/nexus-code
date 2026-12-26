@@ -17,6 +17,7 @@ import {
   type GoalEvent,
   type GoalRecord,
   type GoalReduceResult,
+  type GoalRuleCheck,
 } from "./goal_reducer.js";
 import {
   runGoalVerificationPlan,
@@ -31,6 +32,8 @@ import { checkoutRuleInventory, planCandidateRuleChecks, type RuleBaseline } fro
 import { ruleReceiptBinding, type RuleCheckPlan } from "./rules/check_plan.js";
 import { compareSerialPlan, goalCheckDefinitionDigest } from "./goal_check_evidence.js";
 import { ApprovalPolicy } from "./core/approval_policy.js";
+import { commandGate, operatorCommandRules } from "./core/verifier_check.js";
+import { SecurityManager } from "./security.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { DEFAULT_VERIFIER_TIMEOUT_SECS } from "./core/agent_support.js";
 import { operatorConfigHome } from "./config.js";
@@ -432,7 +435,7 @@ export function goalManifestDigest(record: GoalRecord, intentId: string, ledger:
   ]));
 }
 
-/** The composite proof of a sealed goal: its required checks in contract order, and the independent review when the contract demands one. */
+/** The composite proof of a sealed goal: its required checks in contract order, the checks project rules added, and the independent review when the contract demands one. */
 function goalProofEvidence(record: GoalRecord, manifestDigest: string): ProofEvidence {
   const candidate = record.candidate;
   if (!candidate) throw new Error("Goal candidate missing");
@@ -440,13 +443,20 @@ function goalProofEvidence(record: GoalRecord, manifestDigest: string): ProofEvi
   const digests = record.lastCheck?.evidenceDigests ?? [];
   const evidence = new Map(digests.length === record.contract.checks.length ? record.contract.checks.map((check, index) => [check.id, digests[index]]) : []);
   const passed = record.lastCheck?.outcome === "PASSED";
+  const required = record.contract.checks.filter((check) => check.requirement === "required");
+  // One execution that satisfies both a contract check and a rule carries both obligations.
+  const sharedWith = (rule: GoalRuleCheck) => required.find((check) => check.command === rule.command && check.cwd === ".");
+  const ruleChecks = record.lastCheck?.ruleChecks ?? [];
   return {
     goal: manifestDigest,
     // PASSED is recorded only when every required check exited 0 with both streams read to the end (goal_verification.ts).
-    checks: record.contract.checks.filter((check) => check.requirement === "required").map((check) => ({
-      id: check.id, command: redactSecrets(check.command), obligations: [check.id], status: passed ? "PASSED" : "UNKNOWN",
-      exitCode: passed ? 0 : null, evidenceSha256: evidence.get(check.id) ?? null, complete: passed,
-    })),
+    checks: [
+      ...required.map((check) => ({
+        id: check.id, command: check.command, obligations: [check.id, ...ruleChecks.filter((rule) => sharedWith(rule) === check).map((rule) => rule.checkId)],
+        evidenceSha256: evidence.get(check.id) ?? null,
+      })),
+      ...ruleChecks.filter((rule) => !sharedWith(rule)).map((rule) => ({ id: rule.checkId, command: rule.command, obligations: [rule.checkId], evidenceSha256: rule.evidenceSha256 })),
+    ].map((check) => ({ ...check, command: redactSecrets(check.command), status: passed ? "PASSED" as const : "UNKNOWN" as const, exitCode: passed ? 0 : null, complete: passed })),
     reviews: record.contract.review.independentRequired ? [{
       role: "independent",
       state: record.review.state === "PASSED" || record.review.state === "FAILED" ? record.review.state : "PENDING",
@@ -816,11 +826,14 @@ class GoalWiringExecutor implements WorkUnitExecutor {
     const rules = this.planRules();
     const operatorCommands = new Set(checks.filter((check) => check.requirement === "required" && check.cwd === ".").map((check) => check.command));
     const extra = rules.checks.filter((check) => !operatorCommands.has(check.command));
+    // A command rule or managed policy that forbids a command, or asks about it in every mode, applies to rule checks as well.
+    const policy = extra.length ? new SecurityManager(this.options.workspace).getEffectivePolicy() : undefined;
+    const barred = policy && extra.map((check) => commandGate(policy, operatorCommandRules(), check.command)).find((gate) => gate.decision !== "none")?.message;
     const refusal = rules.problems.length
       ? { kind: rules.problems[0].code, detail: rules.problems.slice(0, 4).map((problem) => problem.detail).join("; ") }
       : extra.length && this.ruleCommandsNeedDecision()
         ? { kind: "RULE_CHECK_UNAPPROVED", detail: `project rules require ${extra.map((check) => `'${check.command}' (${check.sources.join(", ")})`).join(", ")}; start the goal with --verify for each` }
-        : undefined;
+        : barred ? { kind: "RULE_CHECK_UNAPPROVED", detail: barred } : undefined;
     if (refusal) {
       const refused = this.runtime.apply({ type: "record_check_result", planDigest: contract.planDigest, candidateId: candidate.candidateId, outcome: "INCOMPLETE", evidenceDigests: [], failureKind: refusal.kind });
       this.runtime.recordActiveTime((this.options.now ?? Date.now)() - started);
@@ -868,6 +881,11 @@ class GoalWiringExecutor implements WorkUnitExecutor {
       failureKind = plan.plan.verdict === "PASSED" ? "RULE_PLAN_CHANGED" : failure ?? (outcome === "FAILED" ? "PRODUCT_FAILURE" : "EVIDENCE_INCOMPLETE");
       if (!failureKind) failureKind = "EVIDENCE_INCOMPLETE";
     }
+    const ruleChecks = rules.checks.flatMap((rule): GoalRuleCheck[] => {
+      const definition = checks.find((check) => check.command === rule.command && check.cwd === "." && check.requirement === "required");
+      const evidence = plan.entries.find((entry) => entry.checkId === definition?.id)?.result?.evidence;
+      return evidence ? [{ checkId: rule.checkId, command: rule.command, evidenceSha256: sha256(JSON.stringify(evidence)) }] : [];
+    });
     const recorded = this.runtime.apply({
       type: "record_check_result",
       planDigest: contract.planDigest,
@@ -875,11 +893,9 @@ class GoalWiringExecutor implements WorkUnitExecutor {
       outcome,
       evidenceDigests,
       failureKind,
-      ...(outcome === "PASSED" && rules.requiresProof ? { rules: ruleReceiptBinding(rules, rules.checks.flatMap((rule) => {
-        const definition = checks.find((check) => check.command === rule.command && check.cwd === "." && check.requirement === "required");
-        const evidence = plan.entries.find((entry) => entry.checkId === definition?.id)?.result?.evidence;
-        return evidence ? [{ checkId: rule.checkId, outputSha256: sha256(JSON.stringify(evidence)) }] : [];
-      })) } : {}),
+      ...(outcome === "PASSED" && rules.requiresProof ? {
+        rules: ruleReceiptBinding(rules, ruleChecks.map((check) => ({ checkId: check.checkId, outputSha256: check.evidenceSha256 }))), ruleChecks,
+      } : {}),
     });
     this.runtime.recordActiveTime((this.options.now ?? Date.now)() - started);
     if (!recorded.accepted) return failedResult(unit.title, `GOAL1 journal refused check evidence: ${recorded.reason ?? "unknown"}`);

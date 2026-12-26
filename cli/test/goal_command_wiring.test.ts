@@ -20,6 +20,7 @@ import { verificationMaterialDigest } from "../src/core/operation_verification_m
 import { TeamOrchestrator } from "../src/team.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { createLedger } from "../src/core/objective.js";
+import { authenticatedProof } from "../src/worktrunk/verification.js";
 import { admitVerifiedGoal, captureGoalSnapshot, currentGoalReceipt } from "../src/goal_runtime.js";
 import {
   normalizeGoalDiagnosticText,
@@ -543,6 +544,8 @@ test("RULES3 goal: a rule's check runs after the operator's checks and its proof
     assert.equal(result.status, "COMPLETE", result.reason);
     assert.deepEqual(requests, ["npm test", "npm run lint"]);
     const record = f.store.loadGoalJournal(result.id)!;
+    const proof = () => authenticatedProof(f.workspace)?.checks.map((check) => [check.command, check.obligations.length]);
+    assert.deepEqual(proof(), [["npm test", 1], ["npm run lint", 1]], "the proof lists the check only the rule asked for");
     assert.match(record.lastCheck?.rules ?? "", /^rules-v1:test:/);
     assert.equal(currentGoalReceipt(f.workspace, record, result.ledger), true);
     const forged = structuredClone(record);
@@ -580,6 +583,35 @@ test("RULES3 goal: a failing or unapproved rule check never reaches review or a 
   }
 });
 
+test("RULES3 goal: a command rule that forbids or asks about a rule's command stops it in auto mode", async () => {
+  const previousHome = process.env.HOME;
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-goal-home-")));
+  const file = path.join(home, ".config/nexus/command_rules.json");
+  process.env.HOME = home;
+  try {
+    for (const decision of ["forbidden", "prompt"]) {
+      const f = wiringFixture();
+      try {
+        addGoalRule(f.workspace);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, JSON.stringify({ version: 1, rules: [{ prefix: ["npm", "run", "lint"], decision, match: ["npm run lint"] }] }));
+        const requests: string[] = [];
+        const { executor } = wiringExecutor(f.workspace);
+        const result = await new GoalOrchestrator({ ...f.config, approvalMode: "auto" }, orchestratorOptions(f, executor, async (request) => {
+          requests.push(request.command);
+          return commandResult(nodeReport(1), 0);
+        })).start("Change the base file", { verify: ["npm test"], maxTurns: 1 });
+        assert.notEqual(result.status, "COMPLETE");
+        assert.deepEqual(requests, []);
+        assert.equal(f.store.loadGoalJournal(result.id)!.lastCheck?.failureKind, "RULE_CHECK_UNAPPROVED");
+      } finally { f.cleanup(); }
+    }
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME; else process.env.HOME = previousHome;
+    fs.rmSync(home, { recursive: true, force: true });
+  }
+});
+
 test("RULES3 goal: naming the rule's command with --verify is the operator's approval, and removing the rule blocks", async () => {
   for (const removeRule of [false, true]) {
     const f = wiringFixture();
@@ -598,6 +630,7 @@ test("RULES3 goal: naming the rule's command with --verify is the operator's app
       } else {
         assert.equal(result.status, "COMPLETE", result.reason);
         assert.deepEqual(requests, ["npm test", "npm run lint"], "one run answers both");
+        assert.deepEqual(authenticatedProof(f.workspace)?.checks.map((check) => [check.command, check.obligations.length]), [["npm test", 1], ["npm run lint", 2]]);
       }
     } finally { f.cleanup(); }
   }
