@@ -10,10 +10,11 @@ import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { MAX_SKILL_MATCHES, oneLine } from "../skills.js";
 import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
-import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
+import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand, type TestRunResult } from "../tester.js";
+import { proofChecks } from "./composite_proof.js";
 import { TOOL_GROUPS } from "./tool_groups.js";
 import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, describeVerifierDefinitionChange, unclassifiedTestImportChange, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
-import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
+import { VerificationEvidence, TypecheckEvidence, type RuleCheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
 import { canonicalJson } from "./hash_chain.js";
@@ -252,6 +253,7 @@ export function setupSpineHandlersImpl(this: any): void {
       ? this.worktreeManager.bindingHasChanges(this.activeWorktree)
       : false;
     let verifierSucceeded = false;
+    let verifierRun: TestRunResult | undefined;
     let hasExecuted = false;
     // The linked worktree's state before the verifier runs: a receipt covers that state only.
     let verificationStateBefore: ReturnType<typeof captureVerificationState>;
@@ -412,7 +414,7 @@ export function setupSpineHandlersImpl(this: any): void {
           const verifierStartedAt = Date.now();
           const testRes = await runTestSuiteWithExecutor(
             this.config.workspace,
-            (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs }),
+            (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs, capture_streams: true }),
             verifierCommand
           );
           if (testRes.cancelled || testRes.evidenceMissing) {
@@ -631,6 +633,7 @@ export function setupSpineHandlersImpl(this: any): void {
             };
           }
           verifierSucceeded = true;
+          verifierRun = testRes;
           if (this.activeWorktree && !configured) {
             console.log(
               pc.yellow(
@@ -651,6 +654,7 @@ export function setupSpineHandlersImpl(this: any): void {
     // Checks that project rules require for what this work changed. They are due whatever verifier ran, and also when
     // the repository has none; a refusal here leaves the change unverified.
     let ruleReceipt: string | undefined;
+    let ruleEvidence: RuleCheckEvidence | undefined;
     if (
       (this.hasPendingModifications || worktreeHasChanges || this.configuredVerifierGatesCompletion()) &&
       !this.config.dryRun && !this.config.diagnosticRun && !this.config.operationVerificationOwned && !this.isReadOnly()
@@ -666,6 +670,7 @@ export function setupSpineHandlersImpl(this: any): void {
       }
       if (!rules.ok) return { success: false, output: "", error: rules.error };
       ruleReceipt = rules.binding;
+      ruleEvidence = rules.evidence;
     }
 
     // The obligation is discharged only by a passing run of the selected verifier (never by command text).
@@ -699,6 +704,10 @@ export function setupSpineHandlersImpl(this: any): void {
       verifier: this.verificationEvidence?.command || this.config.authoritativeVerifierCommand?.trim() || "verifier",
       before: verificationStateBefore,
       ...(ruleReceipt ? { rules: ruleReceipt } : {}),
+      ...(verifierRun ? { proof: {
+        goal: null, reviews: [],
+        checks: proofChecks({ command: verifierRun.command, status: "PASSED", exitCode: verifierRun.exitCode ?? null, evidenceSha256: verifierRun.streams?.sha256 ?? null, complete: verifierRun.streams?.complete === true }, ruleEvidence),
+      } } : {}),
     });
     if (this.activeWorktree) {
       const canValidate =

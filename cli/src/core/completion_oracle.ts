@@ -364,12 +364,13 @@ export async function runRuleChecksImpl(this: any, verifierPass?: { command: str
     replan: plan,
     run: async (command) => {
       this.activity("verifying", { tool: command });
-      const run = await runTestSuiteWithExecutor(this.config.workspace, (c) => this.bridge.executeTool("run_command", { command: c, timeout_secs: deadlineSecs }), command);
+      const run = await runTestSuiteWithExecutor(this.config.workspace, (c) => this.bridge.executeTool("run_command", { command: c, timeout_secs: deadlineSecs, capture_streams: true }), command);
       const output = run.rawOutput || "";
       this.turnVerifierRuns.push({ command, phase: "completion", passed: run.success });
       return {
         success: run.success, output: run.success ? output : foldVoluminousOutput(output), exitCode: run.exitCode, timedOut: run.timedOut,
         cancelled: run.cancelled, evidenceMissing: run.evidenceMissing,
+        complete: run.streams?.complete === true, ...(run.streams ? { outputSha256: run.streams.sha256 } : {}),
         executed: inferGoalCheckKind(command) !== "test" || hasExecutedTests(output),
       };
     },

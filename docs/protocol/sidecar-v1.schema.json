@@ -554,6 +554,7 @@
         "key_unavailable",
         "match",
         "not_a_worktree",
+        "proof_invalid",
         "registry_unreadable",
         "rules_proof_missing",
         "rules_stale",
@@ -1363,6 +1364,7 @@
       "type": "object",
       "properties": {
         "checks": {
+          "description": "`complete`: every output byte was read. `reused`: the verifier's own run on this candidate answers this check.",
           "type": "array",
           "items": {
             "type": "object",
@@ -1373,11 +1375,17 @@
               "command": {
                 "type": "string"
               },
+              "complete": {
+                "type": "boolean"
+              },
               "exitCode": {
                 "type": "number"
               },
               "outputSha256": {
                 "type": "string"
+              },
+              "reused": {
+                "const": true
               },
               "status": {
                 "enum": [

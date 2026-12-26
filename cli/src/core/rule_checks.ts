@@ -80,10 +80,14 @@ export function planCandidateRuleChecks(input: {
 export interface RuleCheckRun {
   readonly success: boolean;
   readonly output: string;
+  /** Digest of the complete output, when `output` is shortened. */
+  readonly outputSha256?: string;
   readonly exitCode?: number | null;
   readonly timedOut?: boolean;
   readonly cancelled?: boolean;
   readonly evidenceMissing?: boolean;
+  /** Every output byte was read. A pass whose output was cut is not evidence. */
+  readonly complete: boolean;
   /** False when a test command ran and executed no test. */
   readonly executed: boolean;
 }
@@ -117,7 +121,7 @@ export async function runRuleCheckPlan(plan: RuleCheckPlan, io: {
   for (const check of plan.checks) {
     const named = `${check.command} (required by ${check.sources.join(", ")})`;
     const done = io.alreadyPassed?.(check.command);
-    if (done) { checks.push({ checkId: check.checkId, command: check.command, status: "PASSED", outputSha256: done }); continue; }
+    if (done) { checks.push({ checkId: check.checkId, command: check.command, status: "PASSED", outputSha256: done, reused: true }); continue; }
     if (!await io.approve(check.command, `Markdown rule check for the ${plan.stage} stage, required by ${check.sources.join(", ")}`, `${plan.inventoryDigest}\n${check.checkId}`)) {
       checks.push({ checkId: check.checkId, command: check.command, status: "UNAPPROVED" });
       return stop("RULE_CHECK_UNAPPROVED", `RULE_CHECK_UNAPPROVED: a project rule requires a command that was not approved: ${named}. The work is not verified.`);
@@ -129,7 +133,8 @@ export async function runRuleCheckPlan(plan: RuleCheckPlan, io: {
       return stop("RULE_CHECK_FAILED", `A check required by project rules did not finish (${run.cancelled ? "cancelled" : "malformed evidence"}): ${named}.`);
     }
     const passed = run.success && run.executed;
-    checks.push({ checkId: check.checkId, command: check.command, status: passed ? "PASSED" : run.timedOut ? "TIMED_OUT" : "FAILED", ...(typeof run.exitCode === "number" ? { exitCode: run.exitCode } : {}), outputSha256: digest(run.output) });
+    checks.push({ checkId: check.checkId, command: check.command, status: passed ? "PASSED" : run.timedOut ? "TIMED_OUT" : "FAILED", ...(typeof run.exitCode === "number" ? { exitCode: run.exitCode } : {}), outputSha256: run.outputSha256 ?? digest(run.output), complete: run.complete });
+    if (passed && !run.complete) return stop("RULE_CHECK_FAILED", `RULE_CHECK_FAILED: the output of a check required by project rules is incomplete, so its pass proves nothing: ${named}.`);
     if (!passed) {
       const why = run.timedOut ? "timed out" : run.success ? "ran no tests" : "failed";
       return { ok: false, error: `RULE_CHECK_FAILED: a check required by project rules ${why}: ${named}.\n${run.output}\nFix the cause, then call task_completed again.`, evidence: { stage: plan.stage, status: "FAILED", reason: "RULE_CHECK_FAILED", inventorySha256: plan.inventoryDigest, checks } };

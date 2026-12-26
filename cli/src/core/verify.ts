@@ -49,6 +49,14 @@ import {
 import { classifyTestEdit } from "./regression_obligations.js";
 import { NOT_RUN_REVIEW, reviewEvidence, type CompletedReview } from "./verify_review.js";
 import type { TypecheckEvidence, VerificationEvidence } from "./turn.js";
+import { operatorConfigHome } from "../config.js";
+import { loadRulesConfig, RulesConfigError } from "../rules/config.js";
+import { planRuleChecks, readRuleInventory, type CertificationStage, type RuleInventory } from "../rules/check_plan.js";
+import { authenticatedProof } from "../worktrunk/verification.js";
+import { proofWorkspace } from "../worktrunk/proof_store.js";
+import { normalizedProofDigest, proofChecks, proofDigest, proofProblem, type CompositeProof } from "./composite_proof.js";
+import { inferGoalCheckKind } from "../goal_runtime.js";
+import { runRuleCheckPlan } from "./rule_checks.js";
 import { captureTypecheckBaseline, collectTypecheckEvidence, typecheckNotApplicable, typecheckProjectKey, worstTypecheckBlock } from "./typecheck_evidence.js";
 import { outcomeFromEvidence } from "./verification_outcome.js";
 
@@ -80,10 +88,20 @@ export interface VerifyOperatorContext {
   testFileLimit?: number;
   /** Confine every process started on repository content. Absent: use `auto`; `none` is an explicit trusted-input opt-out. */
   sandbox?: VerifySandboxRequest;
+  /** Run the rest of the interactive gate too (`--ci`). */
+  ci?: VerifyCiRequest;
   /** Aborted to interrupt: acted on between child processes. */
   signal?: AbortSignal;
   /** Progress lines for a person (never part of the result). */
   onProgress?: (message: string) => void;
+}
+
+export interface VerifyCiRequest {
+  stage: CertificationStage;
+  /** Approve every command a Markdown rule requires for this change. */
+  approveRuleChecks: boolean;
+  /** An accepted review is mandatory even when no earlier receipt of this branch had one. */
+  requireReview: boolean;
 }
 
 /** Sandbox policy. `auto` is the default; `none` is an explicit operator opt-out. */
@@ -429,7 +447,7 @@ export const VERIFY_MAX_GUARD_FINDINGS = 1000;
 /** Largest verification file whose text the guard reads to classify an edit. */
 export const VERIFY_MAX_GUARD_FILE_BYTES = MAX_TEST_BYTES;
 /** Reasons that say the head was run and did not pass. They outrank a guard finding: "it fails" is reported before "a person must decide". */
-const HEAD_RUN_FAILURES: readonly VerifyReason[] = ["VERIFIER_FAILED", "VERIFIER_TIMED_OUT", "TYPECHECK_FAILED", "TYPECHECK_TIMED_OUT", "TYPECHECK_UNAVAILABLE"];
+const HEAD_RUN_FAILURES: readonly VerifyReason[] = ["VERIFIER_FAILED", "VERIFIER_TIMED_OUT", "TYPECHECK_FAILED", "TYPECHECK_TIMED_OUT", "TYPECHECK_UNAVAILABLE", "RULE_CHECK_FAILED"];
 const WORKING_TREE = "(working tree)";
 /** Variables that can change the verdict or what the verifier sees: their NAMES are recorded when set. */
 export const VERIFY_RECORDED_ENVIRONMENT: readonly string[] = ["NEXUS_TRUST_WORKSPACE", "NEXUS_TYPECHECK", "NEXUS_VERIFIER_TIMEOUT_SECS", "NEXUS_VERIFIER_ENV_PASSTHROUGH"];
@@ -990,6 +1008,16 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
       // An unusual layout cannot be named; the checkout itself is still masked.
     }
 
+    const stageWorkingTree = (index: Record<string, string>): string => {
+      const born = run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).status === 0;
+      if (born) must(["read-tree", "HEAD"], { env: index });
+      // `git add` fails when a pathspec names an ignored path, even to exclude it. Its tracked files are put back instead.
+      const ignored = run(["check-ignore", "-q", "--no-index", ".nexus"]).status === 0;
+      must(["add", "-A", "--", ":/", ...(ignored ? [] : [":(top,exclude).nexus"])], { env: index, timeoutMs: GIT_TREE_TIMEOUT_MS });
+      if (ignored && born) must(["reset", "-q", "HEAD", "--", ":(top).nexus"], { env: index });
+      return must(["write-tree"], { env: index });
+    };
+
     await checkpoint();
     let headTree: string;
     const headIndex = { GIT_INDEX_FILE: path.join(scratch, "head.index") };
@@ -1008,9 +1036,7 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
         } catch { /* deleted in the working tree */ }
         if (bytes > VERIFY_MAX_TREE_BYTES) throw new Stop("TREE_LIMIT_EXCEEDED", `the working tree's files that are not ignored are larger than ${VERIFY_MAX_TREE_BYTES} bytes`);
       }
-      if (run(["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]).status === 0) must(["read-tree", "HEAD"], { env: headIndex });
-      must(["add", "-A", "--", ":/", ":(top,exclude).nexus"], { env: headIndex, timeoutMs: GIT_TREE_TIMEOUT_MS });
-      headTree = must(["write-tree"], { env: headIndex });
+      headTree = stageWorkingTree(headIndex);
     }
     doc.base = { ref: baseRef, commit: base.commit, tree: base.tree, workingTree: false };
     doc.head = headCommit
@@ -1053,6 +1079,9 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
     doc.linkedDependencyDirs = linkDependencyDirs(worktree, [baseDir, headDir]);
     // Read now, before any repository code runs in these trees.
     doc.guard = classifyVerificationEdits(baseDir, headDir, changed, new Set(approvedEdits));
+    // The rules of a working tree are the ones on disk, ignored files included; a commit has only what it holds.
+    const headRules = headCommit ? headDir : worktree;
+    const ruleInventories = operator.ci ? { base: treeRules(baseDir), head: treeRules(headRules) } : undefined;
     await checkpoint();
 
     // ---- The verifier: the operator's, or the one the BASE tree defines. The head never chooses it. ----
@@ -1466,6 +1495,72 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
       doc.typecheck.detail = `a type-check project of the base tree is not in the head, so it was not run: ${typecheckMissing.slice(0, 4).join(", ")}`;
       return conclude("UNVERIFIED", "TYPECHECK_NOT_RUN", `the verifier passed (${derived.outcome} by tests alone), but type-checking is enforced and the head no longer has a project the base tree has (${typecheckMissing.slice(0, 4).join(", ")}), so no type-check evidence exists for it. If the project was removed on purpose, say so with NEXUS_TYPECHECK=off`);
     }
+    if (operator.ci && ruleInventories && (derived.reason === undefined || derived.reason === "REGRESSION_FREE")) {
+      const ci = operator.ci;
+      const home = operatorConfigHome();
+      const candidate = { head: headCommit?.commit ?? must(["rev-parse", "--verify", "HEAD^{commit}"]), tree: headTree };
+      doc.ci = { stage: ci.stage, ruleApproval: ci.approveRuleChecks ? "operator" : "none", review: "NOT_REQUIRED" };
+
+      // A rule edit the operator read and approved is judged by the rule as edited, and caps the verdict like any other.
+      const approvedRules = ruleInventories.base.requirements.filter((rule) => approvedEdits.includes(rule.source));
+      const planFrom = (current: RuleInventory) => planRuleChecks({
+        stage: ci.stage, current, targets: changed, targetsComplete: true,
+        baseline: { ...ruleInventories.base, requirements: ruleInventories.base.requirements.filter((rule) => !approvedRules.includes(rule)) },
+      });
+      const rulesDir = path.join(scratch, "head-rules");
+      materialise(headTree, rulesDir, "head", headIndex, true);
+      linkDependencyDirs(worktree, [rulesDir], doc.linkedDependencyDirs);
+      const rulesIndex = { GIT_INDEX_FILE: path.join(scratch, "rules.index") };
+      const plan = planFrom(ruleInventories.head);
+      const rules = await runRuleCheckPlan(plan, {
+        approve: async () => ci.approveRuleChecks,
+        alreadyPassed: (line) => line === command ? evidence.outputSha256 : undefined,
+        identity: () => {
+          must(["read-tree", headTree], { env: rulesIndex });
+          must(["-C", rulesDir, "--work-tree", rulesDir, "add", "-A"], { env: rulesIndex, timeoutMs: GIT_TREE_TIMEOUT_MS });
+          return must(["write-tree"], { env: rulesIndex });
+        },
+        replan: () => planFrom(headCommit ? ruleInventories.head : treeRules(headRules)),
+        run: async (line) => {
+          await checkpoint();
+          progress(`running ${line} (required by project rules${box ? `, in the ${box.engine} sandbox` : ""})`);
+          const ran = shell(line, rulesDir, timeoutSecs * 1000);
+          await checkpoint();
+          return { success: ran.success, output: ran.output, exitCode: ran.exitCode, timedOut: ran.timedOut, complete: !ran.truncated, executed: inferGoalCheckKind(line) !== "test" || hasExecutedTests(ran.output) };
+        },
+      });
+      if (rules.evidence) doc.ci.ruleChecks = { ...rules.evidence, checks: rules.evidence.checks.map((check) => ({ ...check, command: safeTerminal(check.command) })) };
+      if (!rules.ok) {
+        const code = rules.evidence?.reason;
+        const reason = code === "RULE_CANDIDATE_CHANGED" ? "CANDIDATE_CHANGED" : code === "RULE_TARGETS_INCOMPLETE" || code === undefined ? "RULE_INVENTORY_INCOMPLETE" : code;
+        return conclude(reason === "RULE_CHECK_FAILED" ? "NOT_ESTABLISHED" : "UNVERIFIED", reason, rules.error);
+      }
+      if (!headCommit && stageWorkingTree({ GIT_INDEX_FILE: path.join(scratch, "recheck.index") }) !== headTree) {
+        return conclude("UNVERIFIED", "CANDIDATE_CHANGED", "the working tree changed while it was verified, so the result covers no state you still have; run it again");
+      }
+
+      // Review evidence is only ever this machine's own: a receipt its key authenticates for exactly this candidate.
+      const earlier = authenticatedProof(worktree, undefined, home);
+      const mandatory = ci.requireReview || Boolean(earlier?.reviews.length);
+      const reviewed = mandatory ? authenticatedProof(worktree, candidate, home) : undefined;
+      if (mandatory && !reviewed?.reviews.length) {
+        doc.ci.review = "UNAVAILABLE";
+        return conclude("UNVERIFIED", "REVIEW_EVIDENCE_UNAVAILABLE", `an accepted review of this change is mandatory (${ci.requireReview ? "--require-review" : "earlier work on this branch was sealed with one"}), and this machine holds no authenticated receipt with one for commit ${candidate.head.slice(0, 12)} and tree ${candidate.tree.slice(0, 12)}. Review it where the receipt key lives, or run this command there`);
+      }
+      if (reviewed) doc.ci.review = "ACCEPTED";
+      const proof: CompositeProof = {
+        version: 1, workspace: proofWorkspace(gitCommonDir ?? worktree), ...candidate, rules: rules.binding ?? null, goal: reviewed?.goal ?? null,
+        checks: proofChecks({ command, status: "PASSED", exitCode: headRun.exitCode, evidenceSha256: sha256(headRun.output), complete: !headRun.truncated }, rules.evidence),
+        reviews: reviewed?.reviews ?? [],
+      };
+      const gap = proofProblem(proof, candidate);
+      if (gap) return conclude("NOT_ESTABLISHED", "VERIFIER_FAILED", `the evidence does not add up to a complete proof: ${gap}`);
+      Object.assign(doc.ci, { proof, proofDigest: proofDigest(proof), normalizedProofSha256: normalizedProofDigest(proof) });
+      const edited = approvedRules.filter((rule) => ruleInventories.head.requirements.find((now) => now.sourceId === rule.sourceId)?.digest !== rule.digest);
+      if (derived.reason === undefined && edited.length) {
+        return conclude("REGRESSION_FREE", "REGRESSION_FREE", `Tests pass, but the change edits the rules that say how it is verified (${edited.map((rule) => rule.source).join(", ")}). The approval given with --approve-verification-edit lets the result be reported; it does not make the change verified.`);
+      }
+    }
     return conclude(derived.outcome, derived.reason, derived.detail);
   } catch (error) {
     if (error instanceof VerifyUsageError || error instanceof VerifyInterrupted) throw error;
@@ -1474,6 +1569,17 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
     return finish("UNVERIFIED", "INTERNAL_ERROR", `nexus verify could not finish, so nothing was established: ${formatDiagnosticForOutput(error)}`);
   } finally {
     if (scratch) removeScratch(scratch);
+  }
+}
+
+/** The rules one tree sets for itself. Reading them runs nothing, so folder trust is not asked: every command still needs approval. */
+function treeRules(directory: string): RuleInventory {
+  const homeDir = operatorConfigHome();
+  try {
+    return readRuleInventory({ workspace: directory, homeDir, trusted: true, config: loadRulesConfig({ workspace: directory, homeDir, trustedWorkspace: true }) });
+  } catch (error) {
+    if (error instanceof RulesConfigError) throw new Stop("RULE_INVENTORY_INCOMPLETE", error.message);
+    throw error;
   }
 }
 
@@ -1535,6 +1641,13 @@ export function renderVerifyText(result: VerifyJsonResult): string {
     row("review", `${result.review.verdict ?? "UNKNOWN"}: ${result.review.suspectedDefects.length} suspected defect(s), ${result.review.scopeViolations.length} scope violation(s), ${result.review.unprovenCriteria.length} unproven criterion/criteria`);
     for (const finding of result.review.suspectedDefects.slice(0, 5)) row("", `${finding.path ? `${finding.path}: ` : ""}${finding.description}`);
     for (const unproven of result.review.unprovenCriteria.slice(0, 5)) row("", `unproven: ${unproven}`);
+  }
+  if (result.ci) {
+    const checks = result.ci.ruleChecks?.checks ?? [];
+    row("rule checks", `${result.ci.ruleChecks?.status ?? "none required"} (stage ${result.ci.stage})`);
+    for (const check of checks) row("", `${check.status}: ${check.command}`);
+    row("review gate", { NOT_REQUIRED: "no accepted review is mandatory", ACCEPTED: "an authenticated accepted review covers this candidate", UNAVAILABLE: "a mandatory review has no authenticated evidence here" }[result.ci.review]);
+    if (result.ci.proofDigest) row("proof", result.ci.proofDigest);
   }
   const notRun = [result.typecheck.status === "NOT_RUN" ? "type-check" : "", result.guard.status === "NOT_RUN" ? "verification-file guard" : "", result.review.status === "NOT_RUN" ? "review" : ""].filter(Boolean);
   if (notRun.length) row("not run", notRun.join(", "));

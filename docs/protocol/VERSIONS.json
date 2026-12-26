@@ -161,7 +161,7 @@
   },
   {
     "protocol": 1,
-    "schemaSha256": "eca70bedf5952b282bd87aa15e4bad6e93dd47df2972dcd9689bad6b25f6c39a",
-    "note": "Add the optional negotiated rules and memory counts on session.state (capabilities rules.summary and memory_v1) and the gate reasons hunk_feedback_open, rules_proof_missing and rules_stale. Additive, so the version stays 1: a client treats a reason it does not know as not verified."
+    "schemaSha256": "c76297916bff14ad9b863dd460d2a8b8122fef21edd2271940daca538c33be33",
+    "note": "Add the optional negotiated rules and memory counts on session.state (capabilities rules.summary and memory_v1) and the gate reasons hunk_feedback_open, rules_proof_missing, rules_stale and proof_invalid. Additive, so the version stays 1: a client treats a reason it does not know as not verified."
   }
 ]

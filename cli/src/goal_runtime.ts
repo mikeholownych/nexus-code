@@ -24,7 +24,9 @@ import {
   type GoalRunCommandRequest,
   type GoalVerificationPlanContext,
 } from "./goal_verification.js";
-import { captureVerificationState, goalReceiptDigest, recordGoalReceiptUnderSealGuard, rulesProblem } from "./worktrunk/verification.js";
+import { proofCandidate } from "./core/composite_proof.js";
+import { redactSecrets } from "./ui.js";
+import { captureVerificationState, goalReceiptDigest, recordGoalReceiptUnderSealGuard, rulesProblem, type ProofEvidence } from "./worktrunk/verification.js";
 import { checkoutRuleInventory, planCandidateRuleChecks, type RuleBaseline } from "./core/rule_checks.js";
 import { ruleReceiptBinding, type RuleCheckPlan } from "./rules/check_plan.js";
 import { compareSerialPlan, goalCheckDefinitionDigest } from "./goal_check_evidence.js";
@@ -430,6 +432,30 @@ export function goalManifestDigest(record: GoalRecord, intentId: string, ledger:
   ]));
 }
 
+/** The composite proof of a sealed goal: its required checks in contract order, and the independent review when the contract demands one. */
+function goalProofEvidence(record: GoalRecord, manifestDigest: string): ProofEvidence {
+  const candidate = record.candidate;
+  if (!candidate) throw new Error("Goal candidate missing");
+  // One digest per contract check, in contract order; a missing one leaves the order unknown and the proof incomplete.
+  const digests = record.lastCheck?.evidenceDigests ?? [];
+  const evidence = new Map(digests.length === record.contract.checks.length ? record.contract.checks.map((check, index) => [check.id, digests[index]]) : []);
+  const passed = record.lastCheck?.outcome === "PASSED";
+  return {
+    goal: manifestDigest,
+    // PASSED is recorded only when every required check exited 0 with both streams read to the end (goal_verification.ts).
+    checks: record.contract.checks.filter((check) => check.requirement === "required").map((check) => ({
+      id: check.id, command: redactSecrets(check.command), obligations: [check.id], status: passed ? "PASSED" : "UNKNOWN",
+      exitCode: passed ? 0 : null, evidenceSha256: evidence.get(check.id) ?? null, complete: passed,
+    })),
+    reviews: record.contract.review.independentRequired ? [{
+      role: "independent",
+      state: record.review.state === "PASSED" || record.review.state === "FAILED" ? record.review.state : "PENDING",
+      candidate: record.review.candidateId === candidate.candidateId ? proofCandidate(candidate.head, candidate.tree) : "another-candidate",
+      verdictSha256: record.review.verdictDigest, decisionId: record.review.decisionId,
+    }] : [],
+  };
+}
+
 /** Historical settlement and current authenticated freshness are independent. */
 export function currentGoalReceipt(workspace: string, record: GoalRecord, suppliedLedger?: ObjectiveLedger): boolean {
   return authenticatedGoalReceipt(workspace, record, suppliedLedger, false);
@@ -509,7 +535,7 @@ function finalizeVerifiedGoalUnderGuard(
   const verifier = `goal-v1:${manifestDigest}`;
   const receiptDigest = record.seal
     ? goalReceiptDigest(workspace, verifier, expected)
-    : recordGoalReceiptUnderSealGuard(workspace, verifier, expected, operatorConfigHome(), rules);
+    : recordGoalReceiptUnderSealGuard(workspace, verifier, expected, operatorConfigHome(), rules, goalProofEvidence(record, manifestDigest));
   if (!receiptDigest) return { sealed: false, reason: "GOAL_RECEIPT_UNAVAILABLE" };
   const committed = reduceGoalEvent(prepared.record, {
     type: "commit_seal",
