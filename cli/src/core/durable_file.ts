@@ -148,39 +148,47 @@ export function writePrivateFile(
 ): void {
   const dir = path.dirname(target);
   ensurePrivateDir(dir);
-  const mode = options?.mode ?? 0o600;
-  const isDurable = options?.durable ?? false;
-  const sync = isDurable || syncDepth > 0;
-
   const temp = `${target}.${randomUUID()}.tmp`;
+  writePrivateFileUsingTemp(target, temp, data, options);
+}
+
+/** Publish through a newly created sibling. Exposed for deterministic collision tests. */
+export function writePrivateFileUsingTemp(
+  target: string, temp: string, data: string | NodeJS.ArrayBufferView, options?: WritePrivateFileOptions
+): void {
+  const dir = path.dirname(target);
+  if (path.resolve(path.dirname(temp)) !== path.resolve(dir) || path.resolve(temp) === path.resolve(target)) {
+    throw new Error("Private temporary file must be a distinct sibling");
+  }
+  const mode = options?.mode ?? 0o600;
+  const sync = (options?.durable ?? false) || syncDepth > 0;
   let fd: number | undefined;
+  let identity: fs.Stats | undefined;
+  let published = false;
   try {
-    fd = fs.openSync(temp, "w", mode);
-    try {
-      fs.chmodSync(temp, mode);
-    } catch {}
+    fd = fs.openSync(temp, "wx", mode);
+    identity = fs.fstatSync(fd);
+    if (process.platform !== "win32") fs.fchmodSync(fd, mode);
     const bytes = typeof data === "string"
       ? Buffer.from(data, options?.encoding ?? "utf8")
       : Buffer.from(data.buffer, data.byteOffset, data.byteLength);
     writeFully(fd, bytes, "Could not write the complete private file before rename.");
     if (sync) fs.fsyncSync(fd);
-    fs.closeSync(fd);
+    const closing = fd;
     fd = undefined;
+    fs.closeSync(closing);
     fs.renameSync(temp, target);
-    try {
-      fs.chmodSync(target, mode);
-    } catch {}
+    published = true;
     if (sync) fsyncDirectory(dir);
-  } catch (err) {
-    if (fd !== undefined) {
-      try {
-        fs.closeSync(fd);
-      } catch {}
-    }
+  } finally {
     try {
-      if (fs.existsSync(temp)) fs.unlinkSync(temp);
-    } catch {}
-    throw err;
+      if (fd !== undefined) fs.closeSync(fd);
+    } finally {
+      if (identity && !published) {
+        const current = fs.lstatSync(temp, { throwIfNoEntry: false });
+        if (current && current.dev === identity.dev && current.ino === identity.ino) fs.unlinkSync(temp);
+      }
+    }
   }
 }
 

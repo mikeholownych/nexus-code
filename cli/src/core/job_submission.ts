@@ -7,7 +7,7 @@ import { normalizeTrustedDeliverableFiles } from "../config.js";
 import { verifierProblem } from "./verifier_check.js";
 import { validateOperationSpec } from "../operation_cli.js";
 import { chooseJobIds, specDigest, submissionProblem, unattendedSpec } from "./job_runner.js";
-import { parseJobSubmission, RunnerStoreError, type JobBudgets, type JobOrigin, type JobPolicy, type JobProvider, type JobSubmission } from "./runner_store.js";
+import { assertJobRecordCapacity, newJobRecord, parseJobSubmission, RunnerStoreError, type JobBudgets, type JobOrigin, type JobPolicy, type JobProvider, type JobSubmission } from "./runner_store.js";
 
 export { verifierProblem };
 
@@ -63,6 +63,7 @@ export function buildJobSubmission(input: JobSubmissionInput): { job: JobSubmiss
     provider: input.provider,
     budgets: input.budgets,
   });
+  assertJobRecordCapacity(newJobRecord(job, new Date()));
   const problem = submissionProblem(job, spec);
   if (problem) throw new RunnerStoreError(problem);
   return { job, spec };

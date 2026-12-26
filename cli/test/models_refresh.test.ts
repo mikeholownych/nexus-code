@@ -134,3 +134,19 @@ test("a body of multi-byte characters under the character count but over the byt
   assert.ok(body.length < cap && Buffer.byteLength(body) > cap);
   await assert.rejects(refreshModelsCache({ pins, fetchImpl: (async () => ({ ok: true, status: 200, headers: new Headers(), body: null, text: async () => body })) as unknown as typeof fetch }), /larger than the 30 MiB limit/);
 });
+
+test("malformed collections and early response refusals preserve cache and cancel bodies", async () => {
+  const file = modelsCachePath();
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "previous");
+  await assert.rejects(refreshModelsCache({ pins, fetchImpl: okFetch({ openai: { name: "OpenAI", npm: "@ai-sdk/openai" } }) }), /no usable providers/);
+  assert.equal(fs.readFileSync(file, "utf8"), "previous");
+  for (const status of [200, 503]) {
+    let cancelled = 0;
+    const body = new ReadableStream({ cancel() { cancelled++; throw new Error("cleanup failed"); } });
+    const response = new Response(body, { status, headers: { "content-length": "40000000" } });
+    await assert.rejects(refreshModelsCache({ pins, fetchImpl: (async () => response) as typeof fetch }), status === 200 ? /30 MiB/ : /HTTP 503/);
+    assert.equal(cancelled, 1);
+    assert.equal(fs.readFileSync(file, "utf8"), "previous");
+  }
+});

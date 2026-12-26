@@ -13,6 +13,22 @@ test("request: path, key order and optional params follow the stream flag and op
   assert.deepEqual(Object.keys(streamed.body), ["model", "messages", "temperature", "stream", "usage", "stream_options"]);
 });
 
+test("request: leading system messages combine while a later system message keeps its position as a notice", () => {
+  const messages = [
+    { role: "system" as const, content: "S1" },
+    { role: "system" as const, content: "S2" },
+    { role: "user" as const, content: "earlier" },
+    { role: "assistant" as const, content: "reply" },
+    { role: "system" as const, content: "WORKING-MEMORY" },
+    { role: "user" as const, content: "current" },
+  ];
+  const body = buildChatRequest({ ...base, messages, stream: false, chat: { toolChoice: "auto", capOutput: false, usage: "none" } }).body as { messages: Array<{ role: string; content: unknown }> };
+  assert.deepEqual(body.messages.map((message) => message.role), ["system", "user", "assistant", "user", "user"]);
+  assert.equal(body.messages[0]!.content, "S1\n\nS2");
+  assert.equal(body.messages[3]!.content, "[System notice]\nWORKING-MEMORY");
+  assert.equal(body.messages[4]!.content, "current");
+});
+
 test("usage keeps only finite numbers", () => {
   assert.deepEqual(chatUsage({ prompt_tokens: 1, completion_tokens: "x", cost: 2 }), { inputTokens: 1, costUsd: 2 });
   assert.equal(chatUsage(null), undefined);

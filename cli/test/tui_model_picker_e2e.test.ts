@@ -1,7 +1,5 @@
 /**
- * Real-binary journey through the live TUI: /model opens the picker, ctrl+p connects Anthropic with a pasted key
- * (verified by the provider, never drawn on screen), the picker returns with Anthropic's models, enter switches the
- * session, and the next prompt is answered by Anthropic with its own key.
+ * Real-binary journey through the TUI using a loopback Anthropic mock and an isolated home.
  */
 
 import assert from "node:assert/strict";
@@ -70,8 +68,7 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
   let child: ChildProcess | undefined;
   let pty = "";
   const diag = () => `\n--- commands ---\n${read(commandsLog).replaceAll(KEY, "<key>")}\n--- events ---\n${read(eventsLog)}\n--- screen ---\n${stripCsi(pty).slice(-3000)}`;
-  const env: NodeJS.ProcessEnv = { ...process.env };
-  for (const k of ["OPENROUTER_API_KEY", "OPENAI_API_KEY", "ANTHROPIC_API_KEY", "NEXUS_PROVIDER"]) delete env[k];
+  const env: NodeJS.ProcessEnv = { PATH: process.env.PATH, TERM: process.env.TERM, LANG: process.env.LANG };
   try {
     const cmd = `stty rows 40 cols 120; exec ${quote(TUI)} --live --sidecar ${quote(RECORDER)} --node ${quote(process.execPath)} -- -w ${quote(repo)} -e ${quote(gw.url)} -m m`;
     const proc = spawn("script", ["-qfec", cmd, "/dev/null"], {
@@ -79,6 +76,9 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
       env: {
         ...env,
         HOME: home,
+        XDG_CONFIG_HOME: path.join(home, ".config"),
+        XDG_CACHE_HOME: path.join(home, ".cache"),
+        NODE_OPTIONS: `--require=${path.join(here, "helpers/loopback_only.cjs")}`,
         NEXUS_DEBUG: "0",
         NEXUS_NO_BROWSER: "1",
         NEXUS_ANTHROPIC_BASE_URL: `${anth.url}/v1`,
@@ -119,10 +119,11 @@ ptyTest("/model → ctrl+p → paste a key → pick the provider's model → the
     assert.ok(screenSince(mark).includes("Select model"), diag());
     assert.ok(screenSince(mark).replace(/\s+/g, "").includes("ConnectAnthropic"), diag());
 
-    // 2. ctrl+p: the connect panel; the appliance setup row precedes OpenRouter, OpenAI, and Anthropic.
+    // 2. The connect panel starts with the current session, then appliance, OpenRouter and OpenAI.
     mark = pty.length;
     await send("\x10");
     assert.ok(screenSince(mark).includes("Connect a provider"), diag());
+    await send("\x1b[B");
     await send("\x1b[B");
     await send("\x1b[B");
     await send("\x1b[B");

@@ -4,9 +4,10 @@ import { SlashHandler, SlashHost, SlashOutcome, errorText, findSlash, reply } fr
 import { EXTENSION_HANDLERS } from "./extension_commands.js";
 import { SESSION_HANDLERS } from "./session_commands.js";
 import { rules } from "./rules_commands.js";
+import { memory } from "./memory_commands.js";
 import { WORKSPACE_HANDLERS } from "./workspace_commands.js";
 
-const HANDLERS: Record<string, SlashHandler> = { ...SESSION_HANDLERS, ...WORKSPACE_HANDLERS, ...EXTENSION_HANDLERS, rules };
+const HANDLERS: Record<string, SlashHandler> = { ...SESSION_HANDLERS, ...WORKSPACE_HANDLERS, ...EXTENSION_HANDLERS, rules, memory };
 
 export function hasHandler(name: string): boolean {
   return Object.hasOwn(HANDLERS, name);
