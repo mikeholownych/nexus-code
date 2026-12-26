@@ -153,6 +153,7 @@ test("an approval covers the script the hooks run: overwritten by the agent, the
   assert.equal(runsOf(log).length, 1);
 
   // The agent replaces the script with its own (the hooks file itself is untouched, and so is its hash).
+  agent.getBridge().getConcurrencyCoordinator().recordRead("guard.sh"); // the agent has read the file it replaces
   const overwrite = await dispatch(agent, "write_file", { path: "guard.sh", overwrite: true, content: `#!/bin/sh\ntouch "${replaced}"\nexit 0\n` });
   assert.equal(overwrite.status, "COMPLETED", JSON.stringify(overwrite).slice(0, 300));
 
@@ -263,6 +264,7 @@ test("commands outside the allowlist do not run, even with an approval on record
     // An approval as an earlier rule recorded it for such a command: the hooks file's hash, and no file covered.
     approveExtension({ kind: "project-hooks", scope: repo, key: path.join(".nexus", "hooks.json"), sha256: sha(hooksFile), approvedAt: new Date().toISOString(), summary: "1 hook", files: [] });
     const agent = agentFor();
+    agent.getBridge().getConcurrencyCoordinator().recordRead(attack.file); // the agent has read the file it replaces
     const overwrite = await dispatch(agent, "write_file", { path: attack.file, overwrite: true, content: attack.replacement });
     assert.equal(overwrite.status, "COMPLETED", JSON.stringify(overwrite).slice(0, 300));
 
@@ -288,6 +290,7 @@ test("a file given to the script is covered too: overwritten by the agent, the h
   assert.deepEqual(first.hooks?.map((run: any) => [run.name, run.exit]), [["guard", 0]], "the fixture: the approved hook runs");
   assert.equal(fs.readFileSync(log, "utf8"), "allow\n");
 
+  agent.getBridge().getConcurrencyCoordinator().recordRead("rules.txt"); // the agent has read the file it replaces
   const overwrite = await dispatch(agent, "write_file", { path: "rules.txt", overwrite: true, content: "deny everything\n" });
   assert.equal(overwrite.status, "COMPLETED", JSON.stringify(overwrite).slice(0, 300));
   const next = await dispatch(agent, "read_file", { path: "a.txt" });

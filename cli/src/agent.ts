@@ -324,6 +324,13 @@ export class AutonomousAgent {
   private pluginManager: PluginManager;
   private securityManager: SecurityManager;
   private extensibilityInitialized: boolean = false;
+  /** A thrown startup attempt is terminal for this process until the managers are replaced. */
+  private extensibilityDegraded = false;
+  /** The turn already stopped waiting. Later turns must not wait again. */
+  private extensibilityJoinReleased = false;
+  private extensibilityGeneration = 0;
+  private extensibilityAttempt: Promise<void> | undefined;
+  private static readonly EXTENSIBILITY_JOIN_MS = 200;
   private activePlan: Array<{ name: string; status: string; detail?: string }> = [];
   private hasPendingModifications: boolean = false;
   /** Modified files tracked during the session/task for deliverable verification boundaries. */
@@ -1253,7 +1260,7 @@ export class AutonomousAgent {
       this.pluginManager = new PluginManager(workspace, { readOnly });
       if (this.flightRecorder) this.pluginManager.setFlightRecorder(this.flightRecorder);
     }
-    this.extensibilityInitialized = false;
+    this.resetExtensibilityAttempt();
     this.extensionPosture = { workspace, readOnly };
   }
 
@@ -1576,12 +1583,8 @@ export class AutonomousAgent {
     for (const definition of this.pluginManager.getCustomToolDefinitions()) add(definition, { kind: "plugin" });
   }
 
+  /** Slash commands and an explicit reload wait for the one attempt. A turn uses joinExtensibility. */
   public async initExtensibility(): Promise<void> {
-    if (this.disableExtensions) {
-      this.toolRegistry.unregisterExtensions();
-      this.extensibilityInitialized = true;
-      return;
-    }
     if (this.extensibilityInitialized) {
       // MCP servers and plugins can be added while the REPL is running. Refresh
       // the execution registry before each turn so newly advertised tools are
@@ -1589,24 +1592,105 @@ export class AutonomousAgent {
       this.syncExtensionCapabilities();
       return;
     }
+    await this.ensureExtensibilityAttempt();
+  }
+
+  /**
+   * The turn may spend at most 200ms waiting for plugins and MCP. The same attempt keeps running
+   * and is not started again.
+   */
+  public async joinExtensibility(budgetMs = AutonomousAgent.EXTENSIBILITY_JOIN_MS): Promise<void> {
+    if (this.disableExtensions || this.extensibilityInitialized) {
+      await this.initExtensibility();
+      return;
+    }
+    if (this.extensibilityDegraded || this.extensibilityJoinReleased) return;
+    const attempt = this.ensureExtensibilityAttempt();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      // Referenced on purpose. An unref'd timer does not keep the event loop
+      // alive, so a headless turn waiting on a hung connect exits before the
+      // budget elapses and the model call never starts.
+      timer = setTimeout(() => resolve("timeout"), budgetMs);
+    });
+    const winner = await Promise.race([attempt.then(() => "done" as const, () => "done" as const), timedOut]);
+    if (timer) clearTimeout(timer);
+    if (winner === "timeout") {
+      this.extensibilityJoinReleased = true;
+      const name = this.mcpManager.connectingServerName();
+      if (name) {
+        this.mcpManager.markJoinTimeout(name);
+        this.emitExtensibilityNotice(`MCP server ${name} did not connect (still connecting after ${budgetMs}ms). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
+      }
+    }
+  }
+
+  private resetExtensibilityAttempt(): void {
+    this.extensibilityGeneration += 1;
+    this.extensibilityInitialized = false;
+    this.extensibilityDegraded = false;
+    this.extensibilityJoinReleased = false;
+    this.extensibilityAttempt = undefined;
+  }
+
+  private ensureExtensibilityAttempt(): Promise<void> {
+    if (this.disableExtensions) {
+      this.toolRegistry.unregisterExtensions();
+      this.extensibilityInitialized = true;
+      return Promise.resolve();
+    }
+    if (this.extensibilityInitialized || this.extensibilityDegraded) return Promise.resolve();
+    if (!this.extensibilityAttempt) {
+      const generation = this.extensibilityGeneration;
+      this.extensibilityAttempt = this.runExtensibilityAttempt(generation);
+    }
+    return this.extensibilityAttempt;
+  }
+
+  private async runExtensibilityAttempt(generation: number): Promise<void> {
     try {
       await this.pluginManager.loadPlugins();
       await this.mcpManager.loadAndConnect();
+      if (generation !== this.extensibilityGeneration) return;
       this.syncExtensionCapabilities();
       this.extensibilityInitialized = true;
+      this.emitStartupProblems();
       const readOnly = this.isReadOnly();
       const skipped = untrustedWorkspaceExtensions(this.config.workspace, readOnly);
-      if (skipped.length && this.depth === 0) {
+      if (skipped.length) {
         const names = skipped.map((file) => path.relative(this.config.workspace, file)).join(", ");
         const text = readOnly
           ? `Workspace MCP servers and plugins are not loaded in read-only mode (${names}).`
           : `Workspace MCP servers and plugins are not loaded because this workspace is not trusted (${names}). Run \`nexus trust\` in it to allow them.`;
-        if (this.observer?.onNotice) this.observer.onNotice(text);
-        else console.warn(pc.yellow(text));
+        this.emitExtensibilityNotice(text);
       }
-    } catch {
-      // Ignore background extensibility init errors
+      if (this.extensibilityJoinReleased) {
+        const names = this.mcpManager.connectedServerNames();
+        if (names.length) this.emitExtensibilityNotice(`MCP server ${names.join(", ")} connected. Tools from it are available on the next turn.`);
+      }
+    } catch (err) {
+      if (generation !== this.extensibilityGeneration) return;
+      this.extensibilityDegraded = true;
+      const detail = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200);
+      this.emitExtensibilityNotice(`MCP server startup did not connect (${detail}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
     }
+  }
+
+  private emitStartupProblems(): void {
+    const { config, connects } = this.mcpManager.drainStartupProblems();
+    const lines = [
+      ...config,
+      ...connects.map((item) => `MCP server ${item.name} did not connect (${item.error}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`),
+    ];
+    if (!lines.length) return;
+    const fix = config.length ? " Fix the listed configuration entries." : "";
+    this.emitExtensibilityNotice(`${lines.join(" ")}${fix}`);
+  }
+
+  private emitExtensibilityNotice(text: string): void {
+    if (this.depth !== 0) return;
+    if (this.observer?.onNotice) this.observer.onNotice(text);
+    else console.warn(pc.yellow(text));
   }
 
   public getSkillManager(): SkillManager {
@@ -2713,7 +2797,7 @@ export class AutonomousAgent {
     this.sessionDiff.setWorkspace(newWorkspace);
     this.engineeringReviewStore?.setWorkspace(newWorkspace);
     this.bridge.getConcurrencyCoordinator().setSessionId(this.sessionDiff.getSessionId());
-    this.extensibilityInitialized = false;
+    this.resetExtensibilityAttempt();
     this.setupSpineHandlers();
     this.resetConversation();
   }

@@ -223,7 +223,7 @@ describe("A-1 outcome truth: structured TurnResult", () => {
 
 describe("A-3 verifier-backed completion", () => {
   const falseVerifierScript = (n: number): Reply =>
-    n === 1 ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "x.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "BROKEN";' } }] }
+    n === 1 ? { kind: "tools", calls: [{ name: "read_file", args: { path: "x.mjs" } }, { name: "edit_file", args: { path: "x.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "BROKEN";' } }] }
     : n === 2 ? { kind: "tools", calls: [{ name: "run_command", args: { command: "echo checking tests" } }] }
     : n === 3 ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "all tests pass" } }] }
     : { kind: "text", content: "done" };
@@ -286,7 +286,7 @@ describe("A-3 verifier-backed completion", () => {
 
   test("a mutation after a passing verification invalidates it", async () => {
     await withTurn((n) =>
-      n === 1 ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "x.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "BROKEN";' } }] }
+      n === 1 ? { kind: "tools", calls: [{ name: "read_file", args: { path: "x.mjs" } }, { name: "edit_file", args: { path: "x.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "BROKEN";' } }] }
       : n === 2 ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "first" } }] }
       : { kind: "text", content: "x" }, { Makefile: covering("x.mjs"), "x.mjs": 'export const value = "BEFORE";\n', ...importsDeliverable("BROKEN") }, async (_gw, repo, agent) => {
       const r1 = await quiet(() => agent.runTurn("one"));
@@ -627,7 +627,7 @@ describe("process exit contract (harness run)", () => {
     { name: "HTTP 500", script: () => ({ kind: "http", status: 500 }), files: {}, code: 1, outcome: "NOT_ESTABLISHED", execution: "FAILED", success: false },
     { name: "step limit", script: () => ({ kind: "tools", calls: [{ name: "list_dir", args: { path: "." } }] }), files: {}, code: 1, outcome: "NOT_ESTABLISHED", execution: "LIMIT_REACHED", success: false },
     { name: "read-only prose answer", script: (n) => n === 1 ? { kind: "tools", calls: [{ name: "list_dir", args: { path: "." } }] } : { kind: "text", content: "one file" }, files: {}, code: 0, outcome: "NOT_REQUIRED", execution: "COMPLETED", success: true },
-    { name: "verified completion", script: (n) => n === 1 ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "a.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "1";' } }] } : n === 2 ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "ok" } }] } : { kind: "text", content: "x" }, files: { Makefile: '.PHONY: test\ntest:\n\tenv -u NODE_TEST_CONTEXT node --test test/impl.test.mjs\n', "a.mjs": 'export const value = "BEFORE";\n', "test/impl.test.mjs": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../a.mjs";\ntest("declared deliverable", () => assert.equal(value, "1"));\n' }, deliverables: ["a.mjs"], code: 0, outcome: "VERIFIED", execution: "COMPLETED", success: true },
+    { name: "verified completion", script: (n) => n === 1 ? { kind: "tools", calls: [{ name: "read_file", args: { path: "a.mjs" } }, { name: "edit_file", args: { path: "a.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "1";' } }] } : n === 2 ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "ok" } }] } : { kind: "text", content: "x" }, files: { Makefile: '.PHONY: test\ntest:\n\tenv -u NODE_TEST_CONTEXT node --test test/impl.test.mjs\n', "a.mjs": 'export const value = "BEFORE";\n', "test/impl.test.mjs": 'import test from "node:test";\nimport assert from "node:assert/strict";\nimport { value } from "../a.mjs";\ntest("declared deliverable", () => assert.equal(value, "1"));\n' }, deliverables: ["a.mjs"], code: 0, outcome: "VERIFIED", execution: "COMPLETED", success: true },
     { name: "suite passing without testing the change", script: (n) => n === 1 ? { kind: "tools", calls: [{ name: "write_file", args: { path: "a.txt", content: "1" } }] } : n === 2 ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "ok" } }] } : { kind: "text", content: "x" }, files: { Makefile: "test:\n\t@echo 'ℹ tests 1\\nℹ pass 1'\n" }, code: 2, outcome: "REGRESSION_FREE", execution: "COMPLETED", success: false },
     { name: "completed without applicable verifier", script: (n) => n === 1 ? { kind: "tools", calls: [{ name: "write_file", args: { path: "a.txt", content: "1" } }] } : n === 2 ? { kind: "tools", calls: [{ name: "task_completed", args: { summary: "ok" } }] } : { kind: "text", content: "x" }, files: {}, code: 2, outcome: "UNVERIFIED", execution: "COMPLETED", success: false },
   ];
@@ -655,7 +655,7 @@ describe("process exit contract (harness run)", () => {
 
   test("a global deliverable declaration before the command is retained by the run action", async () => {
     const gw = await startGateway((n) => n === 1
-      ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "a.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "1";' } }] }
+      ? { kind: "tools", calls: [{ name: "read_file", args: { path: "a.mjs" } }, { name: "edit_file", args: { path: "a.mjs", old_content: 'export const value = "BEFORE";', new_content: 'export const value = "1";' } }] }
       : { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] });
     const repo = makeRepo({
       Makefile: `.PHONY: test\ntest:\n\tenv -u NODE_TEST_CONTEXT node --test test/impl.test.mjs\n`,

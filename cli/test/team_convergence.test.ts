@@ -233,7 +233,7 @@ describe("/team truthful outcome", () => {
     const gw = await startGateway((n, body) => {
       const unit = unitOf(body);
       if (unit === "implement") return n === 3
-        ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "math.js", old_content: "export const add = (a, b) => a - b;", new_content: "export const add = (a, b) => a + b;" } }] }
+        ? { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: { path: "math.js", old_content: "export const add = (a, b) => a - b;", new_content: "export const add = (a, b) => a + b;" } }] }
         : complete("implemented the addition fix");
       if (unit === "verify") return n === 5
         ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
@@ -396,7 +396,7 @@ describe("/team roles share the lower execution path", () => {
       const unit = unitOf(body);
       const toolMessages = body.messages.filter((message: any) => message.role === "tool");
       if (unit === "implement" && !toolMessages.some((message: any) => message.name === "edit_file")) {
-        return { kind: "tools", calls: [{ name: "edit_file", args: {
+        return { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: {
           path: "math.js",
           old_content: "export const add = (a, b) => a - b;",
           new_content: "export const add = (a, b) => a + b;",
@@ -707,6 +707,7 @@ describe("spawn_subagent truthful result", () => {
       }
       const agent = new AutonomousAgent({ ...env.config, trustedDeliverableFiles: ["math.js"] }, 1, undefined, { durable: false });
       try {
+        await (agent as any).dispatchToolCall({ id: "subagent-read", function: { name: "read_file", arguments: JSON.stringify({ path: "math.js" }) } }, 1, "subagent");
         const dispatched = await (agent as any).dispatchToolCall(
           { id: "subagent-edit", function: { name: "write_file", arguments: JSON.stringify({ path: "math.js", content: "export const add = (a, b) => a + b;\n", overwrite: true }) } },
           1,
@@ -1038,7 +1039,7 @@ describe("BLOCKED decision application", () => {
 
   test("a discovered verifier qualifies only with fail-before/pass-after evidence", async () => {
     const gw = await startGateway((n) => {
-      if (n === 1) return { kind: "tools", calls: [{ name: "edit_file", args: {
+      if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: {
         path: "math.js",
         old_content: "export const add = (a, b) => a - b;",
         new_content: "export const add = (a, b) => a + b;",
@@ -1061,7 +1062,7 @@ describe("BLOCKED decision application", () => {
 
   test("a passing discovered verifier without fail-before evidence cannot qualify a tester unit", async () => {
     const gw = await startGateway((n) => {
-      if (n === 1) return { kind: "tools", calls: [{ name: "edit_file", args: {
+      if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "math.js" } }, { name: "edit_file", args: {
         path: "math.js",
         old_content: "export const add = (a, b) => a + b;",
         new_content: "// formatting-only change\nexport const add = (a, b) => a + b;",

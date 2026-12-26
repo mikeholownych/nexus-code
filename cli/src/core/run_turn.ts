@@ -174,7 +174,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       }
     }
   }
-  await this.initExtensibility();
+  await this.joinExtensibility();
   const promptText = typeof taskPrompt === "string" ? taskPrompt : "[Multi-modal Vision Input]";
   for (const group of this.groupsRequestedBy(promptText)) this.enabledToolGroups.add(group);
   await this.pluginManager.notifyTurnStart(promptText, this.config.workspace);

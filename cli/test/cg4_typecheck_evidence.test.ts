@@ -33,7 +33,7 @@ const cfg = (endpoint: string, workspace: string, extra: Partial<HarnessConfig> 
 });
 const write = (name: string, content: string): Reply => ({
   kind: "tools",
-  calls: [{ name: "write_file", args: { path: name, content, overwrite: true } }],
+  calls: [{ name: "read_file", args: { path: name } }, { name: "write_file", args: { path: name, content, overwrite: true } }],
 });
 const done: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] };
 

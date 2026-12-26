@@ -333,7 +333,7 @@ test("a real RED then GREEN run is not completed without independent verificatio
   const gw = await startGateway((n): Reply => {
     if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/value.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\nconst value = require('../src/value.js');\ntest('value', () => assert.equal(value, 2));\n" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED: value test fails" } }] };
-    if (n === 3) return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
+    if (n === 3) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/value.js" } }, { name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN: value test passes" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
@@ -380,6 +380,7 @@ test("RED that narrows the verifier or test set cannot reach a verified GREEN", 
       return {
         kind: "tools",
         calls: [
+          { name: "read_file", args: { path: "package.json" } },
           {
             name: "write_file",
             args: {
@@ -392,7 +393,7 @@ test("RED that narrows the verifier or test set cannot reach a verified GREEN", 
       };
     if (n === 2) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/red.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\nconst value = require('../src/value.js');\ntest('value', () => assert.equal(value, 2));\n" } }] };
     if (n === 3) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED: red test fails" } }] };
-    if (n === 4) return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
+    if (n === 4) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/value.js" } }, { name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN" } }] };
   });
   const executor = new AgentWorkUnitExecutor({
@@ -431,6 +432,7 @@ test("RED cannot create the verifier when none existed before it", { timeout: 90
       return {
         kind: "tools",
         calls: [
+          { name: "read_file", args: { path: "package.json" } },
           {
             name: "write_file",
             args: {
@@ -479,7 +481,7 @@ test("RED cannot modify an existing test and call it the baseline", { timeout: 9
     "package.json": JSON.stringify({ name: "x", scripts: { test: "env -u NODE_TEST_CONTEXT node --test test/a.test.js test/b.test.js" } }, null, 2) + "\n",
   });
   const gw = await startGateway((n): Reply => {
-    if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/b.test.js", overwrite: true, content: "require('node:test')('b', () => { throw new Error('red'); });\n" } }] };
+    if (n === 1) return { kind: "tools", calls: [{ name: "read_file", args: { path: "test/b.test.js" } }, { name: "write_file", args: { path: "test/b.test.js", overwrite: true, content: "require('node:test')('b', () => { throw new Error('red'); });\n" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/red.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\ntest('red', () => assert.fail('red'));\n" } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED" } }] };
   });
@@ -892,7 +894,7 @@ test("a greenfield TDD RED then GREEN run on node --test is not capped as unboun
   const gw = await startGateway((n): Reply => {
     if (n === 1) return { kind: "tools", calls: [{ name: "write_file", args: { path: "test/value.test.js", content: "const test = require('node:test');\nconst assert = require('node:assert');\nconst value = require('../src/value.js');\ntest('value', () => assert.equal(value, 2));\n" } }] };
     if (n === 2) return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "RED" } }] };
-    if (n === 3) return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
+    if (n === 3) return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/value.js" } }, { name: "write_file", args: { path: "src/value.js", content: "module.exports = 2;\n", overwrite: true } }] };
     return { kind: "tools", calls: [{ name: "task_completed", args: { summary: "GREEN" } }] };
   });
   const executor = new AgentWorkUnitExecutor({

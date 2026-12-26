@@ -29,12 +29,12 @@ Newlines (and U+2028/U+2029) inside strings are escaped, so one event is always 
 |---|---|---|
 | `start` | `model`, `provider` (when a cloud provider is selected) | Once, before the first model request. |
 | `assistant.delta` | `text` | A piece of the model's reply as it streams. Raw model text, as in the interactive views. |
-| `tool.start` | `call_id`, `tool` | A tool call begins. Arguments are not streamed. |
-| `tool.end` | `call_id`, `tool`, `success`, `output_chars`, `error`?, `denied`? | The call ends. `error` is redacted and at most 500 characters; `denied` is `true` when the operator's policy refused the call. The output itself is in the evidence of the final result. |
+| `tool.start` | `call_id`, `tool`, `profile`?, `child_id`? | A tool call begins. Arguments are not streamed. `profile` and `child_id` are set for `spawn_subagent` when the runtime has them. `child_id` is assigned before the child runs; older runs omit it. |
+| `tool.end` | `call_id`, `tool`, `success`, `output_chars`, `error`?, `denied`?, `status`?, `child_id`? | The call ends. `error` is redacted and at most 500 characters; `denied` is `true` when the operator's policy refused the call. The output itself is in the evidence of the final result. For `spawn_subagent`, `status` is the delegate outcome (`completed`, `failed`, `cancelled`, `deadline`, `needs_input`, `invalid`, `not_started`, `denied`). |
 | `security.injection_suspected` | `tool`, `step`, `signals` | A tool result was labelled and fenced as suspected prompt injection (CS-7). `signals` are rule ids; the content is never in the event. |
 | `notice` | `text` | Something the operator should know (redacted, at most 500 characters). |
 | `result` | The same document `--json` prints, starting with its `schema_version` (see "`nexus run --json`" in the user manual and `docs/protocol/run-result-v1.schema.json`) (`taskId`, `success`, `status`, `output`, `plan`, `validationReceipts`, `tokenStats`, `exitCode`, …), plus `cloudUsage` when a cloud provider was used | Once, last, when the task finished. |
-| `error` | `taskId`, `message` (redacted) | Once, last, instead of `result`, when the run failed before producing one. |
+| `error` | `taskId`, `message` (redacted), `partial`? | Once, last, instead of `result`, when the run failed before producing one. `partial` is `true` when a `tool.start` in this run has no matching `tool.end`. A process killed mid-run still ends with no final event. |
 
 The process exit code is the same as for `--json`; `result.exitCode` repeats it. A run that is killed mid-way ends
 without a `result` or `error` line: treat a missing final event as a failure.
