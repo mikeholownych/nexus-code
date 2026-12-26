@@ -1951,6 +1951,8 @@ export class RustCoreBridge {
           ...(res.exitCode !== undefined ? { exitCode: res.exitCode } : {}),
           ...(res.executorFailed ? { executorFailed: true } : {}),
           ...(res.timedOut ? { timedOut: true } : {}),
+          ...(res.cancelled ? { cancelled: true } : {}),
+          ...(res.evidenceMissing ? { evidenceMissing: true } : {}),
           failures: res.failures,
           diagnostics: res.diagnostics,
           // The end of the run's output (where runners report counts): bounded, and what coverage is judged from.

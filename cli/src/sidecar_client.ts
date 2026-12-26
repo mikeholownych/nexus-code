@@ -321,6 +321,16 @@ export class SidecarClient {
     };
     this.activePrompt = active;
     onTurnId?.(id);
+    // Subscribe to the early-failure path before writing. A fake child (or an unusually fast transport) can
+    // synchronously deliver a malformed frame and a terminal result from the write callback; attaching the
+    // race afterwards would let the already-settled result promise win by argument order.
+    let resolveSettled!: (value: EventOf<"turn.result">) => void;
+    let rejectSettled!: (error: unknown) => void;
+    const settled = new Promise<EventOf<"turn.result">>((resolve, reject) => {
+      resolveSettled = resolve;
+      rejectSettled = reject;
+    });
+    const outcome = Promise.race([settled, early]);
     const onAbort = (): void => { if (this.activePrompt === active) this.cancel(); };
     active.signal?.addEventListener("abort", onAbort, { once: true });
     const finish = (): void => {
@@ -332,9 +342,9 @@ export class SidecarClient {
       }
       if (this.activePrompt === active) this.activePrompt = undefined;
     };
-    const settled = this.request({ type: "prompt.submit", id, text }, id, "turn.result");
+    this.request({ type: "prompt.submit", id, text }, id, "turn.result").then(resolveSettled, rejectSettled);
     settled.then(finish, finish);
-    return Promise.race([settled, early]);
+    return outcome;
   }
 
   /** The evidence receipt of the last turn. */

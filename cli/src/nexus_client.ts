@@ -157,6 +157,9 @@ export class NexusClient implements AsyncDisposable {
     let errorSeen = false;
     const onEvent = (event: SidecarEvent): void => {
       if (!belongsToTurn(event, turnId)) return;
+      // A protocol error is emitted synchronously while the line is parsed. Do not accept a later terminal
+      // event from the same output chunk after that failure has already invalidated the stream.
+      if (failure) return;
       // The first terminal frame (result or the prompt's own error) decides the turn; later frames are dropped.
       if (resultSeen || errorSeen) return;
       if (queue.length >= STREAM_BUFFER_LIMIT) {
@@ -170,7 +173,13 @@ export class NexusClient implements AsyncDisposable {
       if (event.type === "error") errorSeen = true;
       signal();
     };
+    const onProtocolError = (message: string): void => {
+      failure ??= new NexusClientError("PROTOCOL_ERROR", `the sidecar sent output the client could not use: ${message}`);
+      done = true;
+      signal();
+    };
     sidecar.on("event", onEvent);
+    sidecar.on("protocol-error", onProtocolError);
     const promptPromise = promptWithTurnId(sidecar, prompt, this.promptOptions(options), (id) => { turnId = id; }).then(
       () => { done = true; signal(); },
       (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
@@ -192,6 +201,7 @@ export class NexusClient implements AsyncDisposable {
       }
     } finally {
       sidecar.off("event", onEvent);
+      sidecar.off("protocol-error", onProtocolError);
       // A stream that never owned a turn (BUSY, aborted before sending) has nothing to cancel.
       if (!resultSeen && turnId !== undefined) sidecar.cancel();
       // The prompt owns the single-turn slot until the sidecar settles it, even if the consumer stopped early.

@@ -72,7 +72,10 @@ export function reusablePassingAttempt(this: AutonomousAgent): ReturnType<typeof
   if (typecheckMode(self.config.typecheck, Boolean(self.config.authoritativeVerifierCommand?.trim())) !== "enforce") return pass;
   const ledger = self.objective;
   const failing = discoverTypechecks(self.config.workspace).some((check) => {
-    if (check.skipReason || check.missingTool) return false;
+    if (check.skipReason) return false;
+    // Tool availability is recomputed after reload, so the transient lastTypecheck is not needed to keep an
+    // enforced missing compiler from turning a previously passing runtime attempt into reusable verification.
+    if (check.missingTool) return true;
     const status = priorAttempt(ledger, check.command, state)?.status;
     return status === "FAILED" || status === "TIMED_OUT";
   });
@@ -423,6 +426,20 @@ export function setupSpineHandlersImpl(this: any): void {
             (command) => this.bridge.executeTool("run_command", { command, timeout_secs: deadlineSecs }),
             verifierCommand
           );
+          if (testRes.cancelled || testRes.evidenceMissing) {
+            await this.dispatchLifecycleEvent("post-verify", "verify", { command: verifierCommand, source }, {
+              success: false,
+              output: testRes.rawOutput || "",
+              error: testRes.cancelled ? "verifier run was cancelled; partial output was discarded" : "verifier returned malformed execution evidence; partial output was discarded",
+            });
+            return {
+              success: false,
+              output: "",
+              error: testRes.cancelled
+                ? "Verification was cancelled. Partial output was discarded and no candidate failure was recorded."
+                : "Verification returned malformed execution evidence. Partial output was discarded and no candidate failure was recorded.",
+            };
+          }
           await this.dispatchLifecycleEvent("post-verify", "verify", { command: verifierCommand, source }, {
             success: testRes.success,
             output: testRes.rawOutput || "",

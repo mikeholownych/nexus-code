@@ -762,6 +762,17 @@ test("a valid result followed by a bad line in the same chunk is still the turn'
   await f.client.close();
 });
 
+test("a bad line followed by a terminal result in the same chunk rejects the turn", async () => {
+  const f = fixture();
+  await f.client.connect();
+  const running = f.client.runTask("do work");
+  const rejected = assert.rejects(running, isCode("PROTOCOL_ERROR"));
+  await tick();
+  f.raw("not json\n" + wire(goodResult(submitted(f).id)));
+  await rejected;
+  await f.client.close();
+});
+
 test("failed requests are retired at once and a rejected turn can no longer be approved", async () => {
   const f = fixture({}, { capabilities: ["gate.status"] });
   await f.client.connect();

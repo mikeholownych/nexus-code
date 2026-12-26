@@ -8,7 +8,6 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { parseExecution, runTestSuite, runTestSuiteWithExecutor, runTypecheck, DiscoveredTypecheck } from "../src/tester.js";
-import { attemptEvidence } from "../src/core/objective.js";
 
 const envelope = (over: Record<string, unknown>) =>
   JSON.stringify({ stdout: "partial out\n", stderr: "", exit_code: 0, timed_out: false, ...over });
@@ -32,6 +31,11 @@ describe("D138 missing execution evidence", () => {
     assert.equal(r.success, false);
     assert.equal(r.exitCode, 5);
     assert.equal(r.executorFailed, undefined);
+  });
+  test("a malformed exit envelope cannot classify its partial failing output", async () => {
+    const r = await run({ success: true, output: envelope({ exit_code: 1.5, stdout: "not ok 1 - partial\n" }) });
+    assert.equal(r.success, false);
+    assert.equal(r.evidenceMissing, true);
   });
   test("a real timeout is distinct from an executor failure", async () => {
     const r = await run({ success: true, output: envelope({ exit_code: null, timed_out: true }) });
@@ -179,9 +183,13 @@ describe("review follow-up: invalid evidence and interruptions without an exit",
     assert.equal(run1.cancelled, true);
     assert.equal(run1.errorCount, undefined);
   });
-  test("a cancelled attempt is never classified as a candidate failure, even with a failing line", () => {
-    const evidence = attemptEvidence("not ok 1 - partial", undefined, { cancelled: true, executorFailed: true });
-    assert.equal(evidence.classification, undefined);
-    assert.equal(attemptEvidence("not ok 1 - partial", 1, {}).classification, "CANDIDATE_FAILED");
+  test("a malformed type-check envelope with partial diagnostics is not candidate evidence", async () => {
+    const check: DiscoveredTypecheck = { tool: "tsc", probe: "tsc --version", command: "tsc --noEmit", configPath: "tsconfig.json", configSha256: "" };
+    const exec = async (command: string) => command.includes("--version")
+      ? { success: true, output: envelope({ stdout: "Version 5.0.0\n" }) }
+      : { success: true, output: envelope({ exit_code: 1.5, stdout: "src/a.ts(1,1): error TS2322: partial\n" }) };
+    const result = await runTypecheck(check, exec, os.tmpdir(), new Set([path.join(os.tmpdir(), "src/a.ts")]), 10);
+    assert.equal(result.status, "ENVIRONMENT");
+    assert.equal(result.errorCount, undefined);
   });
 });
