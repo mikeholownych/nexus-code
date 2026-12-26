@@ -5131,11 +5131,11 @@ mod tests {
             }
         }
 
-        // A long path takes its share of the limit from the content.
-        let deep = vec!["d".repeat(200); 10].join("/");
+        // A long path takes its share of the limit from the content. macOS allows 1,024 bytes with the temp directory.
+        let deep = vec!["d".repeat(222); 4].join("/");
         fs::create_dir_all(dir.join(&deep)).unwrap();
         let data = format!("{deep}/data.txt");
-        fs::write(dir.join(&data), format!("{}\ntail\n", "x".repeat(31_500))).unwrap();
+        fs::write(dir.join(&data), format!("{}\ntail\n", "x".repeat(31_715))).unwrap();
         assert!(
             read(&data, None, None)
                 .unwrap_err()
