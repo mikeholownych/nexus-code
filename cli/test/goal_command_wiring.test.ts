@@ -173,7 +173,7 @@ test("subcommand arity messages are unchanged and never construct an orchestrato
     ["show", "Usage: /goal show <id>"],
     ["show a b", "Usage: /goal show <id>"],
     ["pause a b", "Usage: /goal pause [id]"],
-    ["resume a b", "Usage: /goal resume [id]"],
+    ["resume a b", "Usage: /goal resume [id] [--retry | --rebaseline]"],
     ["cancel a b", "Usage: /goal cancel [id]"],
     ["requirements a b c", "Usage: /goal requirements [goal-id [unit-id]]"],
     ["requirements accept g", "Usage: /goal requirements accept <goal-id> <requirement-id> [<unit-id>]"],
