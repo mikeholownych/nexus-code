@@ -815,7 +815,7 @@ describe("verified means a recorded passing verifier run on the current workspac
       n === 1
         ? { kind: "tools", calls: [{ name: "update_requirements", args: { requirements: [{ id: "R1", status: "verified", evidence: ["I checked it"] }] } }] }
         : n === 2
-          ? { kind: "tools", calls: [{ name: "write_file", args: { path: "importer.mjs", content: "export function imported() { return true; }\n", overwrite: true } }] }
+          ? { kind: "tools", calls: [{ name: "read_file", args: { path: "importer.mjs" } }, { name: "write_file", args: { path: "importer.mjs", content: "export function imported() { return true; }\n", overwrite: true } }] }
           : n === 3
             ? { kind: "tools", calls: [{ name: "run_tests", args: {} }] }
             : n === 4

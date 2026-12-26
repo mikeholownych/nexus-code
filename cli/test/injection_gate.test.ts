@@ -97,6 +97,7 @@ describe("CS-7 injection gate", () => {
   test("headless (no operator present) the gate does not apply: the label and fence are the whole response, and the call is not refused for want of an operator", async () => {
     const out = result(INJECTED, 1);
     assert.ok(out.includes("<<<UNTRUSTED RESULT BEGIN>>>"), "the content is still labelled and fenced");
+    await dispatch("read_file", 2);
     const receipt = await dispatch("write_file", 2);
     assert.equal(receipt.denialReason, undefined);
     assert.notEqual(receipt.status, "DENIED");

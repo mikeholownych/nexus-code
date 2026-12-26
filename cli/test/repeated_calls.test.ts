@@ -190,7 +190,7 @@ describe("CS-3 at the agent layer", () => {
   test("F2: edits between identical reads are progress, not a loop", { timeout: 90_000 }, async () => {
     const replies: Reply[] = [];
     for (let i = 0; i < 7; i++) replies.push({ kind: "tools", calls: [{ name: "read_file", args: { path: "a.txt" } }] }, write(`${i}\n`, "b.txt"));
-    await withAgent((u, r) => cfg(u, r), { "a.txt": "hello\n", "b.txt": "0\n" }, replies, async (agent, gw) => {
+    await withAgent((u, r) => cfg(u, r), { "a.txt": "hello\n" }, replies, async (agent, gw) => {
       const turn = await agent.runTurn("Iterate.");
       assert.notEqual(turn.reason, "TOOL_CALL_LOOP");
       assert.equal(turn.repeatedCall, undefined);
@@ -201,7 +201,7 @@ describe("CS-3 at the agent layer", () => {
   test("a failing command repeated ten times between edits is stopped; the tracker alone would not", { timeout: 120_000 }, async () => {
     const replies: Reply[] = [];
     for (let i = 1; i <= 10; i++) replies.push(failing, write(`${i}\n`));
-    await withAgent((u, r) => cfg(u, r), { "a.txt": "0\n" }, replies, async (agent, gw) => {
+    await withAgent((u, r) => cfg(u, r), { "base.txt": "0\n" }, replies, async (agent, gw) => {
       const turn = await agent.runTurn("Fix it.");
       assert.equal(turn.reason, "TOOL_CALL_LOOP");
       assert.equal(turn.repeatedCall?.tool, "run_command");

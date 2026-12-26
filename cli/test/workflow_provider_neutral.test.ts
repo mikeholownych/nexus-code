@@ -29,7 +29,7 @@ function responseFor(body: any): Reply {
     return { kind: "tools", calls: [{ name: "run_tests", args: {} }] };
   }
   if (prompt.includes("### Specialized Role: IMPLEMENTER") && available.has("write_file") && !called(messages, "write_file")) {
-    return { kind: "tools", calls: [{ name: "write_file", args: { path: "src/provider-proof.js", content: 'export function proof() { return "standard-wire workflow verified"; }\n', overwrite: true } }] };
+    return { kind: "tools", calls: [{ name: "read_file", args: { path: "src/provider-proof.js" } }, { name: "write_file", args: { path: "src/provider-proof.js", content: 'export function proof() { return "standard-wire workflow verified"; }\n', overwrite: true } }] };
   }
   if (prompt.includes("### Specialized Role: IMPLEMENTER") && available.has("update_requirements") && !called(messages, "update_requirements")) {
     return { kind: "tools", calls: [{ name: "update_requirements", args: { requirements: [{ id: "R1", status: "implemented", evidence: ["The workspace acceptance fixture is implemented."] }] } }] };
@@ -183,7 +183,9 @@ async function startAnthropicGateway() {
       const tools = Array.isArray(body.tools) ? body.tools : [];
       const available = new Set(tools.map((tool: any) => tool.name).filter((name: unknown): name is string => typeof name === "string"));
       let tool: { name: string; input: Record<string, unknown> };
-      if (prompt.includes("### Specialized Role: IMPLEMENTER") && available.has("write_file") && !anthropicCalled(messages, "write_file")) {
+      if (prompt.includes("### Specialized Role: IMPLEMENTER") && available.has("read_file") && !anthropicCalled(messages, "read_file")) {
+        tool = { name: "read_file", input: { path: "src/provider-proof.js" } };
+      } else if (prompt.includes("### Specialized Role: IMPLEMENTER") && available.has("write_file") && !anthropicCalled(messages, "write_file")) {
         tool = { name: "write_file", input: { path: "src/provider-proof.js", content: 'export function proof() { return "standard-wire workflow verified"; }\n', overwrite: true } };
       } else if (prompt.includes("### Specialized Role: IMPLEMENTER") && available.has("update_requirements") && !anthropicCalled(messages, "update_requirements")) {
         tool = { name: "update_requirements", input: { requirements: [{ id: "R1", status: "implemented", evidence: ["The workspace acceptance fixture is implemented."] }] } };
