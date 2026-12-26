@@ -6,7 +6,7 @@ import path from "node:path";
 import { reusablePassingAttempt } from "../src/core/spine_handlers.js";
 
 test("an enforced compiler that is unavailable after reload blocks a prior runtime pass", () => {
-  const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-missing-compiler-"));
+  const workspace = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-missing-compiler-")));
   const emptyPath = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-empty-path-"));
   const originalPath = process.env.PATH;
   const originalTypecheck = process.env.NEXUS_TYPECHECK;

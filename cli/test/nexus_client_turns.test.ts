@@ -613,6 +613,17 @@ test("streamTurns never yields a malformed turn.result", async (t) => {
   }
 });
 
+test("a malformed approval for a foreign turn does not fail the active stream", async () => {
+  const f = fixture();
+  const { iterator, first, turnId } = await activeStream(f);
+  await f.say({ type: "approval.request", id: "approval-foreign", turn_id: "lib-foreign", tool: "run_command", subject: "x", preview: "{}", review: {} });
+  assert.equal(cancelCount(f), 0);
+  await f.say(resultEvent(turnId));
+  assert.equal((await first).value?.type, "turn.result");
+  await iterator.return?.();
+  await f.client.close();
+});
+
 test("a valid turn.result with additive fields still resolves and is yielded", async () => {
   const f = fixture();
   await f.client.connect();
