@@ -1,4 +1,4 @@
-import { captureChildMemory, withChildMemory, parseDistillation, queueChildFindings, assertChildMemoryCurrent } from "./child_memory.js";
+import { captureChildMemory, withChildMemory, type ChildMemorySnapshot, parseDistillation, queueChildFindings, assertChildMemoryCurrent } from "./child_memory.js";
 import { eligibleDiff } from "./delegation_preflight.js";
 import { MAX_SPECIALIST_INPUT_CHARS } from "./specialist_profiles.js";
 /** Agent-backed execution of one scheduled work unit. */
@@ -271,6 +271,23 @@ function unsubmittedMessages(history: ChatMessage[], messages?: OperationMessage
   if (!messages?.length) return messages;
   const prompts = history.filter(isSubmittedUnitPrompt).map((message) => message.content as string);
   return messages.filter((message) => !prompts.some((prompt) => promptCarriesMessage(prompt, message)));
+}
+
+/** Where a specialist reports memory findings: beside, never instead of, the fields its contract requires. */
+const MEMORY_FINDINGS_FIELD = "memory_findings";
+
+/** Separates the optional findings from a specialist's result object. Anything unreadable is left for the contract check to reject. */
+function splitSpecialistFindings(raw: string | undefined): { summary?: string; memoryFindings?: string } {
+  if (!raw) return { summary: raw };
+  let parsed: Record<string, unknown>;
+  try {
+    parsed = extractQualityReviewerJsonObject(raw);
+  } catch {
+    return { summary: raw };
+  }
+  if (!(MEMORY_FINDINGS_FIELD in parsed)) return { summary: raw };
+  const { [MEMORY_FINDINGS_FIELD]: findings, ...result } = parsed;
+  return { summary: JSON.stringify(result), memoryFindings: JSON.stringify(findings) };
 }
 
 /**
@@ -778,14 +795,27 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
       const tddEnabled = this.opts.tdd === true || this.opts.baseConfig.tdd === true || process.env.NEXUS_TDD === "1";
       const tdd = tddEnabled && (unit.role === undefined || unit.role === "implementer");
       if (tdd && (ctx.operatorDecision?.restart || unusable)) this.clearTddEvidence(agent);
+      const captureMemory = (batch?: object) => captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", batch, {
+        paths: unit.authorizedScope,
+        stage: unit.role === "tester" ? "test" : unit.taskClass === "release" ? "release" : "dev",
+        tools: typeof agent.getEffectiveTools === "function" ? agent.getEffectiveTools().map(tool => tool.function.name) : [],
+      });
+      // The stored system prompt was built before the child scope existed, so it is rebuilt inside that scope.
+      const runScoped = <T>(memory: ChildMemorySnapshot, run: () => T): T =>
+        withChildMemory({ ...memory, displayWorkspace: ctx.workspace ?? config.workspace }, () => {
+          agent.refreshMemoryPromptSection?.();
+          return run();
+        });
       let redEvidence = tdd ? this.readTddEvidence(agent, unit, config.workspace) : undefined;
       let redVerifiedNow = false;
       if (tdd && !redEvidence) {
         const beforeRed = this.tddTestSnapshot(agent, config.workspace);
         const redPrompt = `${prompt}\n\n${TDD_RED_PROTOCOL}`;
-        const budgetFailure = this.contextBudgetFailure(agent, unit, redPrompt, promptUnit.inputs);
+        // RED changes the workspace the batch snapshot is bound to, so it reads its own snapshot.
+        const redMemory = captureMemory();
+        const budgetFailure = runScoped(redMemory, () => this.contextBudgetFailure(agent, unit, redPrompt, promptUnit.inputs));
         if (budgetFailure) return budgetFailure;
-        const redTurn = await agent.runTurn(redPrompt, undefined, { signal: ctx.signal, resume: isResume, tddRed: true });
+        const redTurn = await runScoped(redMemory, () => agent.runTurn(redPrompt, undefined, { signal: ctx.signal, resume: isResume, tddRed: true }));
         if (redTurn.capacity?.pendingMessageRetained !== false && redTurn.persistence?.durable !== false) {
           ctx.messagesSubmitted?.();
           this.recordRenderedInputs(unit, promptUnit.inputs);
@@ -856,20 +886,17 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         }
       }
       const greenPrompt = tdd && redEvidence ? `${prompt}\n\n${tddGreenProtocol(redEvidence)}` : prompt;
-      const budgetFailure = this.contextBudgetFailure(agent, unit, greenPrompt, promptUnit.inputs);
-      if (budgetFailure) return budgetFailure;
-      const memory = captureChildMemory(ctx.memoryWorkspace ?? ctx.workspace ?? config.workspace ?? process.cwd(), unit.role ?? "unknown", ctx.memoryBatch, {
-        paths: unit.authorizedScope,
-        stage: unit.role === "tester" ? "test" : unit.taskClass === "release" ? "release" : "dev",
-        tools: typeof agent.getEffectiveTools === "function" ? agent.getEffectiveTools().map(tool => tool.function.name) : [],
-      });
+      const memory = captureMemory(ctx.memoryBatch);
       const child = unit.id, attempt = unit.agentTaskId ?? unit.id;
       const refs = ctx.memoryEvidenceRefs ?? [];
       const binding = { child, attempt, snapshot: memory.id };
-      const instruction = refs.length && memory.entries.length && unit.authorizedScope?.length ? `\nYou may return only a JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall, user_correction), scope_paths, statement (at most 400 characters), and evidence_ref selected from ${JSON.stringify(refs)}. Restrict scope_paths to ${JSON.stringify(unit.authorizedScope)}. Return [] if none.` : "";
+      const instruction = refs.length && memory.entries.length && unit.authorizedScope?.length ? `\n${isSpecialistRole(unit.role) ? `Keep the required result object and add a top-level "${MEMORY_FINDINGS_FIELD}" field to it: a` : "You may return only a"} JSON array of up to four findings (2048 UTF-8 bytes total). Each object must contain child_id "${child}", attempt_id "${attempt}", snapshot_id "${memory.id}", category (architecture, build_env, invariant, pitfall), scope_paths, statement (at most 400 characters), and evidence_ref selected from ${JSON.stringify(refs)}. Restrict scope_paths to ${JSON.stringify(unit.authorizedScope)}. ${isSpecialistRole(unit.role) ? "Use" : "Return"} [] if none.` : "";
+      const submittedPrompt = greenPrompt + instruction;
+      const budgetFailure = runScoped(memory, () => this.contextBudgetFailure(agent, unit, submittedPrompt, promptUnit.inputs));
+      if (budgetFailure) return budgetFailure;
       if (memory.entries.length) assertChildMemoryCurrent(memory);
-      const turn = await withChildMemory({ ...memory, displayWorkspace: ctx.workspace ?? config.workspace }, () =>
-        agent.runTurn(greenPrompt + instruction, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) }));
+      const turn = await runScoped(memory, () =>
+        agent.runTurn(submittedPrompt, undefined, { signal: ctx.signal, resume: isResume || (tdd && redEvidence !== undefined) }));
       if (turn.capacity?.pendingMessageRetained !== false && turn.persistence?.durable !== false) {
         ctx.messagesSubmitted?.();
         this.recordRenderedInputs(unit, promptUnit.inputs);
@@ -893,10 +920,13 @@ export class AgentWorkUnitExecutor implements WorkUnitExecutor {
         }
       }
       const completion = agent.getCompletionSummary();
-      const summary = completion?.summary;
+      // A specialist's findings travel inside its result object; they are taken out before its contract is checked.
+      const { summary, memoryFindings } = instruction && isSpecialistRole(unit.role)
+        ? splitSpecialistFindings(completion?.summary)
+        : { summary: completion?.summary, memoryFindings: completion?.summary };
       const outcome = this.classify(unit, resource, turn, summary, lastCondition, ctx, testerVerifiedThisTurn, review, regressionFreeTesterEvidence, completion?.notes);
-      if (outcome.kind === "completed" && instruction && summary && ctx.memoryBatch && !ctx.signal?.aborted) {
-        try { queueChildFindings(ctx.memoryBatch, { snapshot: memory, findings: parseDistillation(summary, binding),
+      if (outcome.kind === "completed" && instruction && memoryFindings && ctx.memoryBatch && !ctx.signal?.aborted) {
+        try { queueChildFindings(ctx.memoryBatch, { snapshot: memory, findings: parseDistillation(memoryFindings, binding),
           refs, scope: unit.authorizedScope ?? [] }); }
         catch { /* Invalid output has no memory authority. */ }
       }

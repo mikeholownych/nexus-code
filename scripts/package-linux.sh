@@ -37,6 +37,13 @@ esac
 APPROVED_RUST_BUILD_IMAGE='rust:1.95.0-bookworm@sha256:4c2fd73ef19c5ef9d54bee03b06b2839a392604fbfcd578ed948b71b37c1d7fb'
 APPROVED_RELEASE_TOOLS_IMAGE='node:24.22.2-bookworm-slim@sha256:a43f7fc3e52e87d12a905f46eea0275def84ca8f2981a5b53fed44d7fb398ee0'
 case "$VERSION" in v[0-9]*.[0-9]*.[0-9]*) ;; *) echo "version must look like v1.2.3" >&2; exit 2 ;; esac
+SOURCE_VERSION=$(node -p "require(process.argv[1]).version" "$ROOT/package.json")
+CLI_VERSION=$(node -p "require(process.argv[1]).version" "$ROOT/cli/package.json")
+CORE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/core/Cargo.toml" | head -n 1)
+if [[ "$VERSION" != "v$SOURCE_VERSION" || "$CLI_VERSION" != "$SOURCE_VERSION" || "$CORE_VERSION" != "$SOURCE_VERSION" ]]; then
+  echo "release tag must match synchronized source versions" >&2
+  exit 2
+fi
 if [[ -z "${NEXUS_BUILD_CONTAINER_IMAGE:-}" ]]; then
   if [[ "${NEXUS_ALLOW_HOST_RUST_BUILD:-}" != "1" ]]; then
     echo "NEXUS_BUILD_CONTAINER_IMAGE must use the approved digest-pinned Rust 1.95 Bookworm builder (set NEXUS_ALLOW_HOST_RUST_BUILD=1 only for local development)" >&2
@@ -53,6 +60,22 @@ trap 'rm -rf "$WORK"' EXIT
 
 npm --prefix "$ROOT/cli" ci
 npm --prefix "$ROOT/cli" run build
+# Compile the package inventory into an empty directory. Existing dist files
+# may belong to deleted sources.
+"$ROOT/cli/node_modules/.bin/tsc" -p "$ROOT/cli/tsconfig.json" --outDir "$WORK/cli-dist"
+"$ROOT/cli/node_modules/.bin/tsc" -p "$ROOT/cli/tsconfig.lib.json" --declarationDir "$WORK/cli-dist/types"
+node --input-type=module - "$ROOT" "$WORK/cli-dist" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+const [root, dest] = process.argv.slice(2);
+for (const name of fs.readdirSync(path.join(root, 'cli/src')).filter(n => n.endsWith('.json')))
+  fs.copyFileSync(path.join(root, 'cli/src', name), path.join(dest, name));
+const prompts = path.join(dest, 'data/quality-prompts/v1');
+fs.mkdirSync(prompts, { recursive: true });
+for (const name of ['ai-slop.md', 'security.md', 'code.md'])
+  fs.copyFileSync(path.join(root, 'docs/v1.3.2/engineering-quality-prompts/v1', name), path.join(prompts, name));
+fs.copyFileSync(path.join(root, 'cli/dist/build-info.json'), path.join(dest, 'build-info.json'));
+EOF
 
 if [[ -n "${NEXUS_BUILD_CONTAINER_IMAGE:-}" ]]; then
   if [[ ! "$NEXUS_BUILD_CONTAINER_IMAGE" =~ @sha256:[0-9a-f]{64}$ ]]; then
@@ -126,7 +149,7 @@ fi
 
 PKG="$WORK/nexus"
 mkdir -p "$PKG/bin" "$PKG/lib/core" "$PKG/lib/cli"
-cp -R "$ROOT/cli/dist" "$PKG/lib/cli/dist"
+cp -R "$WORK/cli-dist" "$PKG/lib/cli/dist"
 cp "$ROOT/cli/package.json" "$ROOT/cli/package-lock.json" "$PKG/lib/cli/"
 npm ci --omit=dev --prefix "$PKG/lib/cli"
 # The packaged application loads its runtime modules directly; npm's .bin
@@ -137,19 +160,30 @@ npm ci --omit=dev --prefix "$PKG/lib/cli"
 rm -rf "$PKG/lib/cli/node_modules/.bin"
 cp "$RUST_CORE_TARGET/harness-core" "$RUST_CORE_TARGET/nexus-tui" "$PKG/lib/core/"
 node "$ROOT/scripts/stage_eval_runtime.mjs" "$ROOT" "$PKG"
-if [[ "$IS_PRIMARY_X86_64" = "1" ]]; then
-  command -v readelf >/dev/null || { echo "readelf is required to verify package glibc compatibility" >&2; exit 2; }
-  for binary in "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tui"; do
-    required_glibc=$(readelf --version-info --wide "$binary" | grep -oE 'Name: GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/.*GLIBC_//' | sort -V | tail -n 1)
-    if [[ -n "$required_glibc" ]]; then
-      IFS=. read -r glibc_major glibc_minor _ <<< "$required_glibc"
-      if (( glibc_major > 2 || (glibc_major == 2 && glibc_minor > 35) )); then
-        echo "$binary requires GLIBC_$required_glibc, above the GLIBC_2.35 compatibility ceiling" >&2
-        exit 1
-      fi
-    fi
-  done
-fi
+
+STAGED_CLI_VERSION=$(node -p "require(process.argv[1]).version" "$PKG/lib/cli/package.json")
+[[ "$STAGED_CLI_VERSION" = "${VERSION#v}" ]] || { echo "staged CLI version mismatch" >&2; exit 1; }
+for binary in harness-core nexus-tui; do
+  if [[ -n "${NEXUS_BUILD_CONTAINER_IMAGE:-}" ]]; then
+    reported=$(docker run --rm --platform "$DOCKER_PLATFORM" --user "$(id -u):$(id -g)" \
+      --mount "type=bind,src=$PKG/lib/core,dst=/nexus-package,readonly" \
+      "$NEXUS_BUILD_CONTAINER_IMAGE" "/nexus-package/$binary" --version)
+  else
+    reported=$("$PKG/lib/core/$binary" --version)
+  fi
+  [[ "${reported##* }" = "${VERSION#v}" ]] || { echo "staged $binary version mismatch: $reported" >&2; exit 1; }
+done
+
+command -v readelf >/dev/null || { echo "readelf is required to verify package glibc compatibility" >&2; exit 2; }
+for binary in "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tui"; do
+  required_glibc=$(readelf --version-info --wide "$binary" | grep -oE 'Name: GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/.*GLIBC_//' | sort -V | tail -n 1) || { echo "Unable to inspect $binary" >&2; exit 1; }
+  [[ -n "$required_glibc" ]] || { echo "No GLIBC version evidence for $binary" >&2; exit 1; }
+  IFS=. read -r glibc_major glibc_minor _ <<< "$required_glibc"
+  if (( glibc_major > 2 || (glibc_major == 2 && glibc_minor > 35) )); then
+    echo "$binary requires GLIBC_$required_glibc, above the GLIBC_2.35 compatibility ceiling" >&2
+    exit 1
+  fi
+done
 bash "$ROOT/scripts/stage-package-license.sh" "$ROOT" "$PKG"
 printf '%s\n' "$VERSION" > "$PKG/VERSION"
 
@@ -292,7 +326,7 @@ chmod 0755 "$PKG/bin/nexus" "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tu
 # empty package-scope directories behind (for example, optional platform packages), so
 # remove those before recording and archiving the package.
 find "$PKG" -depth -mindepth 1 -type d -empty -delete
-(cd "$PKG" && find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs sha256sum > MANIFEST.sha256)
+(cd "$PKG" && find . -type f ! -path './MANIFEST.sha256' | LC_ALL=C sort | while IFS= read -r file; do sha256sum "$file"; done > MANIFEST.sha256)
 # The RC build runs on multiple Ubuntu images. Their host tar versions encode
 # the unused PAX device-number fields differently, which changes the archive
 # digest even when every packaged file is identical. Use the same digest-pinned

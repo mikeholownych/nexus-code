@@ -261,12 +261,14 @@ describe("per-operation file diffs", () => {
   test("diffs show only the agent's own change, failed edits show none, deletions are reported", async () => {
     const script = (n: number): Reply =>
       n === 1
+        ? { kind: "tools", calls: [{ name: "read_file", args: { path: "notes.txt" } }, { name: "read_file", args: { path: "gone.txt" } }] }
+      : n === 2
         ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "notes.txt", old_content: "line 2\n", new_content: "line two\n" } }] }
-        : n === 2
+        : n === 3
           ? { kind: "tools", calls: [{ name: "edit_file", args: { path: "notes.txt", old_content: "no such text", new_content: "x" } }] }
-          : n === 3
+          : n === 4
             ? { kind: "tools", calls: [{ name: "write_file", args: { path: "new.txt", content: "fresh\n" } }] }
-            : n === 4
+            : n === 5
               ? { kind: "tools", calls: [{ name: "delete_file", args: { path: "gone.txt" } }] }
               : { kind: "text", content: "done" };
     await withSidecar(script, async ({ server, events, send, repo }) => {

@@ -173,5 +173,10 @@
     "kind": "candidate",
     "valid": false,
     "wire": "{\"child_id\":\"c\",\"attempt_id\":\"a\",\"snapshot_id\":\"s\",\"category\":\"user_correction\",\"scope_paths\":[],\"statement\":\"Use café\",\"evidence_ref\":\"a\\u0000b\",\"confidence\":0.75}\n"
+  },
+  {
+    "kind": "digest",
+    "valid": true,
+    "wire": "{\"session_id\":\"s1\",\"timestamp\":\"2025-01-01T01:02:03.004Z\",\"branch\":null,\"summary\":\"Build \\\"ok\\\"\",\"touched_paths\":[],\"promoted_fact_ids\":[],\"tokens\":1,\"store_id\":\"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"}\n"
   }
 ]

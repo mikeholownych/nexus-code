@@ -67,7 +67,8 @@ describe("tool routing and dispatch decisions (MT-2 characterization)", () => {
     const a = agent as any;
     a.enabledToolGroups = new Set(ALL_GROUPS);
     const ledger = createLedger("characterize dispatch", "2026-01-01T00:00:00.000Z");
-    ledger.requirements = [{ id: "R1", text: "a requirement", status: "open" } as any];
+    ledger.requirements = createLedger("1. a requirement", "2026-01-01T00:00:00.000Z").requirements;
+    for (const requirement of ledger.requirements) requirement.status = "verified";
     a.objective = ledger;
     return agent;
   }

@@ -320,9 +320,10 @@ export function readFindings(store: readonly string[], args: { id?: unknown; que
 const SEARCH_TOOLS = new Set(["search_code", "find_files", "search_symbols", "trigram_search"]);
 const DEFAULT_MAX_RESULTS = 50;
 const DEFAULT_TREE_DEPTH = 3;
-/** The markers foldVoluminousOutput leaves where it cut or folded an output. */
+/** The markers foldVoluminousOutput and foldCommandResult leave where they cut or folded an output. */
 const OUTPUT_CUT = "\n... [TRUNCATED]";
-const OUTPUT_FOLDED = /\n\.\.\. \[\d+ lines folded for local context optimization\] \.\.\.\n/;
+// A marker inside a JSON command result has its line breaks escaped.
+const OUTPUT_FOLDED = /(?:\n|\\n)\.\.\. \[\d+ (?:or more )?(?:lines|characters) folded for local context optimization[^\]\n]*\] \.\.\.(?:\n|\\n)/;
 
 function parseJson(text: string): any {
   try {

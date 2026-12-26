@@ -1,8 +1,10 @@
 # Nexus Code v1.4.2 release specification
 
+**Scope change · owner decision, 26 December 2026** — Nexus Desktop moves out of v1.4.2 to a later release. DSK01–DSK18, WP00–WP15 and scenarios T01–T08 no longer gate v1.4.2 and are kept here as design input. The GOAL, RULES, FIX, REL and operator priority requirements still apply. [Current status](PLAN.md#status-on-26-december-2026).
+
 **Draft for owner review · 15 December 2026 · No implementation or acceptance claimed**
 
-The release targets a first-party development environment, a verifiable `/goal` workflow, scoped Markdown rules and remediation of the complete December 15 defect inventory. A developer must be able to open a local or SSH checkout, reproduce a failure, navigate the code, ask Nexus to help, authorize a specific change, debug it, verify it and stage only the intended delta. Every step must identify the same checkout and preserve unrelated work.
+The release targets a verifiable `/goal` workflow, scoped Markdown rules and remediation of the complete December 15 defect inventory. A developer must be able to open a local or SSH checkout, reproduce a failure, navigate the code, ask Nexus to help, authorize a specific change, debug it, verify it and stage only the intended delta. Every step must identify the same checkout and preserve unrelated work.
 
 ## Authority and scope
 
@@ -86,4 +88,4 @@ The [rules design](../RULES_SYSTEM_V1_4_2.md) defines discovery, configuration, 
 
 **FIX01** covers each of the 513 numbered findings, including test, audit, scoring, release engineering and operational defects. Preserve the individual repro, expected behavior, protected state, severity and review requirements in the [snapshot](DEFECT_REMEDIATION_PLAN.md). No cross-cutting fix closes an untested sibling. Apply the [remediation plan](REMEDIATION.md) even to issues outside the desktop path.
 
-**REL01** requires all DSK, GOAL, RULES, FIX and applicable inherited acceptance obligations to have exact evidence or an explicit owner disposition identifying the requirement and residual risk. Require clean integration, independent review, release artifacts and installed tests per [acceptance](ACCEPTANCE.md). No success in one evidence category substitutes for another. The owner retains all release authority.
+**REL01** requires all GOAL, RULES, FIX and applicable inherited acceptance obligations to have exact evidence or an explicit owner disposition identifying the requirement and residual risk. Require clean integration, independent review, release artifacts and installed tests per [acceptance](ACCEPTANCE.md). No success in one evidence category substitutes for another. The owner retains all release authority.

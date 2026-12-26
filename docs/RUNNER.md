@@ -45,6 +45,12 @@ A runner that is serving also fires [schedules](SCHEDULES.md): `nexus schedule a
 
 It also fires approved [event triggers](TRIGGERS.md) (a file change, or a signed webhook when started with `--webhook-port`): each is a job like the ones above with `origin.kind = "trigger"`, and the receipt names the trigger and the event. Without an approved trigger the runner opens no watcher, no listener and no socket.
 
+## Resuming a blocked job
+
+`nexus job resume <id>` asks the runner to requeue a BLOCKED job. The runner archives the BLOCKED receipt first (`receipt.blocked-<attempts>.json`, an independent durable copy of a private, bounded regular file; an absent, group-readable, linked or aliased receipt refuses the resume), then writes the job's QUEUED record, and only then removes the old `receipt.json`; an interruption leaves the record BLOCKED with its receipt, or QUEUED with the archive.
+
+Each resume request gets its own answer. Before it queues the job the runner writes `inbox/accepted/<request id>.json` (strict, versioned: request, job, attempt count, phase `prepared`), and marks it `committed` once the QUEUED record exists. A runner that restarts finishes a `prepared` resume before it reads any other request, so a competing request for the same transition is refused. The client reports a resume only from its own `committed` acknowledgement, and a request replayed after a crash is answered by that acknowledgement instead of resuming again. An acknowledgement is pruned only once its request is gone from the inbox and it is a day old.
+
 ## State and limits
 
 Runner state is stored in `${NEXUS_STATE_DIR:-~/.nexus}/runner`, in owner-only directories and files (schedules in its `nexus-schedules/` directory, trigger state and the rate limiter in `nexus-triggers/`). JSON records are size bounded, versioned, strictly parsed, refuse duplicate keys, symbolic links, unexpected keys, and unsafe permissions, and are atomically replaced with file and directory syncs. Event logs are redacted and capped at 16 MiB; worker stderr is capped at 32 MiB. Ended jobs keep their record and receipt; event and stderr logs are pruned after 30 days. Same-user programs can alter this state, so it is not a security boundary against the account that runs Nexus.

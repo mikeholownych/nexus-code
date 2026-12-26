@@ -250,7 +250,7 @@ pub fn render_tool_card(
     true
 }
 
-fn truncate_label(label: &str, width: usize) -> String {
+pub(crate) fn truncate_label(label: &str, width: usize) -> String {
     if UnicodeWidthStr::width(label) <= width {
         return label.to_owned();
     }
@@ -282,6 +282,7 @@ pub fn delegate_state(status: &str) -> (&'static str, Color, &'static str) {
         "needs_input" => ("?", theme::WARNING, "Awaiting input"),
         "invalid" => ("×", theme::FAILED, "Invalid inputs"),
         "running" => ("●", theme::WARNING, "Running"),
+        "blocked" => ("○", theme::MUTED, "Blocked · did not run"),
         _ => ("×", theme::FAILED, "Failed"),
     }
 }
