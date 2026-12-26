@@ -2397,6 +2397,23 @@ export function currentBootId(): string | undefined {
   catch { return undefined; }
 }
 
+/** Runs the entry's preparation. An accepted plan that is refused before its admission stays paused with the reason. */
+function prepareOrHold(state: DurableOperationState, store: OperationStore, prepare?: (state: DurableOperationState) => void): void {
+  try {
+    prepare?.(state);
+    if (state.git?.admissionPending) throw new Error(`The approved plan of ${state.id} was never admitted. Resume it with: /batch resume ${state.id}`);
+  } catch (error) {
+    // Nothing was dispatched. Saying RUNNING here would let a later resume skip the refused checks.
+    if (state.git?.admissionPending) {
+      state.status = "PAUSED";
+      state.pauseReason = `Not started: ${error instanceof Error ? error.message : String(error)}`;
+      state.updatedAt = new Date().toISOString();
+      store.save(state);
+    }
+    throw error;
+  }
+}
+
 /** Persists the stale-driver verdict (pause with its reason and an event) when the recorded driver is not provably alive. */
 function pauseForStaleDriver(state: DurableOperationState): string | undefined {
   const verdict = staleDriver(state);
@@ -2599,19 +2616,7 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       const readBack = store.load(state.id);
       verifyPersistedOperationPolicy(state.policy, readBack.policy, state.id);
     }
-    try {
-      prepare?.(state);
-      if (state.git?.admissionPending) throw new Error(`The approved plan of ${state.id} was never admitted. Resume it with: /batch resume ${state.id}`);
-    } catch (error) {
-      // Nothing was dispatched. Saying RUNNING here would let a later resume skip the refused checks.
-      if (state.git?.admissionPending) {
-        state.status = "PAUSED";
-        state.pauseReason = `Not started: ${error instanceof Error ? error.message : String(error)}`;
-        state.updatedAt = new Date().toISOString();
-        store.save(state);
-      }
-      throw error;
-    }
+    prepareOrHold(state, store, prepare);
     if (hasStaleDriverPause(state)) {
       store.save(state);
       return state;
