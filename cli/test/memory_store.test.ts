@@ -991,10 +991,11 @@ test("an oversized bound digest is rejected before recovery prunes stale records
       touched_paths: [], promoted_fact_ids: [], tokens: 1,
     });
     let summary = "x".repeat(1300);
-    while (encodeMemory("digest", boundDigest(paths, make("too-large", summary))).length <= MEMORY_LIMITS.digestBytes) summary += "x";
+    const serializedBoundLength = (value: SessionDigest): number => Buffer.byteLength(`${JSON.stringify(boundDigest(paths, value))}\n`);
+    while (serializedBoundLength(make("too-large", summary)) <= MEMORY_LIMITS.digestBytes) summary += "x";
     const incoming = make("too-large", summary);
     assert.ok(encodeMemory("digest", incoming).length <= MEMORY_LIMITS.digestBytes);
-    assert.ok(encodeMemory("digest", boundDigest(paths, incoming)).length > MEMORY_LIMITS.digestBytes);
+    assert.ok(serializedBoundLength(incoming) > MEMORY_LIMITS.digestBytes);
     for (let i = 0; i < 1025; i++) {
       const digest = make(`stale-${String(i).padStart(4, "0")}`, `stale-${i}`);
       fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
