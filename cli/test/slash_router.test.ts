@@ -12,6 +12,7 @@ import { hasHandler, routeSlash } from "../src/slash/router.js";
 import { receiptSections } from "../src/evidence.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
 import { relocationAfter, runWorktreeCommand } from "../src/worktrunk/command.js";
+import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 
 const cliRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -271,10 +272,11 @@ describe("slash router: session commands", () => {
   });
 
   test("init and onboard write project rules into the workspace", async () => {
-    await withRig(async ({ reply }) => {
+    await withRig(async ({ reply, repo }) => {
+      setWorkspaceTrusted(repo, true);
       const init = await reply("init");
-      const file = init.output.replace("Project instructions file ready at: ", "");
-      assert.ok(fs.existsSync(file), init.output);
+      assert.match(init.output, /^created  AGENTS\.md$/m);
+      assert.ok(fs.existsSync(path.join(repo, "AGENTS.md")), init.output);
       assert.match((await reply("onboard")).output, /^Onboarded /);
     });
   });

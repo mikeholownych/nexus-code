@@ -1,5 +1,7 @@
 # Nexus Desktop workbench and workspace architecture
 
+**Scope change · owner decision, 26 December 2026** — Nexus Desktop moves out of v1.4.2 to a later release. This document stays as the design for that release. Nothing in it gates v1.4.2.
+
 Design baseline · 15 December 2026 · v1.4.2 · Proposed requirements
 
 This specification supersedes the exploratory Linux-first proposal. Keep the comprehensive IDE scope, dedicated desktop/ package and bundled runtime. Develop Windows, macOS and Linux together. Each client supports local work and SSH to Linux x86_64 and arm64.

@@ -122,16 +122,26 @@ To run it on pull requests, see [Using `nexus verify` in CI](VERIFY_IN_CI.md): t
 
 Another harness can ask for the same verdict over MCP: `nexus serve-mcp` offers it as the tool `nexus_verify`, with the verifier, deliverables, base and sandbox fixed by whoever started the server (see [MCP_GUIDE.md](MCP_GUIDE.md), section 4).
 
+**The whole gate, without a prompt: `--ci`.** Plain `nexus verify` judges the change by the verifier. `--ci` also applies what an interactive session needs before it records a worktree receipt: the checks that [project rules](RULES_SYSTEM_V1_4_2.md) require for the changed files, and any mandatory review. It never prompts and never calls a model, and it writes no receipt: what it cannot establish ends `BLOCKED`.
+
+| Option (needs `--ci`) | Effect |
+|---|---|
+| `--stage test` or `release` | The rule stage to certify (default `test`; `release` includes the test rules). |
+| `--approve-rule-checks` | Approve the commands that rules require. `--yes` also does. Without either, a required command is not run and the result is `RULE_CHECK_UNAPPROVED`. |
+| `--require-review` | Block unless this machine holds an authenticated receipt with an accepted review of exactly this commit and tree. Work whose last receipt on this branch had such a review needs one without the option. |
+
+A rule check runs on a fresh copy of the change, in the same sandbox and with the same deadline as the verifier. A rule that asks for the verifier's own command is answered by that run. Without `--head`, the rules are the ones on disk, ignored files included; with `--head`, the ones in that commit. A change that edits or removes a rule covering it ends `RULE_PLAN_CHANGED`; after reading the edit, approve it with `--approve-verification-edit <rule file>`, which never leaves the change `VERIFIED`. The result's `ci.proof` is the manifest an interactive receipt would name, and `ci.normalizedProofSha256` is equal for two runs that established the same thing about one candidate. A receipt key is never needed to run rule checks and must not be copied to a CI machine: only a review needs it, on the machine that recorded the review.
+
 #### Exit codes of `nexus verify`
 | Code | Name | When |
 |---|---|---|
 | 0 | `verified` | `VERIFIED`: the change is shown by evidence independent of it. |
-| 1 | `failed` | `UNVERIFIED` with outcome `NOT_ESTABLISHED`: the verifier failed or timed out on the head, an enforced type-check failed, timed out or could not be run, or the head changed the verifier's own definition so it was not run. |
+| 1 | `failed` | `UNVERIFIED` with outcome `NOT_ESTABLISHED`: the verifier failed or timed out on the head, an enforced type-check failed, timed out or could not be run, a check that a project rule requires failed (`--ci`), or the head changed the verifier's own definition so it was not run. |
 | 1 | `error` | `UNVERIFIED` with reason `INTERNAL_ERROR`: `nexus verify` itself could not finish, so nothing was established. |
 | 1 | `option_parse` | The command line could not be parsed: an unknown option or an option without its value (the option parser exits before the command runs; no JSON document). |
 | 2 | `unverified` | `REGRESSION_FREE` (the tests pass without showing the change), or `UNVERIFIED` because there is no verifier, no test executed, base and head are the same tree, or an enforced type-check project of the base has no counterpart in the head. |
 | 2 | `usage` | A usage error: not a Git working tree, a base or head that does not name a commit, or an invalid option value or combination. |
-| 3 | `blocked` | `BLOCKED`: a person must decide. The discovered verifier is not approved, the change edits verification files or weakens a test without approval, the changed files could not all be classified, the checkout is not trusted, a tree exceeds the limits or holds something that is not materialised (a submodule), or the default/selected sandbox engine is not usable, or the independent reviewer rejected contradictory evidence. |
+| 3 | `blocked` | `BLOCKED`: a person must decide. The discovered verifier is not approved, the change edits verification files or weakens a test without approval, the changed files could not all be classified, the checkout is not trusted, a tree exceeds the limits or holds something that is not materialised (a submodule), or the default/selected sandbox engine is not usable, or the independent reviewer rejected contradictory evidence. With `--ci` also: a check that a project rule requires is not approved, the change edits a rule that covers it, the rules cannot be read completely, the candidate changed while it was verified, or a mandatory review has no authenticated evidence on this machine. |
 | 130 | `interrupted` | Interrupted (SIGINT or SIGTERM). The signal is acted on when the running verifier process ends; a second signal exits at once and may leave no JSON document. |
 
 Only `VERIFIED` exits 0. An empty change is not a success: you chose the base. Codes 1 and 2 each have several meanings; with `--json`, read `verdict`, `outcome` and `reason` in the document.
@@ -590,7 +600,15 @@ dependency/environment markers, same process).
 `/compact [--llm]` during work is queued (acknowledged at once) and runs once the current inference and its tool
 batch — approvals included — have settled, before the next request; its outcome is reported for its request. Every
 compaction archives the originals first, then writes the task state and the session; a write failure is reported
-and never shown as success. The context window and output allowance are discovered from the active endpoint: vLLM (`/v1/models` `max_model_len`),
+and never shown as success.
+
+Before anything is compacted, a request that nears the context window drops the oldest large tool results first: each is
+replaced in the request by a one-line marker with an id, and the agent gets the exact output back with `read_tool_output`.
+The conversation, its archive and the verification evidence keep the full text, no model call is spent, and the latest
+steps, the latest command output and the latest failure are always sent whole. `NEXUS_TOOL_OUTPUT_MASK_TOKENS=<n>` instead
+replaces every older result above `n` tokens from the start; `0` or `off` turns this off.
+
+The context window and output allowance are discovered from the active endpoint: vLLM (`/v1/models` `max_model_len`),
 llama.cpp (`/props` `n_ctx`), LM Studio (`/api/v0/models` `loaded_context_length`), Ollama (`/api/show` `num_ctx` or
 `model_info.*.context_length`), or gateway capability advertisements, else from `--context-limit` (`NEXUS_CONTEXT_LIMIT`)
 or the labelled 65536 default (`client_default`). `/status` and `nexus doctor` show both with their source (`provider_advertised`,
@@ -676,7 +694,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 | `/tokens` | Display visual BPE token accounting gauge and context breakdown |
 | `/onboard` | Scan workspace tech stack and generate customized `AGENTS.md` & diagram |
 | `/test [filter]` | Auto-detect and run test suite with compiler diagnostic parsing |
-| `/init` | Scaffold `AGENTS.md` project rules file |
+| `/init` | Create `AGENTS.md` in a trusted folder; `--preview` shows what would be created and `--rules` also adds rule files for development and tests |
 | `/model [name]` | Inspect or switch active model |
 | `/shell [bash\|zsh]` | Switch execution shell |
 | `/cd <path>` | Switch active workspace directory |

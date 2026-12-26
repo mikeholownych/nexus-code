@@ -105,6 +105,83 @@ impl GoalProgress {
     }
 }
 
+/// Counts for the project rules in effect. The sidecar never sends rule text.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct RulesSummary {
+    pub session: String,
+    pub sequence: u64,
+    pub generation: String,
+    pub active: u64,
+    pub estimated_tokens: u64,
+    pub warnings: u64,
+    pub omitted: u64,
+    pub budget: String,
+}
+
+impl RulesSummary {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session.as_str())
+            && self.session.len() <= 160
+            && self.generation.len() <= 160
+            && matches!(self.budget.as_str(), "ok" | "partial" | "blocked")
+    }
+
+    /// Something the operator should look at with `/rules`.
+    pub fn needs_attention(&self) -> bool {
+        self.warnings > 0 || self.omitted > 0 || self.budget != "ok"
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MemorySlotUse {
+    pub used_tokens: u64,
+    pub limit_tokens: u64,
+    pub omitted: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct ChildMemoryUse {
+    pub child_id: String,
+    #[serde(flatten)]
+    pub slot: MemorySlotUse,
+}
+
+/// Memory carried by the last request: counts only.
+#[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct MemorySummary {
+    pub session_id: String,
+    pub revision: u64,
+    pub estimated: bool,
+    pub prefix: MemorySlotUse,
+    pub recall: MemorySlotUse,
+    pub working: MemorySlotUse,
+    pub subagent: Option<ChildMemoryUse>,
+    pub total_tokens: u64,
+    pub limit_tokens: u64,
+    pub total_bytes: u64,
+    pub warnings: u64,
+}
+
+impl MemorySummary {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session_id.as_str())
+            && self.session_id.len() <= 160
+            && self
+                .subagent
+                .as_ref()
+                .is_none_or(|child| !child.child_id.is_empty() && child.child_id.len() <= 160)
+    }
+
+    /// Warnings plus everything left out for lack of room, a running child's included.
+    pub fn attention(&self) -> u64 {
+        let child = self.subagent.as_ref().map(|child| &child.slot);
+        [&self.prefix, &self.recall, &self.working]
+            .into_iter()
+            .chain(child)
+            .fold(self.warnings, |sum, slot| sum.saturating_add(slot.omitted))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ModelSummary {
     pub summary: String,
@@ -382,6 +459,10 @@ pub enum Event {
         gate_status: bool,
         #[serde(default)]
         goal: Option<Box<GoalProgress>>,
+        #[serde(default)]
+        rules: Option<Box<RulesSummary>>,
+        #[serde(default)]
+        memory: Option<Box<MemorySummary>>,
         #[serde(default)]
         settled_turns: Option<u64>,
         #[serde(default)]
@@ -831,6 +912,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn memory_left_out_of_a_child_needs_attention_too() {
+        let slot = serde_json::json!({"used_tokens":1,"limit_tokens":2000,"omitted":0});
+        let memory = |child: serde_json::Value, warnings: u64| -> MemorySummary {
+            serde_json::from_value(serde_json::json!({
+                "session_id":"s","revision":1,"estimated":true,"total_tokens":3,"limit_tokens":6000,"total_bytes":3,
+                "warnings":warnings,"prefix":slot,"recall":slot,"working":slot,"subagent":child
+            }))
+            .unwrap()
+        };
+        let child = serde_json::json!({"child_id":"child-1","used_tokens":9,"limit_tokens":1000,"omitted":1});
+        assert_eq!(memory(serde_json::Value::Null, 0).attention(), 0);
+        assert_eq!(memory(child.clone(), 0).attention(), 1);
+        assert_eq!(memory(child, u64::MAX).attention(), u64::MAX);
+    }
+
+    #[test]
     fn profile_to_show_hides_an_unconfined_profile_when_the_sandbox_text_is_off_or_none() {
         let posture = |sandbox: &str, profile: Option<&str>| PostureInfo {
             mode: "review".into(),
@@ -889,6 +986,8 @@ mod tests {
                 context_limit: None,
                 endpoint_kind: None,
                 goal: None,
+                rules: None,
+                memory: None,
                 role_routes: vec![],
             })
         );
@@ -919,6 +1018,8 @@ mod tests {
                 context_limit: None,
                 endpoint_kind: None,
                 goal: None,
+                rules: None,
+                memory: None,
                 role_routes: vec![],
             })
         );
@@ -950,6 +1051,8 @@ mod tests {
                 context_limit: None,
                 endpoint_kind: None,
                 goal: None,
+                rules: None,
+                memory: None,
                 role_routes: vec![],
             })
         );
@@ -975,6 +1078,8 @@ mod tests {
                 context_limit: Some(32768),
                 endpoint_kind: Some("cloud".into()),
                 goal: None,
+                rules: None,
+                memory: None,
                 role_routes: vec![],
             })
         );

@@ -354,7 +354,7 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
     assert.strictEqual(receivedArgs.content, "key is [SECRET_QUARANTINED]");
   });
 
-  test("Integration Test: AutonomousAgent executes turn through ExecutionSpine", async () => {
+  test("Integration Test: AutonomousAgent executes turn through ExecutionSpine", async (t) => {
     const config: HarnessConfig = {
       endpoint: "http://localhost:1234/v1",
       model: "mock-model",
@@ -364,12 +364,16 @@ describe("WP-01: ExecutionSpine & Invocation Pipeline (INC-02)", () => {
       shell: "bash",
     };
 
+    // The variable adds or removes read_tool_output, so the count below needs its default.
+    const previousMask = process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
+    delete process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
+    t.after(() => { if (previousMask !== undefined) process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = previousMask; });
     const agent = new AutonomousAgent(config);
     assert.ok(agent.getSpine(), "Agent must instantiate ExecutionSpine");
     assert.ok(agent.getCapabilityRegistry(), "Agent must instantiate CapabilityRegistry");
-    // The 36 baseline capabilities, read_findings, read_archive and enable_tools (every agent's), and the top-level agent's own
+    // The 36 baseline capabilities, read_findings, read_archive, read_tool_output and enable_tools (every agent's), and the top-level agent's own
     // orchestration tools: update_requirements, read_objective.
-    assert.strictEqual(agent.getCapabilityRegistry().listCapabilities().length, 41);
+    assert.strictEqual(agent.getCapabilityRegistry().listCapabilities().length, 42);
     assert.ok(agent.getCapabilityRegistry().getByToolName("update_requirements"));
     assert.ok(agent.getCapabilityRegistry().getByToolName("read_objective"));
     assert.ok(agent.getCapabilityRegistry().getByToolName("read_findings"));
