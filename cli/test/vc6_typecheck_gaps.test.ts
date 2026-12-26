@@ -441,6 +441,19 @@ describe("DR72 (D142): a mandatory type-check failure is not reusable passing ev
     });
   });
 
+  test("a refused type-check blocks completion but is not recorded as a verifier failure", { timeout: 120_000 }, async () => {
+    await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [good, done, done] }, async (agent) => {
+      const gate = agent as unknown as { ensureVerifierApproved(command: string, ...rest: unknown[]): Promise<boolean> };
+      const original = gate.ensureVerifierApproved.bind(agent);
+      let asked = 0;
+      gate.ensureVerifierApproved = async (command, ...rest) => (/\btsc\b/.test(command) ? (asked++, false) : original(command, ...rest));
+      const turn = await agent.runTurn(PROMPT);
+      assert.notEqual(turn.outcome, "VERIFIED");
+      assert.ok(asked >= 2, "a retry on the same inputs asks for the type-check again");
+      assert.equal(general(agent).some((a) => a.status === "FAILED"), false);
+    });
+  });
+
   test("a runtime-only retry on the same inputs cannot verify the requirement", { timeout: 120_000 }, async () => {
     await withAgent(files, { tools: { tsc: "real-tsc" }, steps: [bad, done, runTests, verify, done] }, async (agent) => {
       await agent.runTurn(PROMPT);

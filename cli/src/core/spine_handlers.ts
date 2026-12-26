@@ -485,8 +485,10 @@ export function setupSpineHandlersImpl(this: any): void {
           this.verificationEvidenceRawOutput = testRes.rawOutput || "";
           this.turnVerifierRuns.push({ command: verifierCommand, phase: "completion", passed: testsAndTypesPass });
           if (configured) this.turnConfiguredVerifier = testsAndTypesPass ? "PASSED" : "FAILED";
-          // A type-check block is not a failure of the passing primary verifier.
-          if (this.objective && candidateId && !typecheckBlock) {
+          // A compiler that ran and failed makes the combined result FAILED. A type-check that was refused, unavailable
+          // or timed out is not recorded: the verifier passed, and a retry must be able to ask for the check again.
+          const typecheckInconclusive = typecheckBlock !== undefined && typecheck?.status !== "FAILED";
+          if (this.objective && candidateId && !typecheckInconclusive) {
             recordAttempt(this.objective, {
               command: verifierCommand,
               inputs: candidateId,
