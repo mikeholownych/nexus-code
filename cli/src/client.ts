@@ -33,7 +33,7 @@ import {
   type ProviderClassification,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
-import { readApiKey } from "./keychain.js";
+import { keychainNotices, readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
 import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
@@ -2701,7 +2701,9 @@ export class LocalLlmClient {
     const ceiling = classification.condition === "CAPACITY_REJECTED"
       ? parseContextCeilingRejection(body, headers)
       : undefined;
-    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}`, {
+    // A rejected credential may be one the keychain kept back; the user sees only this message.
+    const withheld = status === 401 || status === 403 ? keychainNotices().map((text) => ` ${text}`).join("") : "";
+    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}${withheld}`, {
       httpStatus: status,
       requestId,
       hints,

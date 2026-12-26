@@ -13,6 +13,7 @@ import {
   getKeychainSecret,
   isKeychainDisabled,
   keychainAccountFor,
+  keychainNotices,
   readApiKey,
   readConfigEnvSecret,
   removeConfigEnvSecret,
@@ -643,19 +644,55 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.equal(mac.entries.get(`${DEFAULT_KEYCHAIN_SERVICE}\0${keychainAccountFor(home, "OPENAI_API_KEY")}`), "sk-legacy-config-key");
   });
 
-  test("does not expose a legacy config.env key when migration fails against an available keychain", () => {
+  // #1640: a locked keyring answers "not found" to a lookup and refuses the store. The key is already on disk, and
+  // nothing says the keyring holds another one, so it is used; withholding it sent every request without a credential.
+  test("uses a legacy config.env key when a locked keyring refuses to take it, and says so", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const options: KeychainEnvironment = {
+      platform: "linux", env: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/nonexistent" }, home,
+      hasExecutable: () => true,
+      runner: (input) => ({ status: 1, stdout: "", stderr: input.args[0] === "store" ? "Cannot create an item in a locked collection" : "" }),
+    };
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-legacy-keychain-write-fails", home);
+    const file = path.join(home, ".config/nexus/config.env");
+
+    assert.deepEqual(readApiKey("OPENAI_API_KEY", options), { value: "sk-legacy-keychain-write-fails", storage: "config.env", file });
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-legacy-keychain-write-fails", "the only copy is kept");
+    const notice = keychainNotices().join("\n");
+    assert.match(notice, /OPENAI_API_KEY/);
+    assert.match(notice, /keychain.*locked/i);
+    assert.doesNotMatch(notice, /sk-legacy/, "a notice never carries the key");
+  });
+
+  test("a file fallback Nexus wrote is still used when the keyring comes back locked", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    assert.equal(storeApiKey("OPENAI_API_KEY", "sk-headless", { platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home }).storage, "config.env");
+    const mac = createFakeMacKeyring();
+    mac.setFailure("all", { status: 36, stdout: "", stderr: "User interaction is not allowed." });
+
+    const read = readApiKey("OPENAI_API_KEY", { platform: "darwin", env: {}, home, hasExecutable: () => true, runner: mac.runner });
+    assert.equal(read?.value, "sk-headless");
+    assert.equal(read?.storage, "config.env");
+    assert.match(keychainNotices().join("\n"), /OPENAI_API_KEY/);
+  });
+
+  test("says why a config.env key is withheld when the keychain cannot be read, and forgets it once it can", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);
     const mac = createFakeMacKeyring();
-    mac.setFailure("set", { status: 1, stdout: "", stderr: "keychain locked" });
-    const options: KeychainEnvironment = {
-      platform: "darwin", env: {}, home,
-      hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner,
-    };
-    writeConfigEnvSecret("OPENAI_API_KEY", "sk-legacy-keychain-write-fails", home);
+    const options: KeychainEnvironment = { platform: "darwin", env: {}, home, hasExecutable: () => true, runner: mac.runner };
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-maybe-stale", home);
+    mac.setFailure("get", { status: 36, stdout: "", stderr: "The keychain is locked." });
 
     assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
-    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-legacy-keychain-write-fails");
+    assert.match(keychainNotices().join("\n"), /OPENAI_API_KEY was not sent/);
+    assert.doesNotMatch(keychainNotices().join("\n"), /sk-maybe-stale/);
+
+    mac.clearFailure("get");
+    assert.equal(readApiKey("OPENAI_API_KEY", options)?.value, "sk-maybe-stale");
+    assert.deepEqual(keychainNotices(), []);
   });
 
   test("reads a marked file fallback without rewriting it when the OS keychain is unavailable", () => {

@@ -636,6 +636,27 @@ function restoreApiKeyKeychain(account: string, previous: KeychainReadResult, op
   throw new Error("The previous OS keychain state could not be restored safely.");
 }
 
+const notices = new Map<string, string>();
+
+/** Why the keychain is in the way of an API key, for the last read of each variable. Never contains a key. */
+export function keychainNotices(): string[] {
+  return [...notices.values()];
+}
+
+/** Records a notice and prints it once: without it a locked keychain looks like a server rejecting the request. */
+function notice(envVar: string, problem: string): void {
+  const message = `${problem} Unlock the keychain, or set NEXUS_DISABLE_KEYCHAIN=1 to use the copy in config.env.`;
+  if (notices.get(envVar) === message) return;
+  notices.set(envVar, message);
+  process.stderr.write(`nexus: ${message}\n`);
+}
+
+/** The file copy, when the keychain did not take it over and nothing says it holds a different key. */
+function fromConfigEnv(envVar: string, value: string, file: string): ApiKeyReadResult {
+  notice(envVar, `The OS keychain did not accept ${envVar} (is it locked?), so it is being read from config.env.`);
+  return { value, storage: "config.env", file };
+}
+
 export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyReadResult | undefined {
   const key = validateEnvVarName(envVar);
   const resolved = resolveOptions(opts);
@@ -656,17 +677,18 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
     try {
       // A fallback marker makes the file value authoritative over any orphaned keychain item.
       const stored = storeApiKey(key, fallback, resolved);
+      notices.delete(key);
       return stored.storage === "keychain"
         ? { value: fallback, storage: "keychain", backend: stored.backend }
         : { value: fallback, storage: "config.env", file: stored.file };
     } catch {
-      // An available but failing keychain must not cause plaintext fallback credentials to be used.
-      return undefined;
+      return fromConfigEnv(key, fallback, file);
     }
   }
   const account = keychainAccountFor(resolved.home, key);
   const read = getKeychainSecret(account, resolved);
   if (read.status === "found" && read.value) {
+    notices.delete(key);
     if (fallback) {
       try {
         removeConfigEnvSecret(key, resolved.home);
@@ -676,16 +698,21 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
     }
     return { value: read.value, storage: "keychain", backend: read.backend };
   }
-  if (read.status === "error") return undefined;
+  if (read.status === "error") {
+    // The keychain may hold a newer key than the file, so the file is not used.
+    if (fallback) notice(key, `${key} was not sent: the OS keychain could not be read (is it locked?) and may hold a newer key than config.env.`);
+    return undefined;
+  }
   if (fallback) {
     if (read.status === "not_found") {
       try {
         const stored = storeApiKey(key, fallback, resolved);
+        notices.delete(key);
         return stored.storage === "keychain"
           ? { value: fallback, storage: "keychain", backend: stored.backend }
           : { value: fallback, storage: "config.env", file: stored.file };
       } catch {
-        return undefined;
+        return fromConfigEnv(key, fallback, file);
       }
     }
     return { value: fallback, storage: "config.env", file };
