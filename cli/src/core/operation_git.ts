@@ -352,33 +352,41 @@ export class OperationGit {
       maxBuffer: 256 * 1024 * 1024,
     }).trim();
     const parents = run(["rev-list", "--parents", "-n", "1", candidateRevision]).split(/\s+/);
-    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision : parents[1];
-    if (!baseRevision || (candidateRevision !== entry.baseCommit && parents.length !== 2)) {
-      throw new Error(`unit ${unitId}'s candidate must have exactly one parent`);
-    }
+    // A resolved merge (#1573) has no one parent to measure from: it is measured from where integration would start.
+    const baseRevision = candidateRevision === entry.baseCommit ? candidateRevision
+      : parents.length > 2 ? this.integrationBase(unitId, candidateRevision) : parents[1];
+    if (!baseRevision) throw new Error(`unit ${unitId}'s candidate has no parent`);
     if (candidateRevision !== entry.baseCommit) run(["merge-base", "--is-ancestor", entry.baseCommit, candidateRevision]);
     // This commit pins the reviewed content identity, but the agent can continue editing its worktree afterwards.
     return this.candidateRange(unitId, pin, baseRevision, candidateRevision);
   }
 
-  /**
-   * Everything integration would bring in: the recorded unit base to the frozen commit. `freezeCandidate` identifies the
-   * last snapshot only, which misses what the unit committed before it.
-   */
+  /** Everything integrating the frozen commit would bring in; `freezeCandidate` identifies the last snapshot only. */
   reviewCandidate(frozen: FrozenOperationCandidate): FrozenOperationCandidate {
     const entry = this.unitState(frozen.unitId);
     if (!entry) throw new Error(`unit ${frozen.unitId} has no worktree recorded for quality review`);
-    if (entry.baseCommit === frozen.baseRevision) return frozen;
-    const pin = trustedGitArgs(entry.worktree);
-    const merges = execFileSync("git", [...pin, ...GIT_SAFE, "rev-list", "--merges", "--count", `${entry.baseCommit}..${frozen.candidateRevision}`], {
-      cwd: entry.worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS, env: safeGitEnv(undefined),
-    }).trim();
-    // A unit that merged the integration branch (the documented conflict recovery) would be reviewed with every earlier
-    // unit's files from its base: a different, larger change than it submits. Refused by name rather than guessed at.
-    if (merges !== "0") {
-      throw new Error(`unit ${frozen.unitId}'s branch contains merge commits, so its delta from the unit base would include another unit's work; stop the operation and rerun the unit from the current integration tip`);
+    // A debugger snapshot starts from another unit's unintegrated candidate and is never integrated.
+    const base = entry.snapshotOf ? entry.baseCommit : this.integrationBase(frozen.unitId, frozen.candidateRevision);
+    if (base === frozen.baseRevision) return frozen;
+    return this.candidateRange(frozen.unitId, trustedGitArgs(entry.worktree), base, frozen.candidateRevision);
+  }
+
+  /**
+   * The starting point of the three-way merge that integrates `candidate`: its merge base with the integration branch
+   * as it stood without it, so the answer is the same before and after integration.
+   */
+  private integrationBase(unitId: string, candidate: string): string {
+    const run = (args: string[]) => gitResult(this.plan.repoRoot, ["--no-replace-objects", ...args]);
+    const history = run(["rev-list", "--first-parent", `refs/heads/${this.plan.integrationBranch}`, "--"]);
+    const tips = history.stdout.split("\n").filter(Boolean);
+    if (!history.ok) throw new Error(`the integration branch ${this.plan.integrationBranch} cannot be read; restore it, then retry`);
+    if (tips.includes(candidate)) return candidate;
+    const before = tips.find((tip) => !run(["merge-base", "--is-ancestor", candidate, tip]).ok);
+    const bases = before ? run(["merge-base", "--all", before, candidate]).stdout.split("\n").filter(Boolean) : [];
+    if (bases.length !== 1) {
+      throw new Error(`unit ${unitId}'s branch and ${this.plan.integrationBranch} have ${bases.length ? "more than one" : "no"} common starting point, so what integrating it changes cannot be shown; stop the operation and rerun the unit from the current integration tip`);
     }
-    return this.candidateRange(frozen.unitId, pin, entry.baseCommit, frozen.candidateRevision);
+    return bases[0]!;
   }
 
   private candidateRange(unitId: string, pin: string[], baseRevision: string, candidateRevision: string): FrozenOperationCandidate {
