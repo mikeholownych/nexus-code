@@ -15,7 +15,6 @@ import { getGitInfo } from "../git.js";
 import { extractCompilerDiagnostics, formatDiagnosticHints } from "../diagnostics.js";
 import { calculateContextBudget, countTokens } from "../tokens.js";
 import { discoverVerifier } from "../tester.js";
-import { groupsTriggeredBy } from "./tool_groups.js";
 import { snapshotTests } from "./independent_check.js";
 import { InferenceError } from "../client.js";
 import { TurnResult, InterruptionRecord, InferenceFailure, CapacityRecord, ModelStop, ProviderRecoveryRecord, assertTurnResultInvariants, deepFreezeTurn, summarizeTurn } from "./turn.js";
@@ -177,7 +176,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
   }
   await this.initExtensibility();
   const promptText = typeof taskPrompt === "string" ? taskPrompt : "[Multi-modal Vision Input]";
-  for (const group of groupsTriggeredBy(promptText)) this.enabledToolGroups.add(group);
+  for (const group of this.groupsRequestedBy(promptText)) this.enabledToolGroups.add(group);
   await this.pluginManager.notifyTurnStart(promptText, this.config.workspace);
 
   const turn: NonNullable<AutonomousAgent["activeTurn"]> = {

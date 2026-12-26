@@ -11,7 +11,7 @@ import { MAX_SKILL_MATCHES, oneLine } from "../skills.js";
 import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
 import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
-import { TOOL_GROUPS } from "./tool_groups.js";
+import { TOOL_GROUPS, mcpGroupName } from "./tool_groups.js";
 import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
 import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
@@ -1171,14 +1171,18 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
 
   this.spine.registerHandler("enable_tools", async (args: any) => {
     const asked: unknown[] = Array.isArray(args?.groups) ? args.groups : [];
-    const known = asked.filter((g): g is string => typeof g === "string" && g in TOOL_GROUPS);
-    if (!known.length) return { success: false, output: "", error: `enable_tools: name one or more of: ${Object.keys(TOOL_GROUPS).join(", ")}.` };
+    const groups = new Map<string, readonly string[]>([
+      ...Object.entries(TOOL_GROUPS).map(([group, g]) => [group, g.tools] as const),
+      ...[...this.mcpServerTools()].map(([server, tools]) => [mcpGroupName(server), tools] as const),
+    ]);
+    const known = asked.filter((g): g is string => typeof g === "string" && groups.has(g));
+    if (!known.length) return { success: false, output: "", error: `enable_tools: name one or more of: ${[...groups.keys()].join(", ")}.` };
     const posture = this.getCapabilityPosture();
     const enabledTools: string[] = [];
     const unavailableNotes: string[] = [];
     for (const group of known) {
       let anyAvailable = false;
-      for (const toolName of TOOL_GROUPS[group].tools) {
+      for (const toolName of groups.get(group)!) {
         const cap = this.capabilityRegistry.getByToolName(toolName);
         if (!cap) continue;
         const avail = evaluateCapabilityAvailability(cap, posture, READ_ONLY_MUTATING_CAPABILITY_ALLOWLIST);
