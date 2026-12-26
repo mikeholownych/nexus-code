@@ -69,6 +69,8 @@ pub struct SessionDigest {
     pub touched_paths: Vec<String>,
     pub promoted_fact_ids: Vec<String>,
     pub tokens: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub store_id: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -268,6 +270,7 @@ impl Record for SessionDigest {
             && text(&self.summary)
             && distinct(&self.touched_paths, relative)
             && distinct(&self.promoted_fact_ids, id)
+            && self.store_id.as_deref().is_none_or(|value| value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
     }
 }
 

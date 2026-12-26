@@ -13,6 +13,10 @@ const DIGEST: &str = concat!(
     r#"{"session_id":"s1","timestamp":"2025-01-01T01:02:03.004Z","branch":null,"summary":"Build \"ok\"","touched_paths":[],"promoted_fact_ids":[],"tokens":1}"#,
     "\n"
 );
+const BOUND_DIGEST: &str = concat!(
+    r#"{"session_id":"s1","timestamp":"2025-01-01T01:02:03.004Z","branch":null,"summary":"Build \"ok\"","touched_paths":[],"promoted_fact_ids":[],"tokens":1,"store_id":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+    "\n"
+);
 const CANDIDATE: &str = concat!(
     r#"{"child_id":"c","attempt_id":"a","snapshot_id":"s","category":"user_correction","scope_paths":[],"statement":"Use café","evidence_ref":"check-1","confidence":0.75}"#,
     "\n"
@@ -35,6 +39,13 @@ fn canonical_records_round_trip() {
             .encode()
             .unwrap(),
         DIGEST.as_bytes()
+    );
+    assert_eq!(
+        SessionDigest::decode(BOUND_DIGEST.as_bytes())
+            .unwrap()
+            .encode()
+            .unwrap(),
+        BOUND_DIGEST.as_bytes()
     );
     assert_eq!(
         MemoryCandidate::decode(CANDIDATE.as_bytes())
@@ -67,6 +78,7 @@ fn reject_missing_explicit_nulls_duplicate_keys_and_malformed_bytes() {
     invalid[3] = 0xff;
     assert!(WorkingState::decode(&invalid).is_err());
     assert!(SessionDigest::decode(DIGEST.replace(r#""branch":null,"#, "").as_bytes()).is_err());
+    assert!(SessionDigest::decode(BOUND_DIGEST.replace(&"a".repeat(64), &"A".repeat(64)).as_bytes()).is_err());
     assert!(
         FactTier::Project
             .decode(FACT.replace(r#","supersedes":null"#, "").as_bytes())

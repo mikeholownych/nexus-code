@@ -1095,7 +1095,7 @@ function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: str
   if (activeDigest === journal.oldActiveDigest) writeBytesAtomic(root, activePath, newActive, "MEMORY_WRITE_FAILED");
   if (archiveDigest !== journal.newArchiveDigest) {
     if (newArchive === null) {
-      try { fs.unlinkSync(archivePath); } catch (error: any) { if (error?.code !== "ENOENT") throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be removed during recovery"); }
+      try { fs.unlinkSync(archivePath); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be removed during recovery"); }
       fsyncDirectoryDurably(path.dirname(archivePath));
     } else writeBytesAtomic(root, archivePath, newArchive, "MEMORY_ARCHIVE_FAILED");
   }
@@ -1157,7 +1157,7 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
     try { fs.chmodSync(activePath, 0o600); } catch {}
     fsyncDirectoryDurably(activeDir);
     if (newArchive === null) {
-      try { fs.unlinkSync(archivePath); } catch (error: any) { if (error?.code !== "ENOENT") throw error; }
+      try { fs.unlinkSync(archivePath); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
     } else if (archiveTemp) fs.renameSync(archiveTemp, archivePath);
     archivePublished = true;
     try { fs.chmodSync(archivePath, 0o600); } catch {}
@@ -2044,6 +2044,8 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
   const paths = memoryPaths(input.workspace, input.homeDir);
   const storeId = storeDestinationIdentity(paths, "project");
   const storedDigest: SessionDigest = { ...input.digest, store_id: storeId };
+  // Binding adds serialized bytes; reject an oversized stored form before retention recovery can prune anything.
+  encodeMemory("digest", storedDigest);
   const name = sessionDigestFileName(input.digest.session_id);
   let retention: SessionDigestRetention = { pruned: 0, incomplete: true };
   withMemoryLock(paths, "project", () => {
@@ -2057,7 +2059,7 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
     if (destinationExists) {
       const diagnostics: MemoryDiagnostic[] = [];
       const existingDestination = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-      if (!existingDestination || existingDestination.session_id !== input.digest.session_id || existingDestination.store_id !== storeId) {
+      if (!existingDestination || existingDestination.session_id !== input.digest.session_id || (existingDestination.store_id !== undefined && existingDestination.store_id !== storeId)) {
         throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
       }
     }

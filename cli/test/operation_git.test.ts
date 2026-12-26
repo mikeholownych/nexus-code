@@ -1791,6 +1791,89 @@ test("#1575: a checkout switched at the ref publication boundary leaves both ref
   assert.equal(state.units.u1.integratedCommit, undefined, "no integration receipt is recorded");
 });
 
+test("#1575: publication hooks cannot run and scratch-checkout creation cannot run a post-checkout hook", async () => {
+  const { root, p, ops } = freshOps("publish-hooks-disabled");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate\n");
+  const hookDir = path.join(root, "user-hooks");
+  fs.mkdirSync(hookDir);
+  const marker = path.join(root, "hook-ran");
+  fs.writeFileSync(path.join(hookDir, "post-checkout"), `#!/bin/sh\nprintf x >> '${marker}'\nexit 1\n`, { mode: 0o700 });
+  git(root, ["config", "core.hooksPath", hookDir]);
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "integrated");
+  assert.equal(fs.existsSync(marker), false);
+});
+
+test("#1575: interruption after the ref update is reconciled from the durable publication journal", async () => {
+  const { root, p, ops } = freshOps("publication-recovery");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate\n");
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const internals = ops as unknown as { inIntegration(args: string[]): { ok: boolean; stdout: string; stderr: string } };
+  const run = internals.inIntegration.bind(ops);
+  let interrupted = false;
+  internals.inIntegration = (args) => {
+    if (args[0] === "read-tree" && !interrupted) { interrupted = true; throw new Error("simulated interruption"); }
+    return run(args);
+  };
+  await assert.rejects(ops.integrate(unit("u1"), completed()), /simulated interruption/);
+  const published = git(root, ["rev-parse", p.integrationBranch]);
+  assert.notEqual(published, before);
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+  internals.inIntegration = run;
+  ensureIntegrationWorktree(p, newOperationGitState(p), { hasHistory: true });
+  assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "u1.txt"), "utf8"), "candidate\n");
+  assert.equal(git(p.integrationWorktree, ["status", "--porcelain"]).trim(), "");
+  assert.equal(fs.existsSync(path.join(p.baseDir, "integration-publication.json")), false);
+});
+
+test("#1575: a same-branch editor change during publication is preserved and refuses the receipt", async () => {
+  const { root, p, ops, state } = freshOps("publication-preserves-edit");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate\n");
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const preserved = path.join(p.integrationWorktree, "file.txt");
+  const internals = ops as unknown as { inIntegration(args: string[]): { ok: boolean; stdout: string; stderr: string } };
+  const run = internals.inIntegration.bind(ops);
+  let edited = false;
+  internals.inIntegration = (args) => {
+    if (args[0] === "read-tree" && !edited) { fs.writeFileSync(preserved, "operator edit\n"); edited = true; }
+    return run(args);
+  };
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+  assert.equal(fs.readFileSync(preserved, "utf8"), "operator edit\n");
+  assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+  assert.equal(state.units.u1.integratedCommit, undefined);
+});
+
+test("#1575: HEAD ownership lock prevents a sibling checkout during tree synchronization", async () => {
+  const { root, p, ops } = freshOps("publication-head-lock");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate\n");
+  git(root, ["branch", "sibling", p.integrationBranch]);
+  const siblingBefore = git(root, ["rev-parse", "sibling"]);
+  const internals = ops as unknown as { inIntegration(args: string[]): { ok: boolean; stdout: string; stderr: string } };
+  const run = internals.inIntegration.bind(ops);
+  let switchBlocked = false;
+  let headReads = 0;
+  internals.inIntegration = (args) => {
+    const out = run(args);
+    if (args[0] === "rev-parse" && args.at(-1) === "HEAD^{commit}" && ++headReads === 2) {
+      try { git(p.integrationWorktree, ["checkout", "-q", "sibling"]); }
+      catch { switchBlocked = true; }
+    }
+    return out;
+  };
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "integrated");
+  assert.equal(switchBlocked, true);
+  assert.equal(git(root, ["rev-parse", "sibling"]), siblingBefore);
+  assert.equal(git(p.integrationWorktree, ["symbolic-ref", "HEAD"]), `refs/heads/${p.integrationBranch}`);
+});
+
 test("DR221 D442: a missing checkout is not recreated from a branch that lost the base commit", () => {
   const root = repo();
   fs.writeFileSync(path.join(root, "later.txt"), "later\n");

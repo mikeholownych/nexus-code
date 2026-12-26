@@ -116,6 +116,120 @@ function integrationCheckoutProblem(plan: OperationGitPlan): string | undefined 
   }
 }
 
+interface IntegrationPublicationJournal { version: 1; branch: string; before: string; next: string }
+
+function publicationJournalPath(plan: OperationGitPlan): string {
+  return path.join(plan.baseDir, "integration-publication.json");
+}
+
+function syncDirectory(directory: string): void {
+  let fd: number | undefined;
+  try { fd = fs.openSync(directory, "r"); fs.fsyncSync(fd); } catch {} finally { if (fd !== undefined) fs.closeSync(fd); }
+}
+
+function writePublicationJournal(plan: OperationGitPlan, journal: IntegrationPublicationJournal): void {
+  fs.mkdirSync(plan.baseDir, { recursive: true, mode: 0o700 });
+  const target = publicationJournalPath(plan);
+  const temporary = `${target}.${randomUUID()}.tmp`;
+  let fd: number | undefined;
+  try {
+    fd = fs.openSync(temporary, "wx", 0o600);
+    fs.writeFileSync(fd, `${JSON.stringify(journal)}\n`);
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = undefined;
+    fs.renameSync(temporary, target);
+    syncDirectory(plan.baseDir);
+  } catch (error) {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    try { fs.unlinkSync(temporary); } catch {}
+    throw error;
+  }
+}
+
+function clearPublicationJournal(plan: OperationGitPlan): void {
+  try { fs.unlinkSync(publicationJournalPath(plan)); syncDirectory(plan.baseDir); } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+function readPublicationJournal(plan: OperationGitPlan): IntegrationPublicationJournal | undefined {
+  let source: string;
+  try { source = fs.readFileSync(publicationJournalPath(plan), "utf8"); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw error; }
+  let value: unknown;
+  try { value = JSON.parse(source); } catch { throw new Error("the integration publication journal is unreadable; preserve it for operator recovery"); }
+  if (!value || typeof value !== "object" || (value as IntegrationPublicationJournal).version !== 1 ||
+      (value as IntegrationPublicationJournal).branch !== plan.integrationBranch ||
+      !/^[a-f0-9]{40,64}$/.test((value as IntegrationPublicationJournal).before) ||
+      !/^[a-f0-9]{40,64}$/.test((value as IntegrationPublicationJournal).next)) {
+    throw new Error("the integration publication journal is invalid; preserve it for operator recovery");
+  }
+  return value as IntegrationPublicationJournal;
+}
+
+function headFile(worktree: string): string {
+  const pin = trustedGitArgs(worktree);
+  return git(worktree, [...pin, "rev-parse", "--path-format=absolute", "--git-path", "HEAD"]);
+}
+
+function removeStaleHeadLock(worktree: string): void {
+  const lock = `${headFile(worktree)}.lock`;
+  if (!fs.existsSync(lock)) return;
+  let owner: unknown;
+  try { owner = JSON.parse(fs.readFileSync(lock, "utf8")); } catch { throw new Error("the integration checkout has an unreadable HEAD lock; preserve it for operator recovery"); }
+  const pid = owner && typeof owner === "object" ? (owner as { pid?: unknown }).pid : undefined;
+  if (typeof pid !== "number" || !Number.isInteger(pid) || pid <= 0) throw new Error("the integration checkout has an invalid HEAD lock; preserve it for operator recovery");
+  try { process.kill(pid, 0); throw new Error("the integration checkout is locked by an active publication"); }
+  catch (error) {
+    if (error instanceof Error && error.message.includes("active publication")) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+  fs.unlinkSync(lock);
+}
+
+function acquireHeadLock(worktree: string): () => void {
+  const lock = `${headFile(worktree)}.lock`;
+  const fd = fs.openSync(lock, "wx", 0o600);
+  try { fs.writeFileSync(fd, `${JSON.stringify({ pid: process.pid })}\n`); fs.fsyncSync(fd); }
+  catch (error) { fs.closeSync(fd); try { fs.unlinkSync(lock); } catch {} throw error; }
+  return () => { try { fs.closeSync(fd); } finally { try { fs.unlinkSync(lock); } catch {} } };
+}
+
+function recoverInterruptedPublication(plan: OperationGitPlan): void {
+  const journal = readPublicationJournal(plan);
+  if (!journal) return;
+  const release = acquireHeadLock(plan.integrationWorktree);
+  try {
+    const ref = `refs/heads/${plan.integrationBranch}`;
+    const tip = gitResult(plan.repoRoot, [...trustedGitArgs(plan.repoRoot), "rev-parse", "--verify", `${ref}^{commit}`]);
+    if (!tip.ok) throw new Error("the integration publication ref is unavailable; preserve its journal for operator recovery");
+    const current = tip.stdout.trim();
+    if (current === journal.before) { clearPublicationJournal(plan); return; }
+    if (current !== journal.next) throw new Error("the integration publication changed unexpectedly; preserve its journal for operator recovery");
+    const branch = gitResult(plan.integrationWorktree, [...trustedGitArgs(plan.integrationWorktree), "symbolic-ref", "--quiet", "HEAD"]);
+    const indexTree = gitResult(plan.integrationWorktree, [...trustedGitArgs(plan.integrationWorktree), "write-tree"]);
+    const beforeTree = gitResult(plan.repoRoot, [...trustedGitArgs(plan.repoRoot), "rev-parse", "--verify", `${journal.before}^{tree}`]);
+    const nextTree = gitResult(plan.repoRoot, [...trustedGitArgs(plan.repoRoot), "rev-parse", "--verify", `${journal.next}^{tree}`]);
+    const worktreeClean = gitResult(plan.integrationWorktree, [...trustedGitArgs(plan.integrationWorktree), "diff", "--quiet"]);
+    const untracked = gitResult(plan.integrationWorktree, [...trustedGitArgs(plan.integrationWorktree), "ls-files", "--others", "--exclude-standard"]);
+    const isOwned = branch.ok && branch.stdout.trim() === ref;
+    const isBefore = indexTree.ok && beforeTree.ok && indexTree.stdout.trim() === beforeTree.stdout.trim();
+    const isNext = indexTree.ok && nextTree.ok && indexTree.stdout.trim() === nextTree.stdout.trim();
+    if (isOwned && worktreeClean.ok && untracked.ok && !untracked.stdout.trim() && isNext) {
+      clearPublicationJournal(plan);
+      return;
+    }
+    if (isOwned && worktreeClean.ok && untracked.ok && !untracked.stdout.trim() && isBefore) {
+      const synced = gitResult(plan.integrationWorktree, [...trustedGitArgs(plan.integrationWorktree), "read-tree", "-m", "-u", journal.before, journal.next]);
+      if (synced.ok) { clearPublicationJournal(plan); return; }
+    }
+    const rolledBack = gitResult(plan.repoRoot, [...trustedGitArgs(plan.repoRoot), "-c", `core.hooksPath=${path.join(plan.baseDir, "hooks")}`, "update-ref", ref, journal.before, journal.next]);
+    if (!rolledBack.ok) throw new Error("an interrupted publication could not be safely reconciled; preserve its journal and worktree");
+    clearPublicationJournal(plan);
+  } finally { release(); }
+}
+
 export interface OperationGitPlan {
   key: string;
   repoRoot: string;
@@ -214,6 +328,15 @@ function evidenceFields(evidence: IntegrationEvidence): Pick<IntegrationReceipt,
  * exists while its branch is gone, or vice versa, is a broken pair and fails closed.
  */
 export function ensureIntegrationWorktree(plan: OperationGitPlan, state: OperationGitState, options: { hasHistory?: boolean } = {}): void {
+  if (fs.existsSync(plan.integrationWorktree)) {
+    try {
+      if (!isLinkedCheckoutOf(plan.repoRoot, plan.integrationWorktree)) throw new Error("it is not a linked checkout of the operation's repository");
+      removeStaleHeadLock(plan.integrationWorktree);
+    } catch (error) {
+      throw new Error(`the integration worktree cannot be used: ${error instanceof Error ? error.message : String(error)}`);
+    }
+    recoverInterruptedPublication(plan);
+  }
   const branchExists = gitResult(plan.repoRoot, ["rev-parse", "--verify", `refs/heads/${plan.integrationBranch}`]).ok;
   const worktreeExists = fs.existsSync(plan.integrationWorktree);
   if (branchExists && worktreeExists) {
@@ -242,6 +365,8 @@ export function ensureIntegrationWorktree(plan: OperationGitPlan, state: Operati
     ? gitResult(plan.repoRoot, ["worktree", "add", plan.integrationWorktree, plan.integrationBranch])
     : gitResult(plan.repoRoot, ["worktree", "add", "-b", plan.integrationBranch, plan.integrationWorktree, plan.baseCommit]);
   if (!added.ok) throw new Error(`cannot create the integration worktree: ${added.stderr.trim() || "git worktree add failed"}`);
+  removeStaleHeadLock(plan.integrationWorktree);
+  recoverInterruptedPublication(plan);
 }
 
 /** Remove an integration worktree/branch created for an operation that could not start. */
@@ -1061,17 +1186,23 @@ export class OperationGit {
     unit: WorkUnit,
   ): { commit: string } | { conflict: string[] } | { error: string } {
     const scratch = path.join(this.plan.baseDir, `.merge-${randomUUID()}`);
-    const added = gitResult(this.plan.repoRoot, ["worktree", "add", "--detach", scratch, before]);
-    if (!added.ok) return { error: `could not prepare an isolated merge checkout: ${added.stderr.trim() || "git worktree add failed"}` };
+    const repoPin = trustedGitArgs(this.plan.repoRoot);
+    const mechanical = this.mechanicalGitConfig();
+    const added = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "add", "--detach", scratch, before]);
+    if (!added.ok) {
+      const cleaned = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "remove", "--force", scratch]);
+      if (!cleaned.ok) gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "prune", "--expire", "now"]);
+      return { error: `could not prepare an isolated merge checkout: ${added.stderr.trim() || "git worktree add failed"}` };
+    }
     let result: { commit: string } | { conflict: string[] } | { error: string };
     try {
-      const pin = trustedGitArgs(scratch);
-      const merged = gitResult(scratch, [...pin, ...this.mechanicalGitConfig(), "--no-replace-objects", "merge", "--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, candidate]);
+      const scratchPin = trustedGitArgs(scratch);
+      const merged = gitResult(scratch, [...scratchPin, ...mechanical, "--no-replace-objects", "merge", "--no-ff", "--no-verify", "-m", `nexus: integrate ${unit.id} — ${unit.title}`, candidate]);
       if (!merged.ok) {
-        const unmerged = gitResult(scratch, [...pin, "--no-replace-objects", "diff", "--name-only", "--diff-filter=U", "-z"]);
+        const unmerged = gitResult(scratch, [...scratchPin, "--no-replace-objects", "diff", "--name-only", "--diff-filter=U", "-z"]);
         const conflicted = unmerged.ok ? nulPaths(unmerged.stdout) : [];
         if (conflicted.length) {
-          const aborted = gitResult(scratch, [...pin, "--no-replace-objects", "merge", "--abort"]);
+          const aborted = gitResult(scratch, [...scratchPin, ...mechanical, "--no-replace-objects", "merge", "--abort"]);
           result = aborted.ok
             ? { conflict: conflicted }
             : { error: `merge conflicts were found but the scratch merge could not be aborted: ${aborted.stderr.trim()}` };
@@ -1079,8 +1210,8 @@ export class OperationGit {
           result = { error: `Git merge failed without unmerged index entries. Resolve the infrastructure or lock error, then resume. ${merged.stderr.trim()}`.trim() };
         }
       } else {
-        const commit = gitResult(scratch, [...pin, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"]);
-        const parents = commit.ok ? gitResult(scratch, [...pin, "--no-replace-objects", "rev-list", "--parents", "-n", "1", commit.stdout.trim()]) : undefined;
+        const commit = gitResult(scratch, [...scratchPin, "--no-replace-objects", "rev-parse", "--verify", "HEAD^{commit}"]);
+        const parents = commit.ok ? gitResult(scratch, [...scratchPin, "--no-replace-objects", "rev-list", "--parents", "-n", "1", commit.stdout.trim()]) : undefined;
         if (!commit?.ok || !parents?.ok || parents.stdout.trim() !== `${commit.stdout.trim()} ${before} ${candidate}`) {
           result = { error: "the isolated merge did not produce the expected two-parent commit" };
         } else result = { commit: commit.stdout.trim() };
@@ -1088,45 +1219,71 @@ export class OperationGit {
     } catch (error) {
       result = { error: `the isolated merge could not be inspected: ${error instanceof Error ? error.message : String(error)}` };
     }
-    const removed = gitResult(this.plan.repoRoot, ["worktree", "remove", "--force", scratch]);
+    const removed = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "remove", "--force", scratch]);
     if (!removed.ok) return { error: `could not remove the isolated merge checkout: ${removed.stderr.trim() || "git worktree remove failed"}` };
     return result;
   }
 
   /** Publish only to the recorded integration ref, with the observed tip as the atomic expected-old value. */
   private publishIntegrationCommit(before: string, next: string): string | undefined {
+    let release: (() => void) | undefined;
+    try { release = acquireHeadLock(this.plan.integrationWorktree); }
+    catch { return "the integration checkout is being changed by another Git operation; nothing was published"; }
+    try { return this.publishIntegrationCommitWithCheckoutLock(before, next); }
+    finally { release(); }
+  }
+
+  private publishIntegrationCommitWithCheckoutLock(before: string, next: string): string | undefined {
     const checkoutProblem = integrationCheckoutProblem(this.plan);
     if (checkoutProblem) return `${checkoutProblem}; nothing was published`;
     const head = this.inIntegration(["rev-parse", "--verify", "HEAD^{commit}"]);
     if (!head.ok || head.stdout.trim() !== before) return "the integration checkout moved before publication; nothing was published";
+    const initialStatus = this.inIntegration(["status", "--porcelain", "--untracked-files=all"]);
+    if (!initialStatus.ok || initialStatus.stdout.trim()) return "the integration checkout changed before publication; nothing was published";
     const ref = `refs/heads/${this.plan.integrationBranch}`;
     if (this.currentTip() !== before) return "the integration ref moved before publication; nothing was published";
-    const updated = gitResult(this.plan.repoRoot, ["update-ref", ref, next, before]);
-    if (!updated.ok) return `the integration ref could not be advanced atomically: ${updated.stderr.trim() || "expected-old-tip update failed"}`;
+    const mechanical = this.mechanicalGitConfig();
+    const repoPin = trustedGitArgs(this.plan.repoRoot);
+    try { writePublicationJournal(this.plan, { version: 1, branch: this.plan.integrationBranch, before, next }); }
+    catch (error) { return `the integration publication could not be journaled: ${error instanceof Error ? error.message : String(error)}`; }
+    const updated = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "update-ref", ref, next, before]);
+    if (!updated.ok) {
+      if (this.currentTip() === before) clearPublicationJournal(this.plan);
+      return `the integration ref could not be advanced atomically: ${updated.stderr.trim() || "expected-old-tip update failed"}`;
+    }
 
     // A checkout can be changed while update-ref runs. In that case, roll back only if this exact publication is still
     // the ref tip; never reset or clean the now-foreign worktree.
     const changedCheckout = integrationCheckoutProblem(this.plan);
     if (changedCheckout) {
-      const rolledBack = gitResult(this.plan.repoRoot, ["update-ref", ref, before, next]);
+      const rolledBack = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "update-ref", ref, before, next]);
       return rolledBack.ok
         ? `${changedCheckout}; the atomic publication was rolled back and no receipt was recorded`
         : `${changedCheckout}; the published integration ref could not be rolled back safely`;
     }
     const headAfterPublish = this.inIntegration(["rev-parse", "--verify", "HEAD^{commit}"]);
     if (!headAfterPublish.ok || headAfterPublish.stdout.trim() !== next) {
-      const rolledBack = gitResult(this.plan.repoRoot, ["update-ref", ref, before, next]);
+      const rolledBack = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "update-ref", ref, before, next]);
       return rolledBack.ok
         ? "the integration checkout moved during publication; the ref was rolled back and no receipt was recorded"
         : "the integration checkout moved during publication and the ref could not be rolled back safely";
     }
-    const reset = this.inIntegration(["reset", "--hard", next]);
-    if (!reset.ok) {
-      const rolledBack = gitResult(this.plan.repoRoot, ["update-ref", ref, before, next]);
+    const synchronized = this.inIntegration(["read-tree", "-m", "-u", before, next]);
+    if (!synchronized.ok) {
+      const rolledBack = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "update-ref", ref, before, next]);
+      if (rolledBack.ok) clearPublicationJournal(this.plan);
       return rolledBack.ok
-        ? `the integration worktree could not be synchronized; publication was rolled back: ${reset.stderr.trim()}`
-        : `the integration worktree could not be synchronized and the ref could not be rolled back safely: ${reset.stderr.trim()}`;
+        ? `the integration worktree could not be synchronized without overwriting local changes; publication was rolled back: ${synchronized.stderr.trim()}`
+        : `the integration worktree could not be synchronized and the ref could not be rolled back safely: ${synchronized.stderr.trim()}`;
     }
+    const finalStatus = this.inIntegration(["status", "--porcelain", "--untracked-files=all"]);
+    if (!finalStatus.ok || finalStatus.stdout.trim()) {
+      const restored = this.inIntegration(["read-tree", "-m", "-u", next, before]);
+      const rolledBack = restored.ok && gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "update-ref", ref, before, next]).ok;
+      if (rolledBack) clearPublicationJournal(this.plan);
+      return "the integration checkout acquired local changes during publication; the merge was refused and those changes were preserved";
+    }
+    clearPublicationJournal(this.plan);
     return undefined;
   }
 

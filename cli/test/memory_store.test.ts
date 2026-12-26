@@ -957,6 +957,58 @@ test("saving a digest at the 1,024-entry alias bound evicts the oldest canonical
   }
 });
 
+test("a same-session save binds an unbound legacy digest at its canonical destination", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const legacy: SessionDigest = {
+      session_id: "legacy-session", timestamp: NOW.toISOString(), branch: "main", summary: "legacy",
+      touched_paths: [], promoted_fact_ids: [], tokens: 1,
+    };
+    const destination = path.join(paths.sessionsDir, "legacy-session.json");
+    fs.writeFileSync(destination, encodeMemory("digest", legacy), { mode: 0o600 });
+    const saved = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { ...legacy, summary: "regenerated" },
+    });
+    assert.equal(saved.incomplete, false);
+    const stored = decodeMemory("digest", fs.readFileSync(destination));
+    assert.equal(stored.summary, "regenerated");
+    assert.equal(stored.store_id, storeDestinationIdentity(paths, "project"));
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("an oversized bound digest is rejected before recovery prunes stale records", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, summary: string): SessionDigest => ({
+      session_id: sessionId, timestamp: "2026-11-01T00:00:00.000Z", branch: "main", summary,
+      touched_paths: [], promoted_fact_ids: [], tokens: 1,
+    });
+    let summary = "x".repeat(1300);
+    while (encodeMemory("digest", boundDigest(paths, make("too-large", summary))).length <= MEMORY_LIMITS.digestBytes) summary += "x";
+    const incoming = make("too-large", summary);
+    assert.ok(encodeMemory("digest", incoming).length <= MEMORY_LIMITS.digestBytes);
+    assert.ok(encodeMemory("digest", boundDigest(paths, incoming)).length > MEMORY_LIMITS.digestBytes);
+    for (let i = 0; i < 1025; i++) {
+      const digest = make(`stale-${String(i).padStart(4, "0")}`, `stale-${i}`);
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", boundDigest(paths, digest)), { mode: 0o600 });
+    }
+    const preserved = path.join(paths.sessionsDir, "stale-0000.json");
+    const before = fs.readFileSync(preserved);
+    assert.throws(() => saveSessionDigest({ workspace: f.workspace, homeDir: f.home, trusted: true, digest: incoming }), /memory record/);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1025);
+    assert.deepEqual(fs.readFileSync(preserved), before);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("backdating a same-session digest update keeps the ten newer records", () => {
   const f = fixture();
   try {
