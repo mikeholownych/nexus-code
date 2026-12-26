@@ -44,3 +44,15 @@ test("only an unfinished last line of a JSON-lines file is left out", () => {
   assert.deepEqual(completeJsonLines('{"a":1}\n{"a":2}\n{"a":'), [{ a: 1 }, { a: 2 }]);
   assert.throws(() => completeJsonLines('{"a":\n{"a":2}\n'), SyntaxError);
 });
+
+test("an exited process group is gone, also where the kernel answers EPERM for it", (t) => {
+  t.mock.method(process, "kill", () => { throw Object.assign(new Error("kill EPERM"), { code: "EPERM" }); });
+  const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+  t.after(() => Object.defineProperty(process, "platform", platform));
+  // macOS answers EPERM for a group whose members have all exited but are not yet reaped.
+  Object.defineProperty(process, "platform", { ...platform, value: "darwin" });
+  assert.equal(signalIfAlive(-4242, "SIGKILL"), false);
+  assert.throws(() => signalIfAlive(4242, "SIGKILL"), { code: "EPERM" }, "a single process: a real refusal");
+  Object.defineProperty(process, "platform", { ...platform, value: "linux" });
+  assert.throws(() => signalIfAlive(-4242, "SIGKILL"), { code: "EPERM" }, "elsewhere: a real refusal");
+});

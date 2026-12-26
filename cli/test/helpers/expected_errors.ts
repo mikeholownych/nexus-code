@@ -23,7 +23,9 @@ export function onlyError(expected: RegExp): (error: unknown) => undefined {
 
 /** Sends `signal`; false when the process (or group, for a negative pid) no longer exists. */
 export function signalIfAlive(pid: number, signal: NodeJS.Signals | 0): boolean {
-  return onlyCodes(["ESRCH"], () => process.kill(pid, signal), false);
+  // macOS answers EPERM, not ESRCH, for a group whose members have all exited but are not yet reaped.
+  const gone = pid < 0 && process.platform === "darwin" ? ["ESRCH", "EPERM"] : ["ESRCH"];
+  return onlyCodes(gone, () => process.kill(pid, signal), false);
 }
 
 /** True while the pid exists. EPERM means it exists and belongs to another user. */
