@@ -237,3 +237,13 @@ a user systemd unit or `@reboot` cron entry. That hook is not installed by Nexus
   after 30 s on the same host and filesystem clock (fixed; stale takeover needs `/usr/bin/flock` and fails closed without it). Still open: a context-capacity block does not reroute to a larger qualified resource.
 - Resource requirements per role are qualification labels; real capability metadata depends on provider catalogs
   (`--discover`), which aihost aliases do not publish beyond the model list.
+
+## Goal qualification and recovery
+
+The goal contract fixes the objective, checks, scope and limits. Explicit verification runs against the linked worktree candidate. A goal only seals when qualifying checks, required independent review and operator scope decisions agree with the authenticated receipt. Revalidate the receipt against the current candidate on a gate read; historical completion can remain visible after drift.
+
+Both goal and operation entry points apply the same lifecycle rules. A deliberately paused goal requires an explicit ID to resume. A dead driver is identified by process identity and pauses until explicitly resumed. Uncertain dispatched effects require reconciliation before further execution. A status read preserves proposed and accepted scope decisions.
+
+The prompt prefix preserves eligible stable contributors across turns and compaction. Changes to tools, rules, facts, trust or route invalidate the prefix. Child memory is scoped and bounded; parent revisions and source evidence are checked before suggestions are promoted. Hunk rejection blocks sealing until resolved and checked again.
+
+See [goal qualification](GOAL_REDESIGN_V1_4_2.md#7-g4--regression-and-qualification-matrix) and [the earlier PA-3 and PA-4 release record](../CHANGELOG.md) for compatibility context.

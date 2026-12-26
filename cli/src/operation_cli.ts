@@ -819,6 +819,7 @@ export function registerOperationCommands(program: Command): void {
         const { renderGoal } = await import("./goal_command.js");
         const result = new GoalOrchestrator(buildConfig(options)).results(id);
         console.log(options.json ? JSON.stringify(result, null, 2) : renderGoal(result));
+        process.exitCode = result.status === "COMPLETE" ? 0 : result.status === "CANCELLED" ? 130 : 2;
         return;
       }
       if (options.dag && options.replay) {

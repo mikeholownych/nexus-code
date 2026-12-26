@@ -83,6 +83,7 @@ function setup(label: string) {
     temperature: 0,
     workspace,
     shell: "bash",
+    sandbox: "auto",
     approvalMode: "auto",
     fullAccess: true,
     sandbox: "auto",

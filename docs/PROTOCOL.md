@@ -51,6 +51,10 @@ The sidecar sets no limit on the length of a line it reads. It does limit some c
 
 Commands may be sent at any time after `hello`, including while a turn runs. The sidecar handles them in the order received.
 
+### Goal progress
+
+After negotiation, the `goal.progress` capability announces that `session.state` can include a `goal` snapshot with the goal and session IDs, generation, sequence, phase, status, check and review outcomes, turn and token limits, reserved tokens and gate freshness. A `verified` gate requires a current receipt; `unconfirmed` preserves a historical settlement whose proof is no longer current. Treat absent goal data as unavailable. Older peers may omit it. Display the inspector on operator request; do not infer completion from an operation status alone.
+
 ### Child detail
 
 Send `child.subscribe` with a `key` containing `session`, `parent` and `child`. The sidecar returns a `child.snapshot` and then `child.detail` events for that key. Send `child.unsubscribe` with the same key to stop delivery. Subscribing again retrieves the current snapshot after a gap or reconnect.
@@ -132,8 +136,8 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | `deny` | `id` | No to the pending `approval.request` with this `id`: the call does not run. `NO_PENDING_APPROVAL` when no such request is open. |
 | `answer` | `id`, `option`, `question` | The operator's decision (`option`: `approve` or `decline`) on the question a turn ended with (`question`: the 12-hex-character id in `turn.needsInput`). Recorded now, applied when the next turn reaches that decision; acknowledged with a `notice`. |
 | `checkpoint.choice` | `choice`, `id` | The answer to the pending `checkpoint.choice.request` with this `id`. `NOT_FOUND` when none is open; `BAD_REQUEST` when the choice is not offered. |
-| `child.subscribe` | `key` | Subscribe to one keyed child record; the server sends its current `child.snapshot` and subsequent `child.detail` events. |
-| `child.unsubscribe` | `key` | Stop receiving updates for this child key. |
+| `child.subscribe` | `key` | Subscribe to a child identified by its session, parent and child key. Returns `child.snapshot` followed by detail events. |
+| `child.unsubscribe` | `key` | Stop streaming details for the specified child key. |
 | `slash` | `args`, `command`, `id` | Run a command of the catalogue `hello.commands` (`command` is its name, with or without the leading slash; `args` as typed). Answered with `slash.result`. |
 | `tool.detail` | `evidence`, `id` | Ask for the full record of the tool call whose `tool.start` carried this `evidence`. Answered with the `tool.detail` event, or `NOT_FOUND`. |
 | `receipt` | `id` | Ask for the evidence receipt of the last turn. Answered with the `receipt` event. |

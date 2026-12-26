@@ -2261,6 +2261,7 @@ export class OperationRunner {
         completedAt: receipt.mergedAt,
         resourceId: unit.assignment?.resourceId ?? "unknown",
         outcome: receipt.outcome,
+        ...(receipt.tests ? { verification: { ...receipt.tests } } : {}),
       };
       this.git?.disposeUnit(unit.id);
       this.scheduler.emit("WORK_COMPLETED", `${unit.id} completed before the restart and is already integrated.`, {

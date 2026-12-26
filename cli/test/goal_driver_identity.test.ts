@@ -145,7 +145,8 @@ test("a dead driver (kill -9) then restart: reads PAUSED, blocks on drive, expli
     assert.equal(driven.blocked?.decisions[0]?.cause, "INTERRUPTED");
     assert.deepEqual(calls, []);
     const resumed = await orchestrator.resume(id);
-    assert.equal(resumed.operation.status, "COMPLETE", "the operator's resume runs it");
+    assert.equal(resumed.schedulerStatus, "COMPLETE", "the operator's resume runs it");
+    assert.equal(resumed.operation.status, "BLOCKED", "the goal still requires acceptance");
     assert.ok(calls.length > 0);
   } finally {
     await f.cleanup();

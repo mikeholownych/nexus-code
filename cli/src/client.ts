@@ -791,7 +791,7 @@ export class LocalLlmClient {
 
   private serializePrefix(body: Record<string, unknown>, messages: ChatMessage[], tools: ToolDefinition[], endpoint: string): string {
     const credential = this.credentialFor(endpoint);
-    const principal = JSON.stringify([process.getuid?.() ?? os.userInfo().username, credential ? accountMarker(credential) : null, this.oauthAccountId ?? null]);
+    const principal = JSON.stringify([process.getuid?.() ?? os.userInfo().username, credential ? accountMarker(credential) : null, this.oauthAccountId ? accountMarker(this.oauthAccountId) : null]);
     const prepared = this.prefixTracker.prepare(body, messages, {
       host: os.hostname(), workspace: this.prefixWorkspace, principal, endpoint,
       adapter: `${this.conn.providerId ?? "local"}:${this.conn.protocol}`, model: this.model,

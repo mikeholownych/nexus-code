@@ -80,7 +80,6 @@
   "specialist_roles_runtime.test.ts",
   "spine.test.ts",
   "startup_trust_prompt.test.ts",
-  "stable_prompt_prefix.test.ts",
   "startup_unreachable_e2e.test.ts",
   "step_loop.test.ts",
   "surface_agreement.test.ts",
