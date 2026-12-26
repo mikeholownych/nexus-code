@@ -49,3 +49,27 @@ test("a delegation admitted before a write in the same reply is still the one di
   new KnowledgeGraph(workspace).set("layout", "Changed", "architecture");
   assert.notEqual(prepared().snapshot, admitted.snapshot, "changed memory entries are still refused");
 });
+
+test("a delegation stays admitted, without memory, when a write makes the workspace fingerprint unavailable", t => {
+  const { workspace } = fixture(t);
+  const agent = new AutonomousAgent({ endpoint: "http://127.0.0.1:1/v1", model: "test", maxSteps: 1, temperature: 0, workspace, shell: "bash" });
+  t.after(() => agent.shutdown());
+  const prepared = () => {
+    const ready = prepareTransient.call(agent as never, { prompt: "look around" }, {});
+    assert.ok("snapshot" in ready, JSON.stringify(ready));
+    return ready;
+  };
+  const admitted = prepared();
+  assert.equal(admitted.memory.entries.length, 1);
+
+  // Stands for any host where the fingerprint cannot be computed, as on macOS once there is an untracked file.
+  execFileSync("git", ["-C", workspace, "config", "filter.fixture.clean", "cat"], { stdio: "ignore" });
+  const withheld = prepared();
+  assert.equal(withheld.memory.scope, undefined, "precondition: the fingerprint is unavailable");
+  assert.equal(withheld.snapshot, admitted.snapshot);
+  assert.deepEqual(withheld.memory.entries, [], "memory is withheld without a fingerprint");
+  assert.equal(withheld.memory.omitted, 1, "and reported as omitted");
+
+  new KnowledgeGraph(workspace).set("layout", "Changed", "architecture");
+  assert.notEqual(prepared().snapshot, admitted.snapshot, "changed memory entries are still refused");
+});
