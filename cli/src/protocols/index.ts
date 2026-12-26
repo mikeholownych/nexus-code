@@ -1,12 +1,12 @@
 /** The wire protocols a connection can speak. Adding one is a module here plus an entry in WIRE_PROTOCOLS. */
 import type { WireProtocol } from "../providers.js";
-import { anthropicStreamParser, buildAnthropicRequest, parseAnthropicResponse } from "./anthropic.js";
-import { buildGeminiRequest, geminiStreamParser, parseGeminiResponse } from "./gemini.js";
-import type { NativeRequest, NativeRequestInput, NativeResult, StreamParser } from "./common.js";
-import { bedrockStreamParser, buildBedrockRequest, parseBedrockResponse, signBedrockRequest } from "./bedrock_converse.js";
+import { anthropicRefusal, anthropicStreamParser, buildAnthropicRequest, parseAnthropicResponse } from "./anthropic.js";
+import { buildGeminiRequest, geminiRefusal, geminiStreamParser, parseGeminiResponse } from "./gemini.js";
+import { refusalTerminalStream, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
+import { bedrockRefusal, bedrockStreamParser, buildBedrockRequest, parseBedrockResponse, signBedrockRequest } from "./bedrock_converse.js";
 import { readEventStream } from "./aws_eventstream.js";
 import { buildChatRequest, chatStreamParser, parseChatResponse } from "./openai_chat.js";
-import { buildResponsesRequest, parseResponsesResponse, responsesStreamParser } from "./openai_responses.js";
+import { buildResponsesRequest, parseResponsesResponse, responsesRefusal, responsesStreamParser } from "./openai_responses.js";
 
 export interface ProtocolAdapter {
   /** Served by the client's shared native request path; false means the client's own chat pipeline. */
@@ -59,6 +59,7 @@ export const WIRE_PROTOCOLS: Record<WireProtocol, ProtocolAdapter> = {
     build: buildResponsesRequest,
     parse: parseResponsesResponse,
     stream: responsesStreamParser,
+    readStream: refusalTerminalStream(responsesRefusal),
   },
   "anthropic-messages": {
     native: true,
@@ -66,6 +67,7 @@ export const WIRE_PROTOCOLS: Record<WireProtocol, ProtocolAdapter> = {
     build: buildAnthropicRequest,
     parse: (data, owner) => parseAnthropicResponse(data, owner),
     stream: (owner, _keepReasoning, onToken) => anthropicStreamParser(owner, onToken),
+    readStream: refusalTerminalStream(anthropicRefusal),
   },
   "gemini-generate-content": {
     native: true,
@@ -73,6 +75,7 @@ export const WIRE_PROTOCOLS: Record<WireProtocol, ProtocolAdapter> = {
     build: buildGeminiRequest,
     parse: (data, owner) => parseGeminiResponse(data, owner),
     stream: (owner, _keepReasoning, onToken) => geminiStreamParser(owner, onToken),
+    readStream: refusalTerminalStream(geminiRefusal),
   },
   "bedrock-converse": {
     native: true,
@@ -81,7 +84,7 @@ export const WIRE_PROTOCOLS: Record<WireProtocol, ProtocolAdapter> = {
     parse: (data, owner) => parseBedrockResponse(data, owner),
     stream: (owner, _keepReasoning, onToken) => bedrockStreamParser(owner, onToken),
     sign: (req, env) => signBedrockRequest(req, { env }),
-    readStream: readEventStream,
+    readStream: refusalTerminalStream(bedrockRefusal, readEventStream),
   },
 };
 
