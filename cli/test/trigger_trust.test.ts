@@ -9,6 +9,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
+import { inParallel } from "./helpers/parallel_processes.js";
 import {
   readTriggerTrustStore,
   approveTrigger,
@@ -282,4 +283,23 @@ test("DR213 counts formatted UTF-8 bytes including the newline before replacing 
   approveTrigger(smaller, options);
   assert.equal(fs.statSync(storePath).size, limit - 1);
   assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, smaller] });
+});
+
+test("approvals withdrawn while other processes approve triggers stay withdrawn, and no approval is lost", async () => {
+  const entries = (prefix: string) => Array.from({ length: 10 }, (_, i) => entry(`${prefix}-${i}`));
+  const withdrawn = entries("old");
+  for (const e of withdrawn) approveTrigger(e, { workspaceTrusted: true });
+  const added = ["a", "b", "c"].map(entries);
+
+  await inParallel(home, `
+    import { approveTrigger, revokeTrigger } from "./src/core/trigger_trust.ts";
+    const apply = ([entry, approved]) => approved ? approveTrigger(entry, { workspaceTrusted: true }) : revokeTrigger(entry);
+  `, [
+    withdrawn.map((e) => [e, false] as const),
+    ...added.map((batch) => batch.map((e) => [e, true] as const)),
+  ]);
+
+  const { entries: kept, problem } = readTriggerTrustStore();
+  assert.equal(problem, undefined);
+  assert.deepEqual(kept.map((e) => e.key).sort(), added.flat().map((e) => e.key).sort());
 });

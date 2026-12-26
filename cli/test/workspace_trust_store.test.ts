@@ -8,8 +8,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawn, spawnSync } from "node:child_process";
-import { once } from "node:events";
+import { spawnSync } from "node:child_process";
+import { inParallel } from "./helpers/parallel_processes.js";
 import { getTrustStorePath, isWorkspaceListed, listTrustedWorkspaces, setWorkspaceTrusted } from "../src/workspace_trust.js";
 
 const cli = path.resolve(import.meta.dirname, "..");
@@ -35,36 +35,10 @@ async function withHome(run: (home: string, folder: (name: string) => string) =>
 
 type Change = [folder: string, trusted: boolean];
 
-/** Applies each list of changes in a process of its own. All of them are loaded and waiting before the first one writes. */
-async function inParallel(home: string, work: Change[][]): Promise<void> {
-  const source = `
-    import { setWorkspaceTrusted } from "./src/workspace_trust.ts";
-    process.once("message", (changes) => {
-      for (const [folder, trusted] of changes) setWorkspaceTrusted(folder, trusted);
-      process.disconnect();
-    });
-    process.send("ready");
-  `;
-  const workers = work.map(() => {
-    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", source], {
-      cwd: cli,
-      env: { ...process.env, HOME: home },
-      stdio: ["ignore", "ignore", "pipe", "ipc"],
-    });
-    let stderr = "";
-    child.stderr!.on("data", (chunk) => (stderr += chunk));
-    const closed = once(child, "close").then(([code]) => assert.equal(code, 0, stderr));
-    // A worker that dies while loading fails the test instead of leaving it waiting.
-    return { child, ready: Promise.race([once(child, "message"), closed.then(() => assert.fail("a worker ended before it was ready"))]), closed };
-  });
-  try {
-    await Promise.all(workers.map((worker) => worker.ready));
-    workers.forEach((worker, index) => worker.child.send(work[index]));
-    await Promise.all(workers.map((worker) => worker.closed));
-  } finally {
-    for (const { child } of workers) if (child.exitCode === null) child.kill("SIGKILL");
-  }
-}
+const changeTrust = `
+  import { setWorkspaceTrusted } from "./src/workspace_trust.ts";
+  const apply = ([folder, trusted]) => setWorkspaceTrusted(folder, trusted);
+`;
 
 const names = (prefix: string, count: number) => Array.from({ length: count }, (_, i) => `${prefix}${i}`);
 
@@ -74,7 +48,7 @@ test("folders trusted by several processes at once are all recorded, with their 
     fs.writeFileSync(path.join(dir, ".nexus-security.json"), "{}");
     return dir;
   }));
-  await inParallel(home, batches.map((batch) => batch.map((dir): Change => [dir, true])));
+  await inParallel(home, changeTrust, batches.map((batch) => batch.map((dir): Change => [dir, true])));
 
   assert.deepEqual(listTrustedWorkspaces().sort(), batches.flat().sort());
   const approvals = JSON.parse(fs.readFileSync(path.join(home, ".config", "nexus", "policy_trust.json"), "utf8"));
@@ -86,7 +60,7 @@ test("trust withdrawn while other processes trust folders stays withdrawn", () =
   for (const dir of withdrawn) setWorkspaceTrusted(dir, true);
   const added = names("p", 3).map((worker) => names(`${worker}-`, 10).map(folder));
 
-  await inParallel(home, [
+  await inParallel(home, changeTrust, [
     withdrawn.map((dir): Change => [dir, false]),
     ...added.map((batch) => batch.map((dir): Change => [dir, true])),
   ]);

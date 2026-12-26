@@ -25,6 +25,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 ### Workspace trust
 
 - Fixed: when several Nexus processes trusted folders or withdrew trust at the same time, changes were lost, so a folder whose trust had been withdrawn could stay trusted. Changes now wait for each other.
+- Fixed: approvals of event triggers had the same problem, so a revoked trigger could stay approved.
 - Changed: a trusted-workspaces list that cannot be read is no longer replaced by the next `nexus trust`, which erased every other entry. `nexus trust` reports the problem and exits 1; the file is kept and nothing in it is trusted.
 
 ## [Unreleased]
