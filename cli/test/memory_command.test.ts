@@ -16,6 +16,10 @@ import type { ChatMessage, ToolCall, ToolDefinition } from "../src/types.js";
 import { startGateway } from "./helpers/provider_fixture.js";
 import { calculateContextBudget } from "../src/tokens.js";
 import { buildChatRequest } from "../src/protocols/openai_chat.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 function fixture(): { root: string; home: string; workspace: string; cleanup: () => void } {
   // Canonical root so the macOS seatbelt worker can access the fixture through its granted workspace path.

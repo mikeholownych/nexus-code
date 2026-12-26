@@ -50,6 +50,7 @@ import { WORKTREE_BINDING_VERSION } from "./core/state.js";
 import { readWorktreeDestination, readWorktreeMergedTip, type WorktreeDestination } from "./core/state_schema.js";
 import { argsFingerprint } from "./core/operation_identity.js";
 import { isSandboxAvailable } from "./sandbox.js";
+import { diagnosticLogEnabled } from "./diagnostic_log.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { discoverVerifier, verifierTimeoutSecs } from "./tester.js";
 import { ENABLE_TOOLS_CAPABILITY, groupsTriggeredBy } from "./core/tool_groups.js";
@@ -778,7 +779,7 @@ export class AutonomousAgent {
     this.bridge.setVerifierTimeoutSecs(config.verifierTimeoutSecs);
     this.bridge.setAuthoritativeVerifierCommand(config.authoritativeVerifierCommand);
     this.securityManager = new SecurityManager(ws);
-    this.ui = new TerminalUI();
+    this.ui = new TerminalUI(this.surface);
     this.skillManager = new SkillManager(ws, { readOnly: initialReadOnly });
     this.mcpManager = new McpClientManager(ws, { readOnly: initialReadOnly });
     this.pluginManager = new PluginManager(ws, { readOnly: initialReadOnly });
@@ -1551,6 +1552,7 @@ export class AutonomousAgent {
 
   public setSurface(surface: string): void {
     this.surface = surface;
+    this.ui.setSurface(surface);
   }
 
   public getSurface(): string {
@@ -3806,7 +3808,8 @@ export class AutonomousAgent {
       ? first.content.slice(existingProvenance.memoryStart + 1, existingProvenance.memoryEnd - 1)
       : "";
     if (existingProvenance) {
-      const current = createHash("sha256").update(spanText).digest("hex");
+      // No memory in the prompt is the empty digest, as in `freshDigest`; hashing "" reported drift on every request.
+      const current = spanText ? createHash("sha256").update(spanText).digest("hex") : "";
       if (current === freshDigest) return;
     } else if (freshDigest === this.memoryPrefixDigest) return;
 
@@ -3837,7 +3840,7 @@ export class AutonomousAgent {
         }
       }
     }
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+    if (diagnosticLogEnabled()) {
       console.log(`[context_memory] state=memory_prefix_drift destructive=${destructive ? 1 : 0} stored=${this.memoryPrefixDigest || "none"} current=${freshDigest || "none"}`);
     }
   }
@@ -3870,7 +3873,7 @@ export class AutonomousAgent {
         this.memoryPrefixDigest = "";
       }
     }
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+    if (diagnosticLogEnabled()) {
       console.log(`[context_memory] step=${step} request_id=${requestId} state=memory_shed slot=${stage} reason=${reason}`);
     }
     return true;
@@ -4359,7 +4362,7 @@ export class AutonomousAgent {
     if (admitted.contextLimit && admitted.contextLimit !== (typeof advertisedContext === "number" ? advertisedContext : this.contextLimit())) {
       this.capabilitiesStale = `admitted on ${admitted.workerId ?? "a worker"} with context ${admitted.contextLimit} (advertised: ${advertisedContext ?? "none"})`;
     }
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+    if (diagnosticLogEnabled()) {
       console.log(`[token_count] step=${step} admitted source=${admitted.source ?? "none"} prompt_tokens=${admitted.promptTokens ?? "?"} worker=${admitted.workerId ?? "?"} pool=${admitted.pool ?? "?"} limits_version=${admitted.limitsVersion ?? "?"} context_limit=${admitted.contextLimit ?? "?"}${counted ? ` counted_source=${counted.source} counted_tokens=${counted.promptTokens} counted_worker=${counted.workerId ?? "?"}` : ""}${workerDiffers ? " worker_differs=true" : ""}${admitted.clamped ? " clamped=true" : ""}`);
     }
   }
@@ -4420,7 +4423,7 @@ export class AutonomousAgent {
     client.setOutputAllowance?.(next.outputAllowance);
     if (changed && reason !== "startup") {
       const line = `[provider_capabilities] reason=${reason} model=${next.model} ${describeCapabilities(next)}`;
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(line);
+      if (diagnosticLogEnabled()) console.log(line);
       if (current && this.capabilitiesKey === key && this.activeTurn) {
         const text = `Provider limits changed (${reason}): ${describeCapabilities(next)}.`;
         if (this.observer?.onNotice) this.observer.onNotice(text);
@@ -4505,7 +4508,7 @@ export class AutonomousAgent {
         isContextAdmissible(promptTokens, limit, reserves.completion, reserves.toolResponse)
         && (promptCeiling === undefined || promptTokens <= promptCeiling);
       this.lastRequestCount = { promptTokens: tokens, source, estimate, step, ...(count?.workerId ? { workerId: count.workerId } : {}), ...(count?.limitsVersion ? { limitsVersion: count.limitsVersion } : {}), ...(count?.contextLength ? { contextLength: count.contextLength } : {}), ...(unmeasured ? { detail: unmeasured } : {}) };
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      if (diagnosticLogEnabled()) {
         console.log(`[token_count] step=${step} request_id=${requestId} source=${source} prompt_tokens=${tokens} client_estimate=${estimate} context_limit=${limit} (${caps?.contextSource ?? "client_default"}) output_allowance=${reserves.completion} (${caps?.outputSource ?? "client_default"}) tool_headroom_policy=${reserves.toolResponse}${count?.workerId ? ` worker=${count.workerId}` : ""}${count?.limitsVersion ? ` limits_version=${count.limitsVersion}` : ""}${unmeasured ? ` unmeasured="${unmeasured}"` : ""}`);
       }
       if (strict && source !== "exact_sampled_worker" && source !== "exact_admitted") {
@@ -5216,7 +5219,7 @@ export class AutonomousAgent {
       } catch {
         text = "";
       }
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+      if (diagnosticLogEnabled()) {
         console.log(`[context_findings] step=${step} observations=${group.length} recorded=${text ? "yes" : "no"} chars=${text.length}`);
       }
       if (!text) continue;
@@ -5546,7 +5549,7 @@ export class AutonomousAgent {
         for (const key of candidate.removedObservations) this.turnRemovedObservations.add(key);
         removedNow.push(...candidate.removedObservations);
         budget = candidateBudget;
-        if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") {
+        if (diagnosticLogEnabled()) {
           console.log(`[context_admission] step=${step} request_id=${requestId} state=auto_compacted attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}${truncatedUnseen ? " unseen_output=truncated" : ""}`);
         }
         return true;
@@ -5584,7 +5587,7 @@ export class AutonomousAgent {
       }
       if (!accepted) {
         budget = this.scaledBudget(this.messages, contextLimit);
-        if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=compaction_insufficient attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
+        if (diagnosticLogEnabled()) console.log(`[context_admission] step=${step} request_id=${requestId} state=compaction_insufficient attempts=${compactionAttempts} estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit}`);
         lastPassShrank = false;
         break;
       }
@@ -5597,14 +5600,14 @@ export class AutonomousAgent {
     }
 
     if (!fitsTarget(budget.totalActiveTokens)) {
-      if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=blocked estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
+      if (diagnosticLogEnabled()) console.log(`[context_admission] step=${step} request_id=${requestId} state=blocked estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
       throw new ContextBudgetError(budget.totalActiveTokens, reserves.completion, reserves.toolResponse, contextLimit);
     }
 
     // Whatever the ladder did, the request must still carry every gating requirement, or it is not sent.
     this.assertLedgerRetained(this.messages);
 
-    if (!process.stdout.isTTY || process.env.NEXUS_DEBUG === "1") console.log(`[context_admission] step=${step} request_id=${requestId} state=admitted estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
+    if (diagnosticLogEnabled()) console.log(`[context_admission] step=${step} request_id=${requestId} state=admitted estimated_tokens=${budget.totalActiveTokens} completion_reserve=${reserves.completion} tool_response_reserve=${reserves.toolResponse} limit=${contextLimit} compacted=${compacted} messages=${this.messages.length}`);
     return Array.from(new Set(removedNow));
   }
 

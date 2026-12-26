@@ -55,6 +55,12 @@ export function formatDiagnosticForOutput(error: unknown): string {
 export class TerminalUI {
   private spinner: Ora | null = null;
 
+  constructor(private surface: string = "headless") {}
+
+  setSurface(surface: string): void {
+    this.surface = surface;
+  }
+
   banner(): void {
     console.log(`\n${pc.bold(pc.black(pc.bgCyan(" NEXUS ")))} ${pc.dim("local engineering agent")}`);
     console.log(pc.dim("Understand the work. Inspect the evidence. Keep the decision yours.\n"));
@@ -68,6 +74,7 @@ export class TerminalUI {
   }
 
   startSpinner(text: string): void {
+    const animate = Boolean(process.stdout.isTTY && (process.stdout.columns ?? 0) > 0);
     this.spinner = ora({
       text: pc.cyan(safeTerminal(this.humanActivity(text))),
       spinner: "dots",
@@ -75,7 +82,9 @@ export class TerminalUI {
       // which kills the REPL prompt after the first agent turn.
       discardStdin: false,
       // A TTY that reports no width makes ora compute an unbounded number of lines to clear and spin forever.
-      isEnabled: Boolean(process.stdout.isTTY && (process.stdout.columns ?? 0) > 0),
+      isEnabled: animate,
+      // Not animated, ora prints a start and an end line for every step; the tool lines already say what happened.
+      isSilent: !animate,
     }).start();
   }
 
@@ -87,7 +96,11 @@ export class TerminalUI {
 
   stopSpinner(success: boolean = true, message?: string): void {
     if (this.spinner) {
-      if (success) {
+      if (this.spinner.isSilent) {
+        // The spinner prints nothing here, but a message is a reason (an inference error, a notice) and must not be lost.
+        if (message) console.error(success ? pc.green(`✔ ${safeTerminal(message)}`) : pc.red(`✖ ${safeTerminal(message)}`));
+        this.spinner.stop();
+      } else if (success) {
         this.spinner.succeed(message ? pc.green(safeTerminal(message)) : undefined);
       } else {
         this.spinner.fail(message ? pc.red(safeTerminal(message)) : undefined);
@@ -135,11 +148,12 @@ export class TerminalUI {
   printToolResult(toolName: string, success: boolean, output: string, error?: string): void {
     if (success) {
       const compact = safeTerminal(output).trim();
-      const first = compact.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "Completed";
+      const first = this.resultLine(compact);
       const count = compact ? `${compact.split(/\r?\n/).length} lines` : "no output";
       const material = /^(write|edit|patch|delete|move|commit|stage)/i.test(toolName) ? pc.cyan("change") : pc.green("done");
       console.log(`  ${material} ${pc.dim(count)}${first ? `  ${first.replace(/\s+/g, " ").slice(0, 150)}` : ""}`);
-      if (compact.length > 180 || compact.split(/\r?\n/).length > 2) console.log(pc.dim("    Full output retained in session evidence; use /tui and open this activity."));
+      // `/tui` is a REPL command: a one-shot run has nowhere to type it.
+      if (this.surface === "repl" && (compact.length > 180 || compact.split(/\r?\n/).length > 2)) console.log(pc.dim("    Full output retained in session evidence; use /tui and open this activity."));
     } else {
       console.log(pc.bold(pc.red("✖ Tool Error:")));
       console.log(pc.red(`  ${safeTerminal(error || output)}`));
@@ -156,6 +170,17 @@ export class TerminalUI {
   renderCode(code: string, lang?: string, showLineNumbers: boolean = true): void {
     const sanitized = safeTerminal(code);
     console.log(highlightCode(sanitized, lang, { showLineNumbers }));
+  }
+
+  /** One line that says what a result holds: its first line of text, or for a JSON record the command's exit code. */
+  private resultLine(compact: string): string {
+    if (compact.startsWith("{")) {
+      try {
+        const code = JSON.parse(compact).exit_code;
+        return typeof code === "number" ? `exit ${code}` : "";
+      } catch { /* not a JSON record: text that starts with a brace */ }
+    }
+    return compact.split(/\r?\n/).find((line) => line.trim())?.trim() ?? "Completed";
   }
 
   private humanActivity(text: string): string {
