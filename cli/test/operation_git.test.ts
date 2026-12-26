@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
@@ -1805,6 +1806,48 @@ test("#1575: publication hooks cannot run and scratch-checkout creation cannot r
   assert.equal(fs.existsSync(marker), false);
 });
 
+test("#1575: publication refuses to proceed when the hook-suppression directory is blocked", async () => {
+  const { root, p, ops, state } = freshOps("publish-hooks-directory-blocked");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate\n");
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const integrationBytes = fs.readFileSync(path.join(p.integrationWorktree, "file.txt"));
+  const hookDir = path.join(root, "user-hooks");
+  fs.mkdirSync(hookDir);
+  const marker = path.join(root, "hook-ran");
+  for (const hook of ["post-checkout", "reference-transaction"]) {
+    fs.writeFileSync(path.join(hookDir, hook), `#!/bin/sh\nprintf x >> '${marker}'\nexit 1\n`, { mode: 0o700 });
+  }
+  git(root, ["config", "core.hooksPath", hookDir]);
+  fs.writeFileSync(path.join(p.baseDir, "no-hooks"), "blocked\n");
+
+  const result = await ops.integrate(unit("u1"), completed());
+  assert.equal(result.kind, "failed");
+  assert.match(result.reason, /hook-suppression directory/);
+  assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+  assert.equal(git(p.integrationWorktree, ["symbolic-ref", "--short", "HEAD"]), p.integrationBranch);
+  assert.deepEqual(fs.readFileSync(path.join(p.integrationWorktree, "file.txt")), integrationBytes);
+  assert.equal(fs.existsSync(marker), false);
+  assert.equal(state.units.u1.integratedCommit, undefined);
+});
+
+test("#1575: failed scratch creation does not prune another missing worktree registration", () => {
+  const { root, p, ops } = freshOps("scratch-add-does-not-prune");
+  ops.prepareUnit(unit("u1"));
+  const tip = git(root, ["rev-parse", p.integrationBranch]);
+  const missing = path.join(p.baseDir, "unmounted-checkout");
+  git(root, ["worktree", "add", "--detach", missing, tip]);
+  fs.rmSync(missing, { recursive: true, force: true });
+  assert.ok(git(root, ["worktree", "list", "--porcelain"]).includes(`worktree ${missing}`));
+
+  const internal = ops as unknown as {
+    prepareIntegrationMerge: (before: string, candidate: string, unit: ReturnType<typeof unit>) => object;
+  };
+  const prepared = internal.prepareIntegrationMerge("missing-before-commit", tip, unit("u1"));
+  assert.ok("error" in prepared);
+  assert.ok(git(root, ["worktree", "list", "--porcelain"]).includes(`worktree ${missing}`));
+});
+
 test("#1575: interruption after the ref update is reconciled from the durable publication journal", async () => {
   const { root, p, ops } = freshOps("publication-recovery");
   const prep = ops.prepareUnit(unit("u1"));
@@ -1826,6 +1869,31 @@ test("#1575: interruption after the ref update is reconciled from the durable pu
   assert.equal(fs.readFileSync(path.join(p.integrationWorktree, "u1.txt"), "utf8"), "candidate\n");
   assert.equal(git(p.integrationWorktree, ["status", "--porcelain"]).trim(), "");
   assert.equal(fs.existsSync(path.join(p.baseDir, "integration-publication.json")), false);
+});
+
+test("#1575: directory fsync failure leaves the integration ref unchanged", async () => {
+  const { root, p, ops, state } = freshOps("publication-directory-sync-failure");
+  const prep = ops.prepareUnit(unit("u1"));
+  fs.writeFileSync(path.join(prep.workspace, "u1.txt"), "candidate\n");
+  const before = git(root, ["rev-parse", p.integrationBranch]);
+  const originalFsync = fs.fsyncSync;
+  const mutable = fs as unknown as { fsyncSync: typeof fs.fsyncSync };
+  mutable.fsyncSync = ((fd: number): void => {
+    if (fs.fstatSync(fd).isDirectory()) throw Object.assign(new Error("injected directory fsync failure"), { code: "EIO" });
+    originalFsync(fd);
+  }) as typeof fs.fsyncSync;
+  syncBuiltinESMExports();
+  try {
+    const result = await ops.integrate(unit("u1"), completed());
+    assert.equal(result.kind, "failed");
+    assert.match(result.reason, /could not be journaled.*injected directory fsync failure/);
+    assert.equal(git(root, ["rev-parse", p.integrationBranch]), before);
+    assert.equal(fs.existsSync(path.join(p.integrationWorktree, "u1.txt")), false);
+    assert.equal(state.units.u1.integratedCommit, undefined);
+  } finally {
+    mutable.fsyncSync = originalFsync;
+    syncBuiltinESMExports();
+  }
 });
 
 test("#1575: a same-branch editor change during publication is preserved and refuses the receipt", async () => {

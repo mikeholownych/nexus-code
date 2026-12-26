@@ -124,7 +124,18 @@ function publicationJournalPath(plan: OperationGitPlan): string {
 
 function syncDirectory(directory: string): void {
   let fd: number | undefined;
-  try { fd = fs.openSync(directory, "r"); fs.fsyncSync(fd); } catch {} finally { if (fd !== undefined) fs.closeSync(fd); }
+  try {
+    fd = fs.openSync(directory, "r");
+    fs.fsyncSync(fd);
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform === "win32" && ["EACCES", "EISDIR", "EINVAL", "ENOTSUP", "EOPNOTSUPP", "EPERM"].includes(code ?? "")) {
+      throw new Error(`directory durability sync is unsupported on this Windows filesystem: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
+    }
+    throw error;
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
+  }
 }
 
 function writePublicationJournal(plan: OperationGitPlan, journal: IntegrationPublicationJournal): void {
@@ -818,7 +829,10 @@ export class OperationGit {
     const definition = this.state.verificationChecks?.find((check) => check.id === failed?.id);
     if (!binding.attemptId || !isWaivableCheckFailure(failed) || !definition || definition.requirement === "advisory") return "";
     const ref = this.verificationCandidateRef(unitId);
-    if (!this.inIntegration([...this.mechanicalGitConfig(), "update-ref", ref, binding.commit]).ok) return "\nCould not retain the failed candidate for operator review.";
+    let mechanical: string[];
+    try { mechanical = this.mechanicalGitConfig(); }
+    catch { return "\nCould not retain the failed candidate because hook suppression could not be established."; }
+    if (!this.inIntegration([...mechanical, "update-ref", ref, binding.commit]).ok) return "\nCould not retain the failed candidate for operator review.";
     this.state.retainedVerificationCandidates = [
       ...(this.state.retainedVerificationCandidates ?? []).filter((candidate) => candidate.unitId !== unitId),
       {
@@ -1187,11 +1201,14 @@ export class OperationGit {
   ): { commit: string } | { conflict: string[] } | { error: string } {
     const scratch = path.join(this.plan.baseDir, `.merge-${randomUUID()}`);
     const repoPin = trustedGitArgs(this.plan.repoRoot);
-    const mechanical = this.mechanicalGitConfig();
+    let mechanical: string[];
+    try { mechanical = this.mechanicalGitConfig(); }
+    catch (error) { return { error: `could not establish hook-free Git configuration: ${error instanceof Error ? error.message : String(error)}` }; }
     const added = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "add", "--detach", scratch, before]);
     if (!added.ok) {
       const cleaned = gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "remove", "--force", scratch]);
-      if (!cleaned.ok) gitResult(this.plan.repoRoot, [...repoPin, ...mechanical, "worktree", "prune", "--expire", "now"]);
+      // A failed add can precede registration; never prune unrelated, temporarily missing checkouts here.
+      void cleaned;
       return { error: `could not prepare an isolated merge checkout: ${added.stderr.trim() || "git worktree add failed"}` };
     }
     let result: { commit: string } | { conflict: string[] } | { error: string };
@@ -1242,7 +1259,9 @@ export class OperationGit {
     if (!initialStatus.ok || initialStatus.stdout.trim()) return "the integration checkout changed before publication; nothing was published";
     const ref = `refs/heads/${this.plan.integrationBranch}`;
     if (this.currentTip() !== before) return "the integration ref moved before publication; nothing was published";
-    const mechanical = this.mechanicalGitConfig();
+    let mechanical: string[];
+    try { mechanical = this.mechanicalGitConfig(); }
+    catch (error) { return `could not establish hook-free Git configuration: ${error instanceof Error ? error.message : String(error)}`; }
     const repoPin = trustedGitArgs(this.plan.repoRoot);
     try { writePublicationJournal(this.plan, { version: 1, branch: this.plan.integrationBranch, before, next }); }
     catch (error) { return `the integration publication could not be journaled: ${error instanceof Error ? error.message : String(error)}`; }
@@ -1437,9 +1456,8 @@ export class OperationGit {
     try {
       fs.mkdirSync(this.hooksDir, { recursive: true });
       return [...base, "-c", `core.hooksPath=${this.hooksDir}`];
-    } catch {
-      // Without a usable hooks directory, `--no-verify` still skips pre-commit/commit-msg; post-* hooks may run.
-      return base;
+    } catch (error) {
+      throw new Error(`could not create the hook-suppression directory: ${error instanceof Error ? error.message : String(error)}`, { cause: error });
     }
   }
 

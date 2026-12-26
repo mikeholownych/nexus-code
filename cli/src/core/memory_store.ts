@@ -2056,12 +2056,14 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
     }
     const destination = path.join(paths.sessionsDir, name);
     const destinationExists = fs.lstatSync(destination, { throwIfNoEntry: false }) !== undefined;
+    let replacesLegacyDestination = false;
     if (destinationExists) {
       const diagnostics: MemoryDiagnostic[] = [];
       const existingDestination = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
       if (!existingDestination || existingDestination.session_id !== input.digest.session_id || (existingDestination.store_id !== undefined && existingDestination.store_id !== storeId)) {
         throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
       }
+      replacesLegacyDestination = existingDestination.store_id === undefined;
     }
     if (sessionsState === "absent") {
       writeCanonical(paths, paths.workspace, destination, "digest", storedDigest);
@@ -2100,8 +2102,10 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
     const retainedNames = new Set(candidates.slice(0, MEMORY_LIMITS.sessionDigests).map((entry) => entry.name));
     const retainedExistingCount = candidates.slice(0, MEMORY_LIMITS.sessionDigests).filter((entry) => entry.name !== name).length;
     const retainedIncoming = retainedNames.has(name) ? 1 : 0;
-    const nonOwnedEntries = scan.entriesRead - existing.length;
-    const nonOwnedJsonNames = scan.names.length - existing.length;
+    // The authorized unbound legacy destination is omitted from canonical records but replaced by this write.
+    const replacedLegacyEntry = replacesLegacyDestination ? 1 : 0;
+    const nonOwnedEntries = scan.entriesRead - existing.length - replacedLegacyEntry;
+    const nonOwnedJsonNames = scan.names.length - existing.length - replacedLegacyEntry;
     const finalEntries = nonOwnedEntries + retainedExistingCount + retainedIncoming;
     const finalJsonNames = nonOwnedJsonNames + retainedExistingCount + retainedIncoming;
     // Account for the incoming entry and planned prune: post-retention state must remain within both scan bounds.

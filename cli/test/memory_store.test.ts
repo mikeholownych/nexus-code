@@ -981,6 +981,34 @@ test("a same-session save binds an unbound legacy digest at its canonical destin
   }
 });
 
+test("an authorized legacy replacement fits at the full session scan boundary", () => {
+  const f = fixture();
+  try {
+    const paths = memoryPaths(f.workspace, f.home);
+    fs.mkdirSync(paths.sessionsDir, { recursive: true, mode: 0o700 });
+    const make = (sessionId: string, summary: string): SessionDigest => ({
+      session_id: sessionId, timestamp: NOW.toISOString(), branch: "main", summary,
+      touched_paths: [], promoted_fact_ids: [], tokens: 1,
+    });
+    for (let i = 0; i < 1024; i++) {
+      const digest = make(i === 0 ? "legacy-target" : `legacy-${String(i).padStart(4, "0")}`, `legacy-${i}`);
+      fs.writeFileSync(path.join(paths.sessionsDir, `${digest.session_id}.json`), encodeMemory("digest", digest), { mode: 0o600 });
+    }
+    const unrelated = path.join(paths.sessionsDir, "legacy-0001.json");
+    const before = fs.readFileSync(unrelated);
+    const saved = saveSessionDigest({
+      workspace: f.workspace, homeDir: f.home, trusted: true,
+      digest: { ...make("legacy-target", "regenerated"), timestamp: new Date(NOW.getTime() + 1).toISOString() },
+    });
+    assert.equal(saved.incomplete, false);
+    assert.equal(fs.readdirSync(paths.sessionsDir).filter((name) => name.endsWith(".json")).length, 1024);
+    assert.equal(decodeMemory("digest", fs.readFileSync(path.join(paths.sessionsDir, "legacy-target.json"))).summary, "regenerated");
+    assert.deepEqual(fs.readFileSync(unrelated), before);
+  } finally {
+    f.cleanup();
+  }
+});
+
 test("an oversized bound digest is rejected before recovery prunes stale records", () => {
   const f = fixture();
   try {
