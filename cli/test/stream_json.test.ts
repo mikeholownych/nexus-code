@@ -67,6 +67,51 @@ async function runStream(extra: string[]): Promise<{ stdout: string; stderr: str
   }
 }
 
+test("spawn_subagent events carry profile, child id and status, and omit the tool output", () => {
+  const lines: string[] = [];
+  const emit = streamEventSink((c) => lines.push(c), () => "T");
+  const obs = streamObserver(emit);
+  obs.onToolStart!({ dispatch: 1, callId: "child-call", tool: "spawn_subagent", args: { prompt: "do not stream this prompt", profile: "implementer" }, profile: "implementer", child_id: "child-1" });
+  obs.onToolEnd!({
+    dispatch: 1,
+    callId: "child-call",
+    tool: "spawn_subagent",
+    success: false,
+    output: "SECRET_OUTPUT_BODY",
+    error: "Cancelled with parent turn",
+    child_id: "child-1",
+    delegate: { profile: "implementer", outcome: "cancelled" },
+  });
+  const events = lines.map((l) => JSON.parse(l));
+  assert.equal(events[0].type, "tool.start");
+  assert.equal(events[0].profile, "implementer");
+  assert.equal(events[0].child_id, "child-1");
+  assert.equal(JSON.stringify(events[0]).includes("do not stream"), false);
+  assert.equal(events[1].type, "tool.end");
+  assert.equal(events[1].status, "cancelled");
+  assert.equal(events[1].child_id, "child-1");
+  assert.equal(events[1].success, false);
+  assert.equal(JSON.stringify(events[1]).includes("SECRET_OUTPUT_BODY"), false);
+  assert.equal(obs.incomplete(), false);
+  assert.equal(events[1].schemaVersion, STREAM_JSON_SCHEMA_VERSION);
+});
+
+test("a stream error is partial only while a tool call is still open", () => {
+  const lines: string[] = [];
+  const emit = streamEventSink((c) => lines.push(c), () => "T");
+  const obs = streamObserver(emit);
+  obs.onToolStart!({ dispatch: 1, callId: "c1", tool: "read_file", args: { path: "a.txt" } });
+  emit("error", { taskId: "t1", message: "boom", ...(obs.incomplete() ? { partial: true } : {}) });
+  const open = JSON.parse(lines.at(-1)!);
+  assert.equal(open.type, "error");
+  assert.equal(open.partial, true);
+  assert.equal(open.schemaVersion, 1);
+  obs.onToolEnd!({ dispatch: 1, callId: "c1", tool: "read_file", success: true, output: "ok" });
+  emit("error", { taskId: "t1", message: "boom", ...(obs.incomplete() ? { partial: true } : {}) });
+  const closed = JSON.parse(lines.at(-1)!);
+  assert.equal(closed.partial, undefined);
+});
+
 test("a real run streams start, assistant text, a tool call and a final result: every stdout line is an event", async () => {
   const r = await runStream(["--output", "stream-json"]);
   const lines = r.stdout.split("\n");

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { delegateProfile } from "./specialist_profiles.js";
 import { activeDelegate } from "./delegation_preflight.js";
 import { ToolCall } from "../types.js";
@@ -11,6 +12,12 @@ function toolPresentation(tool: string, args: Record<string, unknown>) {
     return { profile, subject: profile };
   }
   return { subject: String(args.path ?? args.file_path ?? args.command ?? args.url ?? args.query ?? "").replace(/\s+/g, " ").slice(0, 120) };
+}
+
+/** One id for this spawn. The handler reads the same slot; it does not mint another. */
+function delegateChildId(slot: { childId?: string } | undefined): string | undefined {
+  if (slot) slot.childId ??= randomUUID();
+  return slot?.childId;
 }
 
 async function denyByPermissionHook(agent: any, decision: any, call: ToolCall, actor: "agent" | "subagent", toolName: string, args: Record<string, any>): Promise<ExecutionReceipt | undefined> {
@@ -78,7 +85,8 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
   const delegate = activeDelegate.get(this);
   if (toolName === "spawn_subagent" && delegate) delegate.dispatch = dispatch;
   const { subject, ...metadata } = toolPresentation(toolName, args);
-  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata });
+  const childId = toolName === "spawn_subagent" ? delegateChildId(delegate) : undefined;
+  this.observer?.onToolStart?.({ dispatch, callId: call.id, tool: toolName, args, ...metadata, ...(childId ? { child_id: childId } : {}) });
   this.activity("tool", { tool: toolName, ...(subject ? { subject } : {}) });
 
   const decision = decideToolCall.call(this, {

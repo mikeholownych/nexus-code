@@ -118,6 +118,10 @@ input.on("line", (line) => {
   try { request = JSON.parse(line); } catch { return; }
   if (request.method === "hello") {
     process.stdout.write(JSON.stringify({ id: request.id, result: { version: ${JSON.stringify(version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false } }) + "\\n");
+  } else if (request.method === "read_file") {
+    const content = fs.readFileSync(${JSON.stringify(effectPath)}, "utf8");
+    const content_sha256 = require("node:crypto").createHash("sha256").update(content).digest("hex");
+    process.stdout.write(JSON.stringify({ id: request.id, result: { path: request.params.path, content, content_sha256 } }) + "\\n");
   } else if (request.method === "write_file") {
     fs.appendFileSync(${JSON.stringify(writeLog)}, "write\\n");
     fs.writeFileSync(${JSON.stringify(effectPath)}, request.params.content);
@@ -130,7 +134,7 @@ input.on("line", (line) => {
 
   const gateway = await startGateway((requestNumber) => ({
     kind: "tools",
-    calls: [requestNumber === 2
+    calls: [...(requestNumber > 2 ? [{ name: "read_file", args: { path: "lost-ack-spine.txt" } }] : []), requestNumber === 2
       ? { name: "write_file", id: "unrelated-write", args: { path: "unrelated.txt", content: "must not run while the first effect is unresolved\n" } }
       : { name: "write_file", id: "lost-ack-write", args: { path: "lost-ack-spine.txt", content: "effect happened before RPC acknowledgement\n" } }],
   }));
