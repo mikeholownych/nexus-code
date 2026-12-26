@@ -7271,7 +7271,7 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
 
   private subagentTaskCompleted(call: ToolCall, shouldExit: boolean, step: number): SubagentResult | undefined {
     if (!shouldExit) return undefined;
-    let args: any = {};
+    let args: Record<string, unknown> = {};
     try {
       args = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
     } catch {}
