@@ -20,6 +20,16 @@ function delegateChildId(slot: { childId?: string } | undefined): string | undef
   return slot?.childId;
 }
 
+/** The receipt of an edit that waits until the model has read the rules for the file. */
+function heldReceipt(agent: { currentTaskId: string; config: { dryRun?: boolean } }, call: ToolCall, actor: "agent" | "subagent", toolName: string, error: string): ExecutionReceipt {
+  return {
+    invocationId: call.id, taskId: agent.currentTaskId, actor, toolName,
+    executionDomain: actor === "subagent" ? "subagent" : "agent", capabilityId: toolName, targetResources: [],
+    status: "BLOCKED", success: false, output: "", error,
+    durationMs: 0, candidateMutated: false, simulated: Boolean(agent.config.dryRun), timestamp: new Date().toISOString(),
+  };
+}
+
 async function denyByPermissionHook(agent: any, decision: any, call: ToolCall, actor: "agent" | "subagent", toolName: string, args: Record<string, any>): Promise<ExecutionReceipt | undefined> {
   if (!("ask" in decision)) return undefined;
   const permission = await agent.dispatchLifecycleEvent("permission-request", toolName, args, undefined, call.id);
@@ -81,17 +91,7 @@ export async function dispatchToolCallImpl(this: any, call: ToolCall,
   };
 
   const heldForRules = this.editHeldForRules(toolName, args);
-  if (heldForRules) {
-    return {
-      receipt: recordReceipt({
-        invocationId: call.id, taskId: this.currentTaskId, actor, toolName,
-        executionDomain: actor === "subagent" ? "subagent" : "agent", capabilityId: toolName, targetResources: [],
-        status: "BLOCKED", success: false, output: "", error: heldForRules,
-        durationMs: 0, candidateMutated: false, simulated: Boolean(this.config.dryRun), timestamp: new Date().toISOString(),
-      }),
-      shouldExit: false,
-    };
-  }
+  if (heldForRules) return { receipt: recordReceipt(heldReceipt(this, call, actor, toolName, heldForRules)), shouldExit: false };
 
   this.ui.printToolCall(toolName, args);
   const dispatch = ++this.toolDispatchSeq;

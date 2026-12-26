@@ -395,8 +395,9 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
     const collect = (text: string) => {
       const recordAt = text.indexOf(DURABLE);
       if (recordAt < 0) return;
-      // A request copy carries a one-line untrusted-data label (CX-1) between the header and the record.
-      const record = text.slice(recordAt + DURABLE.length).replace(/^\[Untrusted data\.[^\n]*\]\n/, "");
+      // A request copy carries a one-line untrusted-data label (CX-1) between the header and the record, and can carry
+      // the working memory notice after it.
+      const record = text.slice(recordAt + DURABLE.length).replace(/^\[Untrusted data\.[^\n]*\]\n/, "").split("\n\n[System notice]\n")[0];
       for (const note of JSON.parse(record).notes ?? []) {
         out.push(note);
         if (typeof note === "string" && note.startsWith("Earlier system message: ")) collect(note.slice("Earlier system message: ".length));
@@ -563,7 +564,10 @@ describe("D: findings checkpoint before shown output leaves the context", () => 
           return facts ? `${facts} ${"supporting detail ".repeat(160)}` : "";
         },
       );
+      // Trimming old output (C1) would keep this conversation inside its window; the bound is about what compaction records.
+      process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS = "off";
       const agent = quiet(new AutonomousAgent(cfg(gw, repo, { maxSteps: MANY.length + 2 })));
+      delete process.env.NEXUS_TOOL_OUTPUT_MASK_TOKENS;
       try {
         await muted(() => agent.runTurn("Read f1.txt to f16.txt one at a time, then report the marker of each via task_completed."));
         assert.ok(gw.checkpoints.every((c) => allText(c.body).includes("Tool output you inspected")), "no inference beyond the findings checkpoints");
