@@ -3,11 +3,14 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import { spawn } from "node:child_process";
-import { cliEntry, makeHome, makeRepo, startGateway, trustWorkspace } from "./helpers/fixtures.js";
+import { makeHome, makeRepo, resolveCliEntry, startGateway, trustWorkspace } from "./helpers/fixtures.js";
+
+// Source entry, not the built one: CI builds first, and coverage of `src/index.ts` is only attributed when `src` runs.
+const entry = resolveCliEntry(undefined, { forceSource: true });
 
 /** `nexus run` in a throwaway HOME against a local fixture gateway. */
 async function run(repo: string, home: string, endpoint: string, ...flags: string[]) {
-  const child = spawn(process.execPath, [...cliEntry(), "run", "--endpoint", endpoint, "--model", "fixture", ...flags, "say hi"], {
+  const child = spawn(process.execPath, [...entry, "run", "--endpoint", endpoint, "--model", "fixture", ...flags, "say hi"], {
     cwd: repo,
     env: { PATH: process.env.PATH, HOME: home, NEXUS_CORE_BIN: process.env.NEXUS_CORE_BIN, NEXUS_UPDATE_CHECK: "off", NO_COLOR: "1" },
     stdio: ["ignore", "pipe", "pipe"],
