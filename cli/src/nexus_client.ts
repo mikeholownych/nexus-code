@@ -193,7 +193,6 @@ export class NexusClient implements AsyncDisposable {
       // for this prompt remain fatal because they cannot be safely ignored by the active turn.
       if (requestId !== undefined && requestId !== turnId) return;
       failure ??= new NexusClientError("PROTOCOL_ERROR", `the sidecar sent output the client could not use: ${message}`);
-      done = true;
       signal();
     };
     sidecar.on("event", onEvent);
