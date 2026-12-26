@@ -6149,9 +6149,11 @@ export class AutonomousAgent {
     const knowledgeSection = this.knowledge ? `\n${this.knowledge.exportPromptSection()}` : "";
 
     // Invariant prompt prefix optimization for local AI:
-    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama)
+    // Fixed canonical few-shots ensure byte-exact prefix caching across turns (vLLM / llama.cpp / Ollama).
+    // No text to match, so every workspace gets the default edit example: matching the workspace path picked examples
+    // by the folder's name ("latest-app" contains "test").
     const nativeTools = this.client?.supportsNativeTools?.() ?? true;
-    const fewShotSection = `\n${selectRelevantFewShots(this.config.workspace, 2, { nativeTools })}\n`;
+    const fewShotSection = `\n${selectRelevantFewShots("", 1, { nativeTools })}\n`;
     const tddSection = this.config.tdd
       ? `\n### Test-Driven Development (RED-GREEN-REFACTOR) Protocol Enforced:
 1. PHASE 1 (RED): Before modifying any production code, author a reproduction test that asserts the desired behavior and verify that it FAILS.
