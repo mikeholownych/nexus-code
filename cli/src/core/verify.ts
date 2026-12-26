@@ -1540,10 +1540,10 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
       }
 
       // Review evidence is only ever this machine's own: a receipt its key authenticates for exactly this candidate.
-      const earlier = authenticatedProof(worktree, undefined, home);
-      const mandatory = ci.requireReview || Boolean(earlier?.reviews.length);
-      const reviewed = mandatory ? authenticatedProof(worktree, candidate, home) : undefined;
-      if (mandatory && !reviewed?.reviews.length) {
+      // An ordinary receipt recorded later neither removes the obligation nor hides the review.
+      const mandatory = ci.requireReview || authenticatedProof(worktree, undefined, home, true) !== undefined;
+      const reviewed = mandatory ? authenticatedProof(worktree, candidate, home, true) : undefined;
+      if (mandatory && !reviewed) {
         doc.ci.review = "UNAVAILABLE";
         return conclude("UNVERIFIED", "REVIEW_EVIDENCE_UNAVAILABLE", `an accepted review of this change is mandatory (${ci.requireReview ? "--require-review" : "earlier work on this branch was sealed with one"}), and this machine holds no authenticated receipt with one for commit ${candidate.head.slice(0, 12)} and tree ${candidate.tree.slice(0, 12)}. Review it where the receipt key lives, or run this command there`);
       }
@@ -1555,11 +1555,13 @@ export async function verifyChange(request: VerifyRequest, operator: VerifyOpera
       };
       const gap = proofProblem(proof, candidate);
       if (gap) return conclude("NOT_ESTABLISHED", "VERIFIER_FAILED", `the evidence does not add up to a complete proof: ${gap}`);
-      Object.assign(doc.ci, { proof, proofDigest: proofDigest(proof), normalizedProofSha256: normalizedProofDigest(proof) });
       const edited = approvedRules.filter((rule) => ruleInventories.head.requirements.find((now) => now.sourceId === rule.sourceId)?.digest !== rule.digest);
-      if (derived.reason === undefined && edited.length) {
-        return conclude("REGRESSION_FREE", "REGRESSION_FREE", `Tests pass, but the change edits the rules that say how it is verified (${edited.map((rule) => rule.source).join(", ")}). The approval given with --approve-verification-edit lets the result be reported; it does not make the change verified.`);
-      }
+      const result = derived.reason === undefined && edited.length
+        ? conclude("REGRESSION_FREE", "REGRESSION_FREE", `Tests pass, but the change edits the rules that say how it is verified (${edited.map((rule) => rule.source).join(", ")}). The approval given with --approve-verification-edit lets the result be reported; it does not make the change verified.`)
+        : conclude(derived.outcome, derived.reason, derived.detail);
+      // The guard and the reviewer have the last word: a refused change publishes no proof.
+      if (result.outcome !== "UNVERIFIED") Object.assign(doc.ci, { proof, proofDigest: proofDigest(proof), normalizedProofSha256: normalizedProofDigest(proof) });
+      return result;
     }
     return conclude(derived.outcome, derived.reason, derived.detail);
   } catch (error) {

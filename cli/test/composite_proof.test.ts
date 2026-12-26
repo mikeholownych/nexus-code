@@ -8,11 +8,12 @@ import path from "node:path";
 import { AutonomousAgent } from "../src/agent.js";
 import { normalizedProofDigest, parseProof, proofCandidate, proofChecks, proofDigest, proofProblem, type CompositeProof } from "../src/core/composite_proof.js";
 import { verifyChange, type VerifyCiRequest, type VerifyOperatorContext } from "../src/core/verify.js";
+import { reviewEvidence } from "../src/core/verify_review.js";
 import { DEFAULT_CONTINUATION } from "../src/types.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
 import { readRegistry, writeRegistry } from "../src/worktrunk/registry.js";
-import { authenticatedProof, captureVerificationState, inspectGate, recordVerification, type ProofEvidence } from "../src/worktrunk/verification.js";
+import { authenticatedProof, captureVerificationState, ensureReceiptKey, inspectGate, recordGoalReceiptUnderSealGuard, recordVerification, type ProofEvidence } from "../src/worktrunk/verification.js";
 import { startGateway } from "./helpers/fixtures.js";
 import { BASE_FILES, MATH_FIXED, assertVerifyResult, git, runCli, writeFiles } from "./helpers/verify_fixture.js";
 
@@ -225,4 +226,72 @@ test("an interactive receipt and verify --ci establish the same proof for one ca
 
 test("the --ci options are refused without --ci", async () => {
   for (const args of [["--require-review"], ["--approve-rule-checks"], ["--stage", "release"], ["--ci", "--stage", "dev"]]) assert.equal((await runCli(args)).code, 2, args.join(" "));
+});
+
+test("verify --ci publishes no proof when the guard or the reviewer refuses the change", async (t) => {
+  const f = fixture(t, { ...FILES, ".github/workflows/ci.yml": "jobs:\n  test:\n    steps:\n      - run: npm test\n" });
+  writeFiles(f.dir, { "src/math.js": MATH_FIXED });
+  const operator: VerifyOperatorContext = { verifierCommand: "npm test", deliverables: ["src/math.js"], sandbox: { engine: "none" }, ci: ci() };
+  const rejected = await verifyChange({ worktree: f.dir }, operator, {
+    reviewEvidence: (evidence) => ({ ...reviewEvidence(evidence), verdict: "REJECT", suspectedDefects: [{ path: "src/math.js", description: "wrong" }] }),
+  });
+  assert.equal(rejected.reason, "REVIEW_REJECTED", rejected.detail);
+  writeFiles(f.dir, { ".github/workflows/ci.yml": "jobs: {}\n" });
+  const guarded = await verifyCi(f.dir);
+  assert.equal(guarded.reason, "VERIFICATION_EDIT_BLOCKED", guarded.detail);
+  for (const { ci: published } of [rejected, guarded]) {
+    assert.equal(published?.ruleChecks?.status, "PASSED");
+    assert.deepEqual([published?.proof, published?.proofDigest, published?.normalizedProofSha256], [undefined, undefined, undefined]);
+  }
+});
+
+test("an ordinary receipt recorded after a reviewed one neither hides the review nor removes the obligation", async (t) => {
+  const f = fixture(t);
+  writeFiles(f.dir, { "src/math.js": MATH_FIXED });
+  const rules = (await verifyCi(f.dir)).ci!.proof!.rules!;
+  const state = captureVerificationState(f.dir)!;
+  ensureReceiptKey(f.home);
+  assert.ok(recordGoalReceiptUnderSealGuard(f.dir, `goal-v1:${SHA}`, state, f.home, rules, evidenceFor(state, { goal: SHA })));
+  assert.equal(recordVerification(f.dir, "npm test", state, f.home, rules, evidenceFor(state, { reviews: [] })), true);
+  assert.equal((await verifyCi(f.dir, ci({ requireReview: true }))).ci?.review, "ACCEPTED");
+  writeFiles(f.dir, { "src/math.js": `${MATH_FIXED}// later\n` });
+  assert.equal((await verifyCi(f.dir)).reason, "REVIEW_EVIDENCE_UNAVAILABLE");
+});
+
+test("one usable receipt opens the gate when another for the same candidate lost its proof", (t) => {
+  const f = fixture(t, BASE_FILES);
+  writeFiles(f.dir, { "src/math.js": MATH_FIXED });
+  const state = captureVerificationState(f.dir)!;
+  ensureReceiptKey(f.home);
+  assert.ok(recordGoalReceiptUnderSealGuard(f.dir, `goal-v1:${SHA}`, state, f.home, undefined, evidenceFor(state, { goal: SHA })));
+  assert.equal(recordVerification(f.dir, "npm test", state, f.home, undefined, evidenceFor(state)), true);
+  const drop = (goal: boolean) => {
+    const record = readRegistry(f.common).registry.verifications!.find((item) => item.verifier.startsWith("goal-v1:") === goal)!;
+    fs.rmSync(path.join(f.common, "nexus/proofs", `${record.proof!.slice("proof-v1:".length)}.json`));
+  };
+  drop(true);
+  assert.equal(inspectGate(f.dir, undefined, f.home).reason, "match");
+  drop(false);
+  assert.equal(inspectGate(f.dir, undefined, f.home).reason, "proof_invalid");
+});
+
+test("a receipt that cannot be stored leaves the earlier receipt and its proof usable", (t) => {
+  const f = fixture(t, BASE_FILES);
+  writeFiles(f.dir, { "src/math.js": MATH_FIXED });
+  const state = captureVerificationState(f.dir)!;
+  assert.equal(recordVerification(f.dir, "npm test", state, f.home, undefined, evidenceFor(state)), true);
+  const file = path.join(f.common, "nexus/worktrees.json");
+  const proofs = path.join(f.common, "nexus/proofs");
+  const before = fs.readdirSync(proofs);
+  const registry = fs.readFileSync(file, "utf8");
+  fs.renameSync(file, `${file}.kept`);
+  fs.mkdirSync(file);
+  let stored = false;
+  try { stored = recordVerification(f.dir, "npm test", state, f.home, undefined, evidenceFor(state, { reviews: [] })); } catch { /* an unwritable registry may also throw */ }
+  assert.equal(stored, false);
+  fs.rmdirSync(file);
+  fs.renameSync(`${file}.kept`, file);
+  assert.equal(fs.readFileSync(file, "utf8"), registry);
+  assert.ok(before.every((name) => fs.readdirSync(proofs).includes(name)), "the proof an existing receipt names stays");
+  assert.equal(inspectGate(f.dir, undefined, f.home).reason, "match");
 });

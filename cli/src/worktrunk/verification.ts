@@ -16,7 +16,7 @@ import { mkdirVerified, openVerified, readVerified, unlinkVerified, writeExclusi
 import { redactSecrets } from "../ui.js";
 import { statusOf } from "./core.js";
 import { git, gitOut, nestedRepositoryReason, parseSubmoduleStatus } from "./git.js";
-import { MAX_BRANCH_LENGTH, MAX_RECORDS, readRegistry, updateRegistry, type Registry, type VerificationRecord } from "./registry.js";
+import { MAX_BRANCH_LENGTH, MAX_RECORDS, readRegistry, updateRegistry, withWorktreeLock, type Registry, type VerificationRecord } from "./registry.js";
 import { currentEntry, openRepo } from "./repo.js";
 import { ruleReceiptProblem } from "../rules/check_plan.js";
 import { checkoutRuleInventory } from "../core/rule_checks.js";
@@ -348,14 +348,21 @@ function recordVerificationUnderGuard(workspace: string, verifier: string, expec
       ...(proof ? { proof: proofDigest(proof) } : {}),
     };
     const mac = receiptMac(key, body);
-    updateRegistry(repo.commonDir, (reg) => {
+    withWorktreeLock(repo.commonDir, () => {
       if (proof) writeProof(repo.commonDir, proof);
-      // An ordinary verification of the same state replaces earlier ordinary ones, never a goal's own receipt.
-      const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head
-        && (item.verifier === body.verifier || !item.verifier.startsWith("goal-v1:"))));
-      list.push({ ...body, mac });
-      reg.verifications = list.slice(-MAX_RECORDS);
-      if (proof) pruneProofs(repo.commonDir, reg);
+      const published = updateRegistry(repo.commonDir, (reg) => {
+        // An ordinary verification of the same state replaces earlier ordinary ones, never a goal's own receipt.
+        const list = (reg.verifications ?? []).filter((item) => !(item.branch === branch && item.tree === state.tree && item.head === state.head
+          && (item.verifier === body.verifier || !item.verifier.startsWith("goal-v1:"))));
+        list.push({ ...body, mac });
+        reg.verifications = list.slice(-MAX_RECORDS);
+        return reg;
+      });
+      // Only once the registry no longer names them: a failed write must leave the earlier receipt and its proof usable.
+      if (!proof) return;
+      try { pruneProofs(repo.commonDir, published); } catch (error) {
+        console.error(`nexus: the receipt was recorded, but proofs it replaced could not be removed: ${error instanceof Error ? error.message : String(error)}`);
+      }
     });
     return true;
   } catch {
@@ -406,18 +413,23 @@ function recordProofProblem(commonDir: string, record: VerificationRecord): stri
 
 /**
  * The newest complete proof this operator's key authenticated for the branch checked out at `worktree`: for exactly
- * `state` when given. Undefined when there is none, or no key on this machine.
+ * `state` when given, and one that carries a review when `reviewed` is set. Undefined when there is none, or no key on
+ * this machine.
  */
-export function authenticatedProof(worktree: string, state?: { head: string; tree: string }, home = operatorConfigHome()): CompositeProof | undefined {
+export function authenticatedProof(worktree: string, state?: { head: string; tree: string }, home = operatorConfigHome(), reviewed = false): CompositeProof | undefined {
   try {
     const repo = openRepo(worktree);
     const branch = currentEntry(repo)?.branch;
     const key = readReceiptKey(home);
     const { registry, warning } = readRegistry(repo.commonDir);
     if (!branch || !key || warning) return undefined;
-    const record = [...registry.verifications ?? []].reverse().find((item) => item.branch === branch && item.proof !== undefined &&
-      (!state || (item.head === state.head && item.tree === state.tree)) && macMatches(key, item) && !recordProofProblem(repo.commonDir, item));
-    return record?.proof ? readProof(repo.commonDir, record.proof) : undefined;
+    for (const item of [...registry.verifications ?? []].reverse()) {
+      if (item.branch !== branch || item.proof === undefined || (state && (item.head !== state.head || item.tree !== state.tree))) continue;
+      if (!macMatches(key, item) || recordProofProblem(repo.commonDir, item)) continue;
+      const proof = readProof(repo.commonDir, item.proof);
+      if (proof && (!reviewed || proof.reviews.length)) return proof;
+    }
+    return undefined;
   } catch {
     return undefined; // Not a repository, or an unusable key: there is no evidence this machine can vouch for.
   }
@@ -488,13 +500,18 @@ function verificationReason(registry: Registry, branch: string, state: WorkingSt
   const trees = heads.filter(item => item.tree === state.tree);
   if (!trees.length) return "wrong_tree";
   if (!key) return "key_unavailable";
-  const record = trees.find(item => macMatches(key, item));
-  if (!record?.mac) return "signature_invalid";
-  const rules = rulesProblem(worktree, home, record.rules);
-  if (rules) return rules;
-  if (recordProofProblem(commonDir, record)) return "proof_invalid";
-  matched?.(record.mac);
-  return "match";
+  // A goal's receipt and an ordinary one can cover the same state; one that passes the whole gate is enough.
+  let refusal: GateReason = "signature_invalid";
+  for (const record of trees) {
+    if (!record.mac || !macMatches(key, record)) continue;
+    const problem = rulesProblem(worktree, home, record.rules) ?? (recordProofProblem(commonDir, record) ? "proof_invalid" : undefined);
+    if (!problem) {
+      matched?.(record.mac);
+      return "match";
+    }
+    if (refusal === "signature_invalid") refusal = problem;
+  }
+  return refusal;
 }
 
 export interface GateStatus {
