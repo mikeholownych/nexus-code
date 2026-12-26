@@ -393,10 +393,19 @@ test("candidate quality requires a non-empty trusted check policy and derives co
     { id: "mandatory", purpose: "Always run", command: "true", requirement: "required", cwd: ".", timeoutMs: 1000 },
     { id: "scoped", purpose: "Run for source", command: "true", requirement: "conditional", cwd: ".", timeoutMs: 1000, when: { changedPaths: ["src"] } },
     { id: "advisory", purpose: "Advisory only", command: "true", requirement: "advisory", cwd: ".", timeoutMs: 1000 },
-  ], ["src/file.ts"]);
+  ], ["src/file.ts"], "unit");
   assert.deepEqual(derived.map((check) => [check.checkId, check.allowNotApplicable]), [["mandatory", false], ["scoped", false]]);
   const notApplicable = requiredQualityChecks([
     { id: "scoped", purpose: "Run for docs", command: "true", requirement: "conditional", cwd: ".", timeoutMs: 1000, when: { changedPaths: ["docs"] } },
-  ], ["src/file.ts"]);
+  ], ["src/file.ts"], "unit");
   assert.deepEqual(notApplicable.map((check) => [check.checkId, check.allowNotApplicable]), [["scoped", true]]);
+
+  const owned = [
+    { id: "every", purpose: "Every unit", command: "true", requirement: "required" as const, cwd: ".", timeoutMs: 1000 },
+    { id: "left", unitId: "left", purpose: "Left only", command: "true", requirement: "required" as const, cwd: ".", timeoutMs: 1000 },
+    { id: "right", unitId: "right", purpose: "Right only", command: "true", requirement: "required" as const, cwd: ".", timeoutMs: 1000 },
+    { id: "final", purpose: "Whole tree", command: "true", requirement: "required" as const, cwd: ".", timeoutMs: 1000, finalOnly: true as const },
+  ];
+  assert.deepEqual(requiredQualityChecks(owned, [], "left").map((check) => check.checkId), ["every", "left"]);
+  assert.deepEqual(requiredQualityChecks(owned.slice(1), [], "docs").map((check) => check.checkId), ["final"], "a unit without its own check is still judged");
 });

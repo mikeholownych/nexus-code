@@ -5,7 +5,7 @@ export const MAX_INTEGRATION_CHECKS = 16;
 const DEFAULT_TIMEOUT_MS = 300_000;
 const MAX_TIMEOUT_MS = 300_000;
 const MAX_PATHS = 32;
-const CHECK_KEYS = new Set(["id", "unitId", "purpose", "command", "requirement", "cwd", "timeoutMs", "when", "materialInputs"]);
+const CHECK_KEYS = new Set(["id", "unitId", "purpose", "command", "requirement", "cwd", "timeoutMs", "when", "materialInputs", "finalOnly"]);
 const ACCESSIBLE_ID = /^[A-Za-z0-9_.-]{1,128}$/;
 
 export interface OperationVerificationCheck {
@@ -18,6 +18,8 @@ export interface OperationVerificationCheck {
   timeoutMs: number;
   when?: { changedPaths: string[] };
   materialInputs?: string[];
+  /** Runs once on the complete integrated tree, before the operation completes, and not on a unit or a partial merge. */
+  finalOnly?: true;
 }
 
 function relativePath(value: unknown): value is string {
@@ -39,7 +41,7 @@ export function parseOperationVerificationChecks(raw: unknown): OperationVerific
     const fail = (reason: string): never => { throw new Error(`verificationChecks[${index}]: ${reason}`); };
     if (!record(row)) return fail("expected a check object");
     if (Object.keys(row).some((key) => !CHECK_KEYS.has(key))) return fail("unknown check field");
-    const { id, unitId, purpose, command, requirement, cwd = ".", timeoutMs = DEFAULT_TIMEOUT_MS, when, materialInputs } = row;
+    const { id, unitId, purpose, command, requirement, cwd = ".", timeoutMs = DEFAULT_TIMEOUT_MS, when, materialInputs, finalOnly } = row;
     if (typeof id !== "string" || !ACCESSIBLE_ID.test(id) || ids.has(id)) return fail("id must be a unique, non-empty check identifier");
     if (unitId !== undefined && (typeof unitId !== "string" || !ACCESSIBLE_ID.test(unitId))) return fail("unitId must be a work-unit identifier");
     if (typeof purpose !== "string" || !purpose.trim() || purpose.length > 500 || /[\u0000-\u001f\u007f]/.test(purpose)) return fail("purpose must be a bounded single line");
@@ -67,11 +69,13 @@ export function parseOperationVerificationChecks(raw: unknown): OperationVerific
       }
       inputs = [...materialInputs].sort();
     }
+    if (finalOnly !== undefined && (finalOnly !== true || unitId !== undefined)) return fail("finalOnly must be true and cannot name a unit");
     ids.add(id);
     return {
       id, ...(unitId === undefined ? {} : { unitId }), purpose: purpose.trim(), command: command.trim(), requirement, cwd, timeoutMs,
       ...(changedPaths ? { when: { changedPaths } } : {}),
       ...(inputs ? { materialInputs: inputs } : {}),
+      ...(finalOnly ? { finalOnly } : {}),
     };
   });
 }
@@ -80,6 +84,7 @@ export function operationVerificationDefinitionDigest(check: OperationVerificati
   return createHash("sha256").update(JSON.stringify([
     1, check.id, check.unitId ?? null, check.purpose, check.command, check.requirement, check.cwd, check.timeoutMs, check.when?.changedPaths ?? null,
     ...(check.materialInputs ? [check.materialInputs] : []),
+    ...(check.finalOnly ? ["finalOnly"] : []),
   ])).digest("hex");
 }
 

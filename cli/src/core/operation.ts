@@ -370,6 +370,8 @@ export interface OperationGitState {
     recoveryDecisions: Array<{ unitId: string; decisionId: string; optionId: string }>;
   };
   acceptedPlanDigest?: string;
+  /** The accepted plan has not passed its admission checks yet; nothing may run until it does. */
+  admissionPending?: true;
   /** The most recent declared-check failure retained per integrating unit. */
   retainedVerificationCandidates?: RetainedVerificationCandidate[];
   /** Deliberate operator exceptions tied to exact failed candidates. */

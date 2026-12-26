@@ -759,6 +759,12 @@ export class OperationRunner {
           return this.state;
         }
         const requiredUnits = new Set(this.state.units.filter((unit) => !unit.dropped && unit.required !== false).map((unit) => unit.id));
+        const finalProblem = await this.git?.verifyFinalChecks(this.state.integrations ?? [], requiredUnits, signal);
+        if (signal?.aborted) return this.stopForAbort();
+        if (finalProblem) {
+          this.blockOnGit(finalProblem, "Correct the cause, then resume to run the final checks again.");
+          return this.state;
+        }
         const verificationProblem = this.git?.completionVerificationProblem(this.state.integrations ?? [], requiredUnits);
         if (verificationProblem) {
           this.blockOnGit(verificationProblem);
@@ -1597,7 +1603,7 @@ export class OperationRunner {
       candidate.binding.sourceUnitId === unit.id && candidate.binding.candidateRevision === frozenCandidate.candidateRevision);
     if (!record) return this.qualityReviewFailure(unit, "the frozen candidate has no durable quality record");
     const definitions = this.state.git?.verificationChecks ?? [];
-    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? []);
+    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? [], unit.id);
     if (!checks.length) return this.qualityReviewFailure(unit, "no mandatory trusted typed verification checks are configured");
 
     for (const required of checks) {
@@ -2027,7 +2033,7 @@ export class OperationRunner {
     const previouslyUsedInvocationIds = new Set(this.state.qualityChanges
       .filter((candidate) => candidate.binding.changeId !== binding.changeId)
       .flatMap((candidate) => candidate.reviewRuns.map((run) => run.invocationId)));
-    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? []);
+    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? [], unit.id);
     const expectedCheckConfigDigest = qualityCheckConfigurationSha256({
       verificationChecks: this.state.git?.verificationChecks ?? [],
       integrationVerifiers: this.state.git?.integrationVerifiers ?? [],
@@ -2308,14 +2314,14 @@ export class OperationRunner {
     }
   }
 
-  private blockOnGit(reason: string): void {
+  private blockOnGit(reason: string, remedy = "Restore the integration branch/worktree, then resume."): void {
     this.scheduler.finish({
       kind: "blocked",
       decisions: [{
         id: "operation#git",
         unitId: "*",
         cause: "INTEGRATION_FAILED",
-        question: `${reason} Restore the integration branch/worktree, then resume.`,
+        question: `${reason} ${remedy}`,
         options: [{ id: "1", label: "resume after fixing the integration state", action: { kind: "keep_waiting" } }],
       }],
     });
@@ -2587,7 +2593,19 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       const readBack = store.load(state.id);
       verifyPersistedOperationPolicy(state.policy, readBack.policy, state.id);
     }
-    prepare?.(state);
+    try {
+      prepare?.(state);
+      if (state.git?.admissionPending) throw new Error(`The approved plan of ${state.id} was never admitted. Resume it with: /batch resume ${state.id}`);
+    } catch (error) {
+      // Nothing was dispatched. Saying RUNNING here would let a later resume skip the refused checks.
+      if (state.git?.admissionPending) {
+        state.status = "PAUSED";
+        state.pauseReason = `Not started: ${error instanceof Error ? error.message : String(error)}`;
+        state.updatedAt = new Date().toISOString();
+        store.save(state);
+      }
+      throw error;
+    }
     if (hasStaleDriverPause(state)) {
       store.save(state);
       return state;

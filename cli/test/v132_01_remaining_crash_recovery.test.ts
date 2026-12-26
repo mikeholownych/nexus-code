@@ -299,6 +299,7 @@ test("V132-01: /batch accepted-plan verifier and draftDigest binding survive adm
     },
     {
       store: freshStore,
+      plans,
       resources: [fixtureResource],
       executor: {
         async run() {

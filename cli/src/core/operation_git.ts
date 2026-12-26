@@ -734,7 +734,43 @@ export class OperationGit {
   private activeVerificationChecks(receipts: readonly IntegrationReceipt[], integrating?: string): OperationVerificationCheck[] {
     const units = new Set(receipts.map((receipt) => receipt.unitId));
     if (integrating !== undefined) units.add(integrating);
-    return (this.state.verificationChecks ?? []).filter((check) => !check.unitId || units.has(check.unitId));
+    return (this.state.verificationChecks ?? []).filter((check) =>
+      (!check.unitId || units.has(check.unitId)) && !(integrating !== undefined && check.finalOnly));
+  }
+
+  /**
+   * Runs the final-only checks, with every other check of the operation, on the complete integrated tree and binds the
+   * result to the receipt of its tip. Does nothing when that tip already has the evidence, so a restart repeats only what is missing.
+   */
+  async verifyFinalChecks(receipts: readonly IntegrationReceipt[], requiredUnitIds: ReadonlySet<string>, signal?: AbortSignal): Promise<string | undefined> {
+    if (!this.state.verificationChecks?.some((check) => check.finalOnly)) return undefined;
+    if (!this.completionVerificationProblem(receipts, requiredUnitIds)) return undefined;
+    try {
+      this.pin = trustedGitArgs(this.plan.integrationWorktree);
+      const tip = this.currentTip();
+      const receipt = [...receipts].reverse().find((entry) => entry.integratedCommit === tip);
+      const before = this.integrationIntegrity(tip, tip);
+      // Without a receipt for a clean tip there is nothing to bind to; the completion check reports why.
+      if (!receipt || !before.ok) return undefined;
+      const operator = (this.state.integrationVerifiers ?? []).map((command) => ({ command, owners: ["operator"] }));
+      const outcome = await this.runChecks(operator, this.activeVerificationChecks(receipts), receipt.unitId, tip, tip, signal);
+      const after = this.integrationIntegrity(tip, tip);
+      const problem = outcome.integrityFailure ?? (after.ok ? undefined : after.reason) ?? outcome.typedFailure ?? outcome.failed?.detail;
+      if (problem) {
+        const restoration = this.restoreIntegration(tip);
+        return `The final checks did not pass on the integrated tree: ${problem}${restoration ? `; ${restoration}` : ""}.`;
+      }
+      this.cleanIntegrationWorktree();
+      const rerun = new Set(operator.map((check) => check.command));
+      receipt.mergedChecks = [...(receipt.mergedChecks ?? []).filter((check) => !rerun.has(check.command)), ...outcome.ran];
+      receipt.verificationBinding = {
+        ...outcome.binding,
+        runs: [...(receipt.verificationBinding?.runs ?? []).filter((run) => !rerun.has(run.command)), ...outcome.binding.runs],
+      };
+      return undefined;
+    } catch (error) {
+      return `The final checks could not run on the integrated tree: ${formatDiagnosticForOutput(error)}.`;
+    }
   }
 
   private verificationCandidateRef(unitId: string): string {
