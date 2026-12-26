@@ -785,7 +785,7 @@ impl Gate {
                 }
             }
             "stale_head" | "wrong_tree" | "rules_stale" => Self::Stale,
-            "signature_invalid" => Self::Invalid,
+            "signature_invalid" | "proof_invalid" => Self::Invalid,
             "key_unavailable" | "registry_unreadable" => Self::Unavailable,
             _ => Self::Pending,
         }
@@ -1546,14 +1546,14 @@ impl LiveState {
                 }
                 if self.rules_supported {
                     match rules {
-                        Some(next) if next.valid_for(session.as_deref()) => {
-                            if self
-                                .rules
-                                .as_ref()
-                                .is_none_or(|old| next.sequence > old.sequence)
-                            {
-                                self.rules = Some(*next);
-                            }
+                        Some(next)
+                            if next.valid_for(session.as_deref())
+                                && self
+                                    .rules
+                                    .as_ref()
+                                    .is_none_or(|old| next.sequence > old.sequence) =>
+                        {
+                            self.rules = Some(*next);
                         }
                         None => self.rules = None,
                         _ => {}
@@ -1561,14 +1561,14 @@ impl LiveState {
                 }
                 if self.memory_supported {
                     match memory {
-                        Some(next) if next.valid_for(session.as_deref()) => {
-                            if self
-                                .memory
-                                .as_ref()
-                                .is_none_or(|old| next.revision > old.revision)
-                            {
-                                self.memory = Some(*next);
-                            }
+                        Some(next)
+                            if next.valid_for(session.as_deref())
+                                && self
+                                    .memory
+                                    .as_ref()
+                                    .is_none_or(|old| next.revision > old.revision) =>
+                        {
+                            self.memory = Some(*next);
                         }
                         None => self.memory = None,
                         _ => {}

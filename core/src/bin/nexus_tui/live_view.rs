@@ -5076,6 +5076,7 @@ mod tests {
             ("hunk_feedback_open", "Pending verification"),
             ("rules_proof_missing", "Pending verification"),
             ("rules_stale", "Stale receipt"),
+            ("proof_invalid", "Invalid signature"),
         ] {
             let id = request(&mut state);
             let mut invalid = status.clone();
