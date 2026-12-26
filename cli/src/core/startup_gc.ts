@@ -1,9 +1,11 @@
 import pc from "picocolors";
-import { SessionManager } from "../session.js";
+import { SessionManager, latestWorkspaceSessionId } from "../session.js";
 import { DEFAULT_AUTO_GC_TIME_BUDGET_MS, maybeRunDailyGc } from "./retention.js";
 
 export interface StartupSessionOptions {
   resume?: string | boolean;
+  continue?: boolean;
+  workspace?: string;
   forkSession?: string;
 }
 
@@ -35,6 +37,7 @@ export function startupBudgetMs(env: NodeJS.ProcessEnv = process.env): number | 
 export function startupSessionToProtect(options: StartupSessionOptions, sessions: SessionManager): { id?: string; skip?: true } {
   try {
     if (options.forkSession !== undefined) return { id: sessions.resolveResumeId(String(options.forkSession)) ?? undefined };
+    if (options.continue) return { id: latestWorkspaceSessionId(sessions, options.workspace ?? process.cwd()) };
     if (!options.resume) return { id: undefined };
     if (options.resume === true || options.resume === "latest") return { id: sessions.listSessions()[0]?.id };
     return { id: sessions.resolveResumeId(options.resume) ?? undefined };

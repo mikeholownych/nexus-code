@@ -123,6 +123,16 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     // Validate each read-only inspector query separately from operator input.
     const commandLines = () => recordedLines().filter(line => {
       const command = JSON.parse(line);
+      if (command.type === "initialize") {
+        assert.deepEqual(Object.keys(command).sort(), ["client", "experimental", "id", "protocol_max", "protocol_min", "type", "v"]);
+        assert.deepEqual(command.client, { name: "nexus-tui", version: command.client.version });
+        assert.match(command.client.version, /^\d+\.\d+\.\d+(?:[-+][\w.-]+)?$/);
+        assert.deepEqual(
+          { ...command, client: undefined },
+          { v: 1, type: "initialize", id: "tui-goal-initialize", experimental: false, protocol_min: 1, protocol_max: 1, client: undefined },
+        );
+        return false;
+      }
       if (command.type !== "gate.status") return true;
       assert.match(command.id, /^g\d+$/);
       assert.deepEqual(command, { v: 1, type: "gate.status", id: command.id, cwd: repo });
@@ -194,6 +204,12 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     assert.equal(proc.exitCode, null, `the TUI exited after the turn${diag()}`);
     assert.equal(proc.signalCode, null);
     assert.equal(commandLines().length, 1, diag());
+    // Allow the idle-session gate refresh to complete before shutting down the sidecar.
+    await waitUntil(() => {
+      const checks = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "gate.status");
+      const replies = events();
+      return checks.length >= 2 && checks.every(c => replies.some(e => e.type === "gate.status.result" && e.id === c.id));
+    }, 20_000).catch(() => { throw new Error(`gate status did not settle before shutdown${diag()}`); });
 
     // 6. Ctrl-C on an idle, empty composer quits through a graceful shutdown.
     proc.stdin!.write("\x03");
@@ -201,9 +217,15 @@ ptyTest("a pasted multiline objective reaches the agent intact as exactly one pr
     const code = await Promise.race([exited, deadline]);
     assert.equal(code, 0, `script did not exit 0 within 20 s (got ${code})${diag()}`);
     const after = commandLines();
+    const initializations = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "initialize");
+    assert.equal(initializations.length, 1, "one protocol initialization at startup");
     const checks = recordedLines().map(line => JSON.parse(line)).filter(c => c.type === "gate.status");
-    assert.equal(checks.length, 2, "one check at startup and one after the completed turn");
-    assert.notEqual(checks[0].id, checks[1].id);
+    const commandsInOrder = recordedLines().map(line => JSON.parse(line));
+    const submitIndex = commandsInOrder.findIndex(c => c.type === "prompt.submit");
+    assert.ok(checks.length >= 2, "startup and completed-turn gate checks are required");
+    assert.equal(new Set(checks.map(c => c.id)).size, checks.length, "gate request IDs are unique");
+    assert.ok(commandsInOrder.some((c, i) => c.type === "gate.status" && i < submitIndex), "startup gate check");
+    assert.ok(commandsInOrder.some((c, i) => c.type === "gate.status" && i > submitIndex), "completed-turn gate check");
     for (const check of checks) {
       assert.ok(events().some(e => e.type === "gate.status.result" && e.id === check.id
         && !e.status.valid && e.status.reason === "not_a_worktree"));

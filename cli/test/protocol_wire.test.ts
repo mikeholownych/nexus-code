@@ -28,8 +28,8 @@ test("the recordings cover start-up and negotiation, a complete turn, and error 
   const types = (name: string): string[] => expected(name).map((event) => event.type);
   const codes = (name: string): string[] => expected(name).filter((event) => event.type === "error").map((event) => event.code);
 
-  assert.deepEqual(types("negotiation"), ["hello", "session.state", "initialized", "error"]);
-  assert.deepEqual(types("negotiation_unsupported"), ["hello", "session.state", "error", "error", "initialized"]);
+  assert.deepEqual(types("negotiation"), ["hello", "session.state", "initialized", "session.state", "error"]);
+  assert.deepEqual(types("negotiation_unsupported"), ["hello", "session.state", "error", "error", "initialized", "session.state"]);
   assert.deepEqual(codes("negotiation_unsupported"), ["UNSUPPORTED_PROTOCOL", "UNSUPPORTED_PROTOCOL"]);
 
   const turn = types("turn");

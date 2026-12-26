@@ -1,3 +1,4 @@
+import { isGoalOperation } from "./goal_operation_identity.js";
 import { flushChildFindings } from "./child_memory.js";
 import { debuggerInputs } from "./specialist_inputs.js";
 import type { DelegateResult } from "./delegation_preflight.js";
@@ -2361,6 +2362,8 @@ export class OperationExistsError extends Error {
 export interface DriveOptions extends Omit<OperationRunnerOptions, "persist"> {
   store: OperationStore;
   signal?: AbortSignal;
+  /** Set by the goal lifecycle driver after goal-specific validation. */
+  goalDriver?: boolean;
   /**
    * How the passed `state` relates to the stored record, decided under the driver lock. Omitted: the
    * caller manages the record itself (library callers that hold an authoritative in-memory state).
@@ -2561,12 +2564,18 @@ function verifyPersistedOperationPolicy(
   }
 }
 
+function assertGoalDriver(state: DurableOperationState, goalDriver?: boolean): void {
+  if (!goalDriver && isGoalOperation(state))
+    throw new Error("Goal operations must be resumed through the goal lifecycle");
+}
+
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
-  const { store, signal, entry, prepare, resumeAfterDecision, ...runnerOpts } = opts;
+  const { store, signal, entry, prepare, resumeAfterDecision, goalDriver, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
   try {
     if (entry === "new" && store.has(state.id)) throw new OperationExistsError(state.id);
     if (entry === "existing") state = store.load(state.id);
+    assertGoalDriver(state, goalDriver);
     const reconciled = entry === "existing" ? reconcileExistingDriver(state, store, resumeAfterDecision, runnerOpts) : undefined;
     if (reconciled) return reconciled;
     // Admission is a durability barrier: persist the complete objective and effective policy before `prepare` can

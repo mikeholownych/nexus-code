@@ -54,6 +54,53 @@ impl PostureInfo {
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq)]
+pub struct GoalProgress {
+    pub session: String,
+    pub goal: String,
+    pub generation: u64,
+    pub sequence: u64,
+    pub phase: String,
+    pub status: String,
+    pub stop: Option<String>,
+    pub turns: u64,
+    pub turn_limit: Option<u64>,
+    pub turns_remaining: Option<u64>,
+    pub checks_passed: u64,
+    pub checks_total: u64,
+    pub checks: String,
+    pub review: String,
+    pub tokens_used: Option<u64>,
+    pub tokens_reserved: u64,
+    pub tokens_remaining: Option<u64>,
+    pub token_limit: Option<u64>,
+    pub deadline_ms: Option<u64>,
+    pub gate: String,
+}
+
+impl GoalProgress {
+    pub fn valid_for(&self, session: Option<&str>) -> bool {
+        session == Some(self.session.as_str())
+            && self.goal.starts_with("goal-")
+            && self.goal.len() <= 80
+            && self.session.len() <= 160
+            && self.checks_passed <= self.checks_total
+            && self.checks_total <= 256
+            && [
+                &self.phase,
+                &self.status,
+                &self.checks,
+                &self.review,
+                &self.gate,
+            ]
+            .iter()
+            .all(|s| s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_'))
+            && self.stop.as_ref().is_none_or(|s| {
+                s.len() <= 64 && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq)]
 pub struct ModelSummary {
     pub summary: String,
     #[serde(default)]
@@ -318,6 +365,8 @@ pub enum Event {
         workspace: String,
         #[serde(default)]
         gate_status: bool,
+        #[serde(default)]
+        goal: Option<Box<GoalProgress>>,
         #[serde(default)]
         plan: Vec<PlanPhase>,
         session_files: Option<SessionFiles>,
@@ -799,6 +848,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
                 role_routes: vec![],
             })
         );
@@ -827,6 +877,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
                 role_routes: vec![],
             })
         );
@@ -856,6 +907,7 @@ mod tests {
                 context_tokens: None,
                 context_limit: None,
                 endpoint_kind: None,
+                goal: None,
                 role_routes: vec![],
             })
         );
@@ -879,6 +931,7 @@ mod tests {
                 context_tokens: Some(1200),
                 context_limit: Some(32768),
                 endpoint_kind: Some("cloud".into()),
+                goal: None,
                 role_routes: vec![],
             })
         );

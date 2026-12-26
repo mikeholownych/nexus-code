@@ -200,6 +200,8 @@ test("review item 12: a SidecarServer writes a tool.end and a nested history tur
 const FREE_TEXT: Record<string, readonly string[] | string> = {
   hello: "static slash catalog, version numbers and feature names defined by Nexus",
   initialized: "structured: a version number and feature names defined by Nexus",
+  "child.detail": "bounded structured child events projected by ChildDetailStream",
+  "child.snapshot": "bounded structured child snapshots projected by ChildDetailStream",
   "session.resumed": ["id", "session"],
   "session.state": "paths go through PATH_FIELDS; model id and enums",
   "assistant.delta": ["text"],

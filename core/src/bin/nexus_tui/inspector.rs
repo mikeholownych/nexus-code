@@ -28,6 +28,8 @@ pub struct ModifiedFile<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InspectorData<'a> {
+    pub goal: Option<&'a crate::protocol::GoalProgress>,
+    pub goal_stale: bool,
     pub totals: Option<&'a crate::protocol::SessionFiles>,
     pub waiver: Option<&'a crate::protocol::Waiver>,
     pub plan: &'a [PlanItem<'a>],
@@ -110,10 +112,77 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
         .borders(Borders::NONE)
         .padding(ratatui::widgets::Padding::horizontal(1))
         .style(Style::default().bg(theme::INSPECTOR));
-    let inner = panel.inner(area);
+    let mut inner = panel.inner(area);
     frame.render_widget(panel, area);
     if inner.width == 0 || inner.height == 0 {
         return;
+    }
+
+    if let Some(goal) = data.goal {
+        // Reserve the receipt and waiver rows before displaying goal details.
+        let reserve = if data.waiver.is_some() { 9 } else { 6 };
+        let rows = if inner.height >= reserve + 8 {
+            4
+        } else if inner.height >= reserve + 3 {
+            1
+        } else {
+            0
+        };
+        if rows > 0 {
+            let areas = Layout::default()
+                .direction(Direction::Vertical)
+                .constraints([Constraint::Length(rows), Constraint::Min(0)])
+                .split(inner);
+            let turns = goal.turn_limit.map_or_else(
+                || goal.turns.to_string(),
+                |n| format!("{}/{}", goal.turns, n),
+            );
+            let tokens = goal
+                .tokens_used
+                .map_or_else(|| "unknown".into(), |n| n.to_string());
+            let turn_detail = goal
+                .turns_remaining
+                .map_or(String::new(), |n| format!(" · {n} left"));
+            let token_detail = match (goal.token_limit, goal.tokens_remaining) {
+                (Some(cap), Some(left)) => {
+                    format!("Tokens ~{}k left · ~{}k cap", left / 1000, cap / 1000)
+                }
+                (Some(cap), None) => format!("Tokens {tokens} / {cap}"),
+                _ => format!("Tokens {tokens}"),
+            };
+            let review = if data.goal_stale {
+                "stale"
+            } else if let Some(reason) = &goal.stop {
+                reason
+            } else {
+                &goal.review
+            };
+            let gate = if data.goal_stale {
+                "stale"
+            } else if goal.status == "SETTLED" && goal.gate == "verified" {
+                "verified"
+            } else {
+                "unconfirmed"
+            };
+            let lines = if rows == 1 {
+                vec![Line::raw(format!("Goal {} · {}", turns, goal.status))]
+            } else {
+                vec![
+                    Line::styled(
+                        format!("Goal {turns}{turn_detail}"),
+                        Style::default().fg(theme::PROSE),
+                    ),
+                    Line::raw(format!(
+                        "Checks {}/{} · {}",
+                        goal.checks_passed, goal.checks_total, goal.checks
+                    )),
+                    Line::raw(format!("Review {review} · {gate}")),
+                    Line::raw(token_detail),
+                ]
+            };
+            frame.render_widget(Paragraph::new(lines), areas[0]);
+            inner = areas[1];
+        }
     }
 
     // With nothing modified the section is a header and one line, and the receipt sits directly under it: a calm empty
@@ -334,6 +403,8 @@ mod tests {
 
     fn sample() -> InspectorData<'static> {
         InspectorData {
+            goal: None,
+            goal_stale: false,
             plan: &[
                 PlanItem {
                     text: "parse input",
@@ -390,6 +461,57 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn goal_layout_respects_width_height_and_explicit_visibility() {
+        let goal: crate::protocol::GoalProgress = serde_json::from_value(serde_json::json!({
+            "session":"session-fixture", "goal":"goal-fixture", "generation":1, "sequence":2,
+            "phase":"CHECK", "status":"ACTIVE", "stop":null, "turns":2, "turn_limit":5,
+            "checks_passed":1, "checks_total":2, "checks":"PENDING", "review":"NOT_STARTED",
+            "tokens_used":1200, "tokens_reserved":0, "token_limit":5000, "deadline_ms":null, "gate":"pending"
+        })).unwrap();
+        let mut state = InspectorState::default();
+        for width in [85, 119, 120, 140] {
+            assert!(!state.is_visible(width));
+            let data = InspectorData {
+                goal: Some(&goal),
+                goal_stale: false,
+                ..sample()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(34, 24)).unwrap();
+            terminal
+                .draw(|frame| render(frame, Rect::new(0, 0, 34, 24), &data, &state))
+                .unwrap();
+            let text: String = terminal
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(
+                text.contains("Goal 2/5")
+                    && text.contains("Checks 1/2")
+                    && text.contains("Tokens 1200")
+            );
+            let mut short = Terminal::new(TestBackend::new(34, 9)).unwrap();
+            short
+                .draw(|frame| render(frame, Rect::new(0, 0, 34, 9), &data, &state))
+                .unwrap();
+        }
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            140,
+            0,
+        );
+        assert!(state.is_visible(140));
+        state.handle_key(
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+            85,
+            0,
+        );
+        assert!(!state.is_visible(85));
     }
 
     #[test]
@@ -621,6 +743,8 @@ mod tests {
     #[test]
     fn unicode_and_long_values_are_safely_truncated() {
         let data = InspectorData {
+            goal: None,
+            goal_stale: false,
             plan: &[PlanItem {
                 text: "🧪🧪 é very long checklist entry",
                 status: "pending",
