@@ -1312,7 +1312,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
         break;
       }
       previousReplyEmpty = false;
-      completionRequested ||= parsed.toolCalls.some((call: any) => call.function.name === "task_completed");
+      completionRequested ||= parsed.toolCalls.some((call: ToolCall) => call.function.name === "task_completed");
 
       // Parallel execution optimization (F-04): only batch when every call is a pure read-only workspace tool
       // AND no injection/managed-policy human decision applies. Approval-gated tools (egress, lsp_*, writes, exec)
