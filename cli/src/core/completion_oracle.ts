@@ -256,8 +256,10 @@ export async function captureChangeBaselineImpl(this: any, confirmHandler?: Conf
   }
 }
 
-export function verifierDefinitionAtCaptureImpl(this: any, command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason"> {
-  const definition = snapshotVerifierDefinitionWithReason(this.config.workspace, command, trustedDeliverables);
+export function verifierDefinitionAtCaptureImpl(this: any, command: string, trustedDeliverables: readonly string[]): Pick<ChangeBaseline, "verifier" | "verifierUnbindableReason" | "unclassifiedTestImports"> {
+  const unclassifiedTestImports = new Set<string>();
+  const definition = snapshotVerifierDefinitionWithReason(this.config.workspace, command, trustedDeliverables, undefined, unclassifiedTestImports);
+  if (definition.verifier && unclassifiedTestImports.size) return { verifier: definition.verifier, unclassifiedTestImports };
   return definition.verifier || isInlineProgramVerifier(command) ? { verifier: definition.verifier } : { verifier: null, verifierUnbindableReason: definition.reason };
 }
 

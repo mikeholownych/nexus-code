@@ -12,7 +12,7 @@ import { formatDiagnosticHints } from "../diagnostics.js";
 import { captureVerificationState, recordVerificationIfEligible } from "../worktrunk/verification.js";
 import { typecheckMode, discoverTypechecks, runTestSuiteWithExecutor, discoverVerifier, hasExecutedTests, isVerifierDeliverableBound, isFilteredVerifierCommand } from "../tester.js";
 import { TOOL_GROUPS } from "./tool_groups.js";
-import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, describeVerifierDefinitionChange, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
+import { readWorkspaceTestSnapshot, snapshotVerifierDefinitionWithReason, requiresWorkspaceVerifierDefinitionBinding, trustedDeliverablesFromBaseline, testsChangedSince, verifierDefinitionChangedSince, describeVerifierDefinitionChange, unclassifiedTestImportChange, verifierDefinitionMatchesSnapshot, tddRedTestsMatchSnapshot, type Independence } from "./independent_check.js";
 import { VerificationEvidence, TypecheckEvidence } from "./turn.js";
 import { createHash } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
@@ -326,7 +326,9 @@ export function setupSpineHandlersImpl(this: any): void {
             : recoveredUnbound && !recoveredUnbound.verifier ? recoveredUnbound.reason : undefined;
           const unboundDetail = unboundReason
             ? `the verifier's definition could not be bound (${unboundReason}), so it was not verified unchanged (the candidate could have edited it) and the pass is regression evidence only`
-            : undefined;
+            : matchingBaseline && verifierDefinitionChanged && !hasTddRedVerifier
+              ? unclassifiedTestImportChange(this.config.workspace, this.changeBaseline!)
+              : undefined;
           if (
             bindsWorkspaceDefinition &&
             (!matchingBaseline || verifierDefinitionChanged) &&
