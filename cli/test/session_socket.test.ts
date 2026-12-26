@@ -514,7 +514,7 @@ test("close removes the socket and descriptor, refuses new connections, and drop
   assert.equal(fs.existsSync(r.socket), false);
   assert.equal(fs.existsSync(r.descriptor), false);
   await controller.closed();
-  await assert.rejects(connect(r.socket));
+  await assert.rejects(connect(r.socket), { code: "ENOENT" });
   await r.server.close(); // twice is fine
 });
 

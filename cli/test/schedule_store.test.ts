@@ -235,5 +235,5 @@ test("latest pointers preserve attempt identity and read older pointers", async 
   const pointer = { format: "nexus-schedule-latest", version: 2, scheduleId: "nightly", jobId: "job-012345abcdef", receipt: "/tmp/receipt.json", outcome: "BLOCKED", integrationBranch: null, at: "2026-11-24T00:00:00.000Z" };
   assert.deepEqual(parseSchedulePointer(pointer), { ...pointer, version: SCHEDULE_FILE_VERSION });
   assert.equal(parseSchedulePointer({ ...pointer, attempts: 2 }).attempts, 2);
-  assert.throws(() => parseSchedulePointer({ ...pointer, attempts: -1 }));
+  assert.throws(() => parseSchedulePointer({ ...pointer, attempts: -1 }), /pointer\.attempts must be an integer from 0 to 64\./);
 });

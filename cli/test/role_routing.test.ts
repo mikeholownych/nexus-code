@@ -86,7 +86,7 @@ test("a failed configured route does not transfer its request to the main or fal
     };
     const client = createRoleClient(config, "goal_review");
     assert.ok(client);
-    await assert.rejects(() => client.chatCompletion([{ role: "user", content: "must stay bound" }], []));
+    await assert.rejects(() => client.chatCompletion([{ role: "user", content: "must stay bound" }], []), /Inference request failed: fetch failed \(cause: bad port\)/);
     assert.equal(fallbackCalls, 0);
   } finally {
     fallback.closeAllConnections?.();

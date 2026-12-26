@@ -246,7 +246,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
     }) as typeof fs;
 
     try {
-      assert.throws(() => resolveFileCandidateDetails(targetFile, raceFs));
+      assert.throws(() => resolveFileCandidateDetails(targetFile, raceFs), { code: "ELOOP" });
       assert.strictEqual(replaced, true, "Fixture must replace the path after lstat and before the open");
     } finally {
       fs.rmSync(targetFile, { force: true });
@@ -283,7 +283,7 @@ describe("WP-04: Candidate Identity & Validation Binding (INC-05, DEC-02)", () =
     }) as typeof fs;
 
     try {
-      assert.throws(() => openCandidateDirectory(childDirectory, rootDirectory.fd, "directory-race", raceFs));
+      assert.throws(() => openCandidateDirectory(childDirectory, rootDirectory.fd, "directory-race", raceFs), { code: "ENOTDIR" });
       assert.strictEqual(replaced, true, "Fixture must swap the directory after lstat and before open");
       assert.strictEqual(fs.lstatSync(childDirectory).isSymbolicLink(), true);
     } finally {

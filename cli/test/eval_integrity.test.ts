@@ -1894,7 +1894,7 @@ test("the model proxy injects each scheduled fault into the chat request it name
   const proxy = await startModelProxy({ upstream: `http://127.0.0.1:${port}/v1`, faults: kinds.map((kind, i) => ({ kind, atRequest: i + 1 })) });
   const chat = () => fetch(`${proxy.url}/chat/completions`, { method: "POST", body: "{}" });
   try {
-    await assert.rejects(chat(), "refuse: the connection is dropped");
+    await assert.rejects(chat(), /^TypeError: fetch failed/, "refuse: the connection is dropped");
     const overloaded = await chat();
     assert.equal(overloaded.status, 503);
     assert.equal(overloaded.headers.get("retry-after"), "1");

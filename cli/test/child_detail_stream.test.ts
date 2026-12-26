@@ -49,7 +49,7 @@ test("DX3 bounds event count and preserves decisions after progress and late eve
 });
 test("DX3 validates subscription keys and redacts before storing", () => {
   assert.deepEqual(parseCommand(JSON.stringify({ v: 1, type: "child.subscribe", key: a })), { type: "child.subscribe", key: a });
-  assert.throws(() => parseCommand(JSON.stringify({ v: 1, type: "child.subscribe", key: { ...a, child: "" } })));
+  assert.throws(() => parseCommand(JSON.stringify({ v: 1, type: "child.subscribe", key: { ...a, child: "" } })), /Child detail requires a bounded session, parent and child key/);
   const stream = new ChildDetailStream();
   stream.append(a, "inputs", "API_KEY=sk-test-123456789012345678901234567890");
   assert.ok(!JSON.stringify(stream.snapshot(a)).includes("sk-test-123456789012345678901234567890"));

@@ -510,7 +510,7 @@ describe("connecting from the picker", () => {
       operator({ LOCAL_LLM_ENDPOINT: endpoint });
       assert.equal(saveLocalEndpointCredential(endpoint, "redirect-secret"), true);
       const client = new LocalLlmClient(cfg({ endpoint, apiKey: undefined }));
-      await assert.rejects(client.listModels());
+      await assert.rejects(client.listModels(), /^TypeError: fetch failed/);
       assert.equal(source.seen.length, 1);
       assert.equal(source.seen[0].headers.authorization, "Bearer redirect-secret");
       assert.equal(target.seen.length, 0, "the redirect destination must never receive the saved key");

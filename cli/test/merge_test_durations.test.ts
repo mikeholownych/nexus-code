@@ -45,7 +45,7 @@ test("downloaded artifact directories are searched for test-durations files, and
     const malformed = spawnSync(process.execPath, [script, path.join(root, "artifacts"), "--out", out], { encoding: "utf8" });
     assert.equal(malformed.status, 1, "a malformed input fails instead of being skipped");
     assert.equal(fs.readFileSync(out, "utf8"), before, "the manifest is untouched after a failure");
-    assert.throws(() => readDurationFile(path.join(root, "artifacts", "test-shard-node24-2of4", "test-durations.json")));
+    assert.throws(() => readDurationFile(path.join(root, "artifacts", "test-shard-node24-2of4", "test-durations.json")), { name: "SyntaxError" });
     fs.writeFileSync(path.join(root, "bad.json"), JSON.stringify({ "test/a.test.ts": "slow" }));
     assert.throws(() => readDurationFile(path.join(root, "bad.json")), /non-numeric or negative/);
 

@@ -1013,7 +1013,7 @@ test("DR93: remove, preview and prune keep clean checkouts with unfinished opera
       } else {
         git(dir, "commit", "--allow-empty", "-m", "integrated");
         git(f.repo, "merge", "--ff-only", "pending");
-        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"));
+        assert.throws(() => git(dir, "rebase", "--exec", "false", "HEAD~1"), /Command failed: git rebase --exec false HEAD~1/);
       }
       assert.equal(git(dir, "status", "--porcelain"), "");
       for (const args of [["prune", "--min-age", "0s", "--dry-run"], ["remove", dir], ["prune", "--min-age", "0s"]]) {

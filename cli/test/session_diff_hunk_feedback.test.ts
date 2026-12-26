@@ -51,7 +51,7 @@ test("hunk feedback binds session, candidate, file, digests and context; comment
   assert.ok(anchors.every(a => a.session === "session-test" && a.candidate && a.file && a.before && a.after && a.context));
   assert.notEqual(anchors[0].id, anchors[1].id);
   const other = new SessionDiffTracker(f.repo, "other", path.join(f.dir, "sessions"));
-  assert.throws(() => addHunkFeedback(f.repo, other, anchors[0].id, "comment", "no"));
+  assert.throws(() => addHunkFeedback(f.repo, other, anchors[0].id, "comment", "no"), /Hunk identity is stale or unsupported/);
   addHunkFeedback(f.repo, f.tracker, anchors[0].id, "comment", "Please inspect");
   assert.equal(fs.readFileSync(f.file, "utf8"), f.after);
   assert.deepEqual(f.index(), originalIndex);

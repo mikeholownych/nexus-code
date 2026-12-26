@@ -25,25 +25,25 @@ function clientHello(host?: string, options: { malformedSni?: boolean; ech?: boo
 
 test("CONNECT parser rejects duplicate, mismatched, body-bearing, and non-443 requests", () => {
   assert.deepEqual(parseConnectRequest(Buffer.from("CONNECT registry.example:443 HTTP/1.1\r\nHost: registry.example:443\r\n\r\n")), { host: "registry.example", port: 443 });
-  for (const request of [
-    "CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n",
-    "CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n",
-    "CONNECT registry.example:443 HTTP/1.1\r\nHost: registry.example:443\r\nHost: registry.example:443\r\n\r\n",
-    "CONNECT registry.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n",
-    "CONNECT registry.example:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n",
-    "CONNECT registry.example:8443 HTTP/1.1\r\nHost: registry.example:8443\r\n\r\n",
-    "CONNECT user@registry.example:443 HTTP/1.1\r\nHost: user@registry.example:443\r\n\r\n",
-  ]) assert.throws(() => parseConnectRequest(Buffer.from(request)));
+  for (const [request, expected] of [
+    ["CONNECT 127.0.0.1:443 HTTP/1.1\r\nHost: 127.0.0.1:443\r\n\r\n", /invalid DNS hostname/],
+    ["CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\n", /invalid CONNECT authority/],
+    ["CONNECT registry.example:443 HTTP/1.1\r\nHost: registry.example:443\r\nHost: registry.example:443\r\n\r\n", /duplicate CONNECT header/],
+    ["CONNECT registry.example:443 HTTP/1.1\r\nHost: other.example:443\r\n\r\n", /Host must exactly match authority/],
+    ["CONNECT registry.example:443 HTTP/1.1\r\nTransfer-Encoding: chunked\r\n\r\n", /request body is forbidden/],
+    ["CONNECT registry.example:8443 HTTP/1.1\r\nHost: registry.example:8443\r\n\r\n", /only HTTPS CONNECT port 443/],
+    ["CONNECT user@registry.example:443 HTTP/1.1\r\nHost: user@registry.example:443\r\n\r\n", /invalid CONNECT authority/],
+  ] as const) assert.throws(() => parseConnectRequest(Buffer.from(request)), expected);
 });
 
 test("ClientHello parser accepts one DNS SNI and rejects absent, malformed, and ECH SNI", () => {
   assert.equal(parseClientHelloSni(clientHello("registry.example")), "registry.example");
-  assert.throws(() => parseClientHelloSni(clientHello()));
-  assert.throws(() => parseClientHelloSni(clientHello("registry.example", { malformedSni: true })));
-  assert.throws(() => parseClientHelloSni(clientHello("registry.example", { ech: true })));
+  assert.throws(() => parseClientHelloSni(clientHello()), /missing TLS SNI/);
+  assert.throws(() => parseClientHelloSni(clientHello("registry.example", { malformedSni: true })), /invalid TLS SNI hostname length/);
+  assert.throws(() => parseClientHelloSni(clientHello("registry.example", { ech: true })), /Encrypted ClientHello is unsupported/);
   const badLength = clientHello("registry.example");
   badLength[7] = 0xff;
-  assert.throws(() => parseClientHelloSni(badLength));
+  assert.throws(() => parseClientHelloSni(badLength), /incomplete or ambiguous TLS ClientHello/);
 });
 
 test("proxy rejects unreadable TLS and missing SNI promptly without dialing", async (t) => {
@@ -100,8 +100,8 @@ test("HTTPS redirect follow-up CONNECT remains subject to exact and wildcard all
 });
 
 test("proxy fails closed without host policy or resolver", async () => {
-  assert.throws(() => startSandboxEgressProxy({ resolve: async () => ["93.184.216.34"] }));
-  assert.throws(() => startSandboxEgressProxy({ allowHost: () => true }));
+  assert.throws(() => startSandboxEgressProxy({ resolve: async () => ["93.184.216.34"] }), /host policy and resolver are required/);
+  assert.throws(() => startSandboxEgressProxy({ allowHost: () => true }), /host policy and resolver are required/);
 });
 
 test("proxy accepts CONNECT traffic over a Unix socket for the isolated network bridge", async (t) => {
@@ -133,7 +133,7 @@ test("Unix listener does not unlink a pre-existing path", async (t) => {
   fs.writeFileSync(socketPath, "preserve");
   const proxy = startSandboxEgressProxy({ allowHost: () => false, resolve: async () => [] });
   t.after(async () => { await proxy.close(); fs.rmSync(root, { recursive: true, force: true }); });
-  await assert.rejects(proxy.listenUnix(socketPath));
+  await assert.rejects(proxy.listenUnix(socketPath), { code: "EADDRINUSE" });
   assert.equal(fs.readFileSync(socketPath, "utf8"), "preserve");
 });
 

@@ -286,7 +286,7 @@ test("failed startup releases its guard without disturbing a subsequent runner",
     ensureRunnerTree(b.paths.root);
     fs.mkdirSync(b.paths.runnerJson);
     const runner = b.runner();
-    assert.throws(() => runner.start());
+    assert.throws(() => runner.start(), { code: "EISDIR" });
     assert.equal(runnerAlive(b.paths), false);
     fs.rmdirSync(b.paths.runnerJson);
     runner.start();

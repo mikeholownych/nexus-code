@@ -16,14 +16,14 @@ test("proposal inference submits no tools and reads one structured answer", asyn
 });
 
 test("proposal inference rejects tool calls, prose and oversized replies", async () => {
-  const replies: ChatMessage[] = [
-    { role: "assistant", content: '{"items":[]}', tool_calls: [{ id: "call", type: "function", function: { name: "write_file", arguments: "{}" } }] },
-    { role: "assistant", content: 'Here is the plan: {"items":[]}' },
-    { role: "assistant", content: '{"items":[],"items":["duplicate"]}' },
-    { role: "assistant", content: JSON.stringify({ items: "x".repeat(128 * 1024) }) },
+  const replies: Array<[ChatMessage, RegExp]> = [
+    [{ role: "assistant", content: '{"items":[]}', tool_calls: [{ id: "call", type: "function", function: { name: "write_file", arguments: "{}" } }] }, /without tool calls/],
+    [{ role: "assistant", content: 'Here is the plan: {"items":[]}' }, /not valid JSON/],
+    [{ role: "assistant", content: '{"items":[],"items":["duplicate"]}' }, /not valid JSON/],
+    [{ role: "assistant", content: JSON.stringify({ items: "x".repeat(128 * 1024) }) }, /too large/],
   ];
-  for (const reply of replies) {
-    await assert.rejects(requestJsonProposal({ async chatCompletion() { return reply; } }, "contract", "objective"));
+  for (const [reply, expected] of replies) {
+    await assert.rejects(requestJsonProposal({ async chatCompletion() { return reply; } }, "contract", "objective"), expected);
   }
 });
 

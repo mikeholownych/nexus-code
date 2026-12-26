@@ -81,7 +81,7 @@ describe("project .env allowlist", () => {
     await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
     try {
       const port = (server.address() as any).port;
-      await assert.rejects(fetch(`https://127.0.0.1:${port}/`), "a self-signed certificate must still be rejected");
+      await assert.rejects(fetch(`https://127.0.0.1:${port}/`), /^TypeError: fetch failed/, "a self-signed certificate must still be rejected");
     } finally {
       server.close();
     }

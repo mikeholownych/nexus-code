@@ -1175,7 +1175,7 @@ describe("named profile network enforcement", () => {
       );
       assert.equal(sandboxNetworkEnabled(), false, "the earlier :network must not outlive the refused build");
       buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: ":network", sandboxNetwork: true }, mergePolicies());
-      assert.throws(() => buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: "nonsense:profile" }, mergePolicies()));
+      assert.throws(() => buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: "nonsense:profile" }, mergePolicies()), /--sandbox "nonsense:profile" is not a sandbox setting\. Valid values/);
       assert.equal(sandboxNetworkEnabled(), false, "a refused profile expansion resets the state too");
     } finally {
       setSandboxNetworkProfile(undefined);

@@ -117,7 +117,7 @@ test("in-domain snapshot is unchanged: tracked edit, untracked file and deletion
   const debug = t.snapshot();
   assert.equal(sh(debug, "cat-file", "-p", "HEAD:in/a.txt"), "edited\n");
   assert.equal(sh(debug, "cat-file", "-p", "HEAD:fresh.txt"), "fresh\n");
-  assert.throws(() => sh(debug, "cat-file", "-e", "HEAD:out/b.txt"));
+  assert.throws(() => sh(debug, "cat-file", "-e", "HEAD:out/b.txt"), /Command failed: git cat-file -e HEAD:out\/b\.txt/);
 });
 
 test("a new .gitattributes with text=auto keeps the snapshot self-contained once the private attribute store is gone", () => {

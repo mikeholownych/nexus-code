@@ -10,12 +10,12 @@ import { linkRecord } from "../src/core/hash_chain.js";
 
 test("receipt.verify parses and rejects malformed payloads", () => {
   assert.deepEqual(parseCommand(JSON.stringify({ v: 1, type: "receipt.verify", id: "verify-1" })), { type: "receipt.verify", id: "verify-1" });
-  for (const message of [
-    { v: 1, type: "receipt.verify" },
-    { v: 1, type: "receipt.verify", id: "" },
-    { v: 1, type: "receipt.verify", id: 1 },
-    { v: 1, type: "receipt.verify", id: "x", unexpected: true },
-  ]) assert.throws(() => parseCommand(JSON.stringify(message)));
+  for (const [message, expected] of [
+    [{ v: 1, type: "receipt.verify" }, /requires id/],
+    [{ v: 1, type: "receipt.verify", id: "" }, /requires id/],
+    [{ v: 1, type: "receipt.verify", id: 1 }, /requires id/],
+    [{ v: 1, type: "receipt.verify", id: "x", unexpected: true }, /does not accept additional fields/],
+  ] as const) assert.throws(() => parseCommand(JSON.stringify(message)), expected);
 });
 
 test("receipt.verify requires experimental negotiation", async () => {
@@ -52,7 +52,7 @@ test("flight-log verification returns existing verdicts and errors for missing d
     assert.equal(verifyFlightLog(log).status, "unchained");
     fs.writeFileSync(log, "not-json\n");
     assert.equal(verifyFlightLog(log).status, "broken");
-    assert.throws(() => verifyFlightLog(path.join(home, "missing.flightlog")));
+    assert.throws(() => verifyFlightLog(path.join(home, "missing.flightlog")), { code: "ENOENT" });
     fs.writeFileSync(log, "\n");
     assert.throws(() => verifyFlightLog(log), /no records/);
   } finally {

@@ -193,7 +193,7 @@ describe("ACC-PER-05: Flight Logs & Telemetry Git Exclude (REQ-PER-105)", () => 
     fs.writeFileSync(selfIgnorePath, "!*\n");
     fs.chmodSync(selfIgnorePath, 0o444);
 
-    assert.throws(() => new FlightRecorder(gitRepoDir));
+    assert.throws(() => new FlightRecorder(gitRepoDir), { code: "EACCES" });
     assert.equal(fs.existsSync(path.join(nexusDir, "flights")), false, "flight state must not be written when ignore verification fails");
   });
 

@@ -1211,7 +1211,7 @@ describe("repairs cannot be redirected by links anywhere in the path", () => {
       assert.throws(() => mkdirVerified(h, path.join(h, "b", "new")), SafePathError);
       assert.ok(!fs.existsSync(path.join(elsewhere, "b", "new")));
       fs.symlinkSync(path.join(elsewhere, "victim2"), path.join(h, "planted"));
-      assert.throws(() => writeExclusiveVerified(h, path.join(h, "planted"), "x"));
+      assert.throws(() => writeExclusiveVerified(h, path.join(h, "planted"), "x"), /planted is a symbolic link/);
       assert.ok(!fs.existsSync(path.join(elsewhere, "victim2")));
     });
   });

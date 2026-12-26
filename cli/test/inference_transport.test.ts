@@ -2630,7 +2630,7 @@ test("pre-dispatch throw after admission settles lease as not_dispatched in chat
         },
       });
       const llm = makeClient();
-      await assert.rejects(() => invoke(llm));
+      await assert.rejects(() => invoke(llm), /simulated pre-dispatch credential failure/);
     });
     assert.deepEqual(events, ["reserve:1", "settle:1:not_dispatched"], `${label} must settle pre-dispatch failure as not_dispatched`);
   };
@@ -2680,7 +2680,7 @@ test("stalled response body in probeAvailability and listModels aborts within de
     assert.ok(probeElapsed < 2_000, `probeAvailability should abort stalled body promptly, took ${probeElapsed}ms`);
 
     const listStart = Date.now();
-    await assert.rejects(() => llm.listModels(AbortSignal.timeout(150)));
+    await assert.rejects(() => llm.listModels(AbortSignal.timeout(150)), { name: "TimeoutError" });
     const listElapsed = Date.now() - listStart;
     assert.ok(listElapsed < 2_000, `listModels should abort stalled body promptly, took ${listElapsed}ms`);
   } finally {

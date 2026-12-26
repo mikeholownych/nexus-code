@@ -35,10 +35,10 @@ const candidate = { child_id: "child", attempt_id: "attempt", snapshot_id: "snap
 test("distillation enforces count, Unicode characters and UTF-8 payload bounds", () => {
   assert.equal(parseDistillation(JSON.stringify([{...candidate, statement: "界".repeat(400)}]), binding).length, 1);
   assert.equal(parseDistillation(JSON.stringify(Array(4).fill({...candidate, statement: "a".repeat(300)})), binding).length, 4);
-  assert.throws(() => parseDistillation(JSON.stringify(Array(5).fill(candidate)), binding));
-  assert.throws(() => parseDistillation(JSON.stringify([{...candidate, statement: "a".repeat(401)}]), binding));
-  assert.throws(() => parseDistillation(JSON.stringify(Array(4).fill({...candidate, statement: "界".repeat(400)})), binding));
-  assert.throws(() => parseDistillation(JSON.stringify([{...candidate, child_id: "other"}]), binding));
+  assert.throws(() => parseDistillation(JSON.stringify(Array(5).fill(candidate)), binding), /Invalid candidate count/);
+  assert.throws(() => parseDistillation(JSON.stringify([{...candidate, statement: "a".repeat(401)}]), binding), /Invalid candidate/);
+  assert.throws(() => parseDistillation(JSON.stringify(Array(4).fill({...candidate, statement: "界".repeat(400)})), binding), /Distillation exceeds 2 KiB/);
+  assert.throws(() => parseDistillation(JSON.stringify([{...candidate, child_id: "other"}]), binding), /Invalid candidate/);
 });
 test("spawned children retain frozen views through parent changes and nested delegation", async t => {
   const { workspace } = fixture(t);

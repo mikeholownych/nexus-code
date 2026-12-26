@@ -186,7 +186,7 @@ test("partial cumulative usage survives a terminal error and explicit zero", asy
   const parser = chatStreamParser();
   parser.event(undefined, { usage: { prompt_tokens: 10, completion_tokens: 1, cost: 0.1 } });
   parser.event(undefined, { usage: { completion_tokens: 2 } });
-  assert.throws(() => parser.event(undefined, { error: { message: "failed" } }));
+  assert.throws(() => parser.event(undefined, { error: { message: "failed" } }), /failed/);
   assert.deepEqual(parser.reported().usage, { inputTokens: 10, outputTokens: 2, costUsd: 0.1 });
   parser.event(undefined, { usage: { completion_tokens: 0 } });
   assert.equal(parser.reported().usage?.outputTokens, 0);

@@ -76,7 +76,7 @@ test("a failed atomic cache replacement preserves the existing target and remove
   fs.mkdirSync(path.dirname(target), { recursive: true });
   // Force the final rename to fail after the helper has written its temporary file.
   fs.mkdirSync(target);
-  await assert.rejects(refreshModelsCache({ pins, fetchImpl: okFetch(api()) }));
+  await assert.rejects(refreshModelsCache({ pins, fetchImpl: okFetch(api()) }), { code: "EISDIR" });
   assert.equal(fs.statSync(target).isDirectory(), true, "the existing target is left intact when replacement fails");
   assert.deepEqual(fs.readdirSync(path.dirname(target)), [path.basename(target)], "failed writes do not leave temporary entries");
 });
