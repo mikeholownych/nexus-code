@@ -1712,10 +1712,10 @@ export class AutonomousAgent {
         const names = this.mcpManager.connectedServerNames();
         if (names.length) this.emitExtensibilityNotice(`MCP server ${names.join(", ")} connected. Tools from it are available on the next turn.`);
       }
-    } catch (err: any) {
+    } catch (err) {
       if (generation !== this.extensibilityGeneration) return;
       this.extensibilityDegraded = true;
-      const detail = String(err?.message ?? err).replace(/[\r\n]/g, " ").slice(0, 200);
+      const detail = (err instanceof Error ? err.message : String(err)).replace(/[\r\n]/g, " ").slice(0, 200);
       this.emitExtensibilityNotice(`MCP server startup did not connect (${detail}). Tools from it are unavailable. Servers were inspected from configuration only by doctor; this process tried once.`);
     }
   }
