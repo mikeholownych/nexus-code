@@ -1,12 +1,15 @@
+import { OperationStore } from "./core/operation_runner.js";
 import { latestWorkspaceSessionId } from "./session.js";
 import { projectGoalProgress, type GoalProgressSnapshot } from "./goal_projection.js";
 import { sessionGoalAttachment } from "./goal.js";
 import type { GoalRecord } from "./goal_reducer.js";
+import type { GoalProgressState } from "./core/goal_progress.js";
 import type { DeniedApprovalRecord } from "./core/denied_approvals.js";
 import { delegateInputLabels } from "./core/specialist_profiles.js";
 import { ChildDetailStream, childKey, type ChildKey, type ChildKind } from "./core/child_detail_stream.js";
 import { isReadOnlyWorktreeArgs } from "./worktrunk/command.js";
 import * as fs from "node:fs";
+import { randomUUID } from "node:crypto";
 import * as os from "node:os";
 import { inspectGateAsync } from "./worktrunk/gate_async.js";
 import { forIntegrator } from "./core/context_admission.js";
@@ -209,6 +212,11 @@ export class SidecarServer {
   private readonly evidence = new EvidenceLedger();
   private readonly childStream = new ChildDetailStream();
   private readonly childSubscriptions = new Set<string>();
+  private readonly childTargets = new Map<string, number>();
+  private readonly childIds = new Map<string, number>();
+  private readonly childStableIds = new Map<number, string>();
+  private readonly sessionAttachments = new Map<string, string>();
+  private readonly steeringMessages = new Map<string, { text: string; attachment_ids?: string[] }>();
   /** Evidence id → the complete diff written for that call (outlives the in-memory record). */
   private readonly diffFiles = new Map<string, string>();
   /** Evidence id → callId for operator-denied calls (outlives in-memory EvidenceLedger eviction). */
@@ -217,7 +225,8 @@ export class SidecarServer {
   /** Steering ids already received: a resend is acknowledged, never applied twice. */
   private readonly steerSeen = new Set<string>();
   /** Steering that arrived as a turn was finishing: it starts a follow-up turn once that turn ends. */
-  private followUps: Array<{ id: string; text: string }> = [];
+  private followUps: Array<{ id: string; text: string; attachment_ids?: string[] }> = [];
+  private readonly turnCheckpoints = new Map<string, { id: string; turnId: string }>();
   /** /compact requests made while a command (not an agent turn) ran: run as their own job when it finishes. */
   private pendingCompactions: Array<{ ids: string[]; llm: boolean }> = [];
   /** Title of the session record (the latest turn's prompt), kept by saves made outside a turn. */
@@ -378,8 +387,30 @@ export class SidecarServer {
           this.emit({ type: "error", id: command.id, code: "INTERNAL", message: "Session restoration was incomplete; resume a valid session before starting another turn." });
           return;
         }
-        this.steer(command.id, command.text);
+        this.steer(command.id, command.text, command.attachment_ids);
         return;
+      case "attachment.store":
+        if ((!this.sessionAttachments.has(command.attachment_id) && this.sessionAttachments.size >= 256) ||
+            (this.sessionAttachments.has(command.attachment_id) && this.sessionAttachments.get(command.attachment_id) !== command.text)) {
+          this.emit({ type: "error", id: command.id, code: "BAD_REQUEST", message: "Attachment store is full or the id already names different content." });
+          return;
+        }
+        this.sessionAttachments.set(command.attachment_id, command.text);
+        this.emit({ type: "attachment.stored", id: command.id, attachment_id: command.attachment_id });
+        return;
+      case "child.steer": {
+        const ids = command.attachment_ids;
+        const dispatch = command.child_id ? this.childIds.get(command.child_id)
+          : command.key?.session === this.sessionId ? this.childTargets.get(childKey(command.key)) : undefined;
+        const context = this.attachmentContext(ids);
+        const status = dispatch === undefined || context === undefined
+          ? "rejected" : this.app.getAgent().steerDelegatedChild(dispatch, command.id, command.text, context);
+        this.emit({ type: "steer.ack", id: command.id, status,
+          ...(command.child_id ? { child_id: command.child_id } : {}),
+          message: status === "rejected" ? "Child steering was not accepted; your message is back in the composer." : "Child steering " + status + ".",
+          ...(status === "rejected" ? { text: command.text, ...(ids?.length ? { attachment_ids: ids } : {}) } : {}) });
+        return;
+      }
       case "cancel":
         this.cancel();
         return;
@@ -591,8 +622,15 @@ export class SidecarServer {
     }
   }
 
-  private steerAck(id: string, status: SteerStatus, message: string, text?: string): void {
-    this.emit({ type: "steer.ack", id, status, message, ...(text !== undefined ? { text: text } : {}) });
+  private steerAck(id: string, status: SteerStatus, message: string, text?: string, attachment_ids?: string[]): void {
+    this.emit({ type: "steer.ack", id, status, message, ...(text !== undefined ? { text: text } : {}),
+      ...(attachment_ids?.length ? { attachment_ids } : {}) });
+  }
+
+  private attachmentContext(ids?: string[]): string | undefined {
+    if (!ids?.length) return "";
+    if (ids.some(id => !this.sessionAttachments.has(id))) return;
+    return ids.map(id => `\n\n[Attachment ${id}]\n${this.sessionAttachments.get(id)}`).join("");
   }
 
   /**
@@ -600,7 +638,12 @@ export class SidecarServer {
    * finishing it starts a follow-up turn; if nothing is running it starts a turn. Never applied twice, never dropped
    * without telling the client (which then gets the text back).
    */
-  private steer(id: string, text: string): void {
+  private steer(id: string, text: string, attachment_ids?: string[]): void {
+    const context = this.attachmentContext(attachment_ids);
+    if (context === undefined) {
+      this.steerAck(id, "rejected", "Unknown attachment; your message is back in the composer.", text, attachment_ids);
+      return;
+    }
     // Seen by this process, or recorded in the session's objective ledger (applied before a restart and resume).
     if (this.steerSeen.has(id) || this.app.getAgent().getObjective()?.steering.some((s) => s.id === id) || this.app.getAgent().getObjective()?.steeringConflicts?.some((c) => c.id === id)) {
       this.steerAck(id, "duplicate", "Already received; it is not applied again.");
@@ -608,33 +651,34 @@ export class SidecarServer {
     }
     this.steerSeen.add(id);
     if (this.shutdownPromise) {
-      this.steerAck(id, "rejected", "The sidecar is shutting down; your message was not applied.", text);
+      this.steerAck(id, "rejected", "The sidecar is shutting down; your message was not applied.", text, attachment_ids);
       return;
     }
     if (!this.activeTurn) {
       this.runJob(id, undefined, (signal) =>
-        this.gatedTurn(id, text, signal, {
+        this.gatedTurn(id, text + context, signal, {
           admitted: () => {
             this.history.push(text.trim());
             this.steerAck(id, "applied", "Nothing was running, so your message started a new turn.");
           },
-          refused: (message) => this.steerAck(id, "cancelled", `${message} Your message is back in the composer.`, text),
+          refused: (message) => this.steerAck(id, "cancelled", `${message} Your message is back in the composer.`, text, attachment_ids),
         }),
       );
       return;
     }
     if (this.activeSpec) {
       const name = this.activeSpec.name === "!" ? "!" : `/${this.activeSpec.name}`;
-      this.steerAck(id, "rejected", `${name} is running, and steering applies to agent turns; your message is back in the composer.`, text);
+      this.steerAck(id, "rejected", `${name} is running, and steering applies to agent turns; your message is back in the composer.`, text, attachment_ids);
       return;
     }
     // Messages already waiting for their own turn come first: a later one never overtakes them.
     if (this.followUps.length) {
-      this.followUps.push({ id, text });
+      this.followUps.push({ id, text, attachment_ids });
       this.steerAck(id, "deferred", "The turn is finishing; your message runs as its own follow-up turn once the turns before it have ended.");
       return;
     }
-    const queued = this.app.getAgent().queueSteering(id, text);
+    this.steeringMessages.set(id, { text, attachment_ids });
+    const queued = this.app.getAgent().queueSteering(id, text + context);
     if (queued.status === "queued") {
       this.history.push(text.trim());
       this.steerAck(id, "queued", "Steering queued; the agent applies it at its next step.");
@@ -647,11 +691,15 @@ export class SidecarServer {
     if (queued.status === "conflict") {
       const negates = (queued.requirements ?? []).join(", ");
       if (queued.held) this.steerAck(id, "held", `Held: this would drop ${negates}. Nothing changed; decide on the approval prompt.`);
-      else this.steerAck(id, "rejected", `This would drop ${negates}, which needs your decision, and none could be asked; the conflict is recorded and nothing changed. Your message is back in the composer.`, text);
+      else {
+        this.steeringMessages.delete(id);
+        this.steerAck(id, "rejected", `This would drop ${negates}, which needs your decision, and none could be asked; the conflict is recorded and nothing changed. Your message is back in the composer.`, text, attachment_ids);
+      }
       return;
     }
     if (queued.status === "no_active_turn") {
-      this.followUps.push({ id, text });
+      this.steeringMessages.delete(id);
+      this.followUps.push({ id, text, attachment_ids });
       this.steerAck(id, "deferred", "The turn is finishing; your message runs as its own follow-up turn once the turns before it have ended.");
       return;
     }
@@ -667,14 +715,14 @@ export class SidecarServer {
   private startFollowUp(): void {
     const next = this.followUps.shift()!;
     this.runJob(next.id, undefined, (signal) =>
-      this.gatedTurn(next.id, next.text, signal, {
+      this.gatedTurn(next.id, next.text + (this.attachmentContext(next.attachment_ids) ?? ""), signal, {
         admitted: () => {
           this.history.push(next.text.trim());
           this.steerAck(next.id, "applied", "Applied as a follow-up turn.");
         },
         refused: (message) => {
           // The messages behind it would be refused too: return them now, in order, rather than probing again for each.
-          for (const f of [next, ...this.followUps.splice(0)]) this.steerAck(f.id, "cancelled", `${message} Your message is back in the composer.`, f.text);
+          for (const f of [next, ...this.followUps.splice(0)]) this.steerAck(f.id, "cancelled", `${message} Your message is back in the composer.`, f.text, f.attachment_ids);
         },
       }),
     );
@@ -693,7 +741,7 @@ export class SidecarServer {
   }
 
   private returnFollowUps(): void {
-    for (const f of this.followUps.splice(0)) this.steerAck(f.id, "cancelled", "Cancelled before it could start; your message is back in the composer.", f.text);
+    for (const f of this.followUps.splice(0)) this.steerAck(f.id, "cancelled", "Cancelled before it could start; your message is back in the composer.", f.text, f.attachment_ids);
   }
 
   /** Reports BUSY for `id` when a turn or command is running or the sidecar is shutting down. */
@@ -831,15 +879,20 @@ export class SidecarServer {
   private observerFor(turnId: string, durable = false): AgentObserver {
     const open = new Map<number, string>();
     const children = new Map<number, ChildKey>();
+    const childProfiles = new Map<number, string>();
     const refusals = new Set<number>();
     // The evidence ledger is a sink of its own, so its copy of the tool name is sanitized before it is stored; the events carry the raw name.
     return {
       onChildDetail: ({ dispatch, kind, text }) => {
         const key = children.get(dispatch);
-        if (key && key.session === this.sessionId) this.appendChildDetail(key, kind, text);
+        if (key && key.session === this.sessionId) {
+          this.appendChildDetail(key, kind, text);
+          if (kind === "status" && (text === "running" || text === "needs_input"))
+            this.emit({ type: "child.status", key, ...(this.childStableIds.get(dispatch) ? { child_id: this.childStableIds.get(dispatch) } : {}), profile: childProfiles.get(dispatch) ?? "delegate", status: text });
+        }
       },
       onAssistantDelta: (delta) => this.emit({ type: "assistant.delta", turn_id: turnId, text: delta }),
-      onToolStart: ({ dispatch, callId, tool: rawTool, args }) => {
+      onToolStart: ({ dispatch, callId, tool: rawTool, args, child_id: childId }) => {
         const tool = rawTool;
         const subject = toolSubject(args, rawTool);
         const detail = tool === "spawn_subagent" ? delegateInputLabels(subject, args.inputs, durable) : args;
@@ -847,9 +900,11 @@ export class SidecarServer {
         open.set(dispatch, evidence);
         if (tool === "spawn_subagent" && [this.sessionId, callId, evidence].every(v => v.length > 0 && Buffer.byteLength(v) <= 160)) {
           children.set(dispatch, { session: this.sessionId, parent: callId, child: evidence });
-          this.appendChildDetail(children.get(dispatch)!, "status", "running");
+          this.childTargets.set(childKey(children.get(dispatch)!), dispatch);
+          childProfiles.set(dispatch, subject);
+          if (childId) { this.childIds.set(childId, dispatch); this.childStableIds.set(dispatch, childId); }
         }
-        this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
+        this.emit({ type: "tool.start", turn_id: turnId, call_id: callId, tool, subject, evidence, ...(childId ? { child_id: childId } : {}), ...(tool === "spawn_subagent" ? { profile: subject } : {}), ...(tool === "run_command" ? { display_title: shellTitle(args) } : {}) });
       },
       onToolEnd: ({ dispatch, callId, tool: rawTool, success, output, error, denied, delegate }) => {
         const tool = rawTool;
@@ -861,7 +916,15 @@ export class SidecarServer {
         open.delete(dispatch);
         const child = children.get(dispatch);
         if (child) {
-          this.appendChildDetail(child, "status", delegate?.outcome ?? (denied ? "denied" : success ? "completed" : "failed"));
+          const stableChildId = this.childStableIds.get(dispatch);
+          this.childTargets.delete(childKey(child));
+          childProfiles.delete(dispatch);
+          for (const [id, target] of this.childIds) if (target === dispatch) this.childIds.delete(id);
+          this.childStableIds.delete(dispatch);
+          const outcome = delegate?.outcome ?? (success ? "completed" : "failed");
+          const status = outcome === "invalid" || outcome === "not_started" || outcome === "denied" ? "blocked" : outcome;
+          this.appendChildDetail(child, "status", status);
+          this.emit({ type: "child.status", key: child, ...(stableChildId ? { child_id: stableChildId } : {}), profile: delegate?.profile ?? "delegate", status });
           this.childStream.finish(child);
         }
         const declined = denied === true && this.operatorDeclined;
@@ -909,6 +972,11 @@ export class SidecarServer {
           ...(subject ? { subject: subject } : {}),
         }),
       onFileChange: ({ dispatch, callId, path: file, change }) => {
+        const checkpoint = this.turnCheckpoints.get(turnId);
+        if (checkpoint) {
+          try { this.app.getCheckpointManager().recordTurnPaths(checkpoint.id, checkpoint.turnId, [file]); }
+          catch (error) { this.emit({ type: "notice", text: `Could not record the turn checkpoint path: ${errorText(error)}` }); }
+        }
         const evidence = open.get(dispatch) ?? "";
         const safe = formatSafeSidecarText(change.diff);
         const fullPath = this.keepOperationDiff(evidence, callId, safe);
@@ -942,8 +1010,10 @@ export class SidecarServer {
       onNotice: (text) => this.emit({ type: "notice", text: text }),
       onCompaction: ({ id, ok, message }) => this.compactionResult([id], ok, message),
       onSteering: ({ id, status, step, text, reason }) => {
+        const original = this.steeringMessages.get(id);
+        this.steeringMessages.delete(id);
         if (status === "applied") this.steerAck(id, "applied", `Applied at step ${step}.`);
-        else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, text);
+        else this.steerAck(id, "cancelled", `Not applied: ${reason ?? "the turn ended first"}. Your message is back in the composer.`, original?.text ?? text, original?.attachment_ids);
       },
     };
   }
@@ -1004,10 +1074,12 @@ export class SidecarServer {
       let checkpointReady = false;
       while (!checkpointReady) {
         try {
-          this.app.getCheckpointManager().createCheckpoint(
+          const checkpointTurn = randomUUID();
+          const savedCheckpoint = this.app.getCheckpointManager().createCheckpoint(
             checkpoint,
-            allowSensitiveCheckpoint ? { allowSensitive: true } : undefined,
+            { turnId: checkpointTurn, ...(allowSensitiveCheckpoint ? { allowSensitive: true } : {}) },
           );
+          this.turnCheckpoints.set(turnId, { id: savedCheckpoint.id, turnId: checkpointTurn });
           const previousApprovalMode = agent.getApprovalMode();
           agent.setCheckpointReadOnlyFallback(false);
           if (agent.getApprovalMode() !== previousApprovalMode) this.emitSessionState();
@@ -1083,6 +1155,7 @@ export class SidecarServer {
       receipts = measured.receipts;
     } finally {
       agent.setObserver(undefined);
+      this.turnCheckpoints.delete(turnId);
       agent.setProgressListener(() => this.saveSession(this.sessionTitle));
     }
     let saved: boolean;
@@ -1574,6 +1647,8 @@ export class SidecarServer {
         model: config.model,
         endpoint: persistableEndpoint(config.endpoint),
         messages,
+        settledTurns: agent.getSettledTurns(),
+        sessionAttachments: Object.fromEntries(this.sessionAttachments),
         ...(typeof agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: agent.getInferenceContextManifests() } : {}),
         unverifiedChangesPending: agent.hasUnverifiedChanges(),
         tokenStats: agent.getTokenStats(),
@@ -1633,6 +1708,14 @@ export class SidecarServer {
     // The id changes together with the conversation, so a save after a partial restore never overwrites the previous session's record.
     this.childStream.clear();
     this.childSubscriptions.clear();
+    this.childTargets.clear();
+    this.childIds.clear();
+    this.childStableIds.clear();
+    this.sessionAttachments.clear();
+    for (const [id, text] of Object.entries(session.sessionAttachments ?? {})) {
+      if (/^[A-Za-z0-9_-]{1,128}$/.test(id) && typeof text === "string" && Buffer.byteLength(text) <= 65536 && this.sessionAttachments.size < 256)
+        this.sessionAttachments.set(id, text);
+    }
     this.sessionId = session.id;
     this.pendingGoalContinue = undefined;
     this.goalRecord = undefined;
@@ -1866,11 +1949,17 @@ export class SidecarServer {
       clearTimeout(this.goalPublishTimer);
       this.goalPublishTimer = undefined;
       this.startupProbeAbort.abort();
+      if (this.activeTurn || this.followUps.length) {
+        for (const text of this.app.getAgent().sweepWorktreesOnExit(Boolean(this.activeTurn), this.followUps.length > 0))
+          this.emit({ type: "notice", text });
+      }
       this.returnFollowUps();
       this.dropPendingCompactions("the sidecar is shutting down");
       this.sideQuestionAbort?.abort(new Error("sidecar shutdown"));
       this.turnAbort?.abort(new Error("sidecar shutdown"));
       await this.idle();
+      for (const text of this.app.getAgent().sweepWorktreesOnExit())
+        this.emit({ type: "notice", text });
       this.app.shutdown();
       this.onShutdown();
     })();
@@ -1886,10 +1975,18 @@ export class SidecarServer {
     this.slash(`goal-recovery-${pending.id}`, "goal", `resume ${pending.id}`);
   }
 
+  private projectGoal(record: GoalRecord, sequence: number): GoalProgressSnapshot {
+    const workspace = this.app.getConfig().workspace;
+    let progress: GoalProgressState | undefined;
+    // The snapshot is still valid without the progress details, so an unreadable progress record only omits them.
+    try { progress = new OperationStore(workspace).loadGoalProgress(record.contract.goalId); } catch {}
+    return projectGoalProgress(record, workspace, this.sessionId, sequence, progress);
+  }
+
   private publishGoalProgress(record: GoalRecord): void {
     if (record.contract.sessionId !== this.sessionId) return;
     this.goalRecord = record;
-    this.goalSnapshot = projectGoalProgress(record, this.app.getConfig().workspace, this.sessionId, ++this.goalSequence);
+    this.goalSnapshot = this.projectGoal(record, ++this.goalSequence);
     if (!this.negotiated) return;
     if (record.status !== "ACTIVE") {
       clearTimeout(this.goalPublishTimer);
@@ -1917,7 +2014,7 @@ export class SidecarServer {
     // SB-1: the one describer, as /status and `nexus doctor` use it.
     const sandboxInput = sandboxPostureInputFromConfig(config);
     if (this.goalRecord?.status === "SETTLED" && this.goalSnapshot) {
-      const refreshed = projectGoalProgress(this.goalRecord, config.workspace, this.sessionId, this.goalSequence + 1);
+      const refreshed = this.projectGoal(this.goalRecord, this.goalSequence + 1);
       if (refreshed.gate !== this.goalSnapshot.gate) {
         this.goalSequence++;
         this.goalSnapshot = refreshed;
@@ -1925,6 +2022,7 @@ export class SidecarServer {
     }
     return {
       type: "session.state",
+      settled_turns: agent.getSettledTurns(),
       workspace: config.workspace,
       workspace_name: path.basename(config.workspace),
       gate_status: true,

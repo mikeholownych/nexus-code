@@ -130,12 +130,14 @@ Client to sidecar. A command that expects an answer carries `id`, a non-empty st
 | `gate.status` | `cwd`, `id` | Inspect the active workspace receipt gate. A different workspace returns `NOT_PERMITTED`. Optional: `branch`. |
 | `receipt.verify` | `id` | Experimental. Requires `initialize` with `experimental: true`; while a turn is active returns `BUSY`. Verifies only the flight-recorder log owned by this sidecar session and returns `receipt.verify.result` with its `ChainVerdict`. Missing or unreadable logs return `INTERNAL`; the server never searches for another log. `intact` means only that the links currently present are internally consistent. It is not a signature and cannot detect whole-file rewriting or truncation of the tail without a trusted external head anchor. |
 | `prompt.submit` | `id`, `text` | Start a turn with `text`. `id` becomes the `turn_id` of every event of that turn. Refused with `BUSY` while a turn or command runs, and with `NO_PROVIDER` when no model is reachable. |
-| `steer` | `id`, `text` | Guidance for the work in progress. Answered with `steer.ack`; when nothing is running it starts a turn. |
+| `steer` | `id`, `text` | Guidance for the work in progress. Answered with `steer.ack`; when nothing is running it starts a turn. Optional: `attachment_ids`. An unknown attachment is rejected and the text is returned. |
 | `cancel` | none | Interrupt the running turn or command. No answer of its own: the turn ends with its `turn.result`. With nothing running it does nothing. |
 | `approve` | `always`, `id` | Yes to the pending `approval.request` with this `id`. `always: true` also stops asking for the rest of the session. `NO_PENDING_APPROVAL` when no such request is open. |
 | `deny` | `id` | No to the pending `approval.request` with this `id`: the call does not run. `NO_PENDING_APPROVAL` when no such request is open. |
 | `answer` | `id`, `option`, `question` | The operator's decision (`option`: `approve` or `decline`) on the question a turn ended with (`question`: the 12-hex-character id in `turn.needsInput`). Recorded now, applied when the next turn reaches that decision; acknowledged with a `notice`. |
 | `checkpoint.choice` | `choice`, `id` | The answer to the pending `checkpoint.choice.request` with this `id`. `NOT_FOUND` when none is open; `BAD_REQUEST` when the choice is not offered. |
+| `attachment.store` | `attachment_id`, `id`, `text` | Keep `text` (at most 65,536 bytes) for this session under `attachment_id` so that later `steer` and `child.steer` commands can name it. Answered with `attachment.stored`. `BAD_REQUEST` when the session already holds 256 attachments or the id already names different text. |
+| `child.steer` | `child_id`, `id`, `text` | Guidance for a running delegated child, named by the `child_id` of its `child.status`. Answered with `steer.ack`; `rejected` when the child is not running or an attachment is unknown. Optional: `attachment_ids` (at most 8), `key`. |
 | `child.subscribe` | `key` | Subscribe to a child identified by its session, parent and child key. Returns `child.snapshot` followed by detail events. |
 | `child.unsubscribe` | `key` | Stop streaming details for the specified child key. |
 | `slash` | `args`, `command`, `id` | Run a command of the catalogue `hello.commands` (`command` is its name, with or without the leading slash; `args` as typed). Answered with `slash.result`. |
@@ -172,6 +174,8 @@ Sidecar to client. All fields of each event are in the schema under `$defs.Sidec
 | `tool.end` | `call_id`, `evidence`, `lines`, `success`, `summary`, `tool`, `turn_id` | The tool call ended: success, a one-line summary and the count of output lines. Optional: `detail_capped`, `preview`, `exit_code`, `duration_ms`, `timed_out`, `denied`. |
 | `approval.request` | `id`, `preview`, `review`, `subject`, `tool`, `turn_id` | A tool call waits for the operator's yes or no. Answer with `approve` or `deny` and this `id`. `review` describes what is being approved. |
 | `checkpoint.choice.request` | `id`, `message`, `turn_id` | The turn's checkpoint needs the operator's choice; `message` says what happened and what the choices are. Answer with `checkpoint.choice` and this `id`. |
+| `attachment.stored` | `attachment_id`, `id` | The text of the `attachment.store` with this `id` is kept under `attachment_id`. |
+| `child.status` | `key`, `profile`, `status` | A delegated child changed state: `running`, `needs_input`, `blocked`, `completed`, `cancelled`, `deadline` or `failed`. Sent without a subscription. Optional: `child_id`. |
 | `child.detail` | `event` | One bounded detail update for a delegated child selected by `child.subscribe`. |
 | `child.snapshot` | `snapshot` | Current bounded detail state for a delegated child selected by `child.subscribe`. |
 | `turn.result` | `heading`, `line`, `model_summary`, `saved`, `turn`, `turn_id` | The turn ended. `turn` is the full result record (execution, outcome, verification, ...); `heading` and `line` are its one-line forms; `saved` is false when the session record could not be written. Optional: `receipt_id`, `usage`. |
@@ -215,7 +219,9 @@ Every sidecar handles `prompt.submit`, `cancel`, `approve`, `deny` and `shutdown
 | Capability | The sidecar accepts |
 |---|---|
 | `answer` | `answer` |
+| `attachment.store` | `attachment.store`, answered with `attachment.stored` |
 | `checkpoint.choice` | `checkpoint.choice`, the reply to `checkpoint.choice.request` |
+| `child.steer` | `child.steer`, answered with `steer.ack` |
 | `child.subscribe` | `child.subscribe`, answered with `child.snapshot` |
 | `child.unsubscribe` | `child.unsubscribe` |
 | `gate.status` | `gate.status` |
@@ -244,10 +250,10 @@ A real session, replayed by the test suite from `cli/test/fixtures/wire/turn.jso
 
 <!-- example: turn -->
 ```text
-S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","checkpoint.choice","child.subscribe","child.unsubscribe","gate.status","goal.progress","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
-S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
+S: {"v":1,"type":"hello","protocol":1,"pid":"<any:number>","commands":"<any:array>","protocol_min":1,"protocol_max":1,"capabilities":["answer","attachment.store","checkpoint.choice","child.steer","child.subscribe","child.unsubscribe","gate.status","goal.progress","model.select","models.list","provider.connect","provider.disconnect","receipt","slash","steer","tool.detail"],"experimental":["receipt.verify","session.resume"]}
+S: {"v":1,"type":"session.state","settled_turns":0,"workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 C: {"v":1,"type":"prompt.submit","id":"t1","text":"what is here?"}
-S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
+S: {"v":1,"type":"session.state","settled_turns":0,"workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":true,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 S: {"v":1,"type":"activity","turn_id":"t1","phase":"inference","step":1,"segment":1,"max_steps":6}
 S: {"v":1,"type":"tool.start","turn_id":"t1","call_id":"call_1","tool":"list_dir","subject":".","evidence":"e1"}
 S: {"v":1,"type":"activity","turn_id":"t1","phase":"tool","step":1,"segment":1,"max_steps":6,"tool":"list_dir","subject":"."}
@@ -255,7 +261,7 @@ S: {"v":1,"type":"tool.end","turn_id":"t1","call_id":"call_1","tool":"list_dir",
 S: {"v":1,"type":"activity","turn_id":"t1","phase":"inference","step":2,"segment":1,"max_steps":6}
 S: {"v":1,"type":"assistant.delta","turn_id":"t1","text":"There is one file."}
 S: {"v":1,"type":"turn.result","turn_id":"t1","heading":"TURN ENDED - NO CHANGES TO VERIFY","line":"execution=COMPLETED outcome=NOT_REQUIRED modelStop=FINAL_TEXT","turn":{"acceptance":"NOT_REQUESTED","modelStop":"FINAL_TEXT","finalOutputComplete":true,"verification":null,"interruption":null,"inferenceFailure":null,"steps":{"used":2,"max":6,"limitReached":false},"unverifiedChangesPending":false,"finishedAt":"<id:finished>","tokenAccounting":{"contextLimit":65536,"contextSource":"client_default","outputAllowance":8192,"outputSource":"client_default","toolHeadroomPolicy":4096,"discovery":"unsupported","tokenCounting":"unsupported","lastRequest":{"step":2,"promptTokens":"<any:number>","source":"client_estimate","clientEstimate":"<any:number>","uncertainty":"the connection advertises no request counting"}},"toolCallSyntax":{"native":1,"trailing":0,"structural":0,"invalid":0,"schema":0},"turnEvidence":{"workspaceChanged":"no","carriedChanges":false,"denied":0,"verifierRuns":[]},"execution":"COMPLETED","outcome":"NOT_REQUIRED"},"model_summary":null,"saved":true}
-S: {"v":1,"type":"session.state","workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
+S: {"v":1,"type":"session.state","settled_turns":1,"workspace":"<workspace>","workspace_name":"<workspace-name>","gate_status":true,"session_files":{"total":0,"added":0,"removed":0,"files":[]},"plan":[],"model":"m","mode":"auto","git":{"branch":"main","dirty":0},"busy":false,"session":"<id:session>","read_only":false,"context_tokens":"<any:number>","context_limit":65536,"endpoint_kind":"local","posture":{"mode":"auto","sandbox":"off","trusted":false,"profile":"unconfined"}}
 ```
 
 After this, the same recording sends `tool.detail` and `receipt` and gets the events of those names back.

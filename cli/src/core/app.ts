@@ -7,6 +7,7 @@
 
 import { answerNote, replyNote, type NeedsInputOption } from "./needs_input.js";
 import { withDurableSync } from "./durable_file.js";
+import { buildSessionContextInventory } from "./context_inventory.js";
 import { EventEmitter } from "node:events";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -238,6 +239,7 @@ export class ApplicationCore extends EventEmitter {
       };
     }
 
+    const cancelledBeforeRun = options.signal?.aborted === true;
     let taskError: Error | undefined;
     let turn: TurnResult | undefined;
     if (options.observer) this.agent.setObserver(options.observer);
@@ -273,6 +275,8 @@ export class ApplicationCore extends EventEmitter {
 
     // Persist session envelope synchronously
     const messages = this.agent.getMessages();
+    const previousSettledTurns = this.sessionManager.loadSession(taskId)?.contextInventory?.settledTurns ?? 0;
+    const settledTurns = previousSettledTurns + (turn && !cancelledBeforeRun ? 1 : 0);
     withDurableSync(() => this.sessionManager.saveSession({
       id: taskId,
       taskId,
@@ -286,6 +290,12 @@ export class ApplicationCore extends EventEmitter {
       status: lifecycleStatusForTurn(finalTurn),
       lastTurn: finalTurn,
       messages,
+      settledTurns,
+      contextInventory: buildSessionContextInventory({
+        id: taskId, sessionId: taskId, taskId, workspace: this.config.workspace, messages, settledTurns,
+        objective: this.agent.getObjective(), durableNotes: durableState.durableNotes,
+        activePlan: durableState.activePlan, lastTurn: finalTurn,
+      }, {}, new Date().toISOString(), false),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
       tokenStats: this.agent.getTokenStats(),
       activePlan: durableState.activePlan,

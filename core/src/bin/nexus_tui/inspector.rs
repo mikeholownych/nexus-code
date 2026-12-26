@@ -28,6 +28,8 @@ pub struct ModifiedFile<'a> {
 
 #[derive(Clone, Copy, Debug)]
 pub struct InspectorData<'a> {
+    pub settled_turns: Option<u64>,
+    pub children: &'a [crate::protocol::child_detail::ChildStatus],
     pub goal: Option<&'a crate::protocol::GoalProgress>,
     pub goal_stale: bool,
     pub totals: Option<&'a crate::protocol::SessionFiles>,
@@ -44,12 +46,14 @@ pub struct InspectorData<'a> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     JumpToDiff(usize),
+    OpenChild(usize),
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct InspectorState {
     visibility_override: Option<bool>,
     selected_file: usize,
+    selected_child: Option<usize>,
 }
 
 impl InspectorState {
@@ -97,16 +101,78 @@ impl InspectorState {
         }
     }
 
+    /// Navigate the one-level task list before the file list.
+    pub fn handle_key_with_children(
+        &mut self,
+        key: KeyEvent,
+        width: u16,
+        files: usize,
+        children: usize,
+    ) -> Option<Action> {
+        if children == 0 {
+            self.selected_child = None;
+            return self.handle_key(key, width, files);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            return self.handle_key(key, width, files);
+        }
+        self.selected_child = self.selected_child.filter(|i| *i < children);
+        match key.code {
+            KeyCode::Down | KeyCode::Char('j') => {
+                match self.selected_child {
+                    Some(i) if i + 1 < children => self.selected_child = Some(i + 1),
+                    Some(_) => {
+                        self.selected_child = None;
+                        self.selected_file = 0;
+                    }
+                    None if self.selected_file == 0 => self.selected_child = Some(0),
+                    None => {
+                        self.selected_file = (self.selected_file + 1).min(files.saturating_sub(1));
+                    }
+                }
+                None
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                match self.selected_child {
+                    Some(i) => self.selected_child = Some(i.saturating_sub(1)),
+                    None if self.selected_file == 0 => self.selected_child = Some(children - 1),
+                    None => self.selected_file -= 1,
+                }
+                None
+            }
+            KeyCode::Enter => self.selected_child.map(Action::OpenChild).or_else(|| {
+                (files > 0).then_some(Action::JumpToDiff(
+                    self.selected_file.min(files.saturating_sub(1)),
+                ))
+            }),
+            _ => None,
+        }
+    }
+
+    pub fn selected_child(&self) -> Option<usize> {
+        self.selected_child
+    }
+
     pub fn selected_file(&self) -> usize {
         self.selected_file
     }
 }
 
 pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state: &InspectorState) {
-    let header_title = match data.posture_summary.filter(|s| !s.is_empty()) {
+    let mut header_title = match data.posture_summary.filter(|s| !s.is_empty()) {
         Some(posture) => format!(" Inspector · {posture} "),
         None => " Inspector ".to_string(),
     };
+    if let Some(turns) = data.settled_turns {
+        let suffix = format!(" · turns {turns}");
+        if UnicodeWidthStr::width(header_title.as_str())
+            + UnicodeWidthStr::width(suffix.as_str())
+            + 2
+            <= usize::from(area.width)
+        {
+            header_title.push_str(&suffix);
+        }
+    }
     let panel = Block::default()
         .title(header_title)
         .borders(Borders::NONE)
@@ -123,7 +189,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
         let reserve = if data.waiver.is_some() { 9 } else { 6 };
         let rows = if inner.height >= reserve + 8 {
             4
-        } else if inner.height >= reserve + 3 {
+        } else if inner.height >= reserve + 3
+            || (goal.pause_line.is_some() && inner.height > reserve)
+        {
             1
         } else {
             0
@@ -165,7 +233,16 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
                 "unconfirmed"
             };
             let lines = if rows == 1 {
-                vec![Line::raw(format!("Goal {} · {}", turns, goal.status))]
+                let pause = goal
+                    .pause_line
+                    .as_deref()
+                    .map(|line| line.split(" · ").next().unwrap_or(line));
+                vec![fit_line(
+                    vec![Span::raw(pause.map(str::to_owned).unwrap_or_else(|| {
+                        format!("Goal {} · {}", turns, goal.status)
+                    }))],
+                    inner.width,
+                )]
             } else {
                 vec![
                     Line::styled(
@@ -177,7 +254,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
                         goal.checks_passed, goal.checks_total, goal.checks
                     )),
                     Line::raw(format!("Review {review} · {gate}")),
-                    Line::raw(token_detail),
+                    Line::raw(goal.pause_line.clone().unwrap_or(token_detail)),
                 ]
             };
             frame.render_widget(Paragraph::new(lines), areas[0]);
@@ -190,7 +267,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
     // Unknown is not zero: an older sidecar or missing history reports no totals, and that must not read as "clean".
     let no_files = data.files.is_empty() && data.totals.is_none_or(|t| t.total == 0);
     let confirmed_empty = data.files.is_empty() && data.totals.is_some_and(|t| t.total == 0);
-    let plan_rows = (data.plan.len() as u16 + 1).clamp(2, 6);
+    let plan_rows = (data.plan.len() as u16
+        + if data.children.is_empty() {
+            1
+        } else {
+            2 + data.children.len() as u16
+        })
+    .clamp(2, 6);
     let status_rows = if data.waiver.is_some() { 9 } else { 6 };
     // The compact empty layout only when it leaves every section its rows; a short drawer keeps the original layout so
     // the receipt and any prior waiver are not squeezed.
@@ -229,8 +312,41 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, data: &InspectorData<'_>, state
         ])
     };
     let muted = Style::default().fg(theme::MUTED);
-    let mut plan = vec![section("Plan")];
-    if data.plan.is_empty() {
+    let mut plan = vec![section(if data.children.is_empty() {
+        "Plan"
+    } else {
+        "Tasks"
+    })];
+    if !data.children.is_empty() {
+        plan.push(Line::raw(" Parent session"));
+        for child in data
+            .children
+            .iter()
+            .enumerate()
+            .take(chunks[0].height.saturating_sub(2) as usize)
+        {
+            let (index, child) = child;
+            let (mark, color, label) = crate::cards::delegate_state(&child.status);
+            plan.push(fit_line(
+                vec![
+                    Span::styled(
+                        format!(
+                            "{} {mark} ",
+                            if state.selected_child() == Some(index) {
+                                " ▎"
+                            } else {
+                                "  "
+                            }
+                        ),
+                        Style::default().fg(color),
+                    ),
+                    Span::raw(format!("{} · {label}", child.profile)),
+                ],
+                inner.width,
+            ));
+        }
+    }
+    if data.plan.is_empty() && data.children.is_empty() {
         plan.push(Line::styled("  No plan reported", muted));
     }
     let current = data
@@ -403,6 +519,8 @@ mod tests {
 
     fn sample() -> InspectorData<'static> {
         InspectorData {
+            settled_turns: None,
+            children: &[],
             goal: None,
             goal_stale: false,
             plan: &[
@@ -467,7 +585,7 @@ mod tests {
     fn goal_layout_respects_width_height_and_explicit_visibility() {
         let goal: crate::protocol::GoalProgress = serde_json::from_value(serde_json::json!({
             "session":"session-fixture", "goal":"goal-fixture", "generation":1, "sequence":2,
-            "phase":"CHECK", "status":"ACTIVE", "stop":null, "turns":2, "turn_limit":5,
+            "phase":"CHECK", "status":"ACTIVE", "stop":"STALLED_DIFF", "pause_line":"Paused: STALLED_DIFF · Review the diff.", "turns":2, "turn_limit":5,
             "checks_passed":1, "checks_total":2, "checks":"PENDING", "review":"NOT_STARTED",
             "tokens_used":1200, "tokens_reserved":0, "token_limit":5000, "deadline_ms":null, "gate":"pending"
         })).unwrap();
@@ -475,6 +593,8 @@ mod tests {
         for width in [85, 119, 120, 140] {
             assert!(!state.is_visible(width));
             let data = InspectorData {
+                settled_turns: None,
+                children: &[],
                 goal: Some(&goal),
                 goal_stale: false,
                 ..sample()
@@ -493,12 +613,20 @@ mod tests {
             assert!(
                 text.contains("Goal 2/5")
                     && text.contains("Checks 1/2")
-                    && text.contains("Tokens 1200")
+                    && text.contains("Paused: STALLED_DIFF")
             );
             let mut short = Terminal::new(TestBackend::new(34, 9)).unwrap();
             short
                 .draw(|frame| render(frame, Rect::new(0, 0, 34, 9), &data, &state))
                 .unwrap();
+            let compact: String = short
+                .backend()
+                .buffer()
+                .content()
+                .iter()
+                .map(|c| c.symbol())
+                .collect();
+            assert!(compact.contains("Paused: STALLED_DIFF"));
         }
         state.handle_key(
             KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
@@ -529,6 +657,31 @@ mod tests {
         assert!(state.is_visible(120));
         assert_eq!(state.drawer_width(120), 34);
         assert_eq!(state.drawer_width(160), 34);
+    }
+
+    #[test]
+    fn rh_tasks_are_one_level_and_enter_selects_the_child_before_files() {
+        let mut state = InspectorState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(
+            state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
+            Some(Action::JumpToDiff(0))
+        );
+        state.handle_key_with_children(key(KeyCode::Down), 80, 2, 2);
+        assert_eq!(
+            state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
+            Some(Action::OpenChild(0))
+        );
+        state.handle_key_with_children(key(KeyCode::Down), 80, 2, 2);
+        assert_eq!(
+            state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
+            Some(Action::OpenChild(1))
+        );
+        state.handle_key_with_children(key(KeyCode::Down), 80, 2, 2);
+        assert_eq!(
+            state.handle_key_with_children(key(KeyCode::Enter), 80, 2, 2),
+            Some(Action::JumpToDiff(0))
+        );
     }
 
     #[test]
@@ -743,6 +896,8 @@ mod tests {
     #[test]
     fn unicode_and_long_values_are_safely_truncated() {
         let data = InspectorData {
+            settled_turns: None,
+            children: &[],
             goal: None,
             goal_stale: false,
             plan: &[PlanItem {

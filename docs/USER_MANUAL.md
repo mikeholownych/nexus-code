@@ -658,7 +658,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 | `/checkpoint diff <id>` | View file diff between current workspace and a checkpoint |
 | `/checkpoint prune [keep]` | Prune older checkpoints, retaining the latest N (default: 5) |
 | `/checkpoints` | List all saved workspace rollback snapshots |
-| `/undo` | Roll back workspace changes to the last checkpoint |
+| `/undo` | Restore the files that the last turn's file tools changed. Files changed by shell commands or by you are left alone |
 | `/diff` | Display colored syntax-highlighted git diff |
 | `/git` | Show uncommitted files and git status |
 | `/commit [msg]` | Generate or execute Conventional Commit from staged changes |

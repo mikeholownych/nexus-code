@@ -102,7 +102,7 @@ test("REPL uses read-only for the current turn and resumes after a later safe ch
   assert.deepEqual(fallback, [true]);
 
   let checkpointsAfterChoice = 0;
-  repl.app.getCheckpointManager().createCheckpoint = () => { checkpointsAfterChoice++; };
+  repl.app.getCheckpointManager().createCheckpoint = () => { checkpointsAfterChoice++; return { id: "cp-later" }; };
   assert.equal(await (repl as any).prepareTurnCheckpoint("Turn: later instruction"), true);
   assert.equal(checkpointsAfterChoice, 1, "the later turn starts only after its safe checkpoint succeeds");
   assert.deepEqual(fallback, [true, false], "configured mode resumes only after the successful checkpoint");

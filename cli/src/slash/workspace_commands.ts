@@ -871,6 +871,7 @@ async function context({ host, args, signal }: SlashContext): Promise<SlashOutco
     maxItems,
     contextLimit,
     contextLimitSource: caps?.contextSource ?? (config.contextLimit ? "operator" : "client_default_or_unknown"),
+    settledTurns: agent.getSettledTurns(),
     ...(last ? { lastRequestTokens: last.promptTokens, lastRequestTokenSource: last.source } : {}),
   });
   snapshot.metrics.assemblyDurationMs = Math.round((performance.now() - assemblyStarted) * 100) / 100;

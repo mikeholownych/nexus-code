@@ -136,7 +136,19 @@ impl LivePresentation {
                 }
                 return (true, None);
             } else {
-                let action = self.inspector.handle_key(key, width, file_count);
+                let action = self.inspector.handle_key_with_children(
+                    key,
+                    width,
+                    file_count,
+                    state.children.len(),
+                );
+                if let Some(InspectorAction::OpenChild(index)) = action {
+                    if let Some(child) = state.children.get(index) {
+                        let key = child.key.clone();
+                        return (true, state.open_inspector_child(&key));
+                    }
+                    return (true, None);
+                }
                 if let Some(InspectorAction::JumpToDiff(file_index)) = action {
                     if let Some(snapshot) = &state.session_files {
                         let path = snapshot.files[file_index].path.clone();
@@ -660,6 +672,8 @@ fn render_live_inner(
             .collect();
         let posture = format_posture_summary(state);
         let data = InspectorData {
+            settled_turns: state.session.settled_turns,
+            children: &state.children,
             goal: state.goal.as_ref(),
             goal_stale: !matches!(state.link, crate::live_state::Link::Ready),
             plan: &plan,
@@ -2550,7 +2564,7 @@ fn render_child_detail(
             format!(
                 "Delegate · {} · {}",
                 diff_view::safe_text(&detail.subject),
-                diff_view::safe_text(decision("status"))
+                diff_view::safe_text(cards::delegate_state(decision("status")).2)
             ),
             Style::default().add_modifier(Modifier::BOLD),
         ),
@@ -2563,10 +2577,12 @@ fn render_child_detail(
             muted,
         ),
         Line::styled(
-            if child.lost {
-                "History gap · earlier events omitted"
+            if let Some(input) = &child.steer_input {
+                format!("Steer: {input}▏ · Enter sends · Esc closes")
+            } else if child.lost {
+                "s to steer · History gap".into()
             } else {
-                "Live delegate history"
+                "s to steer · live delegate history".into()
             },
             muted,
         ),
@@ -3133,6 +3149,12 @@ fn render_frontier_header(
     } else {
         "nexus".to_string()
     };
+    let left_label =
+        if !inspector_visible && state.goal.as_ref().is_some_and(|g| g.pause_line.is_some()) {
+            format!("{left_label} · Goal paused · /goal")
+        } else {
+            left_label
+        };
     let left_room = usize::from(cols[0].width.saturating_sub(3));
     let left_fit = suffix(&left_label, left_room);
     frame.render_widget(

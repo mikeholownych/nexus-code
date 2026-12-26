@@ -198,7 +198,7 @@ export class NexusClient implements AsyncDisposable {
     };
     sidecar.on("event", onEvent);
     sidecar.on("protocol-error", onProtocolError);
-    const promptPromise = promptWithTurnId(sidecar, prompt, this.promptOptions(options), (id) => { turnId = id; }).then(
+    const promptPromise = promptWithTurnId(sidecar, prompt, options, (id) => { turnId = id; }).then(
       () => { done = true; signal(); },
       (error: unknown) => { failure = this.fromTurn(error); done = true; signal(); },
     );

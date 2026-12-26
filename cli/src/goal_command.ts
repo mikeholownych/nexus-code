@@ -1,3 +1,4 @@
+import { goalPauseLine } from "./core/goal_pause_line.js";
 import { assertValidContinuationBudget, DEFAULT_CONTINUATION } from "./types.js";
 import { GoalOrchestrator, goalEvidenceRows, goalRequirementRows, type GoalResult } from "./goal.js";
 import { parseGoalCommandLine, type GoalStartOptions, type GoalSubcommandName } from "./goal_options.js";
@@ -14,7 +15,9 @@ export function renderGoal(result: GoalResult, detailed = false): string {
   const operation = result.operation;
   const rows = [`Goal ${result.id}: ${result.status}`, `Objective: ${operation.objective}`];
   if (result.reason) rows.push(`Outstanding: ${result.reason}`);
-  if (operation.pauseReason && !result.reason?.includes(operation.pauseReason)) rows.push(`Paused: ${operation.pauseReason}`);
+  const pauseLine = goalPauseLine(result.progress);
+  if (pauseLine) rows.push(pauseLine);
+  else if (operation.pauseReason && !result.reason?.includes(operation.pauseReason)) rows.push(`Paused: ${operation.pauseReason}`);
   if (result.usage) {
     const cap = result.usage.maxTotalTokens !== undefined ? ` / cap ${result.usage.maxTotalTokens}` : "";
     const total = result.usage.tokenAccountingComplete

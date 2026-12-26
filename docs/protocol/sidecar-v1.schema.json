@@ -650,6 +650,9 @@
         "goal": {
           "type": "string"
         },
+        "pause_line": {
+          "type": "string"
+        },
         "phase": {
           "type": "string"
         },
@@ -1312,6 +1315,34 @@
           ]
         },
         {
+          "title": "attachment.store",
+          "type": "object",
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "attachment.store"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "attachment_id",
+            "id",
+            "text",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "cancel",
           "type": "object",
           "properties": {
@@ -1354,6 +1385,43 @@
           "required": [
             "choice",
             "id",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.steer",
+          "type": "object",
+          "properties": {
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "child_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "key": {
+              "$ref": "#/$defs/ChildKey"
+            },
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "const": "child.steer"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "child_id",
+            "id",
+            "text",
             "type",
             "v"
           ]
@@ -1772,6 +1840,12 @@
           "title": "steer",
           "type": "object",
           "properties": {
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
             "id": {
               "type": "string"
             },
@@ -1934,6 +2008,30 @@
           ]
         },
         {
+          "title": "attachment.stored",
+          "type": "object",
+          "properties": {
+            "attachment_id": {
+              "type": "string"
+            },
+            "id": {
+              "type": "string"
+            },
+            "type": {
+              "const": "attachment.stored"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "attachment_id",
+            "id",
+            "type",
+            "v"
+          ]
+        },
+        {
           "title": "checkpoint.choice.request",
           "type": "object",
           "properties": {
@@ -1997,6 +2095,45 @@
           },
           "required": [
             "snapshot",
+            "type",
+            "v"
+          ]
+        },
+        {
+          "title": "child.status",
+          "type": "object",
+          "properties": {
+            "child_id": {
+              "type": "string"
+            },
+            "key": {
+              "$ref": "#/$defs/ChildKey"
+            },
+            "profile": {
+              "type": "string"
+            },
+            "status": {
+              "enum": [
+                "blocked",
+                "cancelled",
+                "completed",
+                "deadline",
+                "failed",
+                "needs_input",
+                "running"
+              ]
+            },
+            "type": {
+              "const": "child.status"
+            },
+            "v": {
+              "const": 1
+            }
+          },
+          "required": [
+            "key",
+            "profile",
+            "status",
             "type",
             "v"
           ]
@@ -2758,6 +2895,9 @@
                 "total"
               ]
             },
+            "settled_turns": {
+              "type": "number"
+            },
             "type": {
               "const": "session.state"
             },
@@ -2837,6 +2977,15 @@
           "title": "steer.ack",
           "type": "object",
           "properties": {
+            "attachment_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "child_id": {
+              "type": "string"
+            },
             "id": {
               "type": "string"
             },
@@ -3053,6 +3202,9 @@
           "type": "object",
           "properties": {
             "call_id": {
+              "type": "string"
+            },
+            "child_id": {
               "type": "string"
             },
             "display_title": {

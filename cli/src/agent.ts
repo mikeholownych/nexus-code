@@ -40,6 +40,7 @@ import { selectRelevantFewShots } from "./fewshots.js";
 import { FlightRecorder } from "./flight.js";
 import type { SandboxDenialEvent } from "./sandbox_events.js";
 import { WorktreeManager } from "./worktree.js";
+import { OwnedWorktreeExitSweep } from "./core/runtime_exit_sweep.js";
 import { captureVerificationState } from "./worktrunk/verification.js";
 import { homeDir } from "./worktrunk/core.js";
 import { openRepo, currentEntry, NotARepositoryError } from "./worktrunk/repo.js";
@@ -471,6 +472,41 @@ export class AutonomousAgent {
   private providerRecoveryHooks?: Pick<RecoveryHooks<unknown>, "onFailure" | "shouldYield">;
   private steeringDecisions: Promise<void> = Promise.resolve();
   private conflictAborts = new Map<string, AbortController>();
+  private readonly delegatedSteerTargets = new Map<number, { child: AutonomousAgent; signal: AbortSignal }>();
+  private readonly childSteers: Array<{ id: string; text: string }> = [];
+  private readonly childSteerSeen = new Set<string>();
+  private childSteeringEnabled = false;
+  private childInputWaiter?: (text: string | null) => void;
+
+  public registerDelegatedSteerTarget(dispatch: number, child: AutonomousAgent, signal: AbortSignal): void {
+    child.childSteeringEnabled = Boolean(this.observer?.onChildDetail);
+    this.delegatedSteerTargets.set(dispatch, { child, signal });
+  }
+
+  public unregisterDelegatedSteerTarget(dispatch: number): void {
+    this.delegatedSteerTargets.delete(dispatch);
+  }
+
+  public steerDelegatedChild(dispatch: number, id: string, text: string, attachmentContext = ""): "queued" | "deferred" | "rejected" | "duplicate" {
+    const target = this.delegatedSteerTargets.get(dispatch);
+    if (!target || target.signal.aborted || !text.trim() || text.length > 2000) return "rejected";
+    return target.child.queueChildSteering(id, text + attachmentContext);
+  }
+
+  private queueChildSteering(id: string, text: string): "queued" | "deferred" | "rejected" | "duplicate" {
+    if (!this.runningAsSubagent) return "rejected";
+    if (this.childSteerSeen.has(id)) return "duplicate";
+    if (this.childSteers.length >= 2 || this.childSteerSeen.size >= 1024) return "rejected";
+    this.childSteerSeen.add(id);
+    if (this.childInputWaiter) {
+      const resolve = this.childInputWaiter;
+      this.childInputWaiter = undefined;
+      resolve(text);
+      return "queued";
+    }
+    this.childSteers.push({ id, text });
+    return this.childSteers.length === 1 ? "queued" : "deferred";
+  }
   private activeTurn?: {
     controller: AbortController;
     phase: "idle" | "inference" | "provider_wait" | "tool" | "confirmation";
@@ -518,6 +554,8 @@ export class AutonomousAgent {
   private activeCompactionTrace?: { span: SpanHandle; ended: boolean };
   private worktreeManager: WorktreeManager;
   private activeWorktree?: ActiveWorktree;
+  private readonly exitSweep = new OwnedWorktreeExitSweep();
+  private exitSweepDone = false;
   private originalWorkspace?: string;
   private inheritedWorktreeScope?: { workspace: string; requireSandbox: true };
   private plannerClient: LocalLlmClient;
@@ -549,6 +587,12 @@ export class AutonomousAgent {
   private currentTaskId: string = "task-" + randomUUID().slice(0, 8);
   private sessionDiff: SessionDiffTracker;
   private sessionTurnSeq = 0;
+  private settledTurns = 0;
+  private pendingTurnMessage?: ChatMessage;
+  public getSettledTurns(): number { return this.settledTurns; }
+  private settlePendingTurn(): void {
+    if (this.pendingTurnMessage) { this.pendingTurnMessage.settledTurn = true; this.settledTurns++; }
+  }
   /** The operator's objective and acceptance requirements (core/objective.ts); undefined before the first turn. */
   private objective?: ObjectiveLedger;
   /** Context compactions committed since the conversation started (their originals are in the archive). */
@@ -1943,7 +1987,21 @@ export class AutonomousAgent {
     this.integrator.observe(event);
   }
 
+  public sweepWorktreesOnExit(activeTurn = false, queuedFollowUp = false): string[] {
+    if (this.exitSweepDone) return [];
+    this.exitSweepDone = true;
+    const wt = this.activeWorktree;
+    if (!wt) return [];
+    const operation = this.getUnresolvedOperation();
+    return this.exitSweep.sweep([{
+      binding: { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() },
+      activeTurn: activeTurn || Boolean(this.activeTurn), queuedFollowUp,
+      ...(operation ? { operationId: operation.invocationId } : {}),
+    }]);
+  }
+
   public shutdown(): void {
+    for (const notice of this.sweepWorktreesOnExit()) console.warn(notice);
     this.integrator.close();
     if (!this.sessionEnding) {
       this.sessionEnding = true;
@@ -2555,6 +2613,8 @@ export class AutonomousAgent {
   }
 
   public resetConversation(): void {
+    this.settledTurns = 0;
+    this.pendingTurnMessage = undefined;
     this.resumedProviderWaits = [];
     this.approvedEgressOrigins.clear();
     this.approvedVerifiers.clear();
@@ -2629,6 +2689,10 @@ export class AutonomousAgent {
         : next;
     }
     this.observer = combined as AgentObserver;
+  }
+
+  public getObserver(): AgentObserver | undefined {
+    return this.observer;
   }
 
   public getCompletionSummary(): { summary: string; notes?: string } | undefined {
@@ -3398,6 +3462,8 @@ export class AutonomousAgent {
   public restoreConversation(
     session: {
       messages: ChatMessage[];
+      settledTurns?: number;
+      contextInventory?: { settledTurns?: number };
       unverifiedChangesPending?: boolean;
       objective?: ObjectiveLedger | null;
       findings?: readonly string[] | null;
@@ -3416,6 +3482,8 @@ export class AutonomousAgent {
     },
     readArchive: (committed?: ReadonlySet<string>) => ArchiveRead<ChatMessage>,
   ): string | undefined {
+    this.settledTurns = Number.isSafeInteger(session.settledTurns) && session.settledTurns! >= 0
+      ? session.settledTurns! : session.contextInventory?.settledTurns ?? 0;
     // Nothing is saved until the whole record is restored: a save part-way (restoreSession marks changes pending)
     // would write the session record without its last turn, history or model, poorer than the one being restored.
     this.restoringConversation = true;
@@ -6757,11 +6825,14 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       this.sessionTurnSeq++;
     }
     let result: TurnResult | undefined;
+    const cancelledBeforeAdmission = options?.signal?.aborted === true;
+    this.pendingTurnMessage = undefined;
     try {
       result = await this.runTurnImpl(taskPrompt, onConfirm, options);
       return result;
     } finally {
       if (result) {
+        if (!cancelledBeforeAdmission) this.settlePendingTurn();
         this.safeEndTraceSpan(span, this.traceStatusForExecution(result.execution), {
           "nexus.turn.execution": result.execution,
           "nexus.turn.outcome": result.outcome,
@@ -6772,6 +6843,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           "nexus.turn.outcome": "NOT_ESTABLISHED",
         });
       }
+      this.pendingTurnMessage = undefined;
       // A worker's window caps one turn only; the receipt of that turn has already recorded it.
       if (!delegatedWorktreeCall) this.noteRejectedWindow(undefined);
       this.activeTraceSpanId = previousParent;
@@ -6876,6 +6948,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
       throw new Error("Cannot create or reuse a named worktree in read-only or dry-run mode.");
     }
     const named = this.worktreeManager.ensureNamedWorktree(this.config.worktreeBranch!, homeDir());
+    if (named.created) this.exitSweep.recordCreated({
+      taskId: this.currentTaskId, worktreePath: named.path, branch: named.branch, repository: this.worktreeManager.getGitRoot(),
+    });
     // The binding belongs to this durable task; the worktree itself is addressed by its branch.
     this.activeWorktree = { taskId: this.currentTaskId, worktreePath: named.path, branch: named.branch, kind: "named" };
     this.originalWorkspace = this.config.workspace;
@@ -6946,6 +7021,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         // Bind the worktree to the durable task identity. Recovery validates this relationship
         // before trusting or redacting persisted worktree paths.
         const wt = this.worktreeManager.createWorktree(this.currentTaskId);
+        this.exitSweep.recordCreated({ taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, repository: this.worktreeManager.getGitRoot() });
         this.activeWorktree = { taskId: wt.taskId, worktreePath: wt.worktreePath, branch: wt.branch, kind: "task", ...readWorktreeDestination(wt) };
         this.originalWorkspace = this.config.workspace;
         this.switchWorktreeWorkspace(wt.worktreePath);
@@ -7077,6 +7153,8 @@ ${NEXUS_RUNTIME_IDENTITY}`;
 
     for (;;) {
       if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
+      const steering = this.childSteers.shift();
+      if (steering) this.messages.push({ role: "user", content: `[Operator steering ${steering.id}]: ${steering.text}` });
       if (this.delegatedBudget && this.delegatedBudget.steps >= this.delegatedBudget.maxInferenceSteps) {
         return { completed: false, summary: finalSummary, reason: `delegated inference budget exhausted (${this.delegatedBudget.steps}/${this.delegatedBudget.maxInferenceSteps})` };
       }
@@ -7206,7 +7284,8 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       const verdicts: ObservationVerdict[] = [];
       let note: string | undefined;
       let inputState = state;
-      for (const call of parsed.toolCalls) {
+      for (let callIndex = 0; callIndex < parsed.toolCalls.length; callIndex++) {
+        const call = parsed.toolCalls[callIndex];
         const toolName = call.function.name;
         this.observer?.onActivity?.({ phase: "tool", step: currentStep, segment: 1, tool: toolName });
         if (signal?.aborted) {
@@ -7228,21 +7307,15 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
           }
         }
         const { receipt, shouldExit } = await this.dispatchToolCall(call, currentStep, "subagent", onConfirm);
-        // VC-9: a decision only the operator can make. The subagent neither waits for it nor takes it: it stops here and the parent surfaces the question.
-        if (this.subagentQuestions.length) {
-          return { completed: false, summary: finalSummary, reason: `needs an operator decision: ${this.subagentQuestions[0].prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] };
+        const question = await this.handleSubagentQuestion(call, parsed.toolCalls.slice(callIndex + 1), receipt, currentStep, finalSummary, signal);
+        if (question.kind === "return") return question.result;
+        if (question.kind === "answered") {
+          currentStep++;
+          break;
         }
 
-        if (shouldExit) {
-          let args: any = {};
-          try {
-            args =
-              typeof call.function.arguments === "string"
-                ? JSON.parse(call.function.arguments)
-                : call.function.arguments;
-          } catch {}
-          return this.subagentResult("TASK_COMPLETED_TOOL", String(args.summary), currentStep);
-        }
+        const completed = this.subagentTaskCompleted(call, shouldExit, currentStep);
+        if (completed) return completed;
 
         const verdict = tracker.observe(cumulativeStep, {
           name: toolName,
@@ -7279,6 +7352,70 @@ activeClient.setPromptSourceRevision?.(prefixRevision, this.config.workspace);
       finalSummary = parsed.thoughtText || finalSummary;
       currentStep++;
     }
+  }
+
+  private subagentTaskCompleted(call: ToolCall, shouldExit: boolean, step: number): SubagentResult | undefined {
+    if (!shouldExit) return undefined;
+    let args: Record<string, unknown> = {};
+    try {
+      args = typeof call.function.arguments === "string" ? JSON.parse(call.function.arguments) : call.function.arguments;
+    } catch {}
+    return this.subagentResult("TASK_COMPLETED_TOOL", String(args.summary), step);
+  }
+
+  private async handleSubagentQuestion(
+    call: ToolCall,
+    skipped: readonly ToolCall[],
+    receipt: ExecutionReceipt,
+    currentStep: number,
+    summary: string,
+    signal?: AbortSignal,
+  ): Promise<{ kind: "none" | "answered" } | { kind: "return"; result: SubagentResult }> {
+    if (!this.subagentQuestions.length) return { kind: "none" };
+    const question = await this.awaitSubagentQuestion(signal);
+    this.messages.push({
+      role: "tool",
+      tool_call_id: call.id,
+      name: call.function.name,
+      content: receipt.success
+        ? this.toolResultContent(call, receipt.output, currentStep, Number.POSITIVE_INFINITY)
+        : `Error executing ${call.function.name}: ${receipt.error || "Unknown error"}`,
+    });
+    for (const pending of skipped) {
+      this.messages.push({ role: "tool", tool_call_id: pending.id, name: pending.function.name, content: "Paused for operator input. No action was taken." });
+    }
+    if (question.kind === "unavailable") return { kind: "return", result: { completed: false, summary, reason: `needs an operator decision: ${question.question.prompt.slice(0, 200)}`, needsInput: [...this.subagentQuestions] } };
+    if (question.kind === "cancelled") return { kind: "return", result: { completed: false, summary, reason: "cancelled with the parent turn", needsInput: [question.question] } };
+    return { kind: "answered" };
+  }
+
+  private async awaitSubagentQuestion(signal?: AbortSignal): Promise<
+    | { kind: "answered" }
+    | { kind: "cancelled"; question: NeedsInputQuestion }
+    | { kind: "unavailable"; question: NeedsInputQuestion }
+  > {
+    const question = this.subagentQuestions[0];
+    if (!this.childSteeringEnabled || !signal) return { kind: "unavailable", question };
+    this.observer?.onSubagentStatus?.("needs_input");
+    const answer = await new Promise<string | null>((resolve) => {
+      const finish = (value: string | null) => {
+        signal.removeEventListener("abort", abort);
+        this.childInputWaiter = undefined;
+        resolve(value);
+      };
+      const abort = () => finish(null);
+      this.childInputWaiter = finish;
+      signal.addEventListener("abort", abort, { once: true });
+      if (signal.aborted) abort();
+    });
+    if (answer === null) return { kind: "cancelled", question };
+    this.subagentQuestions.shift();
+    const choice = answer.trim().toLowerCase();
+    if ((choice === "approve" || choice === "decline") && question.options.some((option) => option.id === choice))
+      this.setOperatorAnswers(new Map([[question.id, choice]]));
+    this.messages.push({ role: "user", content: `[Operator answer to ${question.id}]: ${answer}` });
+    this.observer?.onSubagentStatus?.("running");
+    return { kind: "answered" };
   }
 
   private getTraceRecorder(): LocalTraceRecorder | undefined {

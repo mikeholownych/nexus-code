@@ -252,6 +252,7 @@ pub struct Activity {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Session {
+    pub settled_turns: Option<u64>,
     pub workspace_name: String,
     pub model: String,
     pub mode: String,
@@ -796,6 +797,7 @@ pub struct LiveState {
     goal_supported: bool,
     goal_negotiating: bool,
     pub child_detail: Option<ChildDetail>,
+    pub children: Vec<crate::protocol::child_detail::ChildStatus>,
     child_stream_supported: bool,
     pub plan: Vec<crate::protocol::PlanPhase>,
     pub session_files: Option<crate::protocol::SessionFiles>,
@@ -894,6 +896,7 @@ impl LiveState {
             goal_supported: false,
             goal_negotiating: false,
             child_detail: None,
+            children: Vec::new(),
             child_stream_supported: false,
             plan: Vec::new(),
             session_files: None,
@@ -1259,6 +1262,11 @@ impl LiveState {
         // Terminal acknowledgements remove this ID, so replays need no tombstones.
         if let Event::SteerAck { id, .. } = &event
             && !self.steer_texts.contains_key(id)
+            && self
+                .child_detail
+                .as_ref()
+                .and_then(|d| d.pending_steer.as_ref())
+                .is_none_or(|(pending, _)| pending != id)
         {
             return;
         }
@@ -1321,6 +1329,21 @@ impl LiveState {
     }
 
     fn apply_event(&mut self, event: Event) {
+        if let Event::SteerAck { id, status, .. } = &event
+            && let Some(detail) = &mut self.child_detail
+            && detail
+                .pending_steer
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == id)
+        {
+            if status == "rejected" || status == "cancelled" {
+                detail.steer_input = detail.pending_steer.take().map(|(_, text)| text);
+            } else {
+                detail.pending_steer = None;
+                detail.steer_input = None;
+            }
+            return;
+        }
         // The turn started: the prompt was accepted, so the copy of the draft (paste buffers included) is dropped.
         // No turn id is compared on purpose: `activity` carries none, and a submit is only possible when no turn is
         // pending (the previous `turn.result` cleared it), so the sidecar has nothing else to report until it has
@@ -1398,9 +1421,38 @@ impl LiveState {
                     }));
                 }
             }
+            Event::AttachmentStored { .. } => {}
             Event::ChildSnapshot { snapshot } => {
                 if let Some(detail) = &mut self.child_detail {
                     detail.snapshot(snapshot);
+                }
+            }
+            Event::ChildStatus {
+                key,
+                child_id,
+                profile,
+                status,
+            } => {
+                let child = crate::protocol::child_detail::ChildStatus {
+                    key: *key,
+                    child_id,
+                    profile,
+                    status,
+                };
+                if child.valid(self.session.session_id.as_deref()) {
+                    if let Some(detail) = &mut self.child_detail
+                        && detail.key == child.key
+                    {
+                        detail.child_id = child.child_id.clone();
+                    }
+                    if let Some(old) = self.children.iter_mut().find(|c| c.key == child.key) {
+                        *old = child;
+                    } else {
+                        if self.children.len() >= 64 {
+                            self.children.remove(0);
+                        }
+                        self.children.push(child);
+                    }
                 }
             }
             Event::Error { id: Some(id), .. }
@@ -1446,6 +1498,7 @@ impl LiveState {
                 workspace,
                 gate_status,
                 goal,
+                settled_turns,
                 session_files,
                 plan,
                 workspace_name,
@@ -1461,8 +1514,10 @@ impl LiveState {
                 endpoint_kind,
                 role_routes,
             } => {
+                self.session.settled_turns = settled_turns;
                 if self.session.session_id != session {
                     self.goal = None;
+                    self.children.clear();
                 }
                 if self.goal_supported {
                     match goal {
@@ -1501,6 +1556,7 @@ impl LiveState {
                 self.session_files = session_files.filter(|f| !busy && f.total >= f.files.len());
                 self.gate_supported = gate_status;
                 self.session = Session {
+                    settled_turns,
                     session_id: session,
                     workspace_name,
                     model,
@@ -1508,7 +1564,7 @@ impl LiveState {
                     branch: git.as_ref().map(|git| git.branch.clone()),
                     dirty: git.map_or(0, |git| git.dirty),
                     busy,
-                    posture,
+                    posture: posture.map(|posture| *posture),
                     read_only,
                     context_tokens,
                     context_limit,
@@ -1661,6 +1717,7 @@ impl LiveState {
                 call_id,
                 tool,
                 subject,
+                child_id: _,
                 evidence,
             } => {
                 if !HIDDEN_TOOLS.contains(&tool.as_str()) {
@@ -1973,6 +2030,7 @@ impl LiveState {
                 self.cancel_requested = false;
                 self.cancel_started = None;
                 self.activity = None;
+                self.children.clear();
                 // A turn whose record the sidecar could not write must not advertise a session to resume.
                 self.session_saved |= saved;
                 self.interrupt_running_tools();
@@ -3000,6 +3058,49 @@ impl LiveState {
         if key.code == KeyCode::Char('c') && ctrl {
             return self.on_ctrl_c();
         }
+        if let Some(detail) = &mut self.child_detail
+            && matches!(self.overlay, Some(Overlay::Detail(_)))
+        {
+            if let Some(input) = &mut detail.steer_input {
+                match key.code {
+                    KeyCode::Esc => detail.steer_input = None,
+                    KeyCode::Enter if !input.trim().is_empty() => {
+                        let text = input.clone();
+                        self.panel_seq += 1;
+                        let id = format!("cs{}", self.panel_seq);
+                        detail.pending_steer = Some((id.clone(), text.clone()));
+                        detail.steer_input = None;
+                        return Some(Action::Send(Command::ChildSteer {
+                            id,
+                            child_id: detail.child_id.clone(),
+                            key: Some(detail.key.clone()),
+                            attachment_ids: Vec::new(),
+                            text,
+                        }));
+                    }
+                    KeyCode::Backspace => {
+                        input.pop();
+                    }
+                    KeyCode::Char(c)
+                        if !ctrl
+                            && !key.modifiers.contains(KeyModifiers::ALT)
+                            && input.chars().count() < 2000 =>
+                    {
+                        input.push(c)
+                    }
+                    _ => {}
+                }
+                return None;
+            }
+            if key.code == KeyCode::Char('s')
+                && !ctrl
+                && key.modifiers == KeyModifiers::NONE
+                && detail.pending_steer.is_none()
+            {
+                detail.steer_input = Some(String::new());
+                return None;
+            }
+        }
         match self.overlay {
             Some(Overlay::Approval(_)) => return self.on_approval_key(key, now),
             Some(Overlay::CheckpointChoice { .. }) => return self.on_checkpoint_choice_key(key),
@@ -3398,7 +3499,11 @@ impl LiveState {
             state: SteerState::Sending,
             message: String::new(),
         });
-        Some(Action::Send(Command::Steer { id, text }))
+        Some(Action::Send(Command::Steer {
+            id,
+            attachment_ids: Vec::new(),
+            text,
+        }))
     }
 
     /// A status row for `key`: the one this turn already shows is updated in place, otherwise a new row starts.
@@ -4571,6 +4676,20 @@ impl LiveState {
         None
     }
 
+    pub(super) fn open_inspector_child(&mut self, key: &ChildKey) -> Option<Action> {
+        if self.session.session_id.as_deref() != Some(key.session.as_str()) {
+            return None;
+        }
+        let index = self.transcript.iter().rposition(|entry| {
+            matches!(entry,
+            Entry::Tool { call_id, evidence, tool, .. }
+                if call_id == &key.parent && evidence == &key.child && tool == "spawn_subagent")
+        })?;
+        self.selected = Some(index);
+        self.focus = Focus::Transcript;
+        self.open_detail()
+    }
+
     fn open_detail(&mut self) -> Option<Action> {
         if self.link != Link::Ready {
             return None;
@@ -4615,7 +4734,13 @@ impl LiveState {
                 parent: call_id.clone(),
                 child: evidence,
             };
-            self.child_detail = Some(ChildDetail::new(key.clone()));
+            let mut detail = ChildDetail::new(key.clone());
+            detail.child_id = self
+                .children
+                .iter()
+                .find(|child| child.key == key)
+                .and_then(|child| child.child_id.clone());
+            self.child_detail = Some(detail);
             return Some(Action::Send(Command::ChildSubscribe { key }));
         }
         Some(Action::Send(Command::ToolDetail {
@@ -5161,6 +5286,55 @@ mod tests {
     }
 
     #[test]
+    fn rh_child_steer_preserves_composer_and_restores_rejected_text() {
+        let mut state = ready();
+        state.session.session_id = Some("s".into());
+        state.child_stream_supported = true;
+        type_text(&mut state, "draft");
+        state.apply(ev(r#"{"v":1,"type":"tool.start","turn_id":"t","call_id":"p","tool":"spawn_subagent","subject":"reviewer","evidence":"e1"}"#));
+        state.apply(ev(r#"{"v":1,"type":"child.status","key":{"session":"s","parent":"p","child":"e1"},"child_id":"stable-e1","profile":"reviewer","status":"running"}"#));
+        state.focus = Focus::Transcript;
+        state.selected = Some(0);
+        state.scroll_back = 17;
+        state.on_key(key(KeyCode::Enter));
+        state.on_key(key(KeyCode::Char('s')));
+        for c in "check this".chars() {
+            state.on_key(key(KeyCode::Char(c)));
+        }
+        let Some(Action::Send(Command::ChildSteer {
+            id,
+            child_id: Some(child_id),
+            ..
+        })) = state.on_key(key(KeyCode::Enter))
+        else {
+            panic!("expected child steer")
+        };
+        assert_eq!(child_id, "stable-e1");
+        state.apply(ev(&serde_json::json!({"v":1,"type":"steer.ack","id":id,"status":"rejected","message":"closed","text":"check this"}).to_string()));
+        assert_eq!(
+            state.child_detail.as_ref().unwrap().steer_input.as_deref(),
+            Some("check this")
+        );
+        state.on_key(key(KeyCode::Esc));
+        state.on_key(key(KeyCode::Esc));
+        assert_eq!(state.focus, Focus::Transcript);
+        assert_eq!(state.scroll_back, 17);
+        assert!(state.composer.text().contains("draft"));
+    }
+
+    #[test]
+    fn rh_child_status_is_parent_scoped() {
+        let mut state = ready();
+        state.session.session_id = Some("s".into());
+        state.apply(ev(r#"{"v":1,"type":"child.status","key":{"session":"other","parent":"p","child":"c"},"profile":"reviewer","status":"running"}"#));
+        state.apply(ev(r#"{"v":1,"type":"child.status","key":{"session":"s","parent":"p","child":"c"},"profile":"reviewer","status":"private text"}"#));
+        assert!(state.children.is_empty());
+        state.apply(ev(r#"{"v":1,"type":"child.status","key":{"session":"s","parent":"p","child":"c"},"profile":"reviewer","status":"needs_input"}"#));
+        assert_eq!(state.children.len(), 1);
+        assert_eq!(state.children[0].status, "needs_input");
+    }
+
+    #[test]
     fn dx3_delegate_subscription_restores_focus_and_draft() {
         let mut state = ready();
         state.session.session_id = Some("s".into());
@@ -5266,6 +5440,7 @@ mod tests {
             state.on_key(key(KeyCode::Enter)),
             Some(Action::Send(Command::Steer {
                 id: "g1".into(),
+                attachment_ids: Vec::new(),
                 text: "use tabs".into()
             }))
         );
@@ -5694,6 +5869,7 @@ mod tests {
             state.on_key(key(KeyCode::Enter)),
             Some(Action::Send(Command::Steer {
                 id: "g1".into(),
+                attachment_ids: Vec::new(),
                 text: "aX\nY!b".into()
             }))
         );
@@ -5707,6 +5883,7 @@ mod tests {
         assert_eq!(
             state.session,
             Session {
+                settled_turns: None,
                 workspace_name: "app".into(),
                 model: "m".into(),
                 mode: "auto".into(),
@@ -5842,6 +6019,7 @@ mod tests {
             state.on_key(key(KeyCode::Enter)),
             Some(Action::Send(Command::Steer {
                 id: "g1".into(),
+                attachment_ids: Vec::new(),
                 text: "work".into()
             }))
         );
@@ -5885,6 +6063,7 @@ mod tests {
             state.on_key(key(KeyCode::Enter)),
             Some(Action::Send(Command::Steer {
                 id: "g1".into(),
+                attachment_ids: Vec::new(),
                 text: "again".into()
             }))
         );
