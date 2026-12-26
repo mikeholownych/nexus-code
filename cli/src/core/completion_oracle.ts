@@ -34,7 +34,8 @@ export function isUnattendedOperatorVerifier(agent: any, command: string): boole
 /**
  * `askHeadless`: with no operator present, record the decision as a NEEDS_INPUT question (VC-9) instead of only
  * refusing. The baseline captures pass false: they run before any change and a refusal there ends nothing.
- * `mustAsk`: a command rule or managed policy asks for this command in every approval mode.
+ * `mustAsk`: a command rule or managed policy asks for this command in every approval mode, so a front end's own
+ * "approve everything" state must not answer either.
  */
 export async function ensureVerifierApprovedImpl(this: any, command: string, confirmHandler?: ConfirmHandler, origin?: string, binding?: string, askHeadless = true, mustAsk = false): Promise<boolean> {
   const isTrusted = isWorkspaceTrusted(this.config.workspace, this.isReadOnly());
@@ -82,7 +83,7 @@ export async function ensureVerifierApprovedImpl(this: any, command: string, con
     script: desc?.script,
     detail: origin ? `${origin}${desc?.evidence ? `\n${desc.evidence}` : ""}` : desc?.evidence,
     digest,
-  });
+  }, undefined, mustAsk ? { requireOperatorDecision: true } : undefined);
 
   if (approved) {
     this.approvedVerifiers.add(cacheKey);

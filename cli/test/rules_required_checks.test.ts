@@ -149,7 +149,7 @@ const READ: Reply = { kind: "tools", calls: [{ name: "read_file", args: { path: 
 const EDIT = (content: string): Reply => ({ kind: "tools", calls: [{ name: "write_file", args: { path: "src/api/a.js", content, overwrite: true } }] });
 const DONE: Reply = { kind: "tools", calls: [{ name: "task_completed", args: { summary: "done" } }] };
 
-async function complete(script: Reply[], options: { files?: Record<string, string>; config?: Record<string, unknown>; commandRules?: unknown[]; confirm?: (tool: string, args: any) => Promise<boolean> } = {}) {
+async function complete(script: Reply[], options: { files?: Record<string, string>; config?: Record<string, unknown>; commandRules?: unknown[]; confirm?: (tool: string, args: any, signal?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => Promise<boolean> } = {}) {
   const previousHome = process.env.HOME;
   const home = tempDir("nexus-rule-home-");
   process.env.HOME = home;
@@ -275,6 +275,13 @@ test("the operator's command rules apply to rule checks in every approval mode",
   const prompted = await complete([READ, EDIT("good\n"), DONE], { commandRules: commandRule("prompt"), confirm });
   assert.deepEqual(asked, ["node check-api.mjs"], "a full-access run still asks");
   assert.equal(prompted.evidence?.ruleChecks?.status, "PASSED");
+
+  // The terminal in auto mode and the TUI after "always" answer yes themselves unless the operator must decide; this operator declines.
+  const autoApproving = async (tool: string, _args: any, _signal?: AbortSignal, options?: { requireOperatorDecision?: boolean }) => tool !== "verifier" || options?.requireOperatorDecision !== true;
+  const declined = await complete([READ, EDIT("good\n"), DONE], { commandRules: commandRule("prompt"), confirm: autoApproving });
+  assert.equal(declined.evidence?.ruleChecks?.reason, "RULE_CHECK_UNAPPROVED", "a front end that approves everything does not answer for the operator");
+  const ordinary = await complete([READ, EDIT("good\n"), DONE], { config: { approvalMode: "review", fullAccess: false }, confirm: autoApproving });
+  assert.equal(ordinary.evidence?.ruleChecks?.status, "PASSED", "a check no command rule covers still accepts the front end's own approval");
 
   const unattended = await complete([READ, EDIT("good\n"), DONE], { commandRules: commandRule("prompt") });
   assert.equal(unattended.evidence?.ruleChecks?.reason, "RULE_CHECK_UNAPPROVED", "with nobody to ask it does not run");
