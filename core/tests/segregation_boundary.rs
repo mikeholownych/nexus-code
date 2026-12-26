@@ -36,10 +36,7 @@ fn test_core_segregation_boundary_and_fault_isolation() {
         .output()
         .expect("Failed to execute harness-core");
 
-    assert!(
-        output_safe.status.success(),
-        "Safe read_file should succeed"
-    );
+    assert!(output_safe.status.success(), "Safe read_file should succeed");
     let safe_stdout = String::from_utf8_lossy(&output_safe.stdout);
     assert!(
         safe_stdout.contains("SAFE_WORKSPACE_DATA"),
@@ -86,8 +83,7 @@ fn test_core_segregation_boundary_and_fault_isolation() {
     );
     let malformed_err = String::from_utf8_lossy(&output_malformed.stderr);
     assert!(
-        malformed_err.to_lowercase().contains("error")
-            || malformed_err.contains("Could not parse JSON"),
+        malformed_err.to_lowercase().contains("error") || malformed_err.contains("Could not parse JSON"),
         "Must report structured argument parse error without crash"
     );
 

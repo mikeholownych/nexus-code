@@ -32,10 +32,9 @@ static RUST: Lang = Lang {
     block_comment: C_LIKE_COMMENT,
     quotes: &['"', '\''],
     keywords: &[
-        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum",
-        "extern", "false", "fn", "for", "if", "impl", "in", "let", "loop", "match", "mod", "move",
-        "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
-        "true", "type", "unsafe", "use", "where", "while",
+        "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn",
+        "for", "if", "impl", "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self",
+        "static", "struct", "super", "trait", "true", "type", "unsafe", "use", "where", "while",
     ],
     types: true,
     strict_single_quote: true,
@@ -46,61 +45,11 @@ static TYPESCRIPT: Lang = Lang {
     block_comment: C_LIKE_COMMENT,
     quotes: &['"', '\'', '`'],
     keywords: &[
-        "abstract",
-        "as",
-        "async",
-        "await",
-        "break",
-        "case",
-        "catch",
-        "class",
-        "const",
-        "continue",
-        "debugger",
-        "declare",
-        "default",
-        "delete",
-        "do",
-        "else",
-        "enum",
-        "export",
-        "extends",
-        "false",
-        "finally",
-        "for",
-        "from",
-        "function",
-        "get",
-        "if",
-        "implements",
-        "import",
-        "in",
-        "instanceof",
-        "interface",
-        "let",
-        "new",
-        "null",
-        "of",
-        "private",
-        "protected",
-        "public",
-        "readonly",
-        "return",
-        "set",
-        "static",
-        "super",
-        "switch",
-        "this",
-        "throw",
-        "true",
-        "try",
-        "type",
-        "typeof",
-        "undefined",
-        "var",
-        "void",
-        "while",
-        "yield",
+        "abstract", "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "debugger",
+        "declare", "default", "delete", "do", "else", "enum", "export", "extends", "false", "finally", "for", "from",
+        "function", "get", "if", "implements", "import", "in", "instanceof", "interface", "let", "new", "null", "of",
+        "private", "protected", "public", "readonly", "return", "set", "static", "super", "switch", "this", "throw",
+        "true", "try", "type", "typeof", "undefined", "var", "void", "while", "yield",
     ],
     types: true,
     strict_single_quote: false,
@@ -111,10 +60,9 @@ static PYTHON: Lang = Lang {
     block_comment: None,
     quotes: &['"', '\''],
     keywords: &[
-        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class",
-        "continue", "def", "del", "elif", "else", "except", "finally", "for", "from", "global",
-        "if", "import", "in", "is", "lambda", "match", "nonlocal", "not", "or", "pass", "raise",
-        "return", "self", "try", "while", "with", "yield",
+        "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del",
+        "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "match",
+        "nonlocal", "not", "or", "pass", "raise", "return", "self", "try", "while", "with", "yield",
     ],
     types: true,
     strict_single_quote: false,
@@ -125,34 +73,9 @@ static GO: Lang = Lang {
     block_comment: C_LIKE_COMMENT,
     quotes: &['"', '`', '\''],
     keywords: &[
-        "break",
-        "case",
-        "chan",
-        "const",
-        "continue",
-        "default",
-        "defer",
-        "else",
-        "fallthrough",
-        "false",
-        "for",
-        "func",
-        "go",
-        "goto",
-        "if",
-        "import",
-        "interface",
-        "map",
-        "nil",
-        "package",
-        "range",
-        "return",
-        "select",
-        "struct",
-        "switch",
-        "true",
-        "type",
-        "var",
+        "break", "case", "chan", "const", "continue", "default", "defer", "else", "fallthrough", "false", "for", "func",
+        "go", "goto", "if", "import", "interface", "map", "nil", "package", "range", "return", "select", "struct",
+        "switch", "true", "type", "var",
     ],
     types: true,
     strict_single_quote: false,
@@ -163,8 +86,8 @@ static SHELL: Lang = Lang {
     block_comment: None,
     quotes: &['"', '\''],
     keywords: &[
-        "case", "do", "done", "elif", "else", "esac", "exit", "export", "fi", "for", "function",
-        "if", "in", "local", "readonly", "return", "set", "then", "until", "while",
+        "case", "do", "done", "elif", "else", "esac", "exit", "export", "fi", "for", "function", "if", "in", "local",
+        "readonly", "return", "set", "then", "until", "while",
     ],
     types: false,
     strict_single_quote: false,
@@ -175,62 +98,11 @@ static C_FAMILY: Lang = Lang {
     block_comment: C_LIKE_COMMENT,
     quotes: &['"', '\''],
     keywords: &[
-        "auto",
-        "bool",
-        "break",
-        "case",
-        "char",
-        "class",
-        "const",
-        "continue",
-        "default",
-        "do",
-        "double",
-        "else",
-        "enum",
-        "extends",
-        "extern",
-        "false",
-        "final",
-        "float",
-        "for",
-        "fun",
-        "if",
-        "implements",
-        "import",
-        "int",
-        "interface",
-        "long",
-        "namespace",
-        "new",
-        "null",
-        "nullptr",
-        "package",
-        "private",
-        "protected",
-        "public",
-        "return",
-        "short",
-        "signed",
-        "sizeof",
-        "static",
-        "struct",
-        "switch",
-        "template",
-        "this",
-        "throw",
-        "true",
-        "try",
-        "typedef",
-        "union",
-        "unsigned",
-        "using",
-        "val",
-        "var",
-        "virtual",
-        "void",
-        "volatile",
-        "while",
+        "auto", "bool", "break", "case", "char", "class", "const", "continue", "default", "do", "double", "else",
+        "enum", "extends", "extern", "false", "final", "float", "for", "fun", "if", "implements", "import", "int",
+        "interface", "long", "namespace", "new", "null", "nullptr", "package", "private", "protected", "public",
+        "return", "short", "signed", "sizeof", "static", "struct", "switch", "template", "this", "throw", "true",
+        "try", "typedef", "union", "unsigned", "using", "val", "var", "virtual", "void", "volatile", "while",
     ],
     types: true,
     strict_single_quote: false,
@@ -257,24 +129,17 @@ static JSON: Lang = Lang {
 /// The language for a path, by extension; `None` leaves the content plain.
 pub fn lang_for(path: &str) -> Option<&'static Lang> {
     let name = path.rsplit('/').next().unwrap_or(path);
-    if matches!(
-        name,
-        "Makefile" | "Dockerfile" | ".bashrc" | ".zshrc" | ".profile"
-    ) {
+    if matches!(name, "Makefile" | "Dockerfile" | ".bashrc" | ".zshrc" | ".profile") {
         return Some(&SHELL);
     }
-    let ext = name
-        .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())?;
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase())?;
     Some(match ext.as_str() {
         "rs" => &RUST,
         "ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs" | "mts" | "cts" => &TYPESCRIPT,
         "py" | "pyi" => &PYTHON,
         "go" => &GO,
         "sh" | "bash" | "zsh" => &SHELL,
-        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "java" | "kt" | "kts" | "cs" | "swift" => {
-            &C_FAMILY
-        }
+        "c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "java" | "kt" | "kts" | "cs" | "swift" => &C_FAMILY,
         "toml" | "yaml" | "yml" | "ini" | "cfg" | "conf" | "env" => &DATA,
         "json" | "jsonc" => &JSON,
         _ => return None,
@@ -302,9 +167,7 @@ pub fn highlight(lang: &Lang, text: &str) -> Vec<(usize, usize, Token)> {
         }
     };
     let trimmed = text.trim_start();
-    if lang.block_comment.is_some()
-        && (trimmed.starts_with("* ") || trimmed == "*" || trimmed.starts_with("*/"))
-    {
+    if lang.block_comment.is_some() && (trimmed.starts_with("* ") || trimmed == "*" || trimmed.starts_with("*/")) {
         push(0, text.len(), Token::Comment);
         return out;
     }
@@ -326,9 +189,7 @@ pub fn highlight(lang: &Lang, text: &str) -> Vec<(usize, usize, Token)> {
         if let Some((open, close)) = lang.block_comment
             && rest.starts_with(open)
         {
-            let end = rest[open.len()..]
-                .find(close)
-                .map_or(text.len(), |at| start + open.len() + at + close.len());
+            let end = rest[open.len()..].find(close).map_or(text.len(), |at| start + open.len() + at + close.len());
             push(start, end, Token::Comment);
             while i < chars.len() && byte(i) < end {
                 i += 1;
@@ -367,9 +228,7 @@ pub fn highlight(lang: &Lang, text: &str) -> Vec<(usize, usize, Token)> {
         }
         if c.is_ascii_digit() && !(i > 0 && at(i - 1).is_some_and(ident_char)) {
             let mut j = i + 1;
-            while j < chars.len()
-                && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '_' || chars[j].1 == '.')
-            {
+            while j < chars.len() && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '_' || chars[j].1 == '.') {
                 j += 1;
             }
             push(start, byte(j), Token::Number);
@@ -423,22 +282,14 @@ mod tests {
                 ("// note".into(), Token::Comment),
             ]
         );
-        assert_eq!(
-            classes("x.py", "def f(): return 'it''s'  # c")[0],
-            ("def".into(), Token::Keyword)
-        );
+        assert_eq!(classes("x.py", "def f(): return 'it''s'  # c")[0], ("def".into(), Token::Keyword));
     }
 
     #[test]
     fn rust_lifetimes_stay_plain_and_char_literals_are_strings() {
         let found = classes("lib.rs", "fn f<'a>(x: &'a str) -> char { 'x' }");
         assert!(found.contains(&("'x'".into(), Token::Str)));
-        assert!(
-            !found
-                .iter()
-                .any(|(text, t)| *t == Token::Str && text.contains("'a")),
-            "{found:?}"
-        );
+        assert!(!found.iter().any(|(text, t)| *t == Token::Str && text.contains("'a")), "{found:?}");
     }
 
     #[test]
@@ -454,14 +305,7 @@ mod tests {
 
     #[test]
     fn doc_comment_continuations_and_shell_hash_boundaries() {
-        assert_eq!(
-            classes("a.rs", "   * continued doc"),
-            vec![("   * continued doc".into(), Token::Comment)]
-        );
-        assert!(
-            classes("run.sh", "echo $# args")
-                .iter()
-                .all(|(_, t)| *t != Token::Comment)
-        );
+        assert_eq!(classes("a.rs", "   * continued doc"), vec![("   * continued doc".into(), Token::Comment)]);
+        assert!(classes("run.sh", "echo $# args").iter().all(|(_, t)| *t != Token::Comment));
     }
 }

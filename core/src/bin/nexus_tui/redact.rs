@@ -90,9 +90,7 @@ mod tests {
         );
         assert_eq!(
             // Built at runtime so the repository secret scanner does not flag the fixture.
-            redactor
-                .line(&format!("key sk-{} leaked", "abcdefghijklmnop1234"))
-                .unwrap(),
+            redactor.line(&format!("key sk-{} leaked", "abcdefghijklmnop1234")).unwrap(),
             "key [REDACTED_KEY] leaked"
         );
         assert_eq!(
@@ -108,21 +106,15 @@ mod tests {
             "plain diagnostic"
         );
         assert_eq!(
-            redactor
-                .line("Authorization: Basic dXNlcjpwYXNzd29yZA==")
-                .unwrap(),
+            redactor.line("Authorization: Basic dXNlcjpwYXNzd29yZA==").unwrap(),
             "Authorization: Basic [REDACTED]"
         );
         assert_eq!(
-            redactor
-                .line("authorization=Token abcdefghijklmnop")
-                .unwrap(),
+            redactor.line("authorization=Token abcdefghijklmnop").unwrap(),
             "authorization=Token [REDACTED]"
         );
         assert_eq!(
-            redactor
-                .line(r#"{"authorization":"Basic dXNlcjpwYXNzd29yZA=="}"#)
-                .unwrap(),
+            redactor.line(r#"{"authorization":"Basic dXNlcjpwYXNzd29yZA=="}"#).unwrap(),
             r#"{"authorization":"Basic [REDACTED]"}"#
         );
     }
@@ -131,10 +123,8 @@ mod tests {
     /// this test or its TypeScript twin (cli/test/redaction_parity.test.ts).
     #[test]
     fn matches_the_shared_redaction_corpus() {
-        let corpus: serde_json::Value = serde_json::from_str(include_str!(
-            "../../../../cli/test/fixtures/redaction_corpus.json"
-        ))
-        .unwrap();
+        let corpus: serde_json::Value =
+            serde_json::from_str(include_str!("../../../../cli/test/fixtures/redaction_corpus.json")).unwrap();
         let mut checked = 0;
         for case in corpus["cases"].as_array().unwrap() {
             if case["multiline"].as_bool().unwrap_or(false) {
@@ -143,12 +133,7 @@ mod tests {
             // `⟦⟧` joins keep key-shaped literals out of the committed corpus.
             let input = case["input"].as_str().unwrap().replace("⟦⟧", "");
             let expected = case["expected"].as_str().unwrap();
-            assert_eq!(
-                apply_patterns(input.clone()),
-                expected,
-                "corpus case {:?}",
-                case["name"]
-            );
+            assert_eq!(apply_patterns(input.clone()), expected, "corpus case {:?}", case["name"]);
             checked += 1;
         }
         assert!(checked >= 10, "the corpus is read ({checked} cases)");

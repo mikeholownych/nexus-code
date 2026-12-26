@@ -3948,7 +3948,6 @@ fn quiet_block(
     out
 }
 
-/// Lines for one transcript entry. Entries that open with a blank separator drop it when they come first.
 /// Shown under transcript output that the sidecar cut at its limit.
 fn output_limit_notice() -> Line<'static> {
     Line::from(Span::styled(
@@ -3957,6 +3956,7 @@ fn output_limit_notice() -> Line<'static> {
     ))
 }
 
+/// Lines for one transcript entry. Entries that open with a blank separator drop it when they come first.
 fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
     let white = Style::default().fg(Color::Reset);
     let muted = Style::default().fg(MUTED);

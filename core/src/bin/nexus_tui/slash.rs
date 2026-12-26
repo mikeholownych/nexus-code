@@ -135,10 +135,7 @@ mod tests {
         assert_eq!(parse("/details"), Some(Invocation::Details));
         assert_eq!(parse("/model"), Some(Invocation::Models));
         assert_eq!(parse("/connect"), Some(Invocation::Connect));
-        assert_eq!(
-            parse("/model anthropic claude-x"),
-            Some(remote("model", "anthropic claude-x"))
-        );
+        assert_eq!(parse("/model anthropic claude-x"), Some(remote("model", "anthropic claude-x")));
         assert_eq!(parse("/receipt\nwhy did the verifier fail?"), None);
         assert_eq!(parse("/Diff"), Some(remote("diff", "")));
         assert_eq!(
@@ -193,11 +190,7 @@ mod tests {
         let commands = catalogue(&["receipt", "details", "diff"]);
         assert_eq!(names(matches(&commands, "/de")), vec!["details"]);
         assert_eq!(names(matches(&commands, "/receipt")), vec!["receipt"]);
-        assert_eq!(
-            parse("/details"),
-            Some(Invocation::Details),
-            "never sent to the sidecar as a command"
-        );
+        assert_eq!(parse("/details"), Some(Invocation::Details), "never sent to the sidecar as a command");
         assert_eq!(parse("/receipt"), Some(Invocation::Receipt));
     }
 
