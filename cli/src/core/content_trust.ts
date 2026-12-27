@@ -140,6 +140,8 @@ function write(storePath: string, entries: ExtensionTrustEntry[]): void {
 const LOCK_WAIT_MS = 30_000;
 /** A lock that names no holder is taken over once it is this old. */
 const LOCK_UNREADABLE_STALE_MS = 30_000;
+/** A lock names one process; anything longer is not a lock of ours. */
+const LOCK_LIMIT = 4096;
 
 /**
  * Runs `change` as the only writer of the store: every change is a read, a modification and an atomic replacement,
@@ -175,14 +177,16 @@ export function withStoreLock<T>(storePath: string, change: () => T, store = "th
 
 /**
  * Whether the lock file is one whose holder is gone. A holder is named by pid and kernel start time; where start times
- * cannot be read at all (no /proc), the lock is live while its pid is running. Age says nothing about a holder: one that
- * was suspended goes on with its change when it wakes. A pid given to another process since then keeps the lock, and
- * the waiter's error names the file.
+ * cannot be compared (no /proc, or a read that failed then or now), the lock is live while its pid is running, and a
+ * pid given to another process since then keeps it: the waiter's error names the file. Age says nothing about a holder:
+ * one that was suspended goes on with its change when it wakes.
  * `started` is how a pid's start time is read (tests).
  */
 export function lockIsStale(lock: string, started: (pid: number) => string | undefined = startedAt): boolean {
   try {
-    return staleHolder(fs.readFileSync(lock, "utf8"), Date.now() - fs.lstatSync(lock).mtimeMs, started);
+    // Only a small regular file is read: a pipe in its place would block the read, and with it the caller's deadline.
+    const content = readHardenedFile(lock, { maxBytes: LOCK_LIMIT })?.bytes.toString("utf8");
+    return content !== undefined && staleHolder(content, Date.now() - fs.lstatSync(lock).mtimeMs, started);
   } catch {
     return false;
   }
@@ -192,8 +196,8 @@ function staleHolder(content: string, ageMs: number, started: (pid: number) => s
   try {
     const holder = JSON.parse(content);
     if (Number.isInteger(holder?.pid) && holder.pid > 0 && typeof holder.started === "string") {
-      // This process's own start time is the probe: if even that cannot be read, no pid's can.
-      return started(process.pid) === undefined ? !processRunning(holder.pid) : started(holder.pid) !== holder.started;
+      const now = holder.started === "" ? undefined : started(holder.pid);
+      return now === undefined ? !processRunning(holder.pid) : now !== holder.started;
     }
   } catch {
     // not a lock of ours
@@ -246,14 +250,6 @@ function moveAside(file: string): boolean {
   return true;
 }
 
-const isStale = (file: string): boolean => {
-  try {
-    return staleHolder(fs.readFileSync(file, "utf8"), Date.now() - fs.lstatSync(file).mtimeMs, startedAt);
-  } catch {
-    return false;
-  }
-};
-
 /**
  * Removes a stale lock so that it can be taken, in a way two takers cannot both win. Judging a lock stale and
  * removing it are two steps, and between them another taker may have removed it and a live holder taken its place;
@@ -262,20 +258,20 @@ const isStale = (file: string): boolean => {
  * that is moved aside. Returns whether a stale lock was removed; if not, the caller waits, up to its deadline.
  */
 function takeOverStaleLock(lock: string, store: string): boolean {
-  if (!isStale(lock)) return false;
+  if (!lockIsStale(lock)) return false;
   const guard = `${lock}.takeover`;
   if (!createHeld(guard)) {
     // Do not reap a stale guard by pathname. Two processes can both judge it stale; after one moves it, the other
     // can move a replacement guard belonging to the new taker. Without an OS compare-and-swap primitive, the safe
     // response is to stop and require an operator to inspect the narrowly scoped recovery guard.
-    if (isStale(guard)) {
+    if (lockIsStale(guard)) {
       throw new Error(`${store} has an abandoned stale-lock recovery guard (${guard}); inspect that no process is recovering the store, then remove the guard before retrying`);
     }
     // The taker that holds the guard is about to free the lock: wait for it like for any holder.
     return false;
   }
   try {
-    if (!isStale(lock)) return false;
+    if (!lockIsStale(lock)) return false;
     return moveAside(lock);
   } finally {
     try {

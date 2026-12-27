@@ -382,6 +382,10 @@ test("a lock whose holder cannot be identified is live while it is young; a dead
   const old = new Date(Date.now() - 31_000);
   fs.utimesSync(lock, old, old);
   assert.equal(lockIsStale(lock, blind), false, "a holder that is still running keeps its lock, however long it takes");
+  // The same where one start time could not be read: that says nothing about a holder that is running.
+  assert.equal(lockIsStale(lock), false, "a running holder that could not record its start time");
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.ppid, started: "1" }));
+  assert.equal(lockIsStale(lock, (pid) => (pid === process.pid ? "1" : undefined)), false, "a running holder whose start time cannot be read now");
   // Content that names no holder: only age decides.
   fs.writeFileSync(lock, "");
   assert.equal(lockIsStale(lock), false);

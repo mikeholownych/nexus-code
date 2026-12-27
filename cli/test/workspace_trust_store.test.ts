@@ -135,6 +135,22 @@ test("a lock left by a process that is gone does not block a change", () => with
   assert.deepEqual(fs.readdirSync(path.dirname(store)), ["trusted_workspaces.json"], "no lock is left behind");
 }));
 
+test("a lock that is not a regular file is reported after the wait, not read for ever", { skip: process.platform === "win32" && "no named pipes in directories" }, () => withHome((home, folder) => {
+  const store = getTrustStorePath();
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  const pipe = path.join(home, "pipe");
+  const makePipe = (file: string) => assert.equal(spawnSync("mkfifo", [file]).status, 0);
+  makePipe(pipe);
+  for (const plant of [makePipe, (lock: string) => fs.symlinkSync(pipe, lock)]) {
+    plant(`${store}.lock`);
+    const run = trustWithoutPatience(home, folder("a"));
+    assert.equal(run.signal, null, "it must not hang");
+    assert.match(run.stderr, LOCKED);
+    assert.deepEqual(fs.readdirSync(path.dirname(store)), [`${path.basename(store)}.lock`], "nothing was changed or left behind");
+    fs.unlinkSync(`${store}.lock`);
+  }
+}));
+
 test("a dead process's lock that cannot be removed is reported after the wait, not retried for ever", () => withHome((home, folder) => {
   const store = getTrustStorePath();
   const lock = `${store}.lock`;
@@ -176,6 +192,25 @@ for (const [what, content] of [
   }));
 }
 
+test("a list that is a named pipe is reported, not waited for", { skip: process.platform === "win32" && "no named pipes in directories" }, () => withHome((home, folder) => {
+  const store = getTrustStorePath();
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  assert.equal(spawnSync("mkfifo", [store]).status, 0);
+  const run = trustWithoutPatience(home, folder("a"));
+  assert.equal(run.signal, null, "it must not hang");
+  assert.match(run.stderr, /trusted_workspaces\.json cannot be used \(it is not a regular file\)/);
+  assert.deepEqual(fs.readdirSync(path.dirname(store)), [path.basename(store)], "no lock is left behind");
+}));
+
+test("a list that is a link to a file elsewhere is read", () => withHome((home, folder) => {
+  const store = getTrustStorePath();
+  const dir = folder("a");
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  fs.writeFileSync(path.join(home, "list.json"), JSON.stringify({ trustedPaths: [dir] }));
+  fs.symlinkSync(path.join(home, "list.json"), store);
+  assert.deepEqual(listTrustedWorkspaces(), [dir]);
+}));
+
 test("the older list form, a plain array, is still read and keeps its entries", () => withHome((_home, folder) => {
   const store = getTrustStorePath();
   const [first, second] = [folder("a"), folder("b")];
@@ -183,6 +218,19 @@ test("the older list form, a plain array, is still read and keeps its entries", 
   fs.writeFileSync(store, JSON.stringify([first]));
   setWorkspaceTrusted(second, true);
   assert.deepEqual(listTrustedWorkspaces(), [first, second]);
+}));
+
+test("nexus trust says that a folder is trusted when only its project policy could not be approved", () => withHome((home, folder) => {
+  const dir = folder("a");
+  fs.writeFileSync(path.join(dir, ".nexus-security.json"), "{}");
+  // A directory in place of the approvals: they can be neither read nor replaced.
+  fs.mkdirSync(path.join(home, ".config", "nexus", "policy_trust.json"), { recursive: true });
+  const run = spawnSync(process.execPath, ["--import", "tsx", "src/index.ts", "trust", dir], { cwd: cli, env: { ...process.env, HOME: home }, encoding: "utf8" });
+  assert.equal(run.status, 0, run.stderr);
+  assert.match(run.stdout, /^Trusted: /);
+  assert.ok(run.stderr.includes(`${dir} is trusted, but its project policy was not recorded as approved (`), run.stderr);
+  assert.match(run.stderr, /its relaxations stay off\. Fix the cause, then run `nexus trust` for the folder again/);
+  assert.deepEqual(listTrustedWorkspaces(), [dir]);
 }));
 
 test("nexus trust says what is wrong with the list, without a stack trace, and exits 1", () => withHome((home, folder) => {

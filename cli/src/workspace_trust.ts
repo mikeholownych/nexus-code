@@ -106,11 +106,17 @@ export function listTrustedWorkspaces(): string[] {
   const storePath = getTrustStorePath();
   const unusable = (why: string) => new Error(`the trusted-workspaces list ${storePath} cannot be used (${why}), so no folder in it is trusted. Fix or remove the file, then try again.`);
   let raw: unknown;
+  let fd: number | undefined;
   try {
-    raw = JSON.parse(fs.readFileSync(storePath, "utf8"));
+    // Opened without blocking, and only a regular file is read: a pipe here would hold up every start of Nexus.
+    fd = fs.openSync(storePath, fs.constants.O_RDONLY | (fs.constants.O_NONBLOCK ?? 0));
+    if (!fs.fstatSync(fd).isFile()) throw new Error("it is not a regular file");
+    raw = JSON.parse(fs.readFileSync(fd, "utf8"));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
     throw unusable(error instanceof SyntaxError ? "it is not valid JSON" : (error as Error).message);
+  } finally {
+    if (fd !== undefined) fs.closeSync(fd);
   }
   const list = Array.isArray(raw) ? raw : (raw as { trustedPaths?: unknown } | null)?.trustedPaths;
   if (!Array.isArray(list)) throw unusable("it holds no list of trusted folders");
@@ -136,7 +142,7 @@ export function setWorkspaceTrusted(workspace: string, trusted: boolean): string
       try {
         processPolicyHost().approveProjectPolicy(realWs, new Date().toISOString());
       } catch (error) {
-        emitPolicyNotice(`nexus: the project policy of ${realWs} was not recorded as approved (${error instanceof ManagedPolicyError ? "managed policy error" : (error as Error).message}); its relaxations stay off.`);
+        emitPolicyNotice(`nexus: ${realWs} is trusted, but its project policy was not recorded as approved (${error instanceof ManagedPolicyError ? "managed policy error" : (error as Error).message}); its relaxations stay off. Fix the cause, then run \`nexus trust\` for the folder again.`);
       }
     }
     return realWs;

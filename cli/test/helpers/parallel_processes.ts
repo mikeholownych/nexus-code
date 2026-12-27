@@ -49,8 +49,11 @@ function startWorker<T>(home: string, source: string): Worker<T> {
   return { child, ready, closed, apply: (changes) => void child.send(changes as unknown as object) };
 }
 
+/** A process ended by a signal has no exit code. */
+const ended = ({ child }: Worker<never>) => child.exitCode !== null || child.signalCode !== null;
+
 const stop = <T>(workers: Worker<T>[]) => {
-  for (const { child } of workers) if (child.exitCode === null) child.kill("SIGKILL");
+  for (const worker of workers) if (!ended(worker)) worker.child.kill("SIGKILL");
 };
 
 /**
@@ -107,11 +110,11 @@ export async function whileHeldBeforeWriting<T>(home: string, source: string, st
     await Promise.all([first.ready, second.ready]);
     first.apply([held]);
     while (!fs.existsSync(reached)) {
-      assert.equal(first.child.exitCode, null, "the first process ended without writing the store");
+      assert.ok(!ended(first), "the first process ended without writing the store");
       await delay(5);
     }
     second.apply([meanwhile]);
-    for (const limit = Date.now() + MEET_LIMIT_MS; second.child.exitCode === null && !fs.existsSync(met);) {
+    for (const limit = Date.now() + MEET_LIMIT_MS; !ended(second) && !fs.existsSync(met);) {
       assert.ok(Date.now() < limit, "the second process neither made its change nor met the first's lock");
       await delay(5);
     }
