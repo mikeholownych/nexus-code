@@ -358,7 +358,7 @@ test("embedded installer validator rejects invalid compatibility metadata", () =
 const APPARMOR_STEPS = bubblewrapHelp({ installed: true, apparmorRestricted: true, usernsError: "Operation not permitted", osRelease: "ID=ubuntu\n" }).steps;
 
 /** The installer's sandbox step alone, with stand-in system commands. `answer` types into a pseudo-terminal; without it there is none. */
-function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean; profileAppears?: string; noTimeoutTool?: boolean; installFails?: boolean; writableBwrap?: boolean }) {
+function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean; profileAppears?: string; noTimeoutTool?: boolean; noAptGet?: boolean; installFails?: boolean; writableBwrap?: boolean }) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox step-"));
   // Printed commands name this path unquoted, as they do for the real one, so it holds no space.
   const etc = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-etc-"));
@@ -390,6 +390,7 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
       .replaceAll("-type f -user 0 ", "-type f ")
       .replaceAll("timeout -k 2 10 ", "timeout -k 1 1 ")
       .replaceAll("command -v timeout", options.noTimeoutTool ? "command -v no-such-tool" : "command -v timeout")
+      .replaceAll("command -v apt-get", options.noAptGet ? "command -v no-such-tool" : "command -v apt-get")
       .replaceAll("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", `'${base}/restrict'`)
       .replaceAll("/etc/apparmor.d/bwrap-userns-restrict", profile)
       .replaceAll("/etc/apparmor.d/.bwrap-userns-restrict.new", prepared);
@@ -489,6 +490,15 @@ test("installer says nothing about AppArmor unless AppArmor is the likely cause"
     assert.deepEqual([run.apt, run.commands], [[], []]);
     assert.doesNotMatch(run.output, /AppArmor/, JSON.stringify(options));
   }
+});
+
+test("without apt-get the installer says what to do about AppArmor, as doctor does, and changes nothing", { skip: process.platform !== "linux" }, () => {
+  const [step] = bubblewrapHelp({ installed: true, apparmorRestricted: true, usernsError: "Operation not permitted", osRelease: "ID=debian-like\n" }).steps;
+  const run = sandboxStep({ answer: "y", bwrap: "blocked", noAptGet: true });
+  assert.equal(run.status, 0, run.output);
+  assert.ok(run.output.includes(`note: ${step}`), run.output);
+  assert.doesNotMatch(run.output, /\[y\/N\]/);
+  assert.deepEqual([run.apt, run.commands, run.profile], [[], [], undefined]);
 });
 
 test("a Bubblewrap that never answers does not hold up the installer", { skip: process.platform !== "linux" }, () => {

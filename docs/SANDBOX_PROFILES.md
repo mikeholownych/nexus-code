@@ -25,7 +25,7 @@ sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 
 The `sed` line adds a flag that newer Ubuntu releases already ship. Without it, Ubuntu 24.04's profile stops programs under `bwrap`, including some Flatpak apps, from saving files in one common way ([Launchpad 2072811](https://bugs.launchpad.net/ubuntu/noble/+source/apparmor/+bug/2072811)).
 
-The installer checks for this and offers to run these commands. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
+The installer checks whether AppArmor stops `bwrap` from creating a sandbox and, if so, offers to run these commands. It does not test saving files, or look for that flag in a profile that is already there. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
 
 This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To undo the steps, unload the profile, unless it was already loaded before you ran them:
 

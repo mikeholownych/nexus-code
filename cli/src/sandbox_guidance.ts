@@ -86,7 +86,7 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
       // for one that appears while these steps run (some versions of `mv` call that a failure, hence the `test`).
       // install.sh offers the same steps.
       steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : !install?.includes("apt-get") ? [
-        "Load an AppArmor profile that lets `bwrap` create user namespaces. Your distribution's AppArmor documentation says how.",
+        "Load an AppArmor profile that lets bwrap create user namespaces. Your distribution's AppArmor documentation says how.",
       ] : [
         "sudo apt-get update &&",
         "sudo apt-get install -y apparmor-profiles &&",

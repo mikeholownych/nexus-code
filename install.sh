@@ -971,7 +971,9 @@ ${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-usern
 ${sandbox_as_root}sed -i '/mediate_deleted/!s/flags=(/flags=(mediate_deleted,/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
 { ${sandbox_as_root}mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict; } &&
 ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
-  else return 0
+  else
+    note "Load an AppArmor profile that lets bwrap create user namespaces. Your distribution's AppArmor documentation says how."
+    return 0
   fi
   printf '%s\n' "$sandbox_cmd" | sed 's/^/    /' >&2
   note "The profile applies to every program that uses Bubblewrap, such as Flatpak. Other programs stay restricted as they are now."
