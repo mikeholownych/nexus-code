@@ -8,6 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 const cli = path.resolve(import.meta.dirname, "..", "..");
 
 const LOAD_LIMIT_MS = 60_000;
+/** How long the second process has to finish its change or to meet the lock. Less than the 30 seconds it waits for one. */
+const MEET_LIMIT_MS = 20_000;
 
 interface Worker<T> {
   child: ChildProcess;
@@ -68,11 +70,12 @@ export async function inParallel<T>(home: string, source: string, work: T[][]): 
 
 /**
  * Makes two changes overlap, whatever the scheduler does: one process is held when it has read `store` and is about to
- * replace it, and the other makes its change meanwhile. The first goes on when the second has finished, or after a
- * second when the second is waiting for it, as it should. Without a lock the first then undoes the second's change.
+ * replace it, and the other makes its change meanwhile. The first goes on only when the second has finished its change
+ * or has found the first's lock, as it should; the test fails when it does neither. Without a lock the first then
+ * undoes the second's change.
  */
 export async function whileHeldBeforeWriting<T>(home: string, source: string, store: string, held: T, meanwhile: T): Promise<void> {
-  const [reached, go] = [path.join(home, "reached"), path.join(home, "go")];
+  const [reached, met, go] = ["reached", "met", "go"].map((name) => path.join(home, name));
   const holding = `
     import heldFs from "node:fs";
     import { syncBuiltinESMExports } from "node:module";
@@ -86,8 +89,20 @@ export async function whileHeldBeforeWriting<T>(home: string, source: string, st
     };
     syncBuiltinESMExports();
   `;
+  const reporting = `
+    import seenFs from "node:fs";
+    import { dirname } from "node:path";
+    import { syncBuiltinESMExports } from "node:module";
+    const exists = seenFs.existsSync;
+    seenFs.existsSync = (file) => {
+      const there = exists(file);
+      if (there && String(file).endsWith(".lock") && dirname(String(file)) === ${JSON.stringify(path.dirname(store))}) seenFs.writeFileSync(${JSON.stringify(met)}, "");
+      return there;
+    };
+    syncBuiltinESMExports();
+  `;
   const first = startWorker<T>(home, holding + source);
-  const second = startWorker<T>(home, source);
+  const second = startWorker<T>(home, reporting + source);
   try {
     await Promise.all([first.ready, second.ready]);
     first.apply([held]);
@@ -96,7 +111,10 @@ export async function whileHeldBeforeWriting<T>(home: string, source: string, st
       await delay(5);
     }
     second.apply([meanwhile]);
-    await Promise.race([second.closed, delay(1_000)]);
+    for (const limit = Date.now() + MEET_LIMIT_MS; second.child.exitCode === null && !fs.existsSync(met);) {
+      assert.ok(Date.now() < limit, "the second process neither made its change nor met the first's lock");
+      await delay(5);
+    }
     fs.writeFileSync(go, "");
     await Promise.all([first.closed, second.closed]);
   } finally {
