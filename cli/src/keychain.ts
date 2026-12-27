@@ -103,6 +103,7 @@ export function setConfigEnvRemoveFailureForTests(hook: (() => void) | undefined
 /** Override platform/runner detection in unit tests; pass undefined to restore live defaults. */
 export function setKeychainEnvironmentForTests(override: KeychainEnvironment | undefined): void {
   testEnvironmentOverride = override;
+  if (!override) notices.clear();
 }
 
 /** Return the active keychain override when tests have installed one. */
@@ -565,6 +566,13 @@ export function removeConfigEnvSecret(
   return true;
 }
 
+/** Why storeApiKey changed nothing: config.env and the keychain are as they were before the call. */
+class ApiKeyStoreError extends Error {
+  constructor(message: string, readonly failure: "lookup-failed" | "refused" | "rolled-back") {
+    super(message);
+  }
+}
+
 export function storeApiKey(
   envVar: string,
   value: string,
@@ -579,7 +587,7 @@ export function storeApiKey(
   const previousConfig = readRegularConfigEnv(configFile, resolved.home);
   const previousKeychain = getKeychainSecret(account, resolved);
   if (previousKeychain.status === "error") {
-    throw new Error(`Could not safely update the OS keychain credential: ${previousKeychain.error ?? previousKeychain.reason}.`);
+    throw new ApiKeyStoreError(`Could not safely update the OS keychain credential: ${previousKeychain.error ?? previousKeychain.reason}.`, "lookup-failed");
   }
   const write = setKeychainSecret(account, secret, { ...resolved, label: `Nexus Code ${key}` });
   if (write.stored) {
@@ -604,12 +612,12 @@ export function storeApiKey(
       } catch (rollbackError) {
         throw new AggregateError([cleanupError, rollbackError], "Plaintext cleanup failed and the prior API-key state could not be restored.");
       }
-      throw new Error("Could not remove the old plaintext fallback; the keychain update was rolled back.");
+      throw new ApiKeyStoreError("Could not remove the old plaintext fallback; the keychain update was rolled back.", "rolled-back");
     }
     return { storage: "keychain", backend: write.backend, account: write.account, service: write.service };
   }
   if (write.reason === "locked-or-error") {
-    throw new Error(`Could not store API key in the available OS keychain: ${write.error ?? write.reason}.`);
+    throw new ApiKeyStoreError(`Could not store API key in the available OS keychain: ${write.error ?? write.reason}.`, "refused");
   }
   const file = writeConfigEnvSecrets({ [key]: secret, [fallbackMarker]: "1" }, resolved.home);
   return { storage: "config.env", file, fallbackReason: write.reason };
@@ -638,22 +646,37 @@ function restoreApiKeyKeychain(account: string, previous: KeychainReadResult, op
 
 const notices = new Map<string, string>();
 
-/** Why the keychain is in the way of an API key, for the last read of each variable. Never contains a key. */
-export function keychainNotices(): string[] {
-  return [...notices.values()];
+/** What went wrong with the stored key for `envVar` when it was last read, if anything did. Never contains a key. */
+export function keychainNotice(envVar: string): string | undefined {
+  return notices.get(envVar);
 }
 
+const UNLOCK_ADVICE = "Unlock the keychain, or set NEXUS_DISABLE_KEYCHAIN=1 to use the copy in config.env.";
+
 /** Records a notice and prints it once: without it a locked keychain looks like a server rejecting the request. */
-function notice(envVar: string, problem: string): void {
-  const message = `${problem} Unlock the keychain, or set NEXUS_DISABLE_KEYCHAIN=1 to use the copy in config.env.`;
+function notice(envVar: string, message: string): void {
   if (notices.get(envVar) === message) return;
   notices.set(envVar, message);
   process.stderr.write(`nexus: ${message}\n`);
 }
 
-/** The file copy, when the keychain did not take it over and nothing says it holds a different key. */
-function fromConfigEnv(envVar: string, value: string, file: string): ApiKeyReadResult {
-  notice(envVar, `The OS keychain did not accept ${envVar} (is it locked?), so it is being read from config.env.`);
+/** The keychain may hold a newer key than the file, so the file is not used. */
+function withheldUnreadable(envVar: string): undefined {
+  notice(envVar, `${envVar} was not sent: the OS keychain could not be read (is it locked?) and may hold a newer key than config.env. ${UNLOCK_ADVICE}`);
+}
+
+/** After a failed move into the keychain: the file copy, unless another key may be the right one. */
+function afterFailedMove(envVar: string, value: string, file: string, markedFallback: boolean, error: unknown): ApiKeyReadResult | undefined {
+  const failure = error instanceof ApiKeyStoreError ? error.failure : undefined;
+  if (failure === undefined) {
+    // The move stopped part way, so neither copy is known to be the right one.
+    notice(envVar, `${envVar} was not sent: moving it from config.env to the OS keychain failed part way. Save the key again, or set ${envVar} in the environment.`);
+    return undefined;
+  }
+  if (failure === "lookup-failed" && !markedFallback) return withheldUnreadable(envVar);
+  notice(envVar, failure === "rolled-back"
+    ? `${envVar} is still being read from config.env: it could not be moved to the OS keychain because config.env could not be updated. Make config.env and its directory writable.`
+    : `The OS keychain did not accept ${envVar} (is it locked?), so it is being read from config.env. ${UNLOCK_ADVICE}`);
   return { value, storage: "config.env", file };
 }
 
@@ -673,7 +696,10 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
   const fallback = fileValues[key]?.trim();
   if (markedFallback) {
     if (!fallback) return undefined;
-    if (!detectKeychainBackend(resolved).available) return { value: fallback, storage: "config.env", file };
+    if (!detectKeychainBackend(resolved).available) {
+      notices.delete(key);
+      return { value: fallback, storage: "config.env", file };
+    }
     try {
       // A fallback marker makes the file value authoritative over any orphaned keychain item.
       const stored = storeApiKey(key, fallback, resolved);
@@ -681,27 +707,26 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
       return stored.storage === "keychain"
         ? { value: fallback, storage: "keychain", backend: stored.backend }
         : { value: fallback, storage: "config.env", file: stored.file };
-    } catch {
-      return fromConfigEnv(key, fallback, file);
+    } catch (error) {
+      return afterFailedMove(key, fallback, file, true, error);
     }
   }
   const account = keychainAccountFor(resolved.home, key);
   const read = getKeychainSecret(account, resolved);
   if (read.status === "found" && read.value) {
-    notices.delete(key);
     if (fallback) {
       try {
         removeConfigEnvSecret(key, resolved.home);
       } catch {
+        notice(key, `${key} was not sent: it is in the OS keychain, but the old copy in config.env could not be removed. Make config.env and its directory writable, or remove that line.`);
         return undefined;
       }
     }
+    notices.delete(key);
     return { value: read.value, storage: "keychain", backend: read.backend };
   }
   if (read.status === "error") {
-    // The keychain may hold a newer key than the file, so the file is not used.
-    if (fallback) notice(key, `${key} was not sent: the OS keychain could not be read (is it locked?) and may hold a newer key than config.env.`);
-    return undefined;
+    return fallback ? withheldUnreadable(key) : undefined;
   }
   if (fallback) {
     if (read.status === "not_found") {
@@ -711,10 +736,11 @@ export function readApiKey(envVar: string, opts?: KeychainEnvironment): ApiKeyRe
         return stored.storage === "keychain"
           ? { value: fallback, storage: "keychain", backend: stored.backend }
           : { value: fallback, storage: "config.env", file: stored.file };
-      } catch {
-        return fromConfigEnv(key, fallback, file);
+      } catch (error) {
+        return afterFailedMove(key, fallback, file, false, error);
       }
     }
+    notices.delete(key);
     return { value: fallback, storage: "config.env", file };
   }
   return undefined;

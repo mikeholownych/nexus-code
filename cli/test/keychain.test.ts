@@ -13,7 +13,7 @@ import {
   getKeychainSecret,
   isKeychainDisabled,
   keychainAccountFor,
-  keychainNotices,
+  keychainNotice,
   readApiKey,
   readConfigEnvSecret,
   removeConfigEnvSecret,
@@ -659,7 +659,7 @@ describe("S-4 API key store with config.env fallback", () => {
 
     assert.deepEqual(readApiKey("OPENAI_API_KEY", options), { value: "sk-legacy-keychain-write-fails", storage: "config.env", file });
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-legacy-keychain-write-fails", "the only copy is kept");
-    const notice = keychainNotices().join("\n");
+    const notice = keychainNotice("OPENAI_API_KEY") ?? "";
     assert.match(notice, /OPENAI_API_KEY/);
     assert.match(notice, /keychain.*locked/i);
     assert.doesNotMatch(notice, /sk-legacy/, "a notice never carries the key");
@@ -675,7 +675,11 @@ describe("S-4 API key store with config.env fallback", () => {
     const read = readApiKey("OPENAI_API_KEY", { platform: "darwin", env: {}, home, hasExecutable: () => true, runner: mac.runner });
     assert.equal(read?.value, "sk-headless");
     assert.equal(read?.storage, "config.env");
-    assert.match(keychainNotices().join("\n"), /OPENAI_API_KEY/);
+    assert.match(keychainNotice("OPENAI_API_KEY") ?? "", /did not accept OPENAI_API_KEY/);
+
+    // The advice the notice gives works, and following it clears the notice.
+    assert.equal(readApiKey("OPENAI_API_KEY", { platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home })?.value, "sk-headless");
+    assert.equal(keychainNotice("OPENAI_API_KEY"), undefined);
   });
 
   test("says why a config.env key is withheld when the keychain cannot be read, and forgets it once it can", () => {
@@ -687,12 +691,71 @@ describe("S-4 API key store with config.env fallback", () => {
     mac.setFailure("get", { status: 36, stdout: "", stderr: "The keychain is locked." });
 
     assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
-    assert.match(keychainNotices().join("\n"), /OPENAI_API_KEY was not sent/);
-    assert.doesNotMatch(keychainNotices().join("\n"), /sk-maybe-stale/);
+    assert.match(keychainNotice("OPENAI_API_KEY") ?? "", /OPENAI_API_KEY was not sent/);
+    assert.doesNotMatch(keychainNotice("OPENAI_API_KEY") ?? "", /sk-maybe-stale/);
+    assert.equal(keychainNotice("ANTHROPIC_API_KEY"), undefined, "a notice belongs to one variable");
+
+    assert.equal(readApiKey("OPENAI_API_KEY", { ...options, env: { NEXUS_DISABLE_KEYCHAIN: "1" } })?.value, "sk-maybe-stale");
+    assert.equal(keychainNotice("OPENAI_API_KEY"), undefined, "disabling the keychain clears the notice");
+    assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
+    assert.ok(keychainNotice("OPENAI_API_KEY"));
 
     mac.clearFailure("get");
     assert.equal(readApiKey("OPENAI_API_KEY", options)?.value, "sk-maybe-stale");
-    assert.deepEqual(keychainNotices(), []);
+    assert.equal(keychainNotice("OPENAI_API_KEY"), undefined);
+  });
+
+  // The lookup said "not found", then the one storeApiKey repeats before it writes failed: the keychain may hold a newer key.
+  test("withholds an unmarked config.env key when the keychain stops answering before the move, but not a marked one", () => {
+    const run = (marked: boolean) => {
+      const home = makeTempHome();
+      CLEANUPS.push(home);
+      const mac = createFakeMacKeyring();
+      let lookups = 0;
+      const options: KeychainEnvironment = {
+        platform: "darwin", env: {}, home, hasExecutable: () => true,
+        runner: (input) => {
+          if (input.args[0] === "find-generic-password" && ++lookups > (marked ? 0 : 1)) return { status: 36, stdout: "", stderr: "The keychain is locked." };
+          return mac.runner(input);
+        },
+      };
+      if (marked) storeApiKey("OPENAI_API_KEY", "sk-in-the-file", { platform: "darwin", env: { NEXUS_DISABLE_KEYCHAIN: "1" }, home });
+      else writeConfigEnvSecret("OPENAI_API_KEY", "sk-in-the-file", home);
+      const read = readApiKey("OPENAI_API_KEY", options);
+      assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-in-the-file");
+      assert.equal(mac.entries.size, 0);
+      return read;
+    };
+    assert.equal(run(false), undefined);
+    assert.match(keychainNotice("OPENAI_API_KEY") ?? "", /OPENAI_API_KEY was not sent/);
+    assert.equal(run(true)?.value, "sk-in-the-file", "the marker says the file is the authority");
+  });
+
+  test("does not blame the keychain when config.env is what could not be updated", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const options: KeychainEnvironment = { platform: "darwin", env: {}, home, hasExecutable: () => true, runner: mac.runner };
+    const file = path.join(home, ".config/nexus/config.env");
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-kept-in-file", home);
+    setConfigEnvRemoveFailureForTests(() => { throw new Error("injected cleanup failure"); });
+
+    // Rolled back completely: the file still holds the key and the keychain holds nothing.
+    assert.deepEqual(readApiKey("OPENAI_API_KEY", options), { value: "sk-kept-in-file", storage: "config.env", file });
+    assert.equal(mac.entries.size, 0);
+    assert.match(keychainNotice("OPENAI_API_KEY") ?? "", /config\.env could not be updated/);
+    assert.doesNotMatch(keychainNotice("OPENAI_API_KEY") ?? "", /did not accept|Unlock/);
+
+    // The rollback failed as well: nothing says which copy is right, so no key is sent and the user is told.
+    mac.setFailure("delete", { status: 36, stdout: "", stderr: "The keychain is locked." });
+    assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
+    assert.match(keychainNotice("OPENAI_API_KEY") ?? "", /OPENAI_API_KEY was not sent.*part way/);
+    assert.doesNotMatch(keychainNotice("OPENAI_API_KEY") ?? "", /did not accept|sk-kept/);
+
+    // The keychain now holds the key, but the copy in config.env cannot be removed: still no key, and still said.
+    assert.equal(mac.entries.size, 1);
+    assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
+    assert.match(keychainNotice("OPENAI_API_KEY") ?? "", /OPENAI_API_KEY was not sent.*could not be removed/);
   });
 
   test("reads a marked file fallback without rewriting it when the OS keychain is unavailable", () => {

@@ -22,6 +22,10 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 - Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
 - Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
 
+### Stored API keys
+
+- Fixed: with a locked keyring, an API key in `config.env` was silently not sent. When the keyring refuses to take the key, Nexus now uses the copy in `config.env` and says so. When the keyring cannot be read and may hold a newer key, Nexus still sends none and says why, on stderr and in the error for a rejected request that lacked that key.
+
 ### Stopping a quiet reply
 
 - Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
