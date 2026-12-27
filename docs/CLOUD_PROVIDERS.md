@@ -37,6 +37,29 @@ Providers marked "yours" depend on an account, resource or region: set `NEXUS_<I
 `providers.json` replaces the catalog entry. Each entry has a recorded-fixture test (text, tool call, reasoning,
 truncation, error) against a local mock; none was exercised against the live service.
 
+## Finding a server on your network (`nexus connect`)
+
+`nexus connect` without a provider, and the first start of a session with nothing configured, look for a model server for
+at most half a second: first a gateway that announces itself on the local network (mDNS service `_nexus-llm._tcp`), then
+llama.cpp on port 8080 and Ollama on port 11434 of this computer. Nothing is looked for when a provider or endpoint is
+set, including by `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, or when `NEXUS_NO_AUTODETECT=1` is set at the first start.
+
+- **You are asked first.** Any device on a network can announce itself, so a server that was found is used only after a
+  yes. The question names the server, its address and its model, and says so when the connection is not encrypted. A server
+  without a manifest on this computer is offered in the usual list, or taken by `nexus connect`, which you started.
+- **Self-signed certificates.** For an address on the local network, Nexus shows the certificate's SHA-256 fingerprint and
+  asks whether to trust it. The answer is kept in `~/.config/nexus/known_hosts.json` (mode 0600), and only that
+  certificate is accepted from then on. Compare the fingerprint with the one on the server. If the server gets a new
+  certificate, Nexus refuses the connection until you remove its entry from that file. An expired certificate, or one of
+  a public address, is never offered for trust.
+- **What the server decides.** A gateway describes itself in `/.well-known/nexus-provider.json`: name, models, limits and
+  timeouts. Its address has to be on the server that sent it, and it cannot take the id of a provider in the tables above. The
+  variable it names for its key has to start with `HOMELAB_` and end with `_API_KEY`.
+- **Changes.** At the start of a session Nexus reads the description again and takes over models, limits and timeouts. A
+  new id or address needs `nexus connect`, which asks before a saved address or key goes to another server.
+
+The result is saved in `config.json` (`provider`) and `providers.json`; other settings in these files are kept.
+
 ## Your own providers (`~/.config/nexus/providers.json`)
 
 Any service that speaks one of the supported wire protocols can be declared without code. The file is read only from the

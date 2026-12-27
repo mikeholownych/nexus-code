@@ -17,6 +17,8 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Readable } from "node:stream";
 import * as tls from "node:tls";
+import { withStoreLock } from "../core/content_trust.js";
+import { writePrivateFile } from "../core/durable_file.js";
 
 export interface KnownHostRecord {
   fingerprint256: string;
@@ -46,9 +48,8 @@ const TOFU_RECOVERABLE_TLS_CODES = new Set([
   "UNABLE_TO_GET_ISSUER_CERT",
   "UNABLE_TO_GET_ISSUER_CERT_LOCALLY",
   "ERR_TLS_CERT_ALTNAME_INVALID",
-  "CERT_HAS_EXPIRED", // excluded below — never accept expired certs; kept out
+  // CERT_HAS_EXPIRED is left out on purpose: an expired certificate is refused, not offered for trust.
 ]);
-TOFU_RECOVERABLE_TLS_CODES.delete("CERT_HAS_EXPIRED");
 
 export class TlsPinMismatchError extends Error {
   readonly code = "ERR_TLS_CERT_PIN_MISMATCH";
@@ -247,23 +248,6 @@ export function formatTofuPrompt(displayName: string | undefined, hostPort: stri
   return `Trust ${label} at ${hostPort} [SHA256:${fingerprint256}]? [y/N]`;
 }
 
-function ensureSafeConfigDirectory(dir: string): void {
-  const parent = path.dirname(dir);
-  if (parent !== dir && !fs.existsSync(parent)) {
-    ensureSafeConfigDirectory(parent);
-  }
-  try {
-    const stat = fs.lstatSync(dir);
-    if (stat.isSymbolicLink() || !stat.isDirectory()) {
-      throw new Error(`Known-hosts directory is not a safe regular directory: ${dir}`);
-    }
-  } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-    fs.mkdirSync(dir, { mode: 0o700 });
-    fs.chmodSync(dir, 0o700);
-  }
-}
-
 export function readKnownHosts(homeDir?: string): KnownHostsFile {
   const file = knownHostsPath(homeDir);
   let pathStat: fs.Stats;
@@ -325,15 +309,10 @@ export function readKnownHosts(homeDir?: string): KnownHostsFile {
   return { version: 1, hosts };
 }
 
+/** The pin of `<host>:<port>`, if there is one. Throws when the store cannot be read: a pin that is there must not be passed over. */
 export function lookupKnownHostPin(urlOrHostPort: string | URL, homeDir?: string): KnownHostRecord | undefined {
   const key = hostPortKey(urlOrHostPort);
-  if (!key) return undefined;
-  try {
-    const store = readKnownHosts(homeDir);
-    return store.hosts[key];
-  } catch {
-    return undefined;
-  }
+  return key ? readKnownHosts(homeDir).hosts[key] : undefined;
 }
 
 /** Atomically persist a SHA-256 leaf fingerprint pin for `<host>:<port>` in `known_hosts.json` (`0600`). */
@@ -358,38 +337,15 @@ export function saveKnownHostPin(
     throw new Error("Cannot pin TLS certificate: invalid SHA-256 fingerprint.");
   }
   const file = knownHostsPath(homeDir);
-  ensureSafeConfigDirectory(path.dirname(file));
-  const current = readKnownHosts(homeDir);
   const record: KnownHostRecord = {
     fingerprint256,
     ...(displayName ? { displayName: sanitizeDisplayLabel(displayName, key) } : {}),
     pinnedAt: new Date().toISOString(),
   };
-  const next: KnownHostsFile = {
-    version: 1,
-    hosts: {
-      ...current.hosts,
-      [key]: record,
-    },
-  };
-  const serialized = `${JSON.stringify(next, null, 2)}\n`;
-  const temp = `${file}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-  const fd = fs.openSync(temp, "wx", 0o600);
-  try {
-    fs.writeFileSync(fd, serialized, "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    fs.chmodSync(temp, 0o600);
-    fs.renameSync(temp, file);
-  } catch (err) {
-    try {
-      fs.unlinkSync(temp);
-    } catch {}
-    throw err;
-  }
+  withStoreLock(file, () => {
+    const next: KnownHostsFile = { version: 1, hosts: { ...readKnownHosts(homeDir).hosts, [key]: record } };
+    writePrivateFile(file, `${JSON.stringify(next, null, 2)}\n`, { durable: true });
+  }, "known_hosts.json");
   return record;
 }
 
@@ -438,6 +394,8 @@ export function probeTlsLeafCertificate(
       host,
       port,
       ...(net.isIP(host) === 0 ? { servername: host } : {}),
+      // No certificate is trusted here: nothing is sent, and the connection is closed once the certificate is read, so
+      // that the operator can be shown its fingerprint. A verified handshake would end before it could be read.
       rejectUnauthorized: false,
     });
 
@@ -468,7 +426,9 @@ export function probeTlsLeafCertificate(
             const x509 = new X509Certificate(peer.raw);
             const match = /(?:^|\n)CN=([^\r\n]+)/.exec(x509.subject);
             if (match?.[1]) subjectCN = sanitizeDisplayLabel(match[1], "");
-          } catch {}
+          } catch {
+            // The name is only a label in the prompt; the address is shown instead.
+          }
         } else if (typeof peer.subject?.CN === "string") {
           subjectCN = sanitizeDisplayLabel(peer.subject.CN, "");
         }

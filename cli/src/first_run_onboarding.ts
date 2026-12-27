@@ -13,6 +13,8 @@ import * as readline from "node:readline";
 import { parse as parseDotenv } from "dotenv";
 import { checkExplicitProviderOverride, type DiscoveryWaterfallOptions, type TofuPromptContext } from "./provider/discovery.js";
 import { runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import { readSecret } from "./secret_prompt.js";
+import { formatDiagnosticForOutput } from "./ui.js";
 
 export interface LocalProviderProbeSpec {
   id: string;
@@ -424,6 +426,8 @@ function formatCandidateLine(candidate: DetectedProvider, index: number): string
   return `  ${index + 1}) ${candidate.label} (cloud) — $${candidate.credentialEnv} detected in environment${defaultSuffix}`;
 }
 
+const isYes = (answer: string | null): boolean => answer !== null && /^y(?:es)?$/i.test(answer.trim());
+
 function createLineReader(
   input: OnboardingInputStream,
   output: OnboardingOutputStream,
@@ -525,13 +529,16 @@ export async function runFirstRunOnboarding(
         ...(options.discovery ?? {}),
         callbacks: {
           onPromptTrust: async (ctx: TofuPromptContext) => {
-            const ans = await ensureReader().nextLine(`${ctx.prompt} `);
-            return ans !== null && /^y(?:es)?$/i.test(ans.trim());
+            return isYes(await ensureReader().nextLine(`${formatDiagnosticForOutput(ctx.prompt)} `));
           },
+          onPromptUse: async (request) => isYes(await ensureReader().nextLine(`${formatDiagnosticForOutput(request.prompt)} `)),
           onPromptApiKey: async (info) => {
-            const hint = info.envHint ? ` ($${info.envHint})` : "";
-            const ans = await ensureReader().nextLine(`${info.displayName} API key${hint}: `);
-            return ans ?? "";
+            const question = `${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `;
+            if (input !== process.stdin) return (await ensureReader().nextLine(question)) ?? "";
+            // At the terminal the key is typed without echo, by a reader of its own.
+            readerForHandshake?.close();
+            readerForHandshake = undefined;
+            return readSecret(question);
           },
         },
       });
@@ -559,6 +566,8 @@ export async function runFirstRunOnboarding(
         output.write(`${handshake.message}\n`);
       } else if (handshake.status === "untrusted_tls") {
         output.write(`Skipped untrusted TLS endpoint ${handshake.hostPort}.\n`);
+      } else if (handshake.status === "declined" || handshake.status === "auth_missing" || handshake.status === "error") {
+        output.write(`${formatDiagnosticForOutput(handshake.message)}\n`);
       }
     } finally {
       readerForHandshake?.close();

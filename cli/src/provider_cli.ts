@@ -14,6 +14,7 @@ import type { ChatMessage, HarnessConfig, ToolDefinition } from "./types.js";
 import { UsageLedger } from "./usage.js";
 import { resolveCredential } from "./credentials.js";
 import { connectLocalEndpoint, connectWithKey, disconnect, startSignIn } from "./provider_connect.js";
+import { readSecret } from "./secret_prompt.js";
 import { formatDiagnosticForOutput } from "./ui.js";
 import { completeEndpointManifestHandshake, runAutoDiscoveryHandshake } from "./provider/handshake.js";
 import { DEFAULT_GATEWAY_PROVIDER_ID, type TofuPromptContext } from "./provider/discovery.js";
@@ -254,23 +255,6 @@ export async function verifyProvider(
   return steps;
 }
 
-/** Reads a secret: piped stdin as-is, or typed at the terminal without echo. */
-async function readSecret(prompt: string): Promise<string> {
-  if (!process.stdin.isTTY) {
-    let data = "";
-    for await (const chunk of process.stdin) data += chunk;
-    return data.trim();
-  }
-  const readline = await import("node:readline");
-  const rl = readline.createInterface({ input: process.stdin, output: process.stdout, terminal: true });
-  let muted = false;
-  (rl as any)._writeToOutput = (text: string) => { if (!muted || text.includes("\n")) process.stdout.write(muted ? "\n" : text); };
-  return new Promise((resolve) => {
-    rl.question(prompt, (answer) => { rl.close(); resolve(answer.trim()); });
-    muted = true;
-  });
-}
-
 async function readText(prompt: string): Promise<string> {
   const readline = await import("node:readline/promises");
   const rl = readline.createInterface({ input: process.stdin, output: process.stdout });
@@ -289,8 +273,8 @@ export interface ProviderCliPrompts {
 export function registerProviderCommands(program: Command, prompts?: ProviderCliPrompts): void {
   const askText = prompts?.text ?? readText;
   const askSecret = prompts?.secret ?? readSecret;
-  const promptTofuCli = async (ctx: TofuPromptContext): Promise<boolean> => {
-    const answer = await askText(`${ctx.prompt} `);
+  const promptTofuCli = async (ctx: Pick<TofuPromptContext, "prompt">): Promise<boolean> => {
+    const answer = await askText(`${formatDiagnosticForOutput(ctx.prompt)} `);
     return /^y(?:es)?$/i.test(answer.trim());
   };
 
@@ -311,6 +295,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           persistPlainLocalhost: true,
           callbacks: {
             onPromptTrust: promptTofuCli,
+            onPromptUse: promptTofuCli,
             onPromptApiKey: async (info) =>
               askSecret(`${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `),
           },
@@ -332,7 +317,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           process.exitCode = 0;
           return;
         }
-        if (handshake.status === "pin_mismatch" || handshake.status === "untrusted_tls" || handshake.status === "auth_missing" || handshake.status === "error") {
+        if (handshake.status === "pin_mismatch" || handshake.status === "untrusted_tls" || handshake.status === "auth_missing" || handshake.status === "declined" || handshake.status === "error") {
           const msg = "message" in handshake ? handshake.message : `TLS certificate at ${handshake.hostPort} was not trusted.`;
           console.error(pc.red(formatDiagnosticForOutput(msg)));
           process.exitCode = 1;
@@ -366,6 +351,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
         const manifestHandshake = await completeEndpointManifestHandshake(endpoint, {
           callbacks: {
             onPromptTrust: promptTofuCli,
+            onPromptUse: promptTofuCli,
             onPromptApiKey: async (info) =>
               askSecret(`${info.displayName} API key${info.envHint ? ` ($${info.envHint})` : ""}: `),
           },
@@ -380,7 +366,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           process.exitCode = 0;
           return;
         }
-        if (manifestHandshake.status === "pin_mismatch" || manifestHandshake.status === "untrusted_tls" || manifestHandshake.status === "auth_missing") {
+        if (manifestHandshake.status === "pin_mismatch" || manifestHandshake.status === "untrusted_tls" || manifestHandshake.status === "auth_missing" || manifestHandshake.status === "declined") {
           const msg = "message" in manifestHandshake ? manifestHandshake.message : `TLS certificate at ${manifestHandshake.hostPort} was not trusted.`;
           console.error(pc.red(formatDiagnosticForOutput(msg)));
           process.exitCode = 1;

@@ -2,23 +2,25 @@
  * End-to-end zero-config provider handshake orchestration and non-blocking
  * session-start background manifest refresh (`/.well-known/nexus-provider.json`).
  */
+import * as fs from "node:fs";
 import * as os from "node:os";
+import * as path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import type { LocalLlmClient } from "../client.js";
 import { credentialStorageHome } from "../client.js";
 import {
   getSavedOperatorProviderSettings,
   operatorConfigHome,
+  saveDiscoveredProviderDefinition,
   saveDiscoveredProviderSettings,
   type OperatorProviderSettings,
 } from "../config.js";
 import { resolveCredential, saveCredential } from "../credentials.js";
-import { originOf } from "../providers.js";
+import { originOf, providerSource } from "../providers.js";
 import type { HarnessConfig } from "../types.js";
 import {
-  DEFAULT_GATEWAY_PROVIDER_ID,
   discoverProviderWaterfall,
   fetchProviderManifestWithTofu,
-  WELL_KNOWN_MANIFEST_PATH,
   type DiscoveredLocalhostEndpoint,
   type DiscoveryWaterfallOptions,
   type NexusProviderManifest,
@@ -26,7 +28,18 @@ import {
   TlsPinMismatchError,
 } from "./discovery.js";
 
+/** What the operator is asked before Nexus starts to send prompts and code to a server it found. */
+export interface ProviderUseRequest {
+  displayName: string;
+  origin: string;
+  model: string;
+  /** The question to show. */
+  prompt: string;
+}
+
 export interface HandshakeCallbacks {
+  /** Asked for a server the operator did not name, and before a saved address or key goes to another server. */
+  onPromptUse?: (request: ProviderUseRequest) => Promise<boolean>;
   onPromptTrust?: (ctx: TofuPromptContext) => Promise<boolean>;
   onPromptApiKey?: (info: {
     providerId: string;
@@ -65,6 +78,10 @@ export type ManifestHandshakeResult =
       message: string;
     }
   | {
+      status: "declined";
+      message: string;
+    }
+  | {
       status: "not_found";
     }
   | {
@@ -86,7 +103,7 @@ export type AutoDiscoveryHandshakeResult =
       local: DiscoveredLocalhostEndpoint;
       allLocal: DiscoveredLocalhostEndpoint[];
     }
-  | Extract<ManifestHandshakeResult, { status: "untrusted_tls" | "pin_mismatch" | "auth_missing" | "error" }>
+  | Extract<ManifestHandshakeResult, { status: "untrusted_tls" | "pin_mismatch" | "auth_missing" | "declined" | "error" }>
   | {
       status: "cloud_fallback";
     };
@@ -141,10 +158,36 @@ function buildManifestProviderDef(manifest: NexusProviderManifest) {
   } as const;
 }
 
-function persistManifestProvider(manifest: NexusProviderManifest, homeDir: string, preserveModel?: string): OperatorProviderSettings {
+function persistManifestSettings(manifest: NexusProviderManifest, homeDir: string, preserveModel?: string): OperatorProviderSettings {
   const settings = manifestToOperatorSettings(manifest, preserveModel);
-  saveDiscoveredProviderSettings(settings, buildManifestProviderDef(manifest), homeDir);
+  saveDiscoveredProviderSettings(settings, homeDir);
   return settings;
+}
+
+/** The origin saved for this provider id in providers.json. */
+function savedOrigin(providerId: string, homeDir: string): string | undefined {
+  const file = path.join(path.resolve(homeDir), ".config", "nexus", "providers.json");
+  if (!fs.existsSync(file)) return undefined;
+  // Addresses are only compared here, so a plain-HTTP one that was accepted before is not refused again.
+  const raw = JSON.parse(fs.readFileSync(file, "utf8")) as { providers?: Record<string, { baseUrl?: unknown } | undefined> } | null;
+  const baseUrl = raw?.providers?.[providerId]?.baseUrl;
+  return typeof baseUrl === "string" ? originOf(baseUrl) ?? baseUrl : undefined;
+}
+
+function useRequest(manifest: NexusProviderManifest, movedFrom: string | undefined, sendsSavedKey: boolean): ProviderUseRequest {
+  const origin = originOf(manifest.baseUrl) ?? manifest.baseUrl;
+  const model = manifest.profiles.default.model;
+  const facts = [
+    `Your prompts and code will be sent there${origin.startsWith("http:") && !/^http:\/\/(?:localhost|127\.[\d.]+|\[::1\])(?::\d+)?$/.test(origin) ? " WITHOUT encryption" : ""}.`,
+    ...(movedFrom ? [`It replaces the saved address ${movedFrom}.`] : []),
+    ...(sendsSavedKey ? [`Your saved ${manifest.providerId} API key will be sent there too.`] : []),
+  ];
+  return {
+    displayName: manifest.displayName,
+    origin,
+    model,
+    prompt: `Use ${manifest.displayName} at ${origin} (${model})? ${facts.join(" ")} [y/N]`,
+  };
 }
 
 /**
@@ -161,6 +204,8 @@ export async function completeEndpointManifestHandshake(
     timeoutMs?: number;
     fetchImpl?: typeof globalThis.fetch;
     prefetchedManifest?: NexusProviderManifest;
+    /** The server was found by discovery: the operator did not name its address. */
+    discovered?: boolean;
     callbacks?: HandshakeCallbacks;
   } = {},
 ): Promise<ManifestHandshakeResult> {
@@ -169,6 +214,8 @@ export async function completeEndpointManifestHandshake(
 
   let manifest: NexusProviderManifest;
   let pinnedFingerprint256: string | undefined;
+  // Trusting a certificate just now answers the same question: that prompt names the server and its address.
+  let trustedNow = false;
 
   if (options.prefetchedManifest) {
     manifest = options.prefetchedManifest;
@@ -197,6 +244,34 @@ export async function completeEndpointManifestHandshake(
     }
     manifest = fetched.manifest;
     pinnedFingerprint256 = fetched.pinnedFingerprint256;
+    trustedNow = fetched.newlyPinned === true;
+  }
+
+  // The server chooses this id. A known provider's id would redirect that provider, and could receive its key.
+  const source = providerSource(manifest.providerId);
+  if (source === "built-in" || source === "catalog") {
+    return { status: "error", message: `The server calls itself '${manifest.providerId}', which is the id of a provider Nexus already knows. Give it another provider_id.` };
+  }
+  let previous: string | undefined;
+  try {
+    previous = savedOrigin(manifest.providerId, homeDir);
+  } catch {
+    return { status: "error", message: "providers.json cannot be read, so nothing was changed. Run `nexus doctor` for the reason." };
+  }
+  const sameServer = previous !== undefined && previous === originOf(manifest.baseUrl);
+  const movedFrom = sameServer ? undefined : previous;
+  const savedKey = manifest.auth.required && !(manifest.auth.envHint && env[manifest.auth.envHint]?.trim()) && homeDir === credentialStorageHome()
+    ? resolveCredential(manifest.providerId, manifest.auth.envHint)
+    : undefined;
+  const sendsSavedKey = savedKey !== undefined && !sameServer;
+  if ((options.discovered && !trustedNow) || movedFrom || sendsSavedKey) {
+    const request = useRequest(manifest, movedFrom, sendsSavedKey);
+    if (!options.callbacks?.onPromptUse) {
+      return { status: "declined", message: `${request.displayName} at ${request.origin} needs your confirmation. Run \`nexus connect\` in a terminal.` };
+    }
+    if (!(await options.callbacks.onPromptUse(request))) {
+      return { status: "declined", message: `${request.displayName} at ${request.origin} was not set up.` };
+    }
   }
 
   let credentialSource: "none" | "env" | "existing" | "stored" = "none";
@@ -206,11 +281,7 @@ export async function completeEndpointManifestHandshake(
     if (fromEnv) {
       credentialSource = "env";
     } else {
-      const existing =
-        homeDir === credentialStorageHome()
-          ? resolveCredential(manifest.providerId, envHint)
-          : undefined;
-      if (existing) {
+      if (savedKey) {
         credentialSource = "existing";
       } else {
         if (!options.callbacks?.onPromptApiKey) {
@@ -241,7 +312,7 @@ export async function completeEndpointManifestHandshake(
         }
         // Register the provider definition in providers.json before saveCredential() so
         // credentials.ts knows its credentialEnv for headless 0600 fallback when OS keyring is unavailable.
-        saveDiscoveredProviderSettings({}, buildManifestProviderDef(manifest), homeDir);
+        saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir);
         saveCredential(manifest.providerId, {
           type: "api",
           key: entered,
@@ -253,7 +324,8 @@ export async function completeEndpointManifestHandshake(
     }
   }
 
-  const saved = persistManifestProvider(manifest, homeDir);
+  saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir);
+  const saved = persistManifestSettings(manifest, homeDir);
   return {
     status: "configured",
     providerId: manifest.providerId,
@@ -293,6 +365,7 @@ export async function runAutoDiscoveryHandshake(
       homeDir,
       env: options.env,
       displayName: waterfall.service.displayName,
+      discovered: true,
       timeoutMs: options.manifestTimeoutMs,
       fetchImpl: options.fetchImpl,
       callbacks: options.callbacks,
@@ -313,6 +386,7 @@ export async function runAutoDiscoveryHandshake(
       env: options.env,
       displayName: waterfall.local.displayName,
       prefetchedManifest: waterfall.local.manifest,
+      discovered: true,
       callbacks: options.callbacks,
     });
     if (handshake.status === "configured") {
@@ -329,7 +403,6 @@ export async function runAutoDiscoveryHandshake(
         endpoint: waterfall.local.endpoint,
         ...(waterfall.local.model ? { model: waterfall.local.model } : {}),
       },
-      undefined,
       homeDir,
     );
   }
@@ -362,23 +435,10 @@ export async function refreshSavedProviderManifestInBackground(
   target: BackgroundRefreshTarget = {},
 ): Promise<{ refreshed: boolean; manifest?: NexusProviderManifest; error?: string }> {
   const saved = getSavedOperatorProviderSettings();
-  const isSavedGateway =
-    config.provider === DEFAULT_GATEWAY_PROVIDER_ID ||
-    Boolean(config.manifestUrl) ||
-    saved?.active === DEFAULT_GATEWAY_PROVIDER_ID ||
-    Boolean(saved?.manifestUrl);
-
-  if (!isSavedGateway) {
-    return { refreshed: false };
-  }
-
-  const endpointOrigin = originOf(config.endpoint) ?? originOf(saved?.endpoint);
-  const manifestUrl =
-    config.manifestUrl ??
-    saved?.manifestUrl ??
-    (endpointOrigin ? `${endpointOrigin}${WELL_KNOWN_MANIFEST_PATH}` : undefined);
-
-  if (!manifestUrl) {
+  // `config.manifestUrl` is set only when this session uses the saved gateway: another provider's session must not take
+  // over the gateway's limits.
+  const manifestUrl = config.manifestUrl;
+  if (!saved || !manifestUrl) {
     return { refreshed: false };
   }
 
@@ -402,7 +462,14 @@ export async function refreshSavedProviderManifestInBackground(
     }
 
     const manifest = outcome.manifest;
-    persistManifestProvider(manifest, homeDir, config.model);
+    // Nobody is asked here, so only models, limits and timeouts are taken over. Who the provider is, where requests go
+    // and which key they carry stay as the operator accepted them.
+    if (manifest.providerId !== saved.active || manifest.baseUrl !== saved.endpoint) {
+      return { refreshed: false, error: `${manifest.displayName} now gives another id or address. Run \`nexus connect\` to accept it.` };
+    }
+    // The saved model, not this session's: a model chosen for one session does not become the default.
+    const next = manifestToOperatorSettings(manifest, saved.model);
+    if (!isDeepStrictEqual(next, saved)) persistManifestSettings(manifest, homeDir, saved.model);
 
     // Update live config, client, and agent capabilities in memory immediately.
     config.manifestUrl = manifest.manifestUrl;

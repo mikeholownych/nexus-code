@@ -21,6 +21,8 @@ import { setSandboxNetworkFlag, setSandboxNetworkProfile } from "./sandbox_netwo
 import { clampApprovalRequest, clampSandbox, clampSandboxNetwork, type EffectivePolicy } from "./core/managed_policy.js";
 import { managedPolicy } from "./core/policy_runtime.js";
 import { readSmallFile } from "./core/checkout_trust.js";
+import { withStoreLock } from "./core/content_trust.js";
+import { writePrivateFile } from "./core/durable_file.js";
 import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -1084,120 +1086,56 @@ export function readOperatorConfigDocument(file: string): OperatorConfigDocument
   };
 }
 
-function writeAtomicJsonConfigFile(filePath: string, data: unknown): void {
-  const resolved = path.resolve(filePath);
-  const dir = path.dirname(resolved);
-  const ensureDir = (d: string) => {
-    const parent = path.dirname(d);
-    if (parent !== d && !fs.existsSync(parent)) ensureDir(parent);
-    try {
-      const stat = fs.lstatSync(d);
-      if (stat.isSymbolicLink() || !stat.isDirectory()) {
-        throw new Error(`Configuration directory is not a safe directory: ${d}`);
-      }
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-      fs.mkdirSync(d, { mode: 0o700 });
-      fs.chmodSync(d, 0o700);
-    }
-  };
-  ensureDir(dir);
-  try {
-    const stat = fs.lstatSync(resolved);
-    if (stat.isSymbolicLink() || !stat.isFile()) {
-      throw new Error(`Configuration file is not a regular file: ${resolved}`);
-    }
-  } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
-  }
-  const serialized = `${JSON.stringify(data, null, 2)}\n`;
-  const temp = `${resolved}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
-  const fd = fs.openSync(temp, "wx", 0o600);
-  try {
-    fs.writeFileSync(fd, serialized, "utf8");
-    fs.fsyncSync(fd);
-  } finally {
-    fs.closeSync(fd);
-  }
-  try {
-    fs.chmodSync(temp, 0o600);
-    fs.renameSync(temp, resolved);
-  } catch (err) {
-    try {
-      fs.unlinkSync(temp);
-    } catch {}
-    throw err;
-  }
+/** Changes one of the operator's JSON files under its lock, so that no other Nexus process loses its own change. */
+function updateOperatorJson(file: string, next: () => unknown): void {
+  withStoreLock(file, () => {
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === false) throw new Error(`Nexus ${path.basename(file)} must be a regular file.`);
+    writePrivateFile(file, `${JSON.stringify(next(), null, 2)}\n`, { durable: true });
+  }, path.basename(file));
 }
 
-/**
- * Atomically persist a discovered provider definition into `~/.config/nexus/providers.json` (when `providerDef`
- * is supplied) and active provider/manifest settings into `~/.config/nexus/config.json` (`0600`), preserving
- * any existing `operationPolicy` and `worktree` settings.
- */
-export function saveDiscoveredProviderSettings(
-  settings: OperatorProviderSettings,
-  providerDef?: {
-    id: string;
-    label: string;
-    protocol: "openai-chat" | "openai-responses" | "anthropic-messages";
-    baseUrl: string;
-    auth: "bearer" | "x-api-key" | "header" | "none";
-    authHeader?: string;
-    credentialEnv?: string;
-  },
-  homeDir: string = operatorConfigHome(),
-): void {
-  const configDir = path.join(path.resolve(homeDir), ".config", "nexus");
-  if (providerDef) {
-    const providersFile = path.join(configDir, "providers.json");
-    let existingProviders: Record<string, unknown> = {};
-    try {
-      if (fs.existsSync(providersFile)) {
-        const stat = fs.lstatSync(providersFile);
-        if (stat.isSymbolicLink() || !stat.isFile()) {
-          throw new Error("Nexus providers.json must be a regular file.");
-        }
-        const raw = JSON.parse(fs.readFileSync(providersFile, "utf8")) as Record<string, unknown>;
-        if (raw && typeof raw === "object" && raw.providers && typeof raw.providers === "object" && !Array.isArray(raw.providers)) {
-          existingProviders = { ...(raw.providers as Record<string, unknown>) };
-        }
-      }
-    } catch (err: unknown) {
-      if ((err as NodeJS.ErrnoException)?.code !== "ENOENT") throw err;
-    }
-    existingProviders[providerDef.id] = {
-      label: providerDef.label,
-      protocol: providerDef.protocol,
-      baseUrl: providerDef.baseUrl,
-      auth: providerDef.auth,
-      ...(providerDef.auth === "header" && providerDef.authHeader ? { authHeader: providerDef.authHeader } : {}),
-      ...(providerDef.auth !== "none" && providerDef.credentialEnv ? { credentialEnv: providerDef.credentialEnv } : {}),
-    };
-    writeAtomicJsonConfigFile(providersFile, { providers: existingProviders });
-    const defOrigin = originOf(providerDef.baseUrl);
-    const localOrigins = [
-      ...parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS),
-      ...(defOrigin ? [defOrigin.toLowerCase()] : []),
-    ];
-    if (path.resolve(homeDir) === path.resolve(operatorConfigHome())) {
-      setOperatorProviders(readProvidersFile(providersFile, localOrigins));
-    }
-  }
+/** A provider as the operator's `providers.json` holds it, with its id. */
+export interface DiscoveredProviderDefinition {
+  id: string;
+  label: string;
+  protocol: "openai-chat" | "openai-responses" | "anthropic-messages";
+  baseUrl: string;
+  auth: "bearer" | "x-api-key" | "header" | "none";
+  authHeader?: string;
+  credentialEnv?: string;
+}
 
-  const configFile = path.join(configDir, "config.json");
-  const existingDoc = readOperatorConfigDocument(configFile);
-  const validatedProvider = parseOperatorProviderSettings(settings);
-  const nextDoc: Record<string, unknown> = {
-    version: 1,
-    ...(existingDoc?.operationPolicy ? { operationPolicy: existingDoc.operationPolicy } : {}),
-    ...(existingDoc?.worktree !== undefined ? { worktree: existingDoc.worktree } : {}),
-    ...(validatedProvider ? { provider: validatedProvider } : {}),
-  };
-  writeAtomicJsonConfigFile(configFile, nextDoc);
-  if (path.resolve(homeDir) === path.resolve(operatorConfigHome())) {
-    operatorJsonProviderSettings = validatedProvider;
-  }
+/** Adds the provider to `~/.config/nexus/providers.json`, or replaces the entry of the same id. Other entries are kept. */
+export function saveDiscoveredProviderDefinition(def: DiscoveredProviderDefinition, homeDir: string = operatorConfigHome()): void {
+  const file = path.join(path.resolve(homeDir), ".config", "nexus", "providers.json");
+  const { id, ...entry } = def;
+  updateOperatorJson(file, () => {
+    if (!fs.existsSync(file)) return { providers: { [id]: entry } };
+    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    const doc = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+    const providers = doc?.providers ?? {};
+    if (!doc || typeof providers !== "object" || Array.isArray(providers)) throw new Error("Nexus providers.json is not a provider file; it was left unchanged.");
+    return { ...doc, providers: { ...providers, [id]: entry } };
+  });
+  if (path.resolve(homeDir) !== path.resolve(operatorConfigHome())) return;
+  const origin = originOf(def.baseUrl);
+  setOperatorProviders(readProvidersFile(file, [...parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS), ...(origin ? [origin.toLowerCase()] : [])]));
+}
+
+/** Saves the active provider in `~/.config/nexus/config.json`. Its operation policy and worktree settings are kept. */
+export function saveDiscoveredProviderSettings(settings: OperatorProviderSettings, homeDir: string = operatorConfigHome()): void {
+  const file = path.join(path.resolve(homeDir), ".config", "nexus", "config.json");
+  const provider = parseOperatorProviderSettings(settings);
+  updateOperatorJson(file, () => {
+    const existing = readOperatorConfigDocument(file);
+    return {
+      version: 1,
+      ...(existing?.operationPolicy ? { operationPolicy: existing.operationPolicy } : {}),
+      ...(existing?.worktree !== undefined ? { worktree: existing.worktree } : {}),
+      ...(provider ? { provider } : {}),
+    };
+  });
+  if (path.resolve(homeDir) === path.resolve(operatorConfigHome())) operatorJsonProviderSettings = provider;
 }
 
 function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {

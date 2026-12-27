@@ -621,6 +621,8 @@ export class SidecarServer {
           persistPlainLocalhost: true,
           callbacks: {
             onPromptTrust: (ctx) => this.promptTofuInSidecar(id, ctx),
+            onPromptUse: (request) =>
+              this.openApproval(`provider-use-${id}`, this.startupProbeAbort.signal, DELIBERATE_APPROVAL, { action: request.prompt, host: request.origin }, true),
             ...(key ? { onPromptApiKey: async () => key } : {}),
           },
         });

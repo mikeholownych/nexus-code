@@ -33,7 +33,7 @@ const MDNS_MULTICAST_IPV4 = "224.0.0.251";
 const MDNS_PORT = 5353;
 const MAX_MANIFEST_BYTES = 256 * 1024;
 const MODEL_ID_PATTERN = /^[A-Za-z0-9._:/@+-]{1,160}$/;
-const ENV_NAME_PATTERN = /^[A-Z][A-Z0-9_]{0,63}$/;
+const GATEWAY_KEY_NAME_PATTERN = /^HOMELAB_(?:[A-Z0-9_]{1,48}_)?API_KEY$/;
 
 export interface NexusProviderProfile {
   model: string;
@@ -324,8 +324,10 @@ export function parseNexusProviderManifest(raw: unknown, manifestUrlInput: strin
       : typeof authObj.envHint === "string"
         ? authObj.envHint.trim()
         : undefined;
-    if (rawEnvHint !== undefined && rawEnvHint !== "" && !ENV_NAME_PATTERN.test(rawEnvHint)) {
-      throw new Error("Manifest auth.env_hint must be a valid uppercase environment variable name.");
+    // The server picks this name and then receives the variable's value, so it can only be a name meant for such a
+    // gateway: never the key of another provider, or any other secret in the environment.
+    if (rawEnvHint && !GATEWAY_KEY_NAME_PATTERN.test(rawEnvHint)) {
+      throw new Error("Manifest auth.env_hint must be an uppercase name that starts with HOMELAB_ and ends with _API_KEY.");
     }
     const styleRaw = authObj.style;
     const style: NexusProviderAuthSpec["style"] =
@@ -676,7 +678,9 @@ export function browseMdnsNexusLlm(options: MdnsBrowseOptions = {}): Promise<Dis
         try {
           socket.removeAllListeners();
           socket.close();
-        } catch {}
+        } catch {
+          // already closed
+        }
       }
       resolve(result);
     };
@@ -684,8 +688,8 @@ export function browseMdnsNexusLlm(options: MdnsBrowseOptions = {}): Promise<Dis
     const onAbort = () => finish(null);
     signal?.addEventListener("abort", onAbort, { once: true });
 
+    // Neither the timer nor the socket is unref'd: at startup nothing else may be pending, and Node would then exit.
     timer = setTimeout(() => finish(null), timeoutMs);
-    timer.unref?.();
 
     try {
       socket = options.createSocket ? options.createSocket() : dgram.createSocket({ type: "udp4", reuseAddr: true });
@@ -709,7 +713,6 @@ export function browseMdnsNexusLlm(options: MdnsBrowseOptions = {}): Promise<Dis
     });
 
     try {
-      socket.unref?.();
       const packet = encodeMdnsBrowseQuery(serviceName);
       socket.send(packet, mdnsPort, mdnsHost, (err) => {
         if (err) finish(null);
@@ -743,6 +746,20 @@ function extractModelIdsFromPayload(payload: unknown): string[] {
     }
   }
   return out;
+}
+
+/** Reads a response as text, and stops reading once it is larger than a manifest may be. */
+async function readCappedText(res: Response): Promise<string> {
+  if (!res.body) return "";
+  const chunks: Uint8Array[] = [];
+  let bytes = 0;
+  // Leaving the loop early cancels the stream, and with it the download.
+  for await (const chunk of res.body as unknown as AsyncIterable<Uint8Array>) {
+    bytes += chunk.byteLength;
+    if (bytes > MAX_MANIFEST_BYTES) throw new Error("Response exceeds the 256 KiB size limit.");
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
 }
 
 async function probeSingleLocalhostCandidate(
@@ -785,25 +802,22 @@ async function probeSingleLocalhostCandidate(
 
   if (manifestRes?.ok) {
     try {
-      const text = await manifestRes.text();
-      if (Buffer.byteLength(text, "utf8") <= MAX_MANIFEST_BYTES) {
-        const manifest = parseNexusProviderManifest(JSON.parse(text), manifestUrl);
-        return {
-          source: "localhost",
-          id: spec.id,
-          displayName: manifest.displayName || spec.label,
-          origin,
-          endpoint: manifest.baseUrl,
-          models: [
-            manifest.profiles.default.model,
-            ...(manifest.profiles.fast ? [manifest.profiles.fast.model] : []),
-          ],
-          model: manifest.profiles.default.model,
-          hasManifest: true,
-          manifestUrl,
-          manifest,
-        };
-      }
+      const manifest = parseNexusProviderManifest(JSON.parse(await readCappedText(manifestRes)), manifestUrl);
+      return {
+        source: "localhost",
+        id: spec.id,
+        displayName: manifest.displayName || spec.label,
+        origin,
+        endpoint: manifest.baseUrl,
+        models: [
+          manifest.profiles.default.model,
+          ...(manifest.profiles.fast ? [manifest.profiles.fast.model] : []),
+        ],
+        model: manifest.profiles.default.model,
+        hasManifest: true,
+        manifestUrl,
+        manifest,
+      };
     } catch {
       // Fall through to /v1/models check if manifest JSON was invalid.
     }
@@ -811,22 +825,21 @@ async function probeSingleLocalhostCandidate(
 
   if (modelsRes?.ok) {
     try {
-      const text = await modelsRes.text();
-      if (Buffer.byteLength(text, "utf8") <= MAX_MANIFEST_BYTES) {
-        const models = extractModelIdsFromPayload(JSON.parse(text));
-        return {
-          source: "localhost",
-          id: spec.id,
-          displayName: spec.label,
-          origin,
-          endpoint: `${origin}/v1`,
-          models,
-          ...(models[0] ? { model: models[0] } : {}),
-          hasManifest: false,
-          manifestUrl,
-        };
-      }
-    } catch {}
+      const models = extractModelIdsFromPayload(JSON.parse(await readCappedText(modelsRes)));
+      return {
+        source: "localhost",
+        id: spec.id,
+        displayName: spec.label,
+        origin,
+        endpoint: `${origin}/v1`,
+        models,
+        ...(models[0] ? { model: models[0] } : {}),
+        hasManifest: false,
+        manifestUrl,
+      };
+    } catch {
+      // Not a model list: ask the server's own endpoint next.
+    }
   }
 
   // Fallback native endpoints for llama.cpp (/props) and Ollama (/api/tags) when /v1/models is disabled or empty
@@ -840,28 +853,27 @@ async function probeSingleLocalhostCandidate(
         redirect: "error",
       });
       if (nativeRes.ok) {
-        const text = await nativeRes.text();
-        if (Buffer.byteLength(text, "utf8") <= MAX_MANIFEST_BYTES) {
-          const body = JSON.parse(text) as Record<string, unknown>;
-          const models = extractModelIdsFromPayload(body);
-          const llamaAlias = typeof body.model_alias === "string" && MODEL_ID_PATTERN.test(body.model_alias.trim())
-            ? body.model_alias.trim()
-            : undefined;
-          const resolvedModels = models.length ? models : llamaAlias ? [llamaAlias] : [];
-          return {
-            source: "localhost",
-            id: spec.id,
-            displayName: spec.label,
-            origin,
-            endpoint: `${origin}/v1`,
-            models: resolvedModels,
-            ...(resolvedModels[0] ? { model: resolvedModels[0] } : {}),
-            hasManifest: false,
-            manifestUrl,
-          };
-        }
+        const body = JSON.parse(await readCappedText(nativeRes)) as Record<string, unknown>;
+        const models = extractModelIdsFromPayload(body);
+        const llamaAlias = typeof body.model_alias === "string" && MODEL_ID_PATTERN.test(body.model_alias.trim())
+          ? body.model_alias.trim()
+          : undefined;
+        const resolvedModels = models.length ? models : llamaAlias ? [llamaAlias] : [];
+        return {
+          source: "localhost",
+          id: spec.id,
+          displayName: spec.label,
+          origin,
+          endpoint: `${origin}/v1`,
+          models: resolvedModels,
+          ...(resolvedModels[0] ? { model: resolvedModels[0] } : {}),
+          hasManifest: false,
+          manifestUrl,
+        };
       }
-    } catch {}
+    } catch {
+      // No such server here.
+    }
   }
 
   return null;
@@ -923,7 +935,10 @@ export function checkExplicitProviderOverride(options: {
         return "file:config.json";
       }
     }
-  } catch {}
+  } catch {
+    // Discovery never overwrites a file it cannot read.
+    return "file:config.json";
+  }
 
   // 2. providers.json non-empty provider map
   try {
@@ -935,7 +950,9 @@ export function checkExplicitProviderOverride(options: {
         return "file:providers.json";
       }
     }
-  } catch {}
+  } catch {
+    return "file:providers.json";
+  }
 
   // 3. config.env explicit endpoint/provider
   try {
@@ -946,7 +963,9 @@ export function checkExplicitProviderOverride(options: {
         return "file:config.env";
       }
     }
-  } catch {}
+  } catch {
+    return "file:config.env";
+  }
 
   return undefined;
 }
@@ -987,7 +1006,6 @@ export async function discoverProviderWaterfall(
     waterfallAbort.abort();
     localhostAbort.abort();
   }, totalBudgetMs);
-  overallTimer.unref?.();
 
   try {
     // Launch mDNS (300ms) and parallel localhost probes (250ms) concurrently so worst-case
@@ -1045,10 +1063,7 @@ async function readManifestFromResponse(res: Response, manifestUrl: string): Pro
   if (!res.ok) {
     return { status: "error", message: `Manifest endpoint returned HTTP ${res.status}.` };
   }
-  const text = await res.text();
-  if (Buffer.byteLength(text, "utf8") > MAX_MANIFEST_BYTES) {
-    return { status: "error", message: "Manifest response exceeds the 256 KiB size limit." };
-  }
+  const text = await readCappedText(res);
   let parsedJson: unknown;
   try {
     parsedJson = JSON.parse(text);
@@ -1081,6 +1096,18 @@ function errorMessageOf(err: unknown): string {
 export async function fetchProviderManifestWithTofu(
   endpointOrManifestUrl: string | URL,
   options: FetchManifestWithTofuOptions = {},
+): Promise<FetchManifestOutcome> {
+  try {
+    return await fetchManifestWithTofu(endpointOrManifestUrl, options);
+  } catch (err: unknown) {
+    // The pin store could not be read or written.
+    return { status: "error", message: errorMessageOf(err) };
+  }
+}
+
+async function fetchManifestWithTofu(
+  endpointOrManifestUrl: string | URL,
+  options: FetchManifestWithTofuOptions,
 ): Promise<FetchManifestOutcome> {
   let targetUrl: URL;
   try {
@@ -1208,12 +1235,8 @@ export async function fetchProviderManifestWithTofu(
     );
     const outcome = await readManifestFromResponse(res, manifestUrl);
     if (outcome.status === "ok") {
-      // Update displayName in known_hosts.json if the manifest supplied a richer display_name.
-      if (!options.displayName && outcome.manifest.displayName) {
-        try {
-          saveKnownHostPin(targetUrl, probed.fingerprint256, outcome.manifest.displayName, options.homeDir);
-        } catch {}
-      }
+      // The manifest may give a better name than the certificate did.
+      if (!options.displayName) saveKnownHostPin(targetUrl, probed.fingerprint256, outcome.manifest.displayName, options.homeDir);
       return { ...outcome, pinnedFingerprint256: probed.fingerprint256, newlyPinned: !latestPin };
     }
     return outcome;
