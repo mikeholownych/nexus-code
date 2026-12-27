@@ -1,5 +1,7 @@
 # Internal interface sketches
 
+**Scope change · owner decision, 26 December 2026** — Nexus Desktop moves out of v1.4.2 to a later release. This document stays as the design for that release. Nothing in it gates v1.4.2.
+
 These non-executable design examples define the initial adapter boundary. See [the release spec](SPEC.md) for required behavior. A type assertion cannot replace runtime schema checks.
 
 ## Workspace session

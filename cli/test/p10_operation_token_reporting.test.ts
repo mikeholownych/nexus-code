@@ -286,4 +286,10 @@ test("operation status, DAG JSON, and budget report the same persisted token tot
   const budget = f.runCli(["operation", "budget", "op-token-reporting", "--max-total-tokens", "250"]);
   assert.equal(budget.code, 0, budget.stderr);
   assert.match(budget.stdout, /100 tokens used \(60 reported, 40 estimated; 2 requests; complete\); token cap 250/);
+
+  const paused = f.store.load("op-token-reporting");
+  paused.status = "PAUSED";
+  f.store.save(paused);
+  const again = f.runCli(["operation", "budget", "op-token-reporting", "--max-total-tokens", "300"]);
+  assert.match(again.stdout, /It stays paused; run 'nexus operation resume op-token-reporting' to continue\./, again.stderr);
 });

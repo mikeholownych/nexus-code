@@ -484,8 +484,9 @@ describe("Pre-Migration Backups & Migration/Downgrade Safety (REQ-REL-116, ACC-U
     fs.mkdirSync(path.dirname(backupFile), { recursive:true });
     fs.writeFileSync(backupFile, "RESTORED_CONFIG=success\n", { mode: 0o600 });
 
-    const restored = restoreConfigBackup(backupFile, homeDir);
-    assert.equal(restored, true);
+    let refused: unknown;
+    const restored = restoreConfigBackup(backupFile, homeDir, (error) => { refused = error; });
+    assert.equal(restored, true, `restore refused: ${refused instanceof Error ? refused.message : String(refused)}`);
 
     const content = fs.readFileSync(configEnv, "utf8");
     assert.equal(content, "RESTORED_CONFIG=success\n");

@@ -83,6 +83,19 @@ export function workspaceChangedPaths(workspace: string): string[] {
   return paths;
 }
 
+/**
+ * Workspace-relative paths that differ from `base` now: committed, staged, unstaged and untracked, with both names of
+ * a rename. Rule files under `.nexus/rules` are included; the rest of Nexus's own state is not. Throws when Git cannot say.
+ */
+export function changedPathsSince(workspace: string, base: string): string[] {
+  const run = (args: string[]): string[] => execFileSync("git", [...trustedGitArgs(workspace), ...args], {
+    cwd: workspace, env: pathspecEnv(), encoding: "utf-8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 64 * 1024 * 1024,
+  }).split("\0").filter(Boolean);
+  const tracked = run(["diff", "--name-only", "--no-renames", "--no-ext-diff", "--relative", "-z", base, "--"]);
+  const untracked = run(["ls-files", "--others", "--exclude-standard", "-z"]);
+  return [...new Set([...tracked, ...untracked])].filter((file) => !file.startsWith(".nexus/") || file.startsWith(".nexus/rules/"));
+}
+
 /** The current branch; on an unborn branch (no commit yet) `rev-parse` fails, so read the symbolic ref instead. */
 function currentBranch(workspace: string, pin: string[]): string {
   const run = (args: string[]) =>
@@ -153,29 +166,6 @@ export function getProjectRules(workspace: string, options: { trusted?: boolean 
   }
 
   return sections.length ? sections.join("\n\n") : null;
-}
-
-export function scaffoldProjectRules(workspace: string): string {
-  const target = path.join(workspace, "AGENTS.md");
-  if (fs.existsSync(target)) {
-    return target;
-  }
-
-  const template = `# Project Guidelines & Agent Instructions
-
-## Commands
-- Build: \`make build\` or \`cargo build\` or \`npm run build\`
-- Test: \`make test\` or \`cargo test\` or \`npm test\`
-- Lint: \`cargo clippy\` or \`npm run lint\`
-
-## Code Conventions
-- Maintain documentation integrity and keep existing comments.
-- Always run tests after making changes to verify correctness.
-- Keep functions modular and clearly typed.
-`;
-
-  fs.writeFileSync(target, template, "utf-8");
-  return target;
 }
 
 export function generateConventionalCommit(workspace: string): { message: string; files: string[] } {

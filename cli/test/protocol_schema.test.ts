@@ -128,10 +128,11 @@ test("every announced capability names a published command or event extension, a
   const commands = variantTypes("SidecarCommand");
   const sessionState = schema.$defs.SidecarEvent.oneOf.find((variant: Schema) => variant.properties.type.const === "session.state");
   for (const capability of SIDECAR_CAPABILITIES) {
-    if (capability === "goal.progress") {
+    const extension = { "goal.progress": "goal", "memory_v1": "memory", "rules.summary": "rules" }[capability as string];
+    if (extension) {
       assert.ok(
-        sessionState && Object.hasOwn(sessionState.properties, "goal") && !sessionState.required.includes("goal"),
-        "goal.progress is an optional session.state extension",
+        sessionState && Object.hasOwn(sessionState.properties, extension) && !sessionState.required.includes(extension),
+        `${capability} is an optional session.state extension`,
       );
     } else {
       assert.ok(commands.includes(capability), `${capability} is a command type`);

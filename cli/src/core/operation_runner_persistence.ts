@@ -597,8 +597,13 @@ export class OperationStore {
   }
 
   /** Most recently updated operation in this workspace that can resume after restart. */
+  /** The newest operation that was waiting or running. A paused one is released only when it is named. */
   latestResumable(): DurableOperationState | undefined {
-    return this.list().find((op) => op.status === "WAITING" || op.status === "RUNNING" || op.status === "PAUSED");
+    return this.list().find((op) => {
+      if (op.status !== "WAITING" && op.status !== "RUNNING") return false;
+      const journal = this.loadGoalJournal(op.id);
+      return !journal || journal.status === "ACTIVE" || journal.status === "WAITING";
+    });
   }
 
   /**

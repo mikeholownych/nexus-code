@@ -51,8 +51,8 @@ export interface SocketSession {
    * client may then not start or steer work, because nothing would ask a person before it ran.
    */
   socketMayDriveTurns(): boolean;
-  /** The current `session.state` with its goal, sent once a client has negotiated; undefined without an attached goal. */
-  goalStateLine?(): string | undefined;
+  /** The current `session.state` with its goal, rules and memory, sent once a client has negotiated. */
+  negotiatedStateLine?(): string | undefined;
 }
 
 export interface SessionSocketOptions {
@@ -327,7 +327,7 @@ export class SessionSocketServer {
     }
     connection.initialized = true;
     this.write(connection, encodeEvent({ type: "initialized", id: command.id, protocol, capabilities: [...SIDECAR_CAPABILITIES], experimental: [] }));
-    const goalState = this.session.goalStateLine?.();
-    if (goalState) this.write(connection, goalState);
+    const state = this.session.negotiatedStateLine?.();
+    if (state) this.write(connection, state);
   }
 }

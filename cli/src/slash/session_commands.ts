@@ -11,7 +11,9 @@ import { writeProtectedTextFile } from "../core/persistence_protection.js";
 import { receiptText } from "../evidence.js";
 import { safeTerminal } from "../ui.js";
 import { buildSessionExport } from "../session_export.js";
-import { getGitInfo, scaffoldProjectRules } from "../git.js";
+import { getGitInfo } from "../git.js";
+import { executeInitCommand } from "../rules/init.js";
+import { isWorkspaceTrusted } from "../workspace_trust.js";
 import { scanAndOnboardWorkspace } from "../onboard.js";
 import { ThemeManager } from "../theme.js";
 import { renderTokenGauge } from "../tokens.js";
@@ -518,8 +520,10 @@ function exportSession({ host, args }: SlashContext): SlashOutcome {
   return reply("export", `Transcript written to ${out}\n${history.note}`);
 }
 
-function init({ host }: SlashContext): SlashOutcome {
-  return reply("init", `Project instructions file ready at: ${scaffoldProjectRules(host.app.getConfig().workspace)}`);
+function init({ host, args }: SlashContext): SlashOutcome {
+  const { workspace, readOnly } = host.app.getConfig();
+  const result = executeInitCommand(args, { workspace, trusted: isWorkspaceTrusted(workspace), readOnly: Boolean(readOnly) || host.app.getAgent().getApprovalMode() === "read-only" });
+  return reply("init", result.output, result.success);
 }
 
 function onboard({ host }: SlashContext): SlashOutcome {
