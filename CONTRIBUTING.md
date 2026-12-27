@@ -53,10 +53,10 @@ Development lands on the current release branch, `release/v<major>.<minor>.<patc
 
 ## Build and validate
 
-Use the supported environment and prerequisites in the [development guide](docs/DEVELOPMENT.md). Install locked dependencies with `npm ci --prefix cli`, then run `make build` before `make test`; some tests consume the built binaries. While developing, run one test file at a time with a throwaway home directory:
+Use the supported environment and prerequisites in the [development guide](docs/DEVELOPMENT.md). Install locked dependencies with `npm ci --prefix cli`, then run `make build` before `make test`; some tests consume the built binaries. While developing, run one test file at a time through the test runner, which gives it a throwaway home directory and keeps it away from your keyring:
 
 ```sh
-cd cli && HOME=$(mktemp -d) node --import tsx --test test/<name>.test.ts
+cd cli && node scripts/run_tests.mjs test/<name>.test.ts
 ```
 
 A throwaway `HOME` is mandatory: never point tests or probes at your real `~/.nexus` or `~/.config/nexus`. The complete suite needs Linux isolation facilities and security tools configured by the CI workflow. Do not disable isolation to obtain a pass; report the blocker and the exact command instead.
