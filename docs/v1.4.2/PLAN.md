@@ -488,3 +488,11 @@ Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe 
 - After publication, suspend affected distribution with owner authority, document impact and recovery, then use a new immutable version for corrections. Never retag.
 
 **[IN_PROGRESS - codex] [owner: codex] DR64 · D122–123** from `b8f23fc22`. Scope `core/src/runner.rs`, `cli/test/process_bounds_and_services.test.ts`, `docs/v1.4.2/PLAN.md` and DR64 evidence. Integrate after #1398 and #1405. Reap background children while the worker lives and distinguish cancellation and abnormal startup exits.
+
+## NXE durable execution scope
+
+The owner explicitly included NXE in v1.4.2 on 2026-12-27, superseding the
+separate-milestone decision. Draft PR #1672 remains unmerged. The persistent
+[NXE durability record](../REMOTE_EXECUTION_DURABILITY.md) tracks NXER findings,
+NXE-01 through NXE-08, evidence and blocked acceptance cells. Offline local
+fencing does not establish provider conformance or release readiness.

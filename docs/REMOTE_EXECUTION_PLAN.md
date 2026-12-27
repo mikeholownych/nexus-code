@@ -2,10 +2,11 @@
 
 ## Status and authority
 
-The owner accepted the NXE scope on 2026-12-27. This is a separate milestone
-following the v1.4.2 release. The release specification reserves unattended
-remote execution for a separate proposal. No release version is assigned.
-The release branch continues to receive the work listed in its own plan.
+The owner accepted the NXE scope on 2026-12-27 and explicitly included NXE in
+v1.4.2. This supersedes the earlier separate-milestone decision. PR #1672
+remains a draft targeting release/v1.4.2. Scope inclusion does not authorize
+merging, publishing, live execution or release qualification. See
+[the durable execution record](REMOTE_EXECUTION_DURABILITY.md) for current gates.
 
 Nexus owns tool admission, approvals, candidate identity, operation state,
 verification and user-facing results. The execution provider owns worker

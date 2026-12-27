@@ -30,6 +30,7 @@ export const UNIT_FILES = [
   "test/remote_execution_client.test.ts",
   "test/remote_execution_store.test.ts",
   "test/remote_execution_authority.test.ts",
+  "test/xerj_feedback_privacy.test.ts",
   "test/remote_candidate_plan.test.ts",
   "test/client_tool_grammar.test.ts",
   "test/sdk1_client_resume.test.ts",
