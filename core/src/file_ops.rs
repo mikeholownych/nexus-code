@@ -1000,7 +1000,7 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
                 .map(<[u8]>::len)
                 .sum();
             return Err(format!(
-                "Line {start} alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Read part of it by bytes, for example offset={offset} and length=8192, or pass end_line={start} to read all of it."
+                "Line {start} does not fit in a default read, which stops at {MAX_DEFAULT_READ_BYTES} bytes. Read part of it by bytes, for example offset={offset} and length=8192, or pass end_line={start} to read all of it."
             ));
         }
     }
@@ -5131,7 +5131,7 @@ mod tests {
             write(MAX_DEFAULT_READ_BYTES - around + 1);
             match read(name, None, None) {
                 Ok(page) => assert_eq!((page.end_line, page.next_start_line), (2, Some(3))),
-                Err(e) => assert!(head.is_empty() && e.contains("Line 1 alone"), "{e}"),
+                Err(e) => assert!(head.is_empty() && e.contains("Line 1 does not fit"), "{e}"),
             }
         }
 
@@ -5143,7 +5143,7 @@ mod tests {
             match read("digits.txt", None, None) {
                 Ok(page) => last = Some(page),
                 Err(e) => {
-                    assert!(e.contains("Line 1 alone"), "{e}");
+                    assert!(e.contains("Line 1 does not fit"), "{e}");
                     break;
                 }
             }
@@ -5173,7 +5173,7 @@ mod tests {
         assert!(
             read(&data, None, None)
                 .unwrap_err()
-                .contains("Line 1 alone")
+                .contains("Line 1 does not fit")
         );
         fs::write(dir.join(&data), &source).unwrap();
         let page = read(&data, None, None).unwrap();
