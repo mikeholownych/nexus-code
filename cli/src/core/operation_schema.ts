@@ -1112,6 +1112,9 @@ export function validateOperationState(state: DurableOperationState): void {
   if (acceptedPlan !== undefined && (typeof acceptedPlan !== "string" || !/^[a-f0-9]{64}$/.test(acceptedPlan) || state.git?.isolate !== true)) {
     throw new InvalidOperationStateError(`operation ${state.id}: invalid git.acceptedPlanDigest`);
   }
+  if (state.git?.admissionPending !== undefined && (state.git.admissionPending !== true || acceptedPlan === undefined)) {
+    throw new InvalidOperationStateError(`operation ${state.id}: invalid git.admissionPending`);
+  }
   const definitions = state.git?.verificationChecks;
   if (definitions !== undefined) {
     try {

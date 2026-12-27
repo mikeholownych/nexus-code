@@ -17,6 +17,7 @@ import { auditCompaction, fullTranscript, insertedBlockPresent, isCompactionReco
 import { type CountSource } from "./provider_capabilities.js";
 import { ELIDED_FINDINGS_PREFIX, findingId, isCondensedFinding } from "./findings.js";
 import { FileChange, type FileSnapshot } from "../file_diff.js";
+import { maskedOutputId, resultKey } from "./tool_output_mask.js";
 
 /**
  * A shell command that may leave a process running after it returns: a lone `&` (not `&&`, `&>` or `2>&1`), nohup,
@@ -381,6 +382,41 @@ export function observationPresence(messages: ChatMessage[]): { present: Set<str
   }
   for (const key of present) truncated.delete(key);
   return { present, truncated, presentCalls };
+}
+
+/**
+ * Observations that masking took out of a request: `shown` is `messages` as the request carries it. One is left out when
+ * the request still shows a full result of the same call. `counted` holds the results already reported and is updated.
+ */
+export function newlyMaskedObservations(messages: ChatMessage[], shown: ChatMessage[], counted: Set<string>): string[] {
+  const visible = presentObservations(shown.filter((message, index) => message === messages[index]));
+  const callKeys = new Map<string, string>();
+  const masked: string[] = [];
+  messages.forEach((message, index) => {
+    for (const call of message.tool_calls ?? []) {
+      if (typeof call?.id === "string" && typeof call.function?.name === "string") callKeys.set(call.id, observationKey(call.function.name, call.function.arguments));
+    }
+    if (shown[index] === message || typeof message.tool_call_id !== "string" || typeof message.content !== "string") return;
+    const result = resultKey(message, message.content);
+    if (counted.has(result)) return;
+    counted.add(result);
+    const key = callKeys.get(message.tool_call_id);
+    if (key && !visible.has(key)) masked.push(key);
+  });
+  return masked;
+}
+
+/** The observations whose masked result has this content id: reading it back puts them in context again. */
+export function observationsWithOutput(messages: readonly ChatMessage[], id: string): string[] {
+  const callKeys = new Map<string, string>();
+  return messages.flatMap((message) => {
+    for (const call of message.tool_calls ?? []) {
+      if (typeof call?.id === "string" && typeof call.function?.name === "string") callKeys.set(call.id, observationKey(call.function.name, call.function.arguments));
+    }
+    const key = message.role === "tool" && typeof message.tool_call_id === "string" && typeof message.content === "string" && maskedOutputId(message.content) === id
+      ? callKeys.get(message.tool_call_id) : undefined;
+    return key ? [key] : [];
+  });
 }
 
 /** Observations whose output is present in full as a tool message. */

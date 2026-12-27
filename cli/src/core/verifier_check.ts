@@ -4,8 +4,31 @@
  */
 import * as os from "node:os";
 import * as path from "node:path";
-import { SecurityManager } from "../security.js";
-import { decideCommand, NO_COMMAND_RULES, readCommandRulesFile } from "./command_rules.js";
+import { SecurityManager, splitSubcommands } from "../security.js";
+import { decideCommand, describePrefix, NO_COMMAND_RULES, readCommandRulesFile, type CommandRuleSet } from "./command_rules.js";
+import { decideManagedCommand, type EffectivePolicy } from "./managed_policy.js";
+
+/** The operator's command rules; a file that does not load is ignored, as every command ignores it. */
+export function operatorCommandRules(): CommandRuleSet {
+  try {
+    return readCommandRulesFile(path.join(os.homedir(), ".config", "nexus", "command_rules.json"));
+  } catch {
+    return NO_COMMAND_RULES; // The agent tells the operator about the broken file; the approval policy still applies.
+  }
+}
+
+export type CommandGate = { readonly decision: "none"; readonly message?: undefined } | { readonly decision: "forbidden" | "prompt"; readonly message: string };
+
+/** What managed policy and the operator's command rules say about a command Nexus was asked to run by a file. The stricter one decides. */
+export function commandGate(policy: EffectivePolicy, rules: CommandRuleSet, command: string): CommandGate {
+  const managed = decideManagedCommand(policy, splitSubcommands(command));
+  const operator = decideCommand(rules, command);
+  if (managed.decision === "forbidden") return { decision: "forbidden", message: managed.message };
+  if (operator?.decision === "forbidden") return { decision: "forbidden", message: `The operator's command rule ${operator.rule.index} forbids it (${describePrefix(operator.rule)}).` };
+  if (managed.decision === "prompt") return { decision: "prompt", message: managed.message };
+  if (operator?.decision === "prompt") return { decision: "prompt", message: `The operator's command rule ${operator.rule.index} asks before it runs (${describePrefix(operator.rule)}).` };
+  return { decision: "none" };
+}
 
 /**
  * Why the operator's verifier command may not be used, or undefined. An unattended run starts this one command without
@@ -18,13 +41,7 @@ export function verifierProblem(workspace: string, verifier: string | null): str
   if (!verifier.trim() || verifier.length > 2000 || /[\0\r\n]/.test(verifier)) return "the verifier must be one command line of at most 2000 characters";
   const blocked = new SecurityManager(workspace).isCommandBlocked(verifier);
   if (blocked.blocked) return `the verifier command is refused by the security policy: ${blocked.reason ?? "blocked"}`;
-  let rules = NO_COMMAND_RULES;
-  try {
-    rules = readCommandRulesFile(path.join(os.homedir(), ".config", "nexus", "command_rules.json"));
-  } catch {
-    // A rules file that does not load is ignored by every command, as the agent ignores it.
-  }
-  const verdict = decideCommand(rules, verifier);
+  const verdict = decideCommand(operatorCommandRules(), verifier);
   if (verdict?.decision === "forbidden") return "the verifier command is forbidden by your command rules";
   return undefined;
 }

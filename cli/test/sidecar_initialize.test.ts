@@ -175,3 +175,30 @@ describe("SidecarServer: the experimental gate", () => {
     }
   });
 });
+
+test("goal, rules and memory go only to clients that negotiated, whichever of them did", async () => {
+  for (const stdio of [false, true]) for (const socket of [false, true]) {
+    const states: Array<{ stdio: any; plain: any; negotiated: any }> = [];
+    await withSidecar(async ({ server, send }) => {
+      if (stdio) await send({ type: "initialize", id: "i1", client: CLIENT });
+      states.length = 0;
+      await send({ type: "prompt.submit", id: "t1", text: "say done" });
+      await server.idle();
+    }, {
+      negotiatedClientAttached: () => socket,
+      write: (line, _controllerOnly, lines) => {
+        const event = JSON.parse(line);
+        if (event.type === "session.state") states.push({ stdio: event, plain: JSON.parse(lines!.plain), negotiated: JSON.parse(lines!.negotiated) });
+      },
+    });
+    const label = `stdio ${stdio}, socket ${socket}`;
+    assert.ok(states.length, label);
+    for (const state of states) {
+      for (const key of ["rules", "memory"]) {
+        assert.equal(key in state.stdio, stdio, `${label}: ${key} to the parent`);
+        assert.equal(key in state.plain, false, `${label}: ${key} to a plain socket client`);
+        assert.equal(key in state.negotiated, stdio || socket, `${label}: ${key} to a negotiated socket client`);
+      }
+    }
+  }
+});

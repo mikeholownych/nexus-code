@@ -325,7 +325,7 @@ test("initialize is answered per connection and never forwarded; a second one is
 
 test("goal progress reaches only the clients that negotiated, starting with the current state", async () => {
   const r = await rig();
-  r.session.goalStateLine = () => '{"v":1,"type":"session.state","goal":{"id":"goal-1"}}\n';
+  r.session.negotiatedStateLine = () => '{"v":1,"type":"session.state","goal":{"id":"goal-1"}}\n';
   const legacy = await attached(r, "observe");
   assert.equal(r.server.hasNegotiatedClient(), false);
   const modern = await attached(r, "observe");

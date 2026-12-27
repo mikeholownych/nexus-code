@@ -60,7 +60,7 @@ function factSizeBytes(fact: { id: string }): number {
   return Buffer.byteLength(JSON.stringify(fact), "utf8") + 1;
 }
 
-function safeText(value: string): string {
+export function safeText(value: string): string {
   // Same accepted-character policy as memory_schema.containsHiddenFormat: only ZWJ/ZWNJ are legitimate joiners.
   return redactSecrets(value).replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]|\p{Cf}/gu, (c) => {
     if (c === "\u200C" || c === "\u200D") return c;
