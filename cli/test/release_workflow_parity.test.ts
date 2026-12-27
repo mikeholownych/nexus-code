@@ -180,7 +180,7 @@ test("the required test-matrix checks fail unless every gate and every shard leg
   // Check names `test-matrix (22)` and `test-matrix (24)` come from the job id and this matrix; a `name:` would change them.
   assert.match(aggregate, /^ {8}node: \[22, 24\]$/m);
   assert.doesNotMatch(aggregate, /^ {4}name:/m);
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
   // A skipped required check counts as passing, so the job must run whatever happened to the jobs it needs.
   assert.match(aggregate, /^ {4}if: \$\{\{ always\(\) \}\}$/m);
   assert.doesNotMatch(aggregate, /continue-on-error/);
@@ -191,7 +191,7 @@ test("the required test-matrix checks fail unless every gate and every shard leg
   assert.match(aggregate, /^ {10}test "\$GATES_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$SHARDS_RESULT" = success$/m);
   assert.match(aggregate, /^ {10}test "\$COVERAGE_RESULT" = success$/m);
-  assert.match(aggregate, /^ {10}test "\$MACOS_RESULT" = success$/m);
+  assert.match(aggregate, /^ {12}success\/skipped\/skipped \| abandoned\/success\/skipped \| abandoned\/abandoned\/success\) ;;$/m);
   const coverage = jobSection(ci, "diff-coverage");
   assert.match(coverage, /^ {4}name: diff coverage$/m, "changed-line coverage is a named required job");
   assert.match(coverage, /diff_coverage\.mjs --lcov cli\/coverage\/unit-lcov\.info --base "\$NEXUS_CHANGED_BASE" --min 6\.37/);
@@ -204,7 +204,7 @@ test("superseded pull-request runs are cancelled, push runs never are, and every
   const ci = read("ci.yml");
   assert.match(ci, /^concurrency:\n {2}group: ci-\$\{\{ github\.event_name == 'pull_request' && format\('pr-\{0\}', github\.event\.pull_request\.number\) \|\| format\('run-\{0\}', github\.run_id\) \}\}\n {2}cancel-in-progress: \$\{\{ github\.event_name == 'pull_request' \}\}$/m);
   const names = [...ci.slice(ci.indexOf("\njobs:")).matchAll(/^ {2}([a-zA-Z0-9_-]+):$/gm)].map((match) => match[1]);
-  assert.deepEqual(names, ["test-gates", "test-shard", "macos-arm64", "test-matrix", "linux-x86_64", "diff-coverage"]);
+  assert.deepEqual(names, ["test-gates", "test-shard", "macos-arm64", "macos-arm64-retry-1", "macos-arm64-retry-2", "test-matrix", "linux-x86_64", "diff-coverage"]);
   for (const name of names) assert.match(jobSection(ci, name), /^ {4}timeout-minutes: \d+$/m, `${name} has a job timeout`);
   const checkouts = ci.match(/uses: actions\/checkout@[0-9a-f]{40} # v[\d.]+\n {8}with:\n {10}fetch-depth: 0.*(?:\n {10}ref: [^\n]+)?\n {10}persist-credentials: false/g) ?? [];
   assert.equal(checkouts.length, (ci.match(/uses: actions\/checkout@/g) ?? []).length, "no checkout leaves the token in the clone");

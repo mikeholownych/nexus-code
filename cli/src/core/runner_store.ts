@@ -40,7 +40,7 @@ export const JOB_POLICIES: readonly JobPolicy[] = ["read-only", "worktree-write"
  */
 export type JobOrigin =
   | { kind: "cli" }
-  | { kind: "schedule"; scheduleId: string; dueAt: string }
+  | { kind: "schedule"; scheduleId: string; dueAt: string; /** The schedule record's durable identity; absent on a job a record without one made. */ instanceId?: string }
   | { kind: "trigger"; triggerId: string; eventId: string; eventKind: "file-change" | "webhook"; approvedSha256: string };
 
 export interface JobProvider {
@@ -146,6 +146,8 @@ export interface RunnerPaths {
   runnerJson: string;
   inbox: string;
   rejected: string;
+  /** `inbox/accepted/<request id>.json`: the runner's durable answer to a request it carried out. */
+  accepted: string;
   jobs: string;
   request(requestId: string): string;
   jobDir(id: string): string;
@@ -171,6 +173,7 @@ export function runnerPaths(root: string = runnerRoot()): RunnerPaths {
     runnerJson: path.join(root, "runner.json"),
     inbox: path.join(root, "inbox"),
     rejected: path.join(root, "inbox", "rejected"),
+    accepted: path.join(root, "inbox", "accepted"),
     jobs,
     request: (requestId) => {
       if (!REQUEST_ID.test(requestId)) throw new RunnerStoreError(`'${requestId.slice(0, 80)}' is not a request id.`);
@@ -209,7 +212,7 @@ export function assertPrivateDir(dir: string, owner: number | undefined = euid()
 /** Creates the runner's directories (0700) and checks every one, the existing job directories included. */
 export function ensureRunnerTree(root: string = runnerRoot(), owner: number | undefined = euid()): RunnerPaths {
   const paths = runnerPaths(root);
-  const dirs = [paths.root, paths.inbox, paths.rejected, paths.jobs];
+  const dirs = [paths.root, paths.inbox, paths.rejected, paths.accepted, paths.jobs];
   for (const dir of dirs) {
     ensurePrivateDir(dir);
     assertPrivateDir(dir, owner);
@@ -283,6 +286,8 @@ const OPERATION_ID = /^bg-[0-9a-f]{12}$/;
 const COMMIT = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const SHA256 = /^[0-9a-f]{64}$/;
 const SCHEDULE_ID = /^[a-z0-9][a-z0-9-]{0,39}$/;
+/** Durable identity of one schedule record (`ScheduleRecord.instanceId`); a removed and re-added name gets a new one. */
+export const SCHEDULE_INSTANCE_ID = /^[0-9a-f]{16}$/;
 const TRIGGER_ID = /^[a-z0-9][a-z0-9-]{0,62}$/;
 const EVENT_ID = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$/;
 const TIMESTAMP = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z$/;
@@ -352,8 +357,11 @@ function parseOrigin(label: string, value: unknown): JobOrigin {
     return { kind };
   }
   if (kind === "schedule") {
-    const o = strictObject(label, value, ["kind", "scheduleId", "dueAt"]);
-    return { kind, scheduleId: text(`${label}.scheduleId`, o.scheduleId, 40, SCHEDULE_ID), dueAt: timestamp(`${label}.dueAt`, o.dueAt) };
+    const o = strictObject(label, value, ["kind", "scheduleId", "dueAt"], ["instanceId"]);
+    return {
+      kind, scheduleId: text(`${label}.scheduleId`, o.scheduleId, 40, SCHEDULE_ID), dueAt: timestamp(`${label}.dueAt`, o.dueAt),
+      ...(o.instanceId === undefined ? {} : { instanceId: text(`${label}.instanceId`, o.instanceId, 16, SCHEDULE_INSTANCE_ID) }),
+    };
   }
   if (kind === "trigger") {
     const o = strictObject(label, value, ["kind", "triggerId", "eventId", "eventKind", "approvedSha256"]);

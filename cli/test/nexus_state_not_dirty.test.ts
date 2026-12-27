@@ -54,9 +54,9 @@ function freshRepo(): string {
   return repo;
 }
 
-function slash(command: "git" | "diff" | "commit", workspace: string): SlashReply {
+async function slash(command: "git" | "diff" | "commit", workspace: string): Promise<SlashReply> {
   const ctx = { host: { app: { getConfig: () => ({ workspace }) } }, args: "", signal: new AbortController().signal } as unknown as SlashContext;
-  return WORKSPACE_HANDLERS[command](ctx) as SlashReply;
+  return await WORKSPACE_HANDLERS[command](ctx) as SlashReply;
 }
 
 const gitStatusLine = (prompt: string) => prompt.match(/\[Git Status: [^\]]*\((\d+) uncommitted dirty files\)\]/)?.[1];
@@ -84,9 +84,9 @@ describe("D-03: Nexus state is not a workspace change", () => {
       assert.ok(fs.existsSync(path.join(repo, ".nexus", "inference_receipts.jsonl")), "the turn records its inference receipt in the workspace");
       assert.equal(getGitInfo(repo).dirtyCount, 0, "header (session.state git.dirty) counts Nexus state");
       assert.equal(gitStatusLine(prompts.at(-1)!), "0", "the model's [Git Status] line counts Nexus state");
-      assert.equal(slash("git", repo).output, "Working tree clean.", "/git lists Nexus state");
+      assert.equal((await slash("git", repo)).output, "Working tree clean.", "/git lists Nexus state");
       assert.match((await slash("diff", repo)).output, /^Working tree clean/);
-      assert.match(slash("commit", repo).output, /nothing to commit/);
+      assert.match((await slash("commit", repo)).output, /nothing to commit/);
       assert.equal(execFileSync("git", ["status", "--porcelain"], { cwd: repo, encoding: "utf-8" }), "", "the user's own git status lists .nexus/");
       assert.equal(fs.readFileSync(path.join(repo, ".git", "info", "exclude"), "utf-8").includes(".nexus"), false, "recording a receipt must not write Git metadata");
     } finally {
@@ -94,13 +94,13 @@ describe("D-03: Nexus state is not a workspace change", () => {
     }
   });
 
-  test("Nexus state left by an older version without its self-ignore is still not counted", () => {
+  test("Nexus state left by an older version without its self-ignore is still not counted", async () => {
     const repo = freshRepo();
     try {
       fs.mkdirSync(path.join(repo, ".nexus"));
       fs.writeFileSync(path.join(repo, ".nexus", "inference_receipts.jsonl"), "{}\n");
       assert.equal(getGitInfo(repo).dirtyCount, 0);
-      assert.equal(slash("git", repo).output, "Working tree clean.");
+      assert.equal((await slash("git", repo)).output, "Working tree clean.");
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
     }
@@ -112,7 +112,7 @@ describe("D-03: Nexus state is not a workspace change", () => {
       const prompts = await twoTurns(repo, () => fs.writeFileSync(path.join(repo, "base.txt"), "changed\n"));
       assert.equal(getGitInfo(repo).dirtyCount, 1);
       assert.equal(gitStatusLine(prompts.at(-1)!), "1");
-      assert.equal(slash("git", repo).output, " M base.txt");
+      assert.equal((await slash("git", repo)).output, " M base.txt");
       assert.match((await slash("diff", repo)).output, /^diff --git a\/base.txt b\/base.txt/);
     } finally {
       fs.rmSync(repo, { recursive: true, force: true });
@@ -126,7 +126,7 @@ describe("D-03: Nexus state is not a workspace change", () => {
       fs.writeFileSync(path.join(repo, ".nexus", "inference_receipts.jsonl"), "{}\n");
       fs.writeFileSync(path.join(repo, "new.txt"), "new\n");
       assert.equal(getGitInfo(repo).dirtyCount, 1);
-      assert.equal(slash("git", repo).output, "?? new.txt");
+      assert.equal((await slash("git", repo)).output, "?? new.txt");
       const diff = (await slash("diff", repo)).output;
       assert.doesNotMatch(diff, /Working tree clean/);
       assert.match(diff, /1 untracked/);
@@ -173,7 +173,7 @@ describe("D-03: Nexus state is not a workspace change", () => {
     });
   }
 
-  test("an inherited GIT_LITERAL_PATHSPECS (or other pathspec mode) does not break the exclusions", () => {
+  test("an inherited GIT_LITERAL_PATHSPECS (or other pathspec mode) does not break the exclusions", async () => {
     const repo = freshRepo();
     const saved = { ...process.env };
     try {
@@ -183,7 +183,7 @@ describe("D-03: Nexus state is not a workspace change", () => {
       for (const key of ["GIT_LITERAL_PATHSPECS", "GIT_ICASE_PATHSPECS"]) {
         process.env[key] = "1";
         assert.equal(getGitInfo(repo).dirtyCount, 1, `${key}=1`);
-        assert.equal(slash("git", repo).output, " M base.txt", `${key}=1`);
+        assert.equal((await slash("git", repo)).output, " M base.txt", `${key}=1`);
         delete process.env[key];
       }
       process.env.GIT_LITERAL_PATHSPECS = "1";

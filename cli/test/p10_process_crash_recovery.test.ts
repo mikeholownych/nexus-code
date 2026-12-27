@@ -709,6 +709,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
       fs.writeFileSync(process.env.TEST_END_JOURNAL_REACHED, "${input.toolName} already returned");
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     };
+    for (const file of JSON.parse(process.env.TEST_READ_FILES)) agent.getBridge().getConcurrencyCoordinator().recordRead(file);
     fs.writeFileSync(process.env.TEST_TASK_ID_FILE, agent.getTaskId());
     await agent.runTurn(process.env.TEST_PROMPT);
     process.exit(0);
@@ -721,6 +722,7 @@ async function recoverAfterFileMutationCrash(input: FileMutationCrashInput): Pro
       XDG_CONFIG_HOME: path.join(home, ".config"),
       NEXUS_CORE_BIN: process.env.NEXUS_CORE_BIN ?? "",
       TEST_PROMPT: input.prompt,
+      TEST_READ_FILES: JSON.stringify(Object.keys(input.initialFiles ?? {})),
       TEST_GATEWAY: gateway.url,
       TEST_WORKSPACE: repo,
       TEST_TASK_ID_FILE: taskIdFile,

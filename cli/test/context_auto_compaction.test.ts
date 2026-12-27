@@ -18,6 +18,10 @@ import {
   countTokens,
 } from "../src/tokens.js";
 import { gateway, repo, mute, roles } from "./helpers/capacity_fixture.js";
+import { setDiagnosticLogCapture } from "../src/diagnostic_log.js";
+
+// These tests read the internal diagnostics, which plain output no longer carries.
+setDiagnosticLogCapture(true);
 
 describe("predictive context estimation", () => {
   test("estimateNextRequestTokens provides accurate predictions", () => {

@@ -4,7 +4,7 @@
       "type": "function",
       "function": {
         "name": "read_file",
-        "description": "Read the contents of a file with line numbers. Use inclusive one-based lines (end clamped at EOF), or byte paging, never both. Byte pages number lines from 1 locally, set total_lines to null and return byte_page with offset, end_exclusive, page_lines and next_offset (null at EOF). Empty reads have line bounds 0, 0.",
+        "description": "Read the contents of a file with line numbers. Use inclusive one-based lines (end clamped at EOF), or byte paging, never both. A line read without end_line stops at 32 KiB and next_start_line says where to continue. Byte pages number lines from 1 locally, set total_lines to null and return byte_page with offset, end_exclusive, page_lines and next_offset (null at EOF). Empty reads have line bounds 0, 0.",
         "parameters": {
           "type": "object",
           "properties": {
@@ -1312,304 +1312,304 @@
     "main/default": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 15731,
-      "sha256": "98055866ca51697dd991630d7242449cf20a98504797a6b716fd2d6032795cf4"
+      "bytes": 15820,
+      "sha256": "7e838321554f8792fa917afddeb0a580b1f93c0447fc6754afed8f69c46fc951"
     },
     "main/mode=auto": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 15731,
-      "sha256": "98055866ca51697dd991630d7242449cf20a98504797a6b716fd2d6032795cf4"
+      "bytes": 15820,
+      "sha256": "7e838321554f8792fa917afddeb0a580b1f93c0447fc6754afed8f69c46fc951"
     },
     "main/mode=auto,full-access": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 15731,
-      "sha256": "98055866ca51697dd991630d7242449cf20a98504797a6b716fd2d6032795cf4"
+      "bytes": 15820,
+      "sha256": "7e838321554f8792fa917afddeb0a580b1f93c0447fc6754afed8f69c46fc951"
     },
     "main/mode=read-only": {
       "count": 19,
       "names": "read_file,list_dir,search_code,run_command,find_files,search_symbols,task_completed,spawn_subagent,file_info,batch_read,file_tree,update_plan,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 13199,
-      "sha256": "916ba06d3e163c17ff5766ecfa3d9600e067b57ff561aca25cacfb8d61e95411"
+      "bytes": 13288,
+      "sha256": "20e002911e30ec14a6f1d7fb8d30796b3d34ea964edf1a5ea62db70f6dd84016"
     },
     "main/launched-read-only": {
       "count": 19,
       "names": "read_file,list_dir,search_code,run_command,find_files,search_symbols,task_completed,spawn_subagent,file_info,batch_read,file_tree,update_plan,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 13199,
-      "sha256": "916ba06d3e163c17ff5766ecfa3d9600e067b57ff561aca25cacfb8d61e95411"
+      "bytes": 13288,
+      "sha256": "20e002911e30ec14a6f1d7fb8d30796b3d34ea964edf1a5ea62db70f6dd84016"
     },
     "main/group=browser": {
       "count": 25,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,enable_tools,read_findings,read_archive",
-      "bytes": 16111,
-      "sha256": "8714567e53abe5fe54ad662b06bc383b8dd2afcef859b10f490bfbd8384e6eae"
+      "bytes": 16200,
+      "sha256": "df0422072ed7475683a31b67b24792d3c1f3dba0dbfc54d4da68f0fc1c8ebb82"
     },
     "main/group=lsp": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 15731,
-      "sha256": "98055866ca51697dd991630d7242449cf20a98504797a6b716fd2d6032795cf4"
+      "bytes": 15820,
+      "sha256": "7e838321554f8792fa917afddeb0a580b1f93c0447fc6754afed8f69c46fc951"
     },
     "main/group=web": {
       "count": 26,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 16590,
-      "sha256": "598dbdb68911c3347bb071b97566f834c777471372fd621b8e5442d835294900"
+      "bytes": 16679,
+      "sha256": "a04ccfbba55caac99ab366e116bda1e525c24ba604880fa9a0353a01c4f9cbef"
     },
     "main/group=search": {
       "count": 27,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,enable_tools,read_findings,read_archive",
-      "bytes": 17390,
-      "sha256": "6655a78248e9bfb0c02f77165c7161851728378337064e1d57481a0413593ea3"
+      "bytes": 17479,
+      "sha256": "717c6ad9d7b89f21a4743e25b150dde59cf6f0128e45cf11608751e9128edd70"
     },
     "main/group=knowledge": {
       "count": 25,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,manage_knowledge,enable_tools,read_findings,read_archive",
-      "bytes": 16474,
-      "sha256": "e3bc370c71c4496259499da2a5b1db931411741b8e7f0437092d5daf94ee3db6"
+      "bytes": 16563,
+      "sha256": "893678420445ad0ad236c16d6d3e40d665267789a30cd99422dfc80828985da9"
     },
     "main/groups=all": {
       "count": 30,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,manage_knowledge,read_findings,read_archive",
-      "bytes": 18583,
-      "sha256": "470d83c001187629f9e09b16dac41f83cb875f4ebed94e304641f1816bccb335"
+      "bytes": 18672,
+      "sha256": "bf2d9672dae5ff4bab4c4b41f0bd184cb0f32f16822d2dff670b5dbed1c84164"
     },
     "main/objective": {
       "count": 25,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_objective,read_findings,read_archive",
-      "bytes": 16535,
-      "sha256": "f328f68601a4d7ba3b91c7faebb39ccfce749f0d0e45e717ea166881a7296b83"
+      "bytes": 16624,
+      "sha256": "9cc375039011845ad393bd07fe4d5b8179f563f80d3f9d18c9035beac2c91024"
     },
     "main/objective+requirements": {
       "count": 26,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_objective,update_requirements,read_findings,read_archive",
-      "bytes": 18309,
-      "sha256": "4b59506e82869195c3b28780e5262717ccb82fcf017250375a1270d8bc8e3ec3"
+      "bytes": 18398,
+      "sha256": "1b61728f5889574c64dfdb655e9c7aecd7ab3b14ae700c6e08f162e86eb51df7"
     },
     "main/skills": {
       "count": 25,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 16158,
-      "sha256": "233cd2549d01f4d6cd5f6f60c779e1d40080ffd7cc8c1db49959e2e2cc8f7c6d"
+      "bytes": 16247,
+      "sha256": "ca200fe8b3ba99d33d9dbeb1b072792021d77c0a9ca0d21019b22276f8e3255a"
     },
     "main/mask": {
       "count": 25,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive,read_tool_output",
-      "bytes": 16081,
-      "sha256": "1889d6ff523970f0c236c7e3d5909c135d08db9fc703a9f8a53619d26c3d0dd6"
+      "bytes": 16170,
+      "sha256": "5e6d7f96189ec106065e3e3ebe102949ea5e513f987cba0807df2aa4b7619d7c"
     },
     "main/extensions": {
       "count": 26,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive,mcp__demo__echo,custom__stamp",
-      "bytes": 16184,
-      "sha256": "0b4ad99e606f480a3c39dab09b03562fef649e694a1acd073c10616eda0f0e0d"
+      "bytes": 16273,
+      "sha256": "95ea3a2b060b3eb5dea8467e8e9fe78093a4c5dbd16d2b6d562a57ce190ed716"
     },
     "main/everything": {
       "count": 36,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 22391,
-      "sha256": "119d531073a45b29b0f79dc37c1b09cead6ed9bb6687fa448bc46e80225b3851"
+      "bytes": 22480,
+      "sha256": "1884ca2e51513fdb8e12d0051ebc58b28ee4cd2afc78affadc6cea1d7123544f"
     },
     "main/everything,trusted,cdp": {
       "count": 43,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 25108,
-      "sha256": "d8f5711d1bed4cdf831b1302253dd9b6acbb827fe388d89a94e01c40ca2c5c4b"
+      "bytes": 25197,
+      "sha256": "8f9d407a0f590637ace5aac292248ad6ef9114047526bbe3e09421196c8003d3"
     },
     "main/everything,mode=read-only": {
       "count": 25,
       "names": "read_file,list_dir,search_code,run_command,find_files,search_symbols,task_completed,spawn_subagent,file_info,batch_read,file_tree,update_plan,activate_skill,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output",
-      "bytes": 17424,
-      "sha256": "cdeaa665e7f123c5aa968c3a9494174e71d05534784f1751f5f59ed4a411e3a2"
+      "bytes": 17513,
+      "sha256": "8aa516a546625f0dc1a63f869abf0412170333cb8939b6a03c90884647bb1a6e"
     },
     "main/delegated=read_file,run_command,enable_tools,mcp,no_such_tool": {
       "count": 3,
       "names": "read_file,run_command,mcp__demo__echo",
-      "bytes": 2255,
-      "sha256": "219171b9dc3bc50e0702c92f71a7ee139070102f622bd26018b8c97990bf5d57"
+      "bytes": 2344,
+      "sha256": "bfe0f5ad5a16745fe7a8f5ba883dae56a2efcc7dd88c383623423ff9e568f9ed"
     },
     "subagent/default": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,enable_tools,read_findings,read_archive",
-      "bytes": 15731,
-      "sha256": "98055866ca51697dd991630d7242449cf20a98504797a6b716fd2d6032795cf4"
+      "bytes": 15820,
+      "sha256": "7e838321554f8792fa917afddeb0a580b1f93c0447fc6754afed8f69c46fc951"
     },
     "subagent/everything": {
       "count": 34,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,manage_knowledge,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 19813,
-      "sha256": "34913fc4ae60583979a56bfdec9ac9ba4dcf9b702032f7fcdf63dd7b84a1310e"
+      "bytes": 19902,
+      "sha256": "08db9404251032bdbfe5e50bd01d955a1444410ddcd6ae6984f8de4589929806"
     },
     "subagent/delegated=read_file,search_code,task_completed": {
       "count": 3,
       "names": "read_file,search_code,task_completed",
-      "bytes": 2087,
-      "sha256": "cf5629b00f6912c48c545c38300674a4977e2207d94795cd60268dce117e025f"
+      "bytes": 2176,
+      "sha256": "fe9f3b65916eea262aad1db3d26e3139fd83146a69945c700e01f847d578af11"
     },
     "main/role=researcher,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "subagent/role=researcher,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "main/role=architect,everything": {
       "count": 7,
       "names": "read_file,search_code,task_completed,file_info,file_tree,update_plan,read_tool_output",
-      "bytes": 3690,
-      "sha256": "28c3361a575c369af9ae48533f40ec82f695128fc8d466256c80d289d1c50132"
+      "bytes": 3779,
+      "sha256": "98896a72a29d9bbde7b7feabcd20c02b086c7b39d4a877deb1cb594c679d8118"
     },
     "subagent/role=architect,everything": {
       "count": 7,
       "names": "read_file,search_code,task_completed,file_info,file_tree,update_plan,read_tool_output",
-      "bytes": 3690,
-      "sha256": "28c3361a575c369af9ae48533f40ec82f695128fc8d466256c80d289d1c50132"
+      "bytes": 3779,
+      "sha256": "98896a72a29d9bbde7b7feabcd20c02b086c7b39d4a877deb1cb594c679d8118"
     },
     "main/role=implementer,everything": {
       "count": 34,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21268,
-      "sha256": "00fa972c4a6f7ae434241ff17b9bfff12fbacace2039ee5a0bd38ee2cf3b64b2"
+      "bytes": 21357,
+      "sha256": "98b83c8b6cd6f9b40e4a53e73600a9844a767e646d68e51ea02078b11ca130f1"
     },
     "subagent/role=implementer,everything": {
       "count": 34,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 21268,
-      "sha256": "00fa972c4a6f7ae434241ff17b9bfff12fbacace2039ee5a0bd38ee2cf3b64b2"
+      "bytes": 21357,
+      "sha256": "98b83c8b6cd6f9b40e4a53e73600a9844a767e646d68e51ea02078b11ca130f1"
     },
     "main/role=tester,everything": {
       "count": 31,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 16683,
-      "sha256": "16e83b8f7bcdef7878d850a5934523b0ada0bd5ed6a6f02204d2c46d3a1afdf1"
+      "bytes": 16772,
+      "sha256": "1d9b17322ba4a81611e2c97be9f9c45b0368091f552b11aa20a7a01a5e739d1f"
     },
     "subagent/role=tester,everything": {
       "count": 31,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,read_objective,update_requirements,read_findings,read_archive,read_tool_output,mcp__demo__echo,custom__stamp",
-      "bytes": 16683,
-      "sha256": "16e83b8f7bcdef7878d850a5934523b0ada0bd5ed6a6f02204d2c46d3a1afdf1"
+      "bytes": 16772,
+      "sha256": "1d9b17322ba4a81611e2c97be9f9c45b0368091f552b11aa20a7a01a5e739d1f"
     },
     "main/role=reviewer,everything": {
       "count": 5,
       "names": "read_file,search_code,task_completed,batch_read,read_tool_output",
-      "bytes": 3318,
-      "sha256": "05bf5c12c7da4500344653926aeb703cfe1dfdf635c55200cfc96b8f5ff11179"
+      "bytes": 3407,
+      "sha256": "485b80709572cc3eaca4d6cb31d1732df8cf8eae6b061b94036413c28e81386f"
     },
     "subagent/role=reviewer,everything": {
       "count": 5,
       "names": "read_file,search_code,task_completed,batch_read,read_tool_output",
-      "bytes": 3318,
-      "sha256": "05bf5c12c7da4500344653926aeb703cfe1dfdf635c55200cfc96b8f5ff11179"
+      "bytes": 3407,
+      "sha256": "485b80709572cc3eaca4d6cb31d1732df8cf8eae6b061b94036413c28e81386f"
     },
     "main/role=quality_ai_slop,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "subagent/role=quality_ai_slop,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "main/role=quality_security,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "subagent/role=quality_security,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "main/role=quality_code,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "subagent/role=quality_code,everything": {
       "count": 8,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4523,
-      "sha256": "373d306f3571b7865e82ce685869d744375dab5f0457f4d7b98cce03fe7b5d5e"
+      "bytes": 4612,
+      "sha256": "23e9dc3f1c6f9b7b2cc94283e7400a1f5017f9e9bcc3a97625ec84baaec55066"
     },
     "main/role=semantic_explorer,everything": {
       "count": 9,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,file_tree,read_tool_output",
-      "bytes": 4930,
-      "sha256": "f29650af7656aa744b51beb26eab4b64e32a00b60df9287515b8fff66051490b"
+      "bytes": 5019,
+      "sha256": "f34e1771cfe72a38b517459e5a20666158f24fb001ef899f8435e3ea36f7118f"
     },
     "subagent/role=semantic_explorer,everything": {
       "count": 9,
       "names": "read_file,search_code,find_files,search_symbols,task_completed,file_info,batch_read,file_tree,read_tool_output",
-      "bytes": 4930,
-      "sha256": "f29650af7656aa744b51beb26eab4b64e32a00b60df9287515b8fff66051490b"
+      "bytes": 5019,
+      "sha256": "f34e1771cfe72a38b517459e5a20666158f24fb001ef899f8435e3ea36f7118f"
     },
     "main/role=call_site_analyzer,everything": {
       "count": 7,
       "names": "read_file,search_code,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4098,
-      "sha256": "9940376d7be75de677f5108d29ee5b0e431bfaaae5ed350a9e8008ff28bc040c"
+      "bytes": 4187,
+      "sha256": "997ff098d2f3296c8a1fff872bcdab60328592adcef4dd2c5a207bff7ecee98f"
     },
     "subagent/role=call_site_analyzer,everything": {
       "count": 7,
       "names": "read_file,search_code,search_symbols,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 4098,
-      "sha256": "9940376d7be75de677f5108d29ee5b0e431bfaaae5ed350a9e8008ff28bc040c"
+      "bytes": 4187,
+      "sha256": "997ff098d2f3296c8a1fff872bcdab60328592adcef4dd2c5a207bff7ecee98f"
     },
     "main/role=failure_debugger,everything": {
       "count": 8,
       "names": "read_file,search_code,run_command,task_completed,file_info,batch_read,run_tests,read_tool_output",
-      "bytes": 5045,
-      "sha256": "c2ba46af95f159deb76a30fb46b321b1a6ce355687c8fccff618cd7584b0d184"
+      "bytes": 5134,
+      "sha256": "9f4b1af1f50887ece3230e8c687635eca821179087c710517afa25fa20eac2f0"
     },
     "subagent/role=failure_debugger,everything": {
       "count": 8,
       "names": "read_file,search_code,run_command,task_completed,file_info,batch_read,run_tests,read_tool_output",
-      "bytes": 5045,
-      "sha256": "c2ba46af95f159deb76a30fb46b321b1a6ce355687c8fccff618cd7584b0d184"
+      "bytes": 5134,
+      "sha256": "9f4b1af1f50887ece3230e8c687635eca821179087c710517afa25fa20eac2f0"
     },
     "main/role=security_reviewer,everything": {
       "count": 6,
       "names": "read_file,search_code,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 3658,
-      "sha256": "f3044ffb5c480a1243857c7711ebd418fe1842bf3113fc9150053c5ae0de4ec4"
+      "bytes": 3747,
+      "sha256": "50cc0994b91bf5404ab55257bd191c81490651341206b6838c22afde50cd8642"
     },
     "subagent/role=security_reviewer,everything": {
       "count": 6,
       "names": "read_file,search_code,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 3658,
-      "sha256": "f3044ffb5c480a1243857c7711ebd418fe1842bf3113fc9150053c5ae0de4ec4"
+      "bytes": 3747,
+      "sha256": "50cc0994b91bf5404ab55257bd191c81490651341206b6838c22afde50cd8642"
     },
     "main/role=acceptance_reviewer,everything": {
       "count": 6,
       "names": "read_file,search_code,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 3658,
-      "sha256": "f3044ffb5c480a1243857c7711ebd418fe1842bf3113fc9150053c5ae0de4ec4"
+      "bytes": 3747,
+      "sha256": "50cc0994b91bf5404ab55257bd191c81490651341206b6838c22afde50cd8642"
     },
     "subagent/role=acceptance_reviewer,everything": {
       "count": 6,
       "names": "read_file,search_code,task_completed,file_info,batch_read,read_tool_output",
-      "bytes": 3658,
-      "sha256": "f3044ffb5c480a1243857c7711ebd418fe1842bf3113fc9150053c5ae0de4ec4"
+      "bytes": 3747,
+      "sha256": "50cc0994b91bf5404ab55257bd191c81490651341206b6838c22afde50cd8642"
     }
   },
   "derived": {
     "harnessTools": {
       "count": 36,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,activate_skill,run_tests,search_web,lsp_hover,lsp_definition,lsp_diagnostics,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,hybrid_search,browser_navigate,browser_screenshot,browser_click,browser_type,browser_console_logs,manage_knowledge",
-      "bytes": 20885,
-      "sha256": "63b9f2c7e6add145c8ec7e5604c5d80cc8351b19fb6df5dc2ebb71d5322b3638"
+      "bytes": 20974,
+      "sha256": "52f9377190af32bb032dcd141120833bf6ec641ff0fde15b42882923819f6837"
     },
     "parserKnownToolNames": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,task_completed,spawn_subagent,file_info,batch_read,file_tree,patch_file,update_plan,run_tests,git_status,git_diff,git_log,outline_file,browser_navigate,fetch_web,search_web,cst_symbols,trigram_search,hybrid_search,manage_knowledge,update_requirements,activate_skill,mcp__demo__echo,custom__stamp,lsp_hover,lsp_definition,lsp_diagnostics,browser_screenshot,browser_click,browser_type,browser_console_logs,mcp__other__tool,custom__other",
     "parserUnknownToolNames": "enable_tools,read_findings,read_archive,read_objective,read_tool_output,no_such_tool,git_commit,git_stage,checkpoint_restore,nexus_verify,verifier",
@@ -1617,8 +1617,8 @@
     "serveMcpTools": {
       "count": 24,
       "names": "read_file,write_file,edit_file,list_dir,search_code,run_command,find_files,search_symbols,delete_file,fetch_web,file_info,batch_read,file_tree,patch_file,run_tests,search_web,git_status,git_diff,git_log,cst_symbols,outline_file,trigram_search,manage_knowledge,nexus_verify",
-      "bytes": 11641,
-      "sha256": "969b64698c7a24b0674fa7738ee85d5ccfe10976c61c6b9f494c49996ffe5bca"
+      "bytes": 11730,
+      "sha256": "4a77395c6111dca4a5e80bf0595bd7216bdaa9c3b3a9cdfc4d23b6ee52495676"
     },
     "acpToolKinds": {
       "read_file": "read",

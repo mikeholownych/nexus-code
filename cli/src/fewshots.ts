@@ -22,8 +22,8 @@ Model:
   "name": "edit_file",
   "arguments": {
     "path": "src/utils.ts",
-    "target_content": "export function add(a: number, b: number): number {\\n  return a - b;\\n}",
-    "replacement_content": "export function add(a: number, b: number): number {\\n  return a + b;\\n}"
+    "old_content": "export function add(a: number, b: number): number {\\n  return a - b;\\n}",
+    "new_content": "export function add(a: number, b: number): number {\\n  return a + b;\\n}"
   }
 }
 </tool_call>`,
@@ -49,8 +49,8 @@ Model:
   "name": "edit_file",
   "arguments": {
     "path": "src/calc.ts",
-    "target_content": "return a - b;",
-    "replacement_content": "return a + b;"
+    "old_content": "return a - b;",
+    "new_content": "return a + b;"
   }
 }
 </tool_call>`,

@@ -21,6 +21,13 @@ case "$VERSION" in
   *) echo "version must look like v1.2.3" >&2; exit 2 ;;
 esac
 
+SOURCE_VERSION=$(node -p "require(process.argv[1]).version" "$ROOT/package.json")
+CLI_VERSION=$(node -p "require(process.argv[1]).version" "$ROOT/cli/package.json")
+CORE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$ROOT/core/Cargo.toml" | head -n 1)
+if [[ "$VERSION" != "v$SOURCE_VERSION" || "$CLI_VERSION" != "$SOURCE_VERSION" || "$CORE_VERSION" != "$SOURCE_VERSION" ]]; then
+  echo "release tag must match synchronized source versions" >&2
+  exit 2
+fi
 case "$TARGET_TRIPLE" in
   aarch64-apple-darwin)
     PLATFORM_KEY="macos-arm64"
@@ -48,18 +55,63 @@ trap 'rm -rf "$WORK"' EXIT
 
 npm --prefix "$ROOT/cli" ci
 npm --prefix "$ROOT/cli" run build
+# Compile the package inventory into an empty directory. Existing dist files
+# may belong to deleted sources.
+"$ROOT/cli/node_modules/.bin/tsc" -p "$ROOT/cli/tsconfig.json" --outDir "$WORK/cli-dist"
+"$ROOT/cli/node_modules/.bin/tsc" -p "$ROOT/cli/tsconfig.lib.json" --declarationDir "$WORK/cli-dist/types"
+node --input-type=module - "$ROOT" "$WORK/cli-dist" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+const [root, dest] = process.argv.slice(2);
+for (const name of fs.readdirSync(path.join(root, 'cli/src')).filter(n => n.endsWith('.json')))
+  fs.copyFileSync(path.join(root, 'cli/src', name), path.join(dest, name));
+const prompts = path.join(dest, 'data/quality-prompts/v1');
+fs.mkdirSync(prompts, { recursive: true });
+for (const name of ['ai-slop.md', 'security.md', 'code.md'])
+  fs.copyFileSync(path.join(root, 'docs/v1.3.2/engineering-quality-prompts/v1', name), path.join(prompts, name));
+fs.copyFileSync(path.join(root, 'cli/dist/build-info.json'), path.join(dest, 'build-info.json'));
+EOF
 
-cargo build --locked --release --target "$TARGET_TRIPLE" --manifest-path "$ROOT/core/Cargo.toml" --bin harness-core --bin nexus-tui
-RUST_CORE_TARGET="${CARGO_TARGET_DIR:-$ROOT/core/target}/$TARGET_TRIPLE/release"
+cargo build --locked --release --target "$TARGET_TRIPLE" --manifest-path "$ROOT/core/Cargo.toml" --bin harness-core --bin nexus-tui \
+  --message-format=json-render-diagnostics > "$WORK/artifacts.jsonl"
+RUST_CORE_TARGET="$WORK/native"
+mkdir "$RUST_CORE_TARGET"
+node --input-type=module - "$WORK/artifacts.jsonl" "$RUST_CORE_TARGET" <<'EOF'
+import fs from 'node:fs';
+import path from 'node:path';
+const [messages, destination] = process.argv.slice(2);
+const names = ['harness-core', 'nexus-tui'];
+const outputs = new Map();
+for (const line of fs.readFileSync(messages, 'utf8').split('\n')) {
+  if (!line) continue;
+  const { reason, target, executable } = JSON.parse(line);
+  if (reason !== 'compiler-artifact' || !target.kind.includes('bin') || !names.includes(target.name) || !executable) continue;
+  if (outputs.has(target.name)) throw new Error('ambiguous Cargo executable for ' + target.name);
+  outputs.set(target.name, executable);
+}
+for (const name of names) {
+  const file = outputs.get(name);
+  if (!file) throw new Error('missing Cargo executable for ' + name);
+  fs.copyFileSync(file, path.join(destination, name));
+}
+EOF
 
 PKG="$WORK/nexus"
 mkdir -p "$PKG/bin" "$PKG/lib/core" "$PKG/lib/cli"
-cp -R "$ROOT/cli/dist" "$PKG/lib/cli/dist"
+cp -R "$WORK/cli-dist" "$PKG/lib/cli/dist"
 cp "$ROOT/cli/package.json" "$ROOT/cli/package-lock.json" "$PKG/lib/cli/"
 npm ci --omit=dev --prefix "$PKG/lib/cli"
 rm -rf "$PKG/lib/cli/node_modules/.bin"
 cp "$RUST_CORE_TARGET/harness-core" "$RUST_CORE_TARGET/nexus-tui" "$PKG/lib/core/"
 node "$ROOT/scripts/stage_eval_runtime.mjs" "$ROOT" "$PKG"
+
+STAGED_CLI_VERSION=$(node -p "require(process.argv[1]).version" "$PKG/lib/cli/package.json")
+[[ "$STAGED_CLI_VERSION" = "${VERSION#v}" ]] || { echo "staged CLI version mismatch" >&2; exit 1; }
+for binary in harness-core nexus-tui; do
+  reported=$("$PKG/lib/core/$binary" --version)
+  [[ "${reported##* }" = "${VERSION#v}" ]] || { echo "staged $binary version mismatch: $reported" >&2; exit 1; }
+done
+
 bash "$ROOT/scripts/stage-package-license.sh" "$ROOT" "$PKG"
 printf '%s\n' "$VERSION" > "$PKG/VERSION"
 
@@ -141,7 +193,7 @@ EOF
 chmod 0755 "$PKG/bin/nexus" "$PKG/lib/core/harness-core" "$PKG/lib/core/nexus-tui"
 
 find "$PKG" -depth -mindepth 1 -type d -empty -delete
-(cd "$PKG" && find . -type f ! -name MANIFEST.sha256 | LC_ALL=C sort | xargs "${SHA256_CMD[@]}" > MANIFEST.sha256)
+(cd "$PKG" && find . -type f ! -path './MANIFEST.sha256' | LC_ALL=C sort | while IFS= read -r file; do "${SHA256_CMD[@]}" "$file"; done > MANIFEST.sha256)
 
 if command -v gtar >/dev/null 2>&1; then
   gtar --sort=name --format=pax --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \

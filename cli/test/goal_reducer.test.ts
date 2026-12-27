@@ -905,3 +905,16 @@ describe("integration with goal options and the deterministic verification plan"
     assert.equal(failing.candidate, null);
   });
 });
+
+
+it("rebaselining discards old proof and refuses an in flight attempt", () => {
+  const reviewed = toReadyForSeal();
+  const reset = step(reviewed, { type: "rebaseline" });
+  assert.equal(reset.phase, "IMPLEMENT");
+  assert.equal(reset.candidate, null);
+  assert.equal(reset.lastCheck, null);
+  assert.equal(reset.review.state, "NOT_STARTED");
+  assert.equal(reset.seal, null);
+  const active = step(reserved(started(newRecord())), { type: "dispatch_attempt" });
+  rejected(active, { type: "rebaseline" }, "REBASELINE_NOT_SAFE");
+});
