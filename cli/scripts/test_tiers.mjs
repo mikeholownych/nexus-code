@@ -10,6 +10,7 @@ const runner = path.join(cli, "scripts", "run_tests.mjs");
 
 export const UNIT_FILES = [
   "test/file_guard.test.ts",
+  "test/abort_quiet_stream.test.ts",
   "test/protocol.test.ts",
   "test/run_failure_reason.test.ts",
   "test/delegation_snapshot.test.ts",
