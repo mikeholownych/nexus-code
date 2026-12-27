@@ -288,6 +288,14 @@ export class UnsupportedOperationSchemaError extends Error {
   }
 }
 
+/** Schema 28 is recognized only with its mandatory remote-execution marker. */
+export function assertRecognizedRemoteSchema(record: { schemaVersion?: unknown; nxeRemoteExecutions?: unknown }): void {
+  if (record.schemaVersion === REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION &&
+      !Object.hasOwn(record, "nxeRemoteExecutions")) {
+    throw new UnsupportedOperationSchemaError(record.schemaVersion, CURRENT_OPERATION_SCHEMA_VERSION);
+  }
+}
+
 /** A record whose shape violates an invariant. The field and unit are named so the operator can repair the file. */
 export class InvalidOperationStateError extends Error {
   constructor(message: string) {
@@ -309,6 +317,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
   }
   const record = raw as Partial<DurableOperationState> & { schemaVersion?: unknown };
   const version = record.schemaVersion;
+  assertRecognizedRemoteSchema(record);
   if (version === undefined) {
     // A very old record predates the field; it has the v1 shape.
     const migrated = { ...(record as object), schemaVersion: LEGACY_OPERATION_SCHEMA_VERSION };

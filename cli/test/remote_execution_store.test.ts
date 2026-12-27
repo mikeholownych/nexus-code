@@ -9,6 +9,7 @@ import { newOperation } from "../src/core/operation.js";
 import { OperationStore } from "../src/core/operation_runner_persistence.js";
 import { RemoteExecutionStore } from "../src/core/remote_execution_store.js";
 import { bindRemoteRequest } from "../src/core/remote_execution_binding.js";
+import { UnsupportedOperationSchemaError, migrateOperationState } from "../src/core/operation_schema.js";
 
 import type { ChildProcess } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";
@@ -55,6 +56,21 @@ test("intent and dispatch ownership survive reopening; missing status cannot ste
   assert.equal(second.claim(f.binding, "owner-b"), false);
   assert.equal(second.read(f.binding)?.owner, "owner-a");
   assert.equal(second.read(f.binding)?.reconciliationRequired, true);
+});
+
+test("an unrecognized schema 28 without the remote extension is preserved as unsupported", t => {
+  const f = fixture(t);
+  const file = f.store.manager.getStateFilePath("parent");
+  const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+  raw.operation.schemaVersion = 28;
+  fs.writeFileSync(file, JSON.stringify(raw));
+  const before = fs.readFileSync(file);
+  assert.throws(() => migrateOperationState(raw.operation), UnsupportedOperationSchemaError);
+  assert.throws(() => f.store.load("parent"), UnsupportedOperationSchemaError);
+  assert.throws(() => f.store.save(newOperation("parent", "test", [{ id: "unit", prompt: "test" }],
+    [{ id: "local", provider: "https://example.invalid", endpoint: "https://example.invalid/v1", model: "test", capabilities: ["tools"], rank: 0 }], 1000)),
+    UnsupportedOperationSchemaError);
+  assert.deepEqual(fs.readFileSync(file), before);
 });
 
 test("observations are monotone and conflicting terminal evidence blocks acceptance", t => {

@@ -6,7 +6,7 @@ import { isDeepStrictEqual } from "node:util";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
 import type { DurableOperationState, QualityChangeRecord } from "./operation.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { assertRecognizedRemoteSchema, CURRENT_OPERATION_SCHEMA_VERSION, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
 import { assertRemoteExecutionEvolution, isRemoteExecutionTransition } from "./remote_execution_store.js";
 import { qualityReviewerRoleName } from "./roles.js";
 import { writePrivateFile } from "./durable_file.js";
@@ -169,10 +169,16 @@ export class OperationStore {
   }
 
   private preflightFutureVersion(id: string): void {
-    const version = this.manager.readRawOperationSchemaVersion(id);
-    if (typeof version === "number" && Number.isInteger(version) && version > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
-      throw new UnsupportedOperationSchemaError(version);
-    }
+    withStateStoreGuard(this.manager.getBaseDir(), () => {
+      const version = this.manager.readRawOperationSchemaVersion(id);
+      if (typeof version === "number" && Number.isInteger(version) && version > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
+        throw new UnsupportedOperationSchemaError(version);
+      }
+      if (version === REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
+        const raw = JSON.parse(fs.readFileSync(this.manager.getStateFilePath(id), "utf8"));
+        assertRecognizedRemoteSchema(raw.operation);
+      }
+    });
   }
 
   has(id: string): boolean {

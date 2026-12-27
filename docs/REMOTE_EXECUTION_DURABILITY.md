@@ -167,3 +167,73 @@ The proposed companion contract is provisional. Internal Nexus hashes are
 not an EC-1 wire encoding. No live interoperability or production support is
 established. The single next test slice is shared behavioral fixture execution
 against an immutable agreed contract and a separately qualified provider.
+
+## Independent review dispositions
+
+| Review area | Finding and disposition |
+| --- | --- |
+| Durable state | Ordinary saves could publish after a newer claim. OperationStore now validates and publishes under its state-store guard; stale snapshot tests exercise this exclusion. |
+| Durable state | A claim needed file and directory sync before granting dispatch. The adapter now syncs both and rejects directory-sync failure. |
+| Concurrency | Lost cancellation delivery could suppress later cancellation. Retry requires an explicitly idempotent bound cancellation transport. Non-idempotent delivery remains unresolved. |
+| Authority | Budget persistence could outlive approval or candidate validity. Dispatch rechecks canonical authority after reservation and reads the final journal state synchronously. |
+| Authority | A successful progress callback could be a no-op. Budget reservation requires a durable owner and reads the saved invocation count back. |
+| Security | Cancellation could reach a repointed endpoint. Identity is rechecked after journal persistence and before invocation. |
+| Test integrity | A new object in the parent did not prove restart. A separate recovery process now reconciles after the dispatcher is killed. |
+| Privacy | Preview and submission could generate different payloads. The preview helper accepts fixed fields and has no submission mode. Native XERJ still requires a submission-boundary fix. |
+| Release accuracy | The earlier release-plan exclusion conflicted with the owner decision. Both plan references now record the explicit scope change. |
+
+## EC-1 interoperability evidence
+
+The companion specification at revision
+`150d6edf9ef8b81fd888d72cb10abecc4692ad8f` remains proposed. Its
+`docs/specs/ec-1-canonical-encoding.md` section 6 gives the empty-string
+SHA-256 for `{}` and an incorrect digest for the two-member object.
+Independent UTF-8 SHA-256 calculations give
+`44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`
+and `43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777`
+for `{}` and `{"a":1,"b":2}` respectively. The proposed UTF-8 key sort
+also differs from RFC 8785 UTF-16 ordering for some keys. These issues and
+the remaining trust questions were reported in the companion PR coordination
+thread. The client does not consume the proposed encoding.
+
+| Companion fixture area | Local evidence | Shared behavioral conformance |
+| --- | --- | --- |
+| Incompatibility, authorization, stale discovery | Internal discovery and authority tests | BLOCKED |
+| Duplicate and changed key, lost reply, restart | Local store and fake transport process tests | BLOCKED |
+| Expired lease and fencing | Local binding mismatch rejection | BLOCKED |
+| Cancellation race, unknown effects | Local cancellation and terminal conflict tests | BLOCKED |
+| Truncation and artifact isolation | No authenticated artifact transport | BLOCKED |
+| Receipt tamper and candidate or policy mismatch | Local request and candidate binding tests | BLOCKED |
+| Read-only enforcement | Canonical local admission tests | BLOCKED |
+| Versions, errors, authentication | No agreed transport or wire pin | BLOCKED |
+
+Local tests do not establish provider-side lease enforcement, durable remote
+retention, cryptographic receipts, or cross-session artifact isolation.
+
+## Prior skipped tests
+
+The earlier unit-tier run reported seven skips. Six are native Seatbelt
+checks in `cli/test/sandbox_profiles.test.ts:515,553,673,735,833,884` and
+require macOS or its sandbox executable. The seventh is the real-sandbox
+DR19 evaluator case in `cli/test/evaluator.test.ts:267`, intentionally
+excluded from the unit tier. Full-suite and hosted macOS outcomes are tracked
+separately. None of these skips was added for NXE.
+
+### Additional durable ownership reference
+
+An independent checkout of etcd
+`f85a0b355cd1fc7a80dd6bc58e0ecde7e41262c1` is Apache-2.0.
+`client/v3/concurrency/mutex.go:111` uses a transaction and creation
+revision for lock ownership. At `:96` it checks that the session key still
+exists after waiting. `client/v3/concurrency/session.go:106` distinguishes
+stopping keepalive from revoking the lease. These patterns support explicit
+ownership and uncertainty about cleanup. Nexus uses its existing local store
+lock and never claims etcd-style distributed fencing. No code was copied or
+dependency added.
+
+The XERJ autoindex attempt for this additional public reference stayed in
+the starting phase with zero items for 120 seconds and was stopped by its
+owned PID. The local XERJ service remained responsive to its HTTP health
+probe. The reference was inspected directly at the revision above as the
+documented fallback. Earlier XERJ lexical searches and separately inspected
+revisions are recorded in the reference coding section.
