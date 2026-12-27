@@ -6,7 +6,8 @@ import { isDeepStrictEqual } from "node:util";
 import { credentialStorageHome } from "../client.js";
 import { AccountIdentityError, createOperationAccountIdentity, isLegacyCredentialFingerprint, type OperationAccountIdentity } from "./account_identity.js";
 import type { DurableOperationState, QualityChangeRecord } from "./operation.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION, hasFrozenQualityReviewContext, InvalidOperationStateError, LEGACY_OPERATION_SCHEMA_VERSION, migrateOperationState, needsMigrationBackup, UnsupportedOperationSchemaError, validateOperationState } from "./operation_schema.js";
+import { assertRemoteExecutionEvolution, isRemoteExecutionTransition } from "./remote_execution_store.js";
 import { qualityReviewerRoleName } from "./roles.js";
 import { writePrivateFile } from "./durable_file.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState, UnsupportedSchemaVersionError } from "./state.js";
@@ -169,7 +170,7 @@ export class OperationStore {
 
   private preflightFutureVersion(id: string): void {
     const version = this.manager.readRawOperationSchemaVersion(id);
-    if (typeof version === "number" && Number.isInteger(version) && version > CURRENT_OPERATION_SCHEMA_VERSION) {
+    if (typeof version === "number" && Number.isInteger(version) && version > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
       throw new UnsupportedOperationSchemaError(version);
     }
   }
@@ -184,6 +185,18 @@ export class OperationStore {
     goalJournal?: GoalRecord | null,
     goalProgress?: GoalProgressState | null,
   ): void {
+    // Validate the previous revision and publish under the same store guard.
+    // A concurrent save must not pass validation against an older snapshot.
+    withStateStoreGuard(this.manager.getBaseDir(), () => this.saveLocked(op, objective, goalJournal, goalProgress));
+  }
+
+  private saveLocked(
+    op: DurableOperationState,
+    objective?: NonNullable<DurableTaskState["objective"]>,
+    goalJournal?: GoalRecord | null,
+    goalProgress?: GoalProgressState | null,
+  ): void {
+    const remoteTransition = isRemoteExecutionTransition(op);
     this.preflightFutureVersion(op.id);
     validateOperationState(op);
     op = migrateLegacyAccountIdentities(op, createOperationAccountIdentity(this.accountIdentityHome));
@@ -209,16 +222,20 @@ export class OperationStore {
     // A newer operation document is never overwritten by an older build. Writing over it would destroy the only copy
     // a later build can read, which is exactly what the load gate refuses to do.
     const onDisk = existing?.operation?.schemaVersion;
-    if (typeof onDisk === "number" && onDisk > CURRENT_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(onDisk);
+    if (typeof onDisk === "number" && onDisk > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(onDisk);
     if (existing?.operation) {
       // Compare current schema shapes so an additive migration does not look
       // like evidence removal or rewriting.
       assertQualityEvidenceAppendOnly(migrateOperationState(existing.operation), op);
+      if (onDisk === REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION && op.schemaVersion !== REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
+        throw new Error("Remote execution schema cannot be downgraded");
+      }
+      assertRemoteExecutionEvolution(migrateOperationState(existing.operation), op, remoteTransition);
     }
     // A v1.0.0 operation document is upgraded by this write. Keep the record this build cannot re-create, once,
     // before the first v2 write, so an operator can diff or restore it. The envelope's own migration backup is a
     // different file and a different concern.
-    if (existing?.operation && needsMigrationBackup(onDisk)) {
+    if (existing?.operation && (needsMigrationBackup(onDisk) || onDisk !== op.schemaVersion)) {
       this.backupBeforeMigration(op.id, typeof onDisk === "number" ? onDisk : LEGACY_OPERATION_SCHEMA_VERSION);
     }
     const state: DurableTaskState = {
@@ -437,7 +454,7 @@ export class OperationStore {
       }
       if (!raw.operation) throw new Error(`Task ${id} is not an operation`);
       const opVersion = raw.operation.schemaVersion;
-      if (typeof opVersion === "number" && Number.isInteger(opVersion) && opVersion > CURRENT_OPERATION_SCHEMA_VERSION) {
+      if (typeof opVersion === "number" && Number.isInteger(opVersion) && opVersion > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
         throw new UnsupportedOperationSchemaError(opVersion);
       }
       const protectedRecord = redactTaskStateForPersistence(raw as DurableTaskState, [this.workspace]);

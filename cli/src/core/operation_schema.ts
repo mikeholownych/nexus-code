@@ -48,6 +48,7 @@ import { acceptanceCriteriaProblem, MAX_VERIFICATION_OUTPUT_PREVIEW, unresolvedA
 import { specialistInputsProblem } from "./specialist_profiles.js";
 import { qualityReviewerRoleName } from "./roles.js";
 import { parseBoundaryRules } from "./boundary_rules.js";
+import { validateRemoteExecutionRecords } from "./remote_execution_store.js";
 import { MAX_TOOL_INVOCATIONS } from "../types.js";
 import {
   MAX_INTEGRATION_CHECKS, matchingVerificationWaiver, operationVerificationDefinitionDigest, parseOperationVerificationChecks, verificationApprovalStateProblem,
@@ -60,6 +61,8 @@ export { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./
 
 /** The operation document version this build writes. Independent of the task-store envelope version. */
 export const CURRENT_OPERATION_SCHEMA_VERSION = 27;
+/** Opt-in records require a newer reader. Ordinary local operations remain v27. */
+export const REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION = 28;
 
 /** The caps earlier versions applied by default and v26 no longer does. */
 const LEGACY_DEFAULT_POLICY_CAPS = {
@@ -277,7 +280,7 @@ const DECISION_ACTION_KINDS = new Set([
 export const MAX_CONCURRENT_UNITS = 64;
 /** A record written by a build newer than this one. Never quarantined; never interpreted. */
 export class UnsupportedOperationSchemaError extends Error {
-  constructor(readonly recordVersion: unknown, readonly supportedVersion = CURRENT_OPERATION_SCHEMA_VERSION) {
+  constructor(readonly recordVersion: unknown, readonly supportedVersion = REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) {
     super(
       `operation record schema ${String(recordVersion)} is newer than this build supports (${supportedVersion}); upgrade Nexus to open it`,
     );
@@ -314,11 +317,11 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
   if (typeof version !== "number" || !Number.isInteger(version) || version < 0) {
     throw new InvalidOperationStateError(`operation record has an invalid schemaVersion (${JSON.stringify(version)})`);
   }
-  if (version > CURRENT_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(version);
+  if (version > REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION) throw new UnsupportedOperationSchemaError(version);
   if (version < LEGACY_OPERATION_SCHEMA_VERSION) {
     throw new InvalidOperationStateError(`operation record schema ${version} is not a version this build ever wrote`);
   }
-  const migrated = version === CURRENT_OPERATION_SCHEMA_VERSION
+  const migrated = version >= CURRENT_OPERATION_SCHEMA_VERSION
     ? (record as DurableOperationState)
     : ({ ...record, schemaVersion: CURRENT_OPERATION_SCHEMA_VERSION } as DurableOperationState);
   if (version < CURRENT_OPERATION_SCHEMA_VERSION) {
@@ -357,7 +360,7 @@ export function migrateOperationState(raw: unknown): DurableOperationState {
 
 /** True when the document on disk is older than this build: the store must keep a pre-migration copy before writing. */
 export function needsMigrationBackup(operationSchemaVersion: unknown): boolean {
-  return operationSchemaVersion !== CURRENT_OPERATION_SCHEMA_VERSION;
+  return operationSchemaVersion !== CURRENT_OPERATION_SCHEMA_VERSION && operationSchemaVersion !== REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION;
 }
 
 function exactKeys(value: Record<string, unknown>, allowed: readonly string[]): boolean {
@@ -808,6 +811,8 @@ export function parallelResourceBudgetProblem(
  * confusing crash mid-run from a hand-edited or truncated file.
  */
 export function validateOperationState(state: DurableOperationState): void {
+  try { validateRemoteExecutionRecords(state); }
+  catch { throw new InvalidOperationStateError(`operation ${state.id}: invalid remote execution records`); }
   if (!OPERATION_STATUSES.has(state.status)) {
     throw new InvalidOperationStateError(`operation ${state.id}: invalid status (${String(state.status)})`);
   }

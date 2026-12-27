@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import { assessExecutionDiscovery, type DiscoveryRequirements } from "./remote_execution_discovery.js";
 import { assessRemoteRecovery, bindRemoteRequest, matchesRemoteApproval, type RemoteBinding, type RemoteRequest } from "./remote_execution_binding.js";
+import type { RemoteExecutionRecord } from "./remote_execution_store.js";
+import { remotePolicyDigest, type RemoteExecutionPolicy } from "./remote_execution_policy.js";
 
 /**
  * Internal adapter boundary. Implementations must authenticate the endpoint,
@@ -10,12 +14,17 @@ export interface RemoteExecutionTransport {
   readonly backendId: string;
   readonly authenticatedEndpoint: string;
   discover(signal: AbortSignal): Promise<unknown>;
-  submit(request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>, signal: AbortSignal): Promise<unknown>;
+  submit(request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>, signal: AbortSignal,
+    policy: Readonly<RemoteExecutionPolicy>): Promise<unknown>;
   status(operationId: string, signal: AbortSignal): Promise<unknown>;
+  /** True only when the provider contract guarantees repeated bound cancellation is safe. */
+  readonly cancelIdempotent?: true;
   cancel?(binding: Readonly<RemoteBinding>, signal: AbortSignal): Promise<void>;
 }
 
-export type RecoveryAction = ReturnType<typeof assessRemoteRecovery>;
+export type RecoveryAction = ReturnType<typeof assessRemoteRecovery> | "pending_dispatch" | "denied_before_submit";
+
+type JournalResult<T> = T | Promise<T>;
 
 /**
  * Implement using the existing operation store. recordIntent must atomically
@@ -23,8 +32,13 @@ export type RecoveryAction = ReturnType<typeof assessRemoteRecovery>;
  * An existing intent is never submitted again by this client.
  */
 export interface RemoteIntentJournal {
-  recordIntent(binding: Readonly<RemoteBinding>): Promise<"created" | "existing" | "conflict">;
-  recordObservation(binding: Readonly<RemoteBinding>, action: RecoveryAction): Promise<void>;
+  intent(binding: Readonly<RemoteBinding>): JournalResult<"created" | "existing" | "conflict">;
+  /** Synchronous final read prevents an asynchronous gap after authority checks. */
+  read(binding: Readonly<RemoteBinding>): RemoteExecutionRecord | undefined;
+  claim(binding: Readonly<RemoteBinding>, owner: string): JournalResult<boolean>;
+  denyBeforeSubmit(binding: Readonly<RemoteBinding>, owner: string): JournalResult<void>;
+  requestCancel(binding: Readonly<RemoteBinding>): JournalResult<boolean>;
+  observe(binding: Readonly<RemoteBinding>, status: unknown): JournalResult<void>;
 }
 
 export interface RemoteDispatchOptions {
@@ -35,8 +49,15 @@ export interface RemoteDispatchOptions {
   discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">;
   now: () => number;
   signal?: AbortSignal;
+  /** Reserve and persist one invocation using the active Nexus budget. */
+  reserveInvocation: () => boolean;
+  /** Resolve the digest from the trusted effective policy source. */
+  resolvePolicy: () => RemoteExecutionPolicy;
+  /** Explicit recovery of an unclaimed intent requires fresh authority. */
+  resumeUnclaimedIntent?: boolean;
   /** Must invoke the canonical authority and approval policy for this exact request. */
-  authorize: (request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>) => Promise<boolean>;
+  authorize: (request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>,
+    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">) => Promise<boolean>;
 }
 
 export type RemoteDispatchResult =
@@ -98,11 +119,27 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
   if (!capability || transport.backendId !== request.backendId || transport.authenticatedEndpoint !== request.endpointId ||
       requirements.expectedEndpoint !== request.endpointId) return denied("unsupported_backend_or_tool");
 
+  let policy: RemoteExecutionPolicy;
+  try {
+    policy = freezeJson(structuredClone(options.resolvePolicy()));
+    if (remotePolicyDigest(policy) !== request.policyDigest || policy.workspaceId !== request.workspaceId ||
+        policy.candidateId !== request.candidateId || policy.profileDigest !== request.profileDigest ||
+        policy.tool !== request.tool || request.deadlineMs > policy.deadlineMs ||
+        !isDeepStrictEqual(policy.resources, requirements.resources) ||
+        (policy.readOnly && !requirements.requiredGuarantees.includes("read_only_workspace"))) return denied("policy");
+  } catch { return denied("policy"); }
+
   const currentApproval = () => {
     const now = options.now();
-    return Number.isSafeInteger(now) && now < request.deadlineMs && matchesRemoteApproval(binding, options.approval, now);
+    try {
+      return remotePolicyDigest(options.resolvePolicy()) === request.policyDigest && Number.isSafeInteger(now) &&
+        now < request.deadlineMs && matchesRemoteApproval(binding, options.approval, now);
+    } catch { return false; }
   };
-  if (options.signal?.aborted || !currentApproval() || !(await options.authorize(request, binding))) return denied("authority");
+  if (options.signal?.aborted || !currentApproval()) return denied("authority");
+  let initiallyAuthorized = false;
+  try { initiallyAuthorized = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+  if (!initiallyAuthorized) return denied("authority");
 
   let observation: unknown;
   try { observation = await boundedTransport(signal => transport.discover(signal), Math.min(10_000, request.deadlineMs - options.now()), options.signal); } catch { return denied("discovery_unavailable"); }
@@ -114,26 +151,66 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
   if (discovery.workerId !== request.workerId) return denied("worker");
 
   // A failed durable write propagates without invoking the transport.
-  const intent = await journal.recordIntent(binding);
+  const intent = await journal.intent(binding);
   if (intent === "conflict") return denied("intent_conflict");
-  if (intent === "existing") return reconcileRemoteExecution(binding, transport, journal);
+  if (intent === "existing") {
+    const prior = journal.read(binding);
+    if (prior?.phase !== "intent") return reconcileRemoteExecution(binding, transport, journal);
+    if (prior.cancelRequested || !options.resumeUnclaimedIntent) return { action: rowAction(prior), binding };
+  }
 
   // Authority, expiry and discovery can change while the intent is written.
   let authorized = false;
-  try { authorized = await options.authorize(request, binding); } catch { /* Fail closed. */ }
+  try { authorized = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
   const fresh = assess();
   if (!authorized || options.signal?.aborted || !currentApproval() || !fresh.eligible || fresh.workerId !== request.workerId ||
       transport.backendId !== request.backendId || transport.authenticatedEndpoint !== request.endpointId) {
-    return recordRemoteObservation(binding, journal, undefined);
+    return denied("authority_changed_before_submission");
+  }
+  const owner = randomUUID();
+  if (!(await journal.claim(binding, owner))) return { action: "pending_dispatch", binding };
+  // A persisted claim means a crash can leave submission uncertain. Only this
+  // caller can prove it has not yet invoked the transport.
+  let stillAuthorized = false;
+  try { stillAuthorized = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+  const owned = journal.read(binding);
+  const finalDiscovery = assess();
+  if (!stillAuthorized || options.signal?.aborted || !currentApproval() || !finalDiscovery.eligible ||
+      finalDiscovery.workerId !== request.workerId || !owned || owned.owner !== owner ||
+      owned.phase !== "submission_possible" || owned.cancelRequested || transport.backendId !== request.backendId ||
+      transport.authenticatedEndpoint !== request.endpointId) {
+    try { await journal.denyBeforeSubmit(binding, owner); return { action: "denied_before_submit", binding }; }
+    catch { return { action: "stop_unknown", binding }; }
+  }
+  let reserved = false;
+  try { reserved = options.reserveInvocation(); } catch { /* Fail closed. */ }
+  // Read the durable state before the final asynchronous authority check.
+  // The final synchronous read below also catches cancellation during it.
+  try { journal.read(binding); } catch { return { action: "stop_unknown", binding }; }
+  let finalAuthority = false;
+  if (reserved) {
+    try { finalAuthority = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+  }
+  let finalOwner: RemoteExecutionRecord | undefined;
+  try { finalOwner = journal.read(binding); } catch { return { action: "stop_unknown", binding }; }
+  const lastDiscovery = assess();
+  if (!reserved || !finalAuthority || options.signal?.aborted || !currentApproval() ||
+      !finalOwner || finalOwner.owner !== owner || finalOwner.phase !== "submission_possible" ||
+      finalOwner.cancelRequested || !lastDiscovery.eligible || lastDiscovery.workerId !== request.workerId ||
+      transport.backendId !== request.backendId || transport.authenticatedEndpoint !== request.endpointId) {
+    try { await journal.denyBeforeSubmit(binding, owner); return { action: "denied_before_submit", binding }; }
+    catch { return { action: "stop_unknown", binding }; }
   }
   let status: unknown;
   try {
-    status = await boundedTransport(signal => transport.submit(request, binding, signal),
+    status = await boundedTransport(signal => transport.submit(request, binding, signal, policy),
       request.deadlineMs - options.now(), options.signal);
   } catch (error) {
     if (error instanceof TransportInterrupted) {
       // An aborted transport does not prove that the remote process stopped.
-      if (transport.cancel && transport.backendId === binding.backendId &&
+      let sendCancel = false;
+      try { sendCancel = await journal.requestCancel(binding); } catch { /* Preserve uncertainty. */ }
+      if (sendCancel && transport.cancel && transport.backendId === binding.backendId &&
           transport.authenticatedEndpoint === binding.endpointId) {
         try { await boundedTransport(signal => transport.cancel!(binding, signal), 5_000); }
         catch { /* Cleanup remains unconfirmed. */ }
@@ -148,10 +225,40 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
 async function recordRemoteObservation(
   binding: RemoteBinding, journal: RemoteIntentJournal, status: unknown,
 ): Promise<RemoteDispatchResult> {
-  const action = assessRemoteRecovery(binding, status);
-  try { await journal.recordObservation(binding, action); }
-  catch { return { action: "stop_unknown", binding }; }
-  return { action, binding };
+  try {
+    await journal.observe(binding, status);
+    const row = journal.read(binding);
+    return { action: rowAction(row), binding };
+  } catch { return { action: "stop_unknown", binding }; }
+}
+
+function rowAction(row: RemoteExecutionRecord | undefined): RecoveryAction {
+  if (!row || row.conflict) return "stop_unknown";
+  if (row.phase === "intent") return row.cancelRequested ? "denied_before_submit" : "pending_dispatch";
+  if (row.phase === "denied_before_submit") return "denied_before_submit";
+  if (row.phase === "terminal") return "validate_receipt";
+  if (row.phase === "accepted" || row.phase === "running") return row.reconciliationRequired ? "stop_unknown" : "poll";
+  return "stop_unknown";
+}
+
+/** Persist cancellation ownership before asking the provider to stop. */
+export async function cancelRemoteExecution(
+  binding: RemoteBinding, transport: RemoteExecutionTransport, journal: RemoteIntentJournal,
+): Promise<RemoteDispatchResult> {
+  if (transport.backendId !== binding.backendId || transport.authenticatedEndpoint !== binding.endpointId)
+    return { action: "stop_unknown", binding };
+  try {
+    const send = await journal.requestCancel(binding);
+    const row = journal.read(binding);
+    const mayRetry = transport.cancelIdempotent === true && row?.cancelRequested &&
+      (row.phase === "submission_possible" || row.phase === "accepted" || row.phase === "running");
+    if ((send || mayRetry) && transport.cancel &&
+        transport.backendId === binding.backendId && transport.authenticatedEndpoint === binding.endpointId) {
+      try { await boundedTransport(signal => transport.cancel!(binding, signal), 5_000); }
+      catch { /* A cancellation request cannot establish cleanup. */ }
+    }
+    return await reconcileRemoteExecution(binding, transport, journal);
+  } catch { return { action: "stop_unknown", binding }; }
 }
 
 /**
@@ -165,6 +272,11 @@ export async function reconcileRemoteExecution(
   if (transport.backendId !== binding.backendId || transport.authenticatedEndpoint !== binding.endpointId) {
     return { action: "stop_unknown", binding };
   }
+  try {
+    const row = journal.read(binding);
+    if (!row || row.phase === "intent" || row.phase === "denied_before_submit" || row.phase === "terminal")
+      return { action: rowAction(row), binding };
+  } catch { return { action: "stop_unknown", binding }; }
   let status: unknown;
   try { status = await boundedTransport(signal => transport.status(binding.operationId, signal), 5_000); } catch { /* Unknown effects. */ }
   return recordRemoteObservation(binding, journal, status);

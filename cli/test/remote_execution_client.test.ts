@@ -1,24 +1,53 @@
 import { test } from "node:test";
+import { testRemotePolicy } from "./helpers/remote_policy_fixture.js";
+import { remotePolicyDigest } from "../src/core/remote_execution_policy.js";
 import assert from "node:assert/strict";
 import { dispatchRemoteRequest, reconcileRemoteExecution, type RemoteExecutionTransport, type RemoteIntentJournal } from "../src/core/remote_execution_client.js";
-import { bindRemoteRequest, type RemoteBinding } from "../src/core/remote_execution_binding.js";
+import type { RemoteExecutionRecord } from "../src/core/remote_execution_store.js";
+import { assessRemoteRecovery, bindRemoteRequest, type RemoteBinding } from "../src/core/remote_execution_binding.js";
 
 const request = () => ({
   operationId: "op-1", attemptId: "attempt-1", leaseEpoch: 1, backendId: "backend-a", endpointId: "endpoint-a",
-  workerId: "worker-1", workspaceId: "workspace-1", candidateId: "candidate-1",
-  policyDigest: "a".repeat(64), profileDigest: "b".repeat(64),
+  workerId: "worker-1", workspaceId: "workspace-1", candidateId: "c".repeat(64),
+  policyDigest: remotePolicyDigest(testRemotePolicy("workspace-1")), profileDigest: "b".repeat(64),
   tool: "run_command", args: { command: "echo hello" }, deadlineMs: 5000,
 });
 function setup() {
   const intents = new Map<string, RemoteBinding>();
+  const rows = new Map<string, RemoteExecutionRecord>();
   const journal: RemoteIntentJournal = {
-    async recordIntent(binding) {
+    intent(binding) {
       const old = intents.get(binding.operationId);
       if (old) return old.requestHash === binding.requestHash ? "existing" : "conflict";
       intents.set(binding.operationId, binding);
+      rows.set(binding.operationId, { binding, phase: "intent", cancelRequested: false,
+        reconciliationRequired: false, conflict: false, observations: [] });
       return "created";
     },
-    async recordObservation() {},
+    read(binding) {
+      const row = rows.get(binding.operationId);
+      return row ? structuredClone(row) : undefined;
+    },
+    claim(binding, owner) {
+      const row = rows.get(binding.operationId);
+      if (!row || row.phase !== "intent" || row.cancelRequested) return false;
+      row.owner = owner; row.phase = "submission_possible"; return true;
+    },
+    denyBeforeSubmit(binding, owner) {
+      const row = rows.get(binding.operationId);
+      if (!row || row.owner !== owner || row.phase !== "submission_possible") throw new Error("owner");
+      row.phase = "denied_before_submit";
+    },
+    requestCancel(binding) { const row = rows.get(binding.operationId); if (!row || row.cancelRequested || row.phase === "terminal") return false; row.cancelRequested = true; row.reconciliationRequired = true; return row.phase !== "intent"; },
+    observe(binding, status) {
+      const row = rows.get(binding.operationId);
+      if (!row) throw new Error("missing");
+      const action = assessRemoteRecovery(binding, status);
+      if (action === "stop_unknown") { row.reconciliationRequired = true; return; }
+      const state = (status as { state: "accepted" | "running" | "completed" | "failed" }).state;
+      if (state === "completed" || state === "failed") { row.phase = "terminal"; row.terminal = state; }
+      else row.phase = state;
+    },
   };
   let submits = 0;
   let loseReply = false;
@@ -42,7 +71,7 @@ function setup() {
   const req = request();
   const options = {
     transport, journal, request: req, approval: { requestHash: bindRemoteRequest(req).requestHash, expiresAtMs: 3000 },
-    authorize: async () => true, now: () => 1500,
+    authorize: async () => true, reserveInvocation: () => true, resolvePolicy: () => testRemotePolicy("workspace-1"), now: () => 1500,
     discovery: { enabled: true, expectedEndpoint: "endpoint-a", capability: "proc_exec", nowMs: 1500,
       requiredGuarantees: ["workspace_confinement", "network_policy", "process_cleanup"],
       resources: { cpu: 1, memoryBytes: 1024, storageBytes: 1024, pids: 2 } },
@@ -72,30 +101,30 @@ test("denial and journal failure cannot dispatch", async () => {
   const s = setup();
   assert.equal((await dispatchRemoteRequest({ ...s.options, authorize: async () => false })).action, "denied");
   await assert.rejects(dispatchRemoteRequest({ ...s.options, journal: { ...s.options.journal,
-    async recordIntent() { throw new Error("disk failed"); } } }));
+    async intent() { throw new Error("disk failed"); } } }));
   assert.equal(s.submits(), 0);
 });
 
-test("missing status after a recorded intent stops with unknown effects", async () => {
+test("an unclaimed recorded intent waits for explicit recovery", async () => {
   const s = setup();
-  s.intents.set("op-1", bindRemoteRequest(s.options.request));
-  assert.equal((await dispatchRemoteRequest(s.options)).action, "stop_unknown");
+  await s.options.journal.intent(bindRemoteRequest(s.options.request));
+  assert.equal((await dispatchRemoteRequest(s.options)).action, "pending_dispatch");
   assert.equal(s.submits(), 0);
 });
 
 test("authority and expiry are rechecked after durable intent", async () => {
   const s = setup();
   let calls = 0;
-  assert.equal((await dispatchRemoteRequest({ ...s.options, authorize: async () => ++calls === 1 })).action, "stop_unknown");
+  assert.equal((await dispatchRemoteRequest({ ...s.options, authorize: async () => ++calls === 1 })).action, "denied");
   assert.equal(s.submits(), 0);
   const t = setup();
   let now = 1500;
-  const journal = { ...t.options.journal, async recordIntent(binding: RemoteBinding) {
-    const result = await t.options.journal.recordIntent(binding);
+  const journal = { ...t.options.journal, async intent(binding: RemoteBinding) {
+    const result = await t.options.journal.intent(binding);
     now = 3000;
     return result;
   } };
-  assert.equal((await dispatchRemoteRequest({ ...t.options, journal, now: () => now })).action, "stop_unknown");
+  assert.equal((await dispatchRemoteRequest({ ...t.options, journal, now: () => now })).action, "denied");
   assert.equal(t.submits(), 0);
 });
 
@@ -112,7 +141,7 @@ test("request is snapshotted before asynchronous authority checks", async () => 
 
 test("a failed observation write stops without replaying", async () => {
   const s = setup();
-  const journal = { ...s.options.journal, async recordObservation() { throw new Error("disk failed"); } };
+  const journal = { ...s.options.journal, async observe() { throw new Error("disk failed"); } };
   assert.equal((await dispatchRemoteRequest({ ...s.options, journal })).action, "stop_unknown");
   assert.equal(s.submits(), 1);
 });
@@ -202,4 +231,129 @@ test("a transport abort rejection still requests remote cleanup", async () => {
   };
   assert.equal((await dispatchRemoteRequest({ ...s.options, transport, signal: controller.signal })).action, "stop_unknown");
   assert.equal(cancels, 1);
+});
+
+test("a competing dispatcher cannot reconcile a persisted intent before submission ownership", async () => {
+  const s = setup();
+  let release!: () => void;
+  let entered!: () => void;
+  const paused = new Promise<void>(resolve => { release = resolve; });
+  const persisted = new Promise<void>(resolve => { entered = resolve; });
+  const original = s.options.journal.intent;
+  const journal = { ...s.options.journal, async intent(binding: RemoteBinding) {
+    const result = await original(binding);
+    if (result === "created") { entered(); await paused; }
+    return result;
+  } };
+  let queries = 0;
+  const transport = { ...s.options.transport, async status(id: string) {
+    queries++; return s.options.transport.status(id, new AbortController().signal);
+  } };
+  const first = dispatchRemoteRequest({ ...s.options, journal, transport });
+  await persisted;
+  const second = await dispatchRemoteRequest({ ...s.options, journal, transport });
+  release();
+  await first;
+  assert.equal(queries, 0);
+  assert.equal(second.action, "pending_dispatch");
+  assert.equal(s.submits(), 1);
+});
+
+test("a failed durable tool budget reservation prevents submission", async () => {
+  const s = setup();
+  let reservations = 0;
+  const result = await dispatchRemoteRequest({ ...s.options, reserveInvocation: () => { reservations++; return false; } });
+  assert.equal(result.action, "denied_before_submit");
+  assert.equal(reservations, 1);
+  assert.equal(s.submits(), 0);
+});
+
+test("cancellation persisted during budget reservation prevents submission", async () => {
+  const s = setup();
+  const binding = bindRemoteRequest(s.options.request);
+  const result = await dispatchRemoteRequest({ ...s.options, reserveInvocation: () => {
+    s.options.journal.requestCancel(binding);
+    return true;
+  } });
+  assert.equal(result.action, "denied_before_submit");
+  assert.equal(s.submits(), 0);
+});
+
+test("authority is checked again after a durable budget reservation", async () => {
+  const s = setup();
+  let current = true;
+  const result = await dispatchRemoteRequest({ ...s.options, authorize: async () => current,
+    reserveInvocation: () => { current = false; return true; } });
+  assert.equal(result.action, "denied_before_submit");
+  assert.equal(s.submits(), 0);
+});
+
+test("lost cancellation can only be retried with an explicitly idempotent transport", async () => {
+  const s = setup();
+  const { cancelRemoteExecution } = await import("../src/core/remote_execution_client.js");
+  const result = await dispatchRemoteRequest(s.options);
+  if (result.action === "denied") throw new Error("missing binding");
+  let calls = 0;
+  const transport = { ...s.options.transport, cancelIdempotent: true as const,
+    async cancel() { if (++calls === 1) throw new Error("response lost"); } };
+  await cancelRemoteExecution(result.binding, transport, s.options.journal);
+  await cancelRemoteExecution(result.binding, transport, s.options.journal);
+  assert.equal(calls, 2);
+  assert.equal(s.submits(), 1);
+});
+
+test("cancellation never reaches a repointed endpoint after journal persistence", async () => {
+  const s = setup();
+  const { cancelRemoteExecution } = await import("../src/core/remote_execution_client.js");
+  const result = await dispatchRemoteRequest(s.options);
+  if (result.action === "denied") throw new Error("missing binding");
+  let calls = 0;
+  const transport = { ...s.options.transport, async cancel() { calls++; } };
+  const journal = { ...s.options.journal, async requestCancel(binding: RemoteBinding) {
+    const sent = await s.options.journal.requestCancel(binding);
+    transport.authenticatedEndpoint = "other";
+    return sent;
+  } };
+  await cancelRemoteExecution(result.binding, transport, journal);
+  assert.equal(calls, 0);
+});
+
+test("authority changes during the last journal read prevent submission", async () => {
+  const s = setup();
+  let current = true, reads = 0;
+  const journal = { ...s.options.journal, read(binding: RemoteBinding) {
+    if (++reads === 2) current = false;
+    return s.options.journal.read(binding) as RemoteExecutionRecord | undefined;
+  } };
+  const result = await dispatchRemoteRequest({ ...s.options, journal, authorize: async () => current });
+  assert.equal(result.action, "denied_before_submit");
+  assert.equal(s.submits(), 0);
+});
+
+test("cancelling a running operation requests cleanup once without claiming completion", async () => {
+  const s = setup();
+  const { cancelRemoteExecution } = await import("../src/core/remote_execution_client.js");
+  const result = await dispatchRemoteRequest(s.options);
+  if (result.action === "denied") throw new Error("missing binding");
+  let cancels = 0;
+  const transport = { ...s.options.transport, async cancel() { cancels++; } };
+  const cancelled = await cancelRemoteExecution(result.binding, transport, s.options.journal);
+  assert.equal(cancels, 1);
+  assert.equal(cancelled.action, "stop_unknown");
+  assert.equal((await cancelRemoteExecution(result.binding, transport, s.options.journal)).action, "stop_unknown");
+  assert.equal(cancels, 1);
+});
+
+test("transport receives the resolved effective constraints and changed policy is denied", async () => {
+  const s = setup();
+  let received: unknown;
+  const transport = { ...s.options.transport, async submit(request: any, binding: any, signal: AbortSignal, policy?: unknown) {
+    received = policy;
+    return s.options.transport.submit(request, binding, signal);
+  } };
+  assert.equal((await dispatchRemoteRequest({ ...s.options, transport })).action, "poll");
+  assert.deepEqual(received, s.options.resolvePolicy());
+  const changed = { ...s.options.resolvePolicy(), networkOrigins: ["https://example.invalid"] };
+  assert.equal((await dispatchRemoteRequest({ ...s.options, resolvePolicy: () => changed })).action, "denied");
+  assert.equal(s.submits(), 1);
 });
