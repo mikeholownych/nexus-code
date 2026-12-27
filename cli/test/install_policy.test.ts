@@ -358,7 +358,7 @@ test("embedded installer validator rejects invalid compatibility metadata", () =
 const APPARMOR_STEPS = bubblewrapHelp({ installed: true, apparmorRestricted: true, usernsError: "Operation not permitted", osRelease: "ID=ubuntu\n" }).steps;
 
 /** The installer's sandbox step alone, with stand-in system commands. `answer` types into a pseudo-terminal; without it there is none. */
-function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; bwrap?: "blocked" | "works" | "broken"; restricted?: boolean; profile?: string; parserFails?: boolean }) {
+function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean }) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox step-"));
   // Printed commands name this path unquoted, as they do for the real one, so it holds no space.
   const etc = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-etc-"));
@@ -369,13 +369,14 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     const tool = (name: string, body: string) => fs.writeFileSync(path.join(bin, name), `#!/bin/sh\n${body}\n`, { mode: 0o755 });
     tool("id", "echo 1000");
     tool("sudo", 'exec "$@"');
-    tool("apt-get", `echo "$*" >> '${base}/apt.log'; exit ${options.aptFails ? 1 : 0}`);
+    // Installing Bubblewrap puts a working bwrap in place, unless the package manager's own question was answered with no.
+    tool("apt-get", `echo "$*" >> '${base}/apt.log'; ${options.aptFails ? "exit 1" : options.aptDeclined ? "exit 0" : `case "$*" in *bubblewrap) printf '#!/bin/sh\\n' > '${base}/bwrap'; chmod 755 '${base}/bwrap' ;; esac`}`);
     // Stand-ins for the AppArmor commands. bwrap is refused until the profile is loaded.
     tool("install", `echo "install $*" >> '${base}/profile.log'; for last; do :; done; echo "profile bwrap flags=(attach_disconnected) {" > "$last"`);
-    tool("apparmor_parser", `echo "apparmor_parser $*" >> '${base}/profile.log'; ${options.parserFails ? "exit 1" : `touch '${base}/loaded'`}`);
+    tool("apparmor_parser", `echo "apparmor_parser $*" >> '${base}/profile.log'; ${options.parserFails ? "exit 1" : options.profileHasNoEffect ? "exit 0" : `touch '${base}/loaded'`}`);
     if (options.bwrap) {
       const refusal = options.bwrap === "broken" ? "bwrap: unknown option" : "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
-      fs.writeFileSync(path.join(base, "bwrap"), `#!/bin/sh\n${options.bwrap === "works" ? "exit 0" : `[ -e '${base}/loaded' ] && exit 0\necho '${refusal}' >&2\nexit 1`}\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(base, "bwrap"), `#!/bin/sh\n${options.bwrap === "works" ? "exit 0" : options.bwrap === "stuck" ? "exec sleep 60" : `[ -e '${base}/loaded' ] && exit 0\necho '${refusal}' >&2\nexit 1`}\n`, { mode: 0o755 });
     }
     fs.writeFileSync(path.join(base, "restrict"), options.restricted === false ? "0\n" : "1\n");
     if (options.profile !== undefined) fs.writeFileSync(profile, options.profile);
@@ -383,6 +384,7 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     // This host's own bwrap, AppArmor setting and profile must not decide the result.
     const step = source.slice(from, source.indexOf('\nif [ "$PLATFORM_OS" = linux ]', from) + 1)
       .replaceAll("/usr/bin /bin /usr/sbin /sbin", `'${base}'`)
+      .replaceAll("timeout 10 ", "timeout 1 ")
       .replaceAll("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", `'${base}/restrict'`)
       .replaceAll("/etc/apparmor.d/bwrap-userns-restrict", profile);
     const script = path.join(base, "step.sh");
@@ -437,10 +439,11 @@ test("installer never asks in CI or without a terminal, and prints the command i
 });
 
 test("a failed Bubblewrap install is reported and does not fail the installer", { skip: process.platform !== "linux" }, () => {
-  const run = sandboxStep({ answer: "yes", aptFails: true });
-  assert.equal(run.status, 0, run.output);
-  assert.match(run.output, /warn: Bubblewrap was not installed[\s\S]*finished/);
-  assert.doesNotMatch(run.output, /good: /);
+  for (const run of [sandboxStep({ answer: "yes", aptFails: true }), sandboxStep({ answer: "yes", aptDeclined: true })]) {
+    assert.equal(run.status, 0, run.output);
+    assert.match(run.output, /warn: Bubblewrap was not installed[\s\S]*finished/);
+    assert.doesNotMatch(run.output, /good: /);
+  }
 });
 
 const LOAD_PROFILE = ["install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict PROFILE", "apparmor_parser -r PROFILE"];
@@ -482,6 +485,13 @@ test("installer says nothing about AppArmor unless AppArmor is the likely cause"
   }
 });
 
+test("a Bubblewrap that never answers does not hold up the installer", { skip: process.platform !== "linux" }, () => {
+  const run = sandboxStep({ answer: "y", bwrap: "stuck" });
+  assert.equal(run.status, 0, run.output);
+  assert.match(run.output, /finished/);
+  assert.deepEqual([run.apt, run.commands], [[], []]);
+});
+
 test("installer loads a profile that is already there without replacing it", { skip: process.platform !== "linux" }, () => {
   const run = sandboxStep({ answer: "y", bwrap: "blocked", profile: "edited by the administrator\n" });
   assert.equal(run.status, 0, run.output);
@@ -494,7 +504,11 @@ test("a failed AppArmor step is reported, stops the rest and does not fail the i
   assert.deepEqual(apt.commands, [], "nothing after the failed command runs");
   for (const run of [apt, sandboxStep({ answer: "y", bwrap: "blocked", parserFails: true })]) {
     assert.equal(run.status, 0, run.output);
-    assert.match(run.output, /warn: Bubblewrap is still blocked[\s\S]*finished/);
+    assert.match(run.output, /warn: One of these commands failed, so Bubblewrap is still blocked[\s\S]*finished/);
     assert.doesNotMatch(run.output, /good: /);
   }
+  const noEffect = sandboxStep({ answer: "y", bwrap: "blocked", profileHasNoEffect: true });
+  assert.equal(noEffect.status, 0, noEffect.output);
+  assert.match(noEffect.output, /warn: The commands ran, but Bubblewrap still cannot create a sandbox \(bwrap: loopback: [^\n]*not permitted\)[\s\S]*finished/);
+  assert.doesNotMatch(noEffect.output, /good: |commands failed/);
 });

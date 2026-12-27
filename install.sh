@@ -913,10 +913,15 @@ sandbox_confirm() {
   read -r answer </dev/tty || printf '\n' >&2
   case "$answer" in y|Y|yes|Yes|YES) return 0 ;; *) return 1 ;; esac
 }
-offer_sandbox_install() {
+sandbox_find() {
+  sandbox_bwrap=
   for d in /usr/bin /bin /usr/sbin /sbin; do
-    if [ -x "$d/bwrap" ]; then return 0; fi
+    if [ -x "$d/bwrap" ]; then sandbox_bwrap=$d/bwrap; return 0; fi
   done
+  return 1
+}
+offer_sandbox_install() {
+  if sandbox_find; then return 0; fi
   warn "Bubblewrap (bwrap) is not installed. It is the default sandbox; without it, v1.4.2 and later start only with --sandbox docker or --sandbox none."
   if command -v apt-get >/dev/null 2>&1; then sandbox_cmd="${sandbox_as_root}apt-get update && ${sandbox_as_root}apt-get install -y bubblewrap"
   elif command -v dnf >/dev/null 2>&1; then sandbox_cmd="${sandbox_as_root}dnf install -y bubblewrap"
@@ -927,21 +932,24 @@ offer_sandbox_install() {
   if ! sandbox_can_ask; then note "Install it: $sandbox_cmd"; return 0; fi
   if ! sandbox_confirm "Install it now? This runs: $sandbox_cmd"; then note "Not installed. To install it later: $sandbox_cmd"; return 0; fi
   # Nexus itself is already installed, so a failure here is reported and does not fail the installer.
-  if sh -c "$sandbox_cmd" </dev/tty >&2; then good "Installed Bubblewrap"
+  # The package manager asks its own question and its exit status may not show a no, so look for bwrap itself.
+  if sh -c "$sandbox_cmd" </dev/tty >&2 && sandbox_find; then good "Installed Bubblewrap"
   else warn "Bubblewrap was not installed. To try again: $sandbox_cmd"
+  fi
+}
+# Whether bwrap can create a sandbox here; it prints why not. The time limit keeps a stuck bwrap from holding up the installer.
+# `</dev/null`: under `curl | sh`, stdin is the rest of this script.
+sandbox_probe() {
+  if command -v timeout >/dev/null 2>&1; then timeout 10 "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
+  else "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
   fi
 }
 # Ubuntu 23.10 and newer let AppArmor refuse an installed bwrap. Offer the profile Ubuntu ships for it, with the steps
 # `nexus doctor` prints (cli/src/sandbox_guidance.ts, which explains the `sed`). Any other failure is left to `nexus doctor`.
 offer_sandbox_profile() {
-  sandbox_bwrap=
-  for d in /usr/bin /bin /usr/sbin /sbin; do
-    if [ -x "$d/bwrap" ]; then sandbox_bwrap=$d/bwrap; break; fi
-  done
-  [ -n "$sandbox_bwrap" ] || return 0
+  sandbox_find || return 0
   [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] || return 0
-  # `</dev/null`: under `curl | sh`, stdin is the rest of this script.
-  if sandbox_error=$("$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null); then return 0; fi
+  if sandbox_error=$(sandbox_probe); then return 0; fi
   case "$sandbox_error" in
     *[Pp]"ermission denied"*|*[Oo]"peration not permitted"*|*[Nn]"o permissions"*) ;;
     *) return 0 ;;
@@ -964,9 +972,11 @@ ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   note "The profile applies to every program that uses Bubblewrap, such as Flatpak. Other programs stay restricted as they are now."
   if ! sandbox_can_ask; then return 0; fi
   if ! sandbox_confirm "Run this now?"; then note "Nothing was changed. 'nexus doctor' prints the steps again."; return 0; fi
-  if sh -ec "$sandbox_cmd" </dev/tty >&2 && "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true >/dev/null 2>&1 </dev/null; then
-    good "Bubblewrap can create sandboxes now"
-  else warn "Bubblewrap is still blocked. Run 'nexus doctor' to see why and what to do."
+  sandbox_failed=
+  sh -ec "$sandbox_cmd" </dev/tty >&2 || sandbox_failed=1
+  if sandbox_error=$(sandbox_probe); then good "Bubblewrap can create sandboxes now"
+  elif [ -n "$sandbox_failed" ]; then warn "One of these commands failed, so Bubblewrap is still blocked. The error is above; commands after it were not run. 'nexus doctor' prints the steps that are left."
+  else warn "The commands ran, but Bubblewrap still cannot create a sandbox ($(printf '%s\n' "${sandbox_error:-bwrap did not answer}" | sed 1q)). Run 'nexus doctor' to see what to do."
   fi
 }
 if [ "$PLATFORM_OS" = linux ]; then
