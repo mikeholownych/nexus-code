@@ -83,7 +83,9 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
       // file and links it into place is refused (Launchpad 2072811), which breaks saving in some Flatpak apps.
       // A file that is already there is loaded, never replaced; `mv -n` keeps that true for one that appears
       // while these steps run (some versions of `mv` call that a failure, hence the `test`). install.sh offers the same steps.
-      steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : [
+      steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : !install?.includes("apt-get") ? [
+        "Load an AppArmor profile that lets `bwrap` create user namespaces. Your distribution's AppArmor documentation says how.",
+      ] : [
         "sudo apt-get update",
         "sudo apt-get install -y apparmor-profiles",
         `sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ${APPARMOR_PROFILE_NEW}`,

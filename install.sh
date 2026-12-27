@@ -957,7 +957,7 @@ offer_sandbox_profile() {
   warn "Bubblewrap is installed, but it was denied permission to create a sandbox, most likely by AppArmor. Until that is fixed, sessions start only with --sandbox docker or --sandbox none."
   # A profile that is already there may be the administrator's own: load it, never replace it.
   if [ -e /etc/apparmor.d/bwrap-userns-restrict ]; then
-    note "Its AppArmor profile is present but does not seem to be loaded. This command loads it:"
+    note "A profile file for it is already there. This command loads that file, without changing it:"
     sandbox_cmd="${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   elif command -v apt-get >/dev/null 2>&1; then
     note "These commands load the AppArmor profile Ubuntu ships for it, with one fix from newer Ubuntu releases:"

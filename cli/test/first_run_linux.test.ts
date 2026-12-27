@@ -29,6 +29,10 @@ test("each way Bubblewrap can be unusable gets its own cause and fix", () => {
   const present = bubblewrapHelp({ ...working, apparmorRestricted: true, apparmorProfile: true, usernsError: "bwrap: setting up uid map: Permission denied" });
   assert.deepEqual(present.steps, ["sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"], "an existing profile is loaded, not replaced");
 
+  const withoutApt = bubblewrapHelp({ ...working, apparmorRestricted: true, osRelease: "ID=arch\n", usernsError: "bwrap: setting up uid map: Permission denied" });
+  assert.match(withoutApt.steps.join("\n"), /AppArmor profile/);
+  assert.doesNotMatch(withoutApt.steps.join("\n"), /apt-get/, "no commands this host does not have");
+
   const timeout = bubblewrapHelp({ ...working, apparmorRestricted: true, usernsError: "spawnSync /usr/bin/bwrap ETIMEDOUT" });
   assert.match(timeout.problem, /ETIMEDOUT/);
   assert.doesNotMatch(timeout.problem + timeout.steps.join(), /AppArmor/i, "only a denial points to AppArmor");

@@ -511,6 +511,7 @@ test("installer loads a profile that is already there without replacing it", { s
   assert.equal(run.status, 0, run.output);
   assert.deepEqual([run.apt, run.commands], [[], ["apparmor_parser -r PROFILE"]]);
   assert.equal(run.profile, "edited by the administrator\n");
+  assert.match(run.output, /profile file for it is already there/);
 });
 
 test("a failed AppArmor step is reported, stops the rest and does not fail the installer", { skip: process.platform !== "linux" }, () => {
