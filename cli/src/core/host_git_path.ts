@@ -38,7 +38,8 @@ function leadsInto(roots: readonly string[], file: string): boolean {
 
 /**
  * When PATH, or a program below on it, leads into `workspace` (or PATH is relative), puts a directory first that holds links to the programs found
- * elsewhere on PATH. It lies in the state directory, which the sandbox hides. Every other program is found as before.
+ * elsewhere on PATH, and for one found nowhere else a stand-in that fails: a command could add it to the workspace later.
+ * It lies in the state directory, which the sandbox hides. Every other program is found as before.
  * Throws when there is no `git` outside the workspace, because the host would then run whatever a command puts there.
  */
 export function pinHostGit(workspace: string): void {
@@ -60,12 +61,16 @@ export function pinHostGit(workspace: string): void {
     return undefined;
   };
   if (find("git") === undefined) throw new Error("PATH leads into the workspace and has no git outside it");
-  const programs = PINNED_PROGRAMS.map((name) => [name, find(name)] as const).filter((entry): entry is readonly [string, string] => entry[1] !== undefined);
+  const programs = PINNED_PROGRAMS.map((name) => [name, find(name)] as const);
   const key = createHash("sha256").update(JSON.stringify(programs)).digest("hex").slice(0, 16);
   const directory = path.join(pinned, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   for (const [name, target] of programs) {
     const link = path.join(directory, name);
+    if (target === undefined) {
+      fs.writeFileSync(link, `#!/bin/sh\necho "nexus: ${name} is not installed outside the workspace" >&2\nexit 127\n`, { mode: 0o700 });
+      continue;
+    }
     try {
       fs.symlinkSync(target, link);
     } catch (error) {

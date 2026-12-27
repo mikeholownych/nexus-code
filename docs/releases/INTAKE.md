@@ -7,7 +7,7 @@ Most outside pull requests merge directly: they run the pull-request workflows, 
 
 ## Which workflows run on a pull request
 
-Checked against `.github/workflows/` when this page was written. Pull requests from forks are written to use GitHub-hosted runners only. The Linux jobs of `ci.yml` use self-hosted runners for branches of this repository, except `test-shard`, which always uses GitHub-hosted ones. A pull request can edit `ci.yml` itself, so read its workflow changes before approving its run.
+Checked against `.github/workflows/` when this page was written. Pull requests from forks are written to use GitHub-hosted runners only. The Linux jobs of `ci.yml` use self-hosted runners for branches of this repository, except `test-shard`, which always uses GitHub-hosted ones. A pull request can edit `ci.yml` itself, so read its workflow changes before approving its run. That works only while the repository's Actions settings require approval for all outside contributors: under the first-time-contributors setting, anyone with a merged change starts a run without approval.
 
 | Workflow | Runs on a pull request? | Notes |
 | --- | --- | --- |

@@ -242,6 +242,17 @@ test("a git that a command leaves in a PATH directory of the workspace never run
     assert.equal(process.env.PATH, pinned, "the second lock changes nothing");
     assert.ok(pinned!.split(path.delimiter).includes(entry), "other programs are found as before");
   }
+  // A helper that is installed nowhere else is not taken from the workspace either.
+  const only = path.join(base, "only-git");
+  fs.mkdirSync(only);
+  fs.symlinkSync(fs.realpathSync(path.join(repo, "current")), path.join(only, "git"));
+  fs.copyFileSync(path.join(repo, "bin/git"), path.join(repo, "bin/gpg"));
+  process.env.PATH = `${only}${path.delimiter}${path.join(repo, "bin")}`;
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  const missing = spawnSync("gpg", ["--version"], { encoding: "utf8", env: { ...process.env, PATH: `${process.env.PATH}${path.delimiter}/bin` } });
+  assert.equal(missing.status, 127);
+  assert.match(missing.stderr, /gpg is not installed outside the workspace/);
+  assert.equal(fs.existsSync(marker), false);
   process.env.PATH = path.join(repo, "bin");
   assert.match(gitSettingsLock(repo).refusal ?? "", /no git outside it/);
 });
@@ -311,6 +322,10 @@ test("a refused settings change says why, and an ordinary commit carries no note
     const commit = await result("git -c user.name=A -c user.email=a@example.invalid commit -q --allow-empty -m y");
     assert.equal(commit.exit_code, 0);
     assert.equal("sandbox_note" in commit, false);
+    const quoted = await result("echo '.git/config: Operation not permitted'");
+    assert.equal(quoted.exit_code, 0);
+    assert.equal("sandbox_note" in quoted, false, "a log that quotes the message");
+    assert.match((await result("git config a.b c 2>&1")).sandbox_note ?? "", /read-only in the sandbox/, "a failure reported on standard output");
   } finally {
     await bridge.shutdown();
   }

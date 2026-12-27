@@ -889,13 +889,15 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
   }
 }
 
-/** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 /** A command's result, with the reason added when the sandbox's Git settings lock refused a change: Git reports it as a busy device. */
 function withGitSettingsNote(result: ExecutionResult): ExecutionResult {
-  if (!/\.git\/(?:modules\/.+\/)?(?:config|hooks)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/.test(result.output || "")) return result;
+  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
+  if (!refused.test(result.output || "")) return result;
   try {
     const parsed = JSON.parse(result.output);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
+    // Standard output can quote such a message (a log, a search result), so it counts only when the command failed.
+    if (!refused.test(String(parsed.stderr ?? "")) && (parsed.exit_code === 0 || !refused.test(String(parsed.stdout ?? "")))) return result;
     parsed.sandbox_note = "Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.";
     return { ...result, output: JSON.stringify(parsed) };
   } catch {
@@ -905,6 +907,7 @@ function withGitSettingsNote(result: ExecutionResult): ExecutionResult {
 
 /** Requests about processes the current worker started: a new worker could not answer them. */
 const WORKER_CONTROL_METHODS: ReadonlySet<string> = new Set(["hello", "cancel", "end_background", "list_services"]);
+/** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
 // Keep client outstanding requests below the worker's bounded response lanes.
 const RPC_CLIENT_ORDINARY_LIMIT = 32;

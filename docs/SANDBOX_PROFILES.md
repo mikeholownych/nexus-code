@@ -114,9 +114,10 @@ Git runs programs that its configuration and hooks name, and Nexus runs Git on y
 Limits:
 
 - A command that is already running when you change a setting yourself is no longer held to the lock; the next command is.
+- A command that makes a repository can also change its settings and hooks until it ends; the lock starts with the next command. Nexus's own Git calls check such a repository, but Git in your terminal does not: review its `.git/config` and `.git/hooks` before you use it there.
 - A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
 - Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
-- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`. Other programs that Nexus or your own shell starts by name can still come from the workspace.
+- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`; one that is not installed elsewhere fails instead. Other programs that Nexus or your own shell starts by name can still come from the workspace.
 
 ## Residual holes
 
