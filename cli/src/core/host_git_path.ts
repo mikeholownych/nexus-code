@@ -18,6 +18,10 @@ function realOrSame(file: string): string {
   try { return fs.realpathSync(file); } catch { return file; }
 }
 
+function isExecutable(file: string): boolean {
+  try { fs.accessSync(file, fs.constants.X_OK); return true; } catch { return false; }
+}
+
 const MAX_LINKS = 40;
 
 /** Whether `file` lies in one of `roots`, or is reached through a link that does: a command could point that elsewhere. */
@@ -37,8 +41,9 @@ function leadsInto(roots: readonly string[], file: string): boolean {
 }
 
 /**
- * When PATH, or a program below on it, leads into `workspace` (or PATH is relative), puts a directory first that holds links to the programs found
- * elsewhere on PATH, and for one found nowhere else a stand-in that fails: a command could add it to the workspace later.
+ * When PATH, or a program below on it, leads into `workspace` (or PATH is relative), puts a directory first that holds a
+ * script for each program found elsewhere on PATH, and for one found nowhere else a stand-in that fails: a command could
+ * add it to the workspace later. They are files, not links, because an upgrade refuses to back up a link.
  * It lies in the state directory, which the sandbox hides. Every other program is found as before.
  * Throws when there is no `git` outside the workspace, because the host would then run whatever a command puts there.
  */
@@ -66,16 +71,16 @@ export function pinHostGit(workspace: string): void {
   const directory = path.join(pinned, key);
   fs.mkdirSync(directory, { recursive: true, mode: 0o700 });
   for (const [name, target] of programs) {
-    const link = path.join(directory, name);
-    if (target === undefined) {
-      fs.writeFileSync(link, `#!/bin/sh\necho "nexus: ${name} is not installed outside the workspace" >&2\nexit 127\n`, { mode: 0o700 });
-      continue;
+    const file = path.join(directory, name);
+    const text = target === undefined
+      ? `#!/bin/sh\necho "nexus: ${name} is not installed outside the workspace" >&2\nexit 127\n`
+      : `#!/bin/sh\nexec '${target.replaceAll("'", "'\\''")}' "$@"\n`;
+    if (!isExecutable(file) || fs.readFileSync(file, "utf8") !== text) {
+      const written = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(written, text, { mode: 0o700 });
+      fs.renameSync(written, file);
     }
-    try {
-      fs.symlinkSync(target, link);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || fs.readlinkSync(link) !== target) throw error;
-    }
+    if (!isExecutable(file)) throw new Error(`${file} cannot be run, so ${name} could come from the workspace`);
   }
   if (entries[0] !== directory) process.env.PATH = [directory, ...entries.filter((dir) => !isWithin(pinned, dir))].join(path.delimiter);
 }

@@ -238,8 +238,13 @@ test("a git that a command leaves in a PATH directory of the workspace never run
     assert.equal(fs.existsSync(marker), false);
     const pinned = process.env.PATH;
     assert.notEqual(pinned!.split(path.delimiter)[0], entry);
+    const added = pinned!.split(path.delimiter)[0]!;
+    for (const name of fs.readdirSync(added)) assert.ok(fs.lstatSync(path.join(added, name)).isFile(), "an upgrade refuses to back up a state directory with links");
+    fs.chmodSync(path.join(added, "git"), 0o600); // as a restored backup leaves it
     gitSettingsLock(repo);
     assert.equal(process.env.PATH, pinned, "the second lock changes nothing");
+    assert.match(git(repo, "--version"), /^git version/);
+    assert.equal(fs.existsSync(marker), false);
     assert.ok(pinned!.split(path.delimiter).includes(entry), "other programs are found as before");
   }
   // A helper that is installed nowhere else is not taken from the workspace either.
