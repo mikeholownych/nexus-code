@@ -459,7 +459,7 @@ test("installer loads Ubuntu's profile for a blocked Bubblewrap only after an ex
   assert.equal(yes.status, 0, yes.output);
   assert.deepEqual(yes.apt, ["update", "install -y apparmor-profiles"]);
   assert.deepEqual(yes.commands, LOAD_PROFILE);
-  assert.equal(yes.profile, "profile bwrap flags=(attach_disconnected,mediate_deleted) {\n", "without this flag, programs under bwrap cannot link an unnamed file into place");
+  assert.equal(yes.profile, "profile bwrap flags=(mediate_deleted,attach_disconnected) {\n", "without this flag, programs under bwrap cannot link an unnamed file into place");
   assert.match(yes.output, /good: Bubblewrap can create sandboxes now[\s\S]*finished/);
   // Everything that will run, and what it affects, is on screen before the question.
   const before = yes.output.slice(0, yes.output.indexOf("[y/N]"));
@@ -469,7 +469,7 @@ test("installer loads Ubuntu's profile for a blocked Bubblewrap only after an ex
     const no = sandboxStep({ answer, bwrap: "blocked" });
     assert.equal(no.status, 0, no.output);
     assert.deepEqual([no.apt, no.commands, no.profile], [[], [], undefined], `"${answer}" is not consent`);
-    assert.match(no.output, /note: Nothing was changed[\s\S]*finished/);
+    assert.match(no.output, /note: These commands were not run[\s\S]*finished/);
   }
 });
 

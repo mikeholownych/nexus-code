@@ -18,7 +18,7 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 sudo apt-get update &&
 sudo apt-get install -y apparmor-profiles &&
 sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new &&
-sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
+sudo sed -i '/mediate_deleted/!s/flags=(/flags=(mediate_deleted,/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
 { sudo mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict; } &&
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```

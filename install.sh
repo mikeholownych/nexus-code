@@ -941,7 +941,7 @@ offer_sandbox_install() {
 # so that it cannot hold up the installer. offer_sandbox_profile checks that `timeout` exists.
 # `</dev/null`: under `curl | sh`, stdin is the rest of this script.
 sandbox_probe() {
-  timeout -k 2 10 "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
+  LC_ALL=C timeout -k 2 10 "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
 }
 # Ubuntu 23.10 and newer let AppArmor refuse an installed bwrap. Offer the profile Ubuntu ships for it, with the steps
 # `nexus doctor` prints (cli/src/sandbox_guidance.ts, which explains the `sed`). Any other failure is left to `nexus doctor`.
@@ -968,7 +968,7 @@ offer_sandbox_profile() {
     sandbox_cmd="${sandbox_as_root}apt-get update &&
 ${sandbox_as_root}apt-get install -y apparmor-profiles &&
 ${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new &&
-${sandbox_as_root}sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
+${sandbox_as_root}sed -i '/mediate_deleted/!s/flags=(/flags=(mediate_deleted,/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
 { ${sandbox_as_root}mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict; } &&
 ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   else return 0
@@ -976,7 +976,7 @@ ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   printf '%s\n' "$sandbox_cmd" | sed 's/^/    /' >&2
   note "The profile applies to every program that uses Bubblewrap, such as Flatpak. Other programs stay restricted as they are now."
   if ! sandbox_can_ask; then return 0; fi
-  if ! sandbox_confirm "Run this now?"; then note "Nothing was changed. 'nexus doctor' prints the steps again."; return 0; fi
+  if ! sandbox_confirm "Run this now?"; then note "These commands were not run. 'nexus doctor' prints them again."; return 0; fi
   sandbox_failed=
   sh -c "$sandbox_cmd" </dev/tty >&2 || sandbox_failed=1
   if sandbox_error=$(sandbox_probe); then good "Bubblewrap can create sandboxes now"
