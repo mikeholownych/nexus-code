@@ -286,9 +286,7 @@ test("a receipt that cannot be stored leaves the earlier receipt and its proof u
   const registry = fs.readFileSync(file, "utf8");
   fs.renameSync(file, `${file}.kept`);
   fs.mkdirSync(file);
-  let stored = false;
-  try { stored = recordVerification(f.dir, "npm test", state, f.home, undefined, evidenceFor(state, { reviews: [] })); } catch { /* an unwritable registry may also throw */ }
-  assert.equal(stored, false);
+  assert.equal(recordVerification(f.dir, "npm test", state, f.home, undefined, evidenceFor(state, { reviews: [] })), false);
   fs.rmdirSync(file);
   fs.renameSync(`${file}.kept`, file);
   assert.equal(fs.readFileSync(file, "utf8"), registry);

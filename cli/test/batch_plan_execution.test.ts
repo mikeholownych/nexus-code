@@ -333,13 +333,13 @@ test("a refused plan admission stays paused and dispatches nothing until the che
       writeFileSync(join(fixture.workspace, "README.md"), "Changed after the plan was accepted");
     }
   };
-  await assert.rejects(fixture.batch().runAcceptedPlan(fixture.plans, fixture.draft.id, fixture.draft.digest));
+  await assert.rejects(fixture.batch().runAcceptedPlan(fixture.plans, fixture.draft.id, fixture.draft.digest), /plan acceptance requires a clean worktree/);
   assert.equal(dirtied, true);
   const id = fixture.plans.readAcceptance(fixture.draft.id)!.operationId;
   const refused = fixture.store.load(id);
   assert.equal(refused.status, "PAUSED");
   assert.match(refused.pauseReason ?? "", /^Not started: /);
-  await assert.rejects(fixture.batch().resume(id), "the base is still changed");
+  await assert.rejects(fixture.batch().resume(id), /plan acceptance requires a clean worktree/, "the base is still changed");
   await assert.rejects(driveOperation(fixture.store.load(id), {
     store: fixture.store, executor: fixture.options.executor!, workspace: fixture.workspace, entry: "existing", resumeAfterDecision: true,
   }), /never admitted.*\/batch resume/);
