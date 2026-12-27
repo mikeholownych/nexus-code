@@ -974,6 +974,12 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
         }
     };
     if args.end_line.is_none() {
+        // Without content or a notice the result is at its smallest, so over the limit here no line can ever fit.
+        if serialized_bytes(&result(total, String::new()))? > MAX_DEFAULT_READ_BYTES {
+            return Err(format!(
+                "The path alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Use a shorter path to the same file."
+            ));
+        }
         // Drop whole lines until the rest fits beside the metadata, whose size depends on the path and on the line
         // numbers of the page itself.
         while start > 0
@@ -995,11 +1001,6 @@ pub fn read_file(args: ReadFileArgs, base_dir: &Path) -> Result<ReadFileResult, 
                 .sum();
             return Err(format!(
                 "Line {start} alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Read part of it by bytes, for example offset={offset} and length=8192, or pass end_line={start} to read all of it."
-            ));
-        }
-        if total == 0 && serialized_bytes(&result(0, String::new()))? > MAX_DEFAULT_READ_BYTES {
-            return Err(format!(
-                "The file is empty, but its path alone is over the {MAX_DEFAULT_READ_BYTES} byte default read limit. Use a shorter path to the same file."
             ));
         }
     }
@@ -5154,16 +5155,15 @@ mod tests {
             MAX_DEFAULT_READ_BYTES
         );
 
-        // An empty file has no line to name when its path alone is over the limit.
+        // A path that is over the limit by itself is the cause, whatever the file holds.
         fs::write(dir.join("empty.txt"), "").unwrap();
         assert_eq!(read("empty.txt", None, None).unwrap().total_lines, Some(0));
-        let err = read(
-            &format!("{}empty.txt", "./".repeat(MAX_DEFAULT_READ_BYTES / 2)),
-            None,
-            None,
-        )
-        .unwrap_err();
-        assert!(err.contains("path alone"), "{err}");
+        fs::write(dir.join("short.txt"), "x\ny\n").unwrap();
+        for name in ["empty.txt", "short.txt"] {
+            let path = format!("{}{name}", "./".repeat(MAX_DEFAULT_READ_BYTES / 2));
+            let err = read(&path, None, None).unwrap_err();
+            assert!(err.contains("path alone"), "{err}");
+        }
 
         // A long path takes its share of the limit from the content. macOS allows 1,024 bytes with the temp directory.
         let deep = vec!["d".repeat(222); 4].join("/");
