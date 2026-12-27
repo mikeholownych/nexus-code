@@ -17,17 +17,17 @@ The owner moved Nexus Desktop (DSK01–18, WP00–15, T01–T08) out of v1.4.2 a
 | GOAL3 | Merged: #1604 through #1609 | G07–G09 evidence |
 | GOAL4 | Merged: #1605 through #1609 | Installed G01–G10 |
 | RULES1 | Merged: #1388, #1390, #1391, #1558 | R01–R03 evidence |
-| RULES2, RULES3, RULES4 | Built in #1647 | Review, merge, R04–R10 evidence |
-| C1 | Built in #1647. Trimming starts near the context window. An earlier measurement did not support trimming every request | Review, merge, measurement on more models |
+| RULES2, RULES3, RULES4 | Merged: #1647 | R04–R10 evidence |
+| C1 | Merged: #1647. Trimming starts near the context window. An earlier measurement did not support trimming every request | Measurement on more models |
 | C2 | Local recovery merged | SSH recovery needs the Desktop host and moves with it. Installed qualification open |
 | C3, DX3, DX4 | Merged: #1598, #1600, #1596 | Acceptance cases |
-| M1, DM5, DX1, DX2 | Built in #1647 | Review, merge, installed terminal cases |
+| M1, DM5, DX1, DX2 | Merged: #1647 | Installed terminal cases |
 | M2 | Core merged: #1565 | Usage folding and suggestion promotion |
 | M3, Q1, Q3 | Merged: #1599, #1601, #1597 | Acceptance cases |
-| Q2 | Built in #1647 | Review, merge. The GitHub action does not pass `--ci` yet |
+| Q2 | Merged: #1647 | The GitHub action does not pass `--ci` yet |
 | DM1 | Merged: #1399, #1422, #1428–#1430, #1433 | Qualification |
 | DM2, DM4 | Merged with M2 and M3: #1565, #1599 | Exit checks at N−1, N and N+1 |
-| DM3 | Merged with C3: #1598. Working state built in #1647 | Review, merge, budget measurements |
+| DM3 | Merged with C3: #1598. Working state merged: #1647 | Budget measurements |
 | Frontier TUI WP-1–WP-5 | Merged: #1501 | Manual visual check |
 | Unbounded execution | Merged: #1387, #1594 | Qualification |
 | Runtime hardening | Merged: #1591, #1609 | Qualification |

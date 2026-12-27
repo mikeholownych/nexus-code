@@ -709,7 +709,7 @@ Use `/batch status <operation-id>`, `/batch results <operation-id>`, or `/batch 
 
 Nexus Code provides high-performance tools executed via compiled native 64-bit Rust ELF, persistent JSON-RPC stdio daemon, and async Tokio runtime:
 
-1. **`read_file`**: Read file lines with line numbering and range slices, bounded to 8 MB. Without `end_line`, one result stops at 32 KiB and `next_start_line` says where to continue; an explicit `end_line` returns the whole range.
+1. **`read_file`**: Read file lines with line numbering and range slices, bounded to 8 MB. A line read without `end_line` stops at 32 KiB and `next_start_line` says where to continue. A line that does not fit by itself returns an error that says how to read it by bytes. An explicit `end_line` returns the whole range.
 2. **`batch_read`**: Read multiple files in parallel in a single turn.
 3. **`file_tree`**: Render directory tree hierarchy respecting `.gitignore`.
 4. **`file_info`**: Inspect file size, permissions, line count, binary status, and modified timestamps.
@@ -865,7 +865,7 @@ when `approval.disable_yes`, `sandbox.required` or `sandbox.forbid_network` is s
   - Workspace plugins (`.nexus/plugins/`, `plugins/`).
   - Workspace skills (`skills/`, `.nexus/skills/`, `.claude/skills/`).
   - Workspace knowledge graph (`.nexus/knowledge.json`).
-  Trust is managed via `nexus trust [path]` (undo with `nexus trust --remove`, list with `nexus trust --list`; stored in `~/.config/nexus/trusted_workspaces.json`, which the agent's file tools cannot write). In an untrusted workspace:
+  Trust is managed via `nexus trust [path]` (undo with `nexus trust --remove`, list with `nexus trust --list`; stored in `~/.config/nexus/trusted_workspaces.json`, which the agent's file tools cannot write). Several Nexus processes can change the list at once without losing each other's changes. A list that cannot be read trusts nothing: `nexus trust` names the file and the problem, changes nothing and exits 1 until you fix or remove the file. In an untrusted workspace:
   - Project instructions are not injected into the agent prompt.
   - Workspace MCP servers and plugins are not loaded.
   - Workspace skills are not loaded into context; `/skills` lists them as "untrusted (not loaded)". Attempting to use `/skill <name>` or the `activate_skill` tool on an untrusted skill is refused with: `Skill '<name>' belongs to an untrusted workspace. Run 'nexus trust .' to trust this workspace.`.

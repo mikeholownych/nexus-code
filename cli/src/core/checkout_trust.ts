@@ -71,12 +71,14 @@ export function replacedWorktreeReason(root: string): string | undefined {
     if (path.dirname(dir) === dir) break;
   }
   // The sibling layout (`<repo>.<branch>` beside `<repo>`) puts the main repository next to the worktree, not above it.
+  // Its name is a prefix of this one, up to a dot, so it is looked up directly: listing the parent costs as much as the
+  // parent is large, on every call, and finds nothing when the parent cannot be read.
   const parent = path.dirname(root);
-  try {
-    for (const child of fs.readdirSync(parent)) {
-      if (path.basename(root).startsWith(child + ".")) registries.add(path.join(parent, child, ".git", "worktrees"));
-    }
-  } catch { /* unreadable */ }
+  const name = path.basename(root);
+  for (let dot = name.indexOf("."); dot !== -1; dot = name.indexOf(".", dot + 1)) {
+    const main = name.slice(0, dot);
+    if (main !== "" && main !== "." && main !== "..") registries.add(path.join(parent, main, ".git", "worktrees"));
+  }
   for (const registry of registries) {
     let names: string[];
     try { names = fs.readdirSync(registry); } catch { continue; } // no registry here

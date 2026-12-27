@@ -3,7 +3,7 @@
  * Frame: total length (4), headers length (4), prelude CRC32 (4), headers, payload, message CRC32 (4); big-endian.
  * Header: name length (1), name, value type (1), value. Both CRCs are verified; any framing fault is malformed.
  */
-import { ProviderStreamError } from "./common.js";
+import { cancelOnAbort, ProviderStreamError } from "./common.js";
 
 export interface EventFrame {
   headers: Record<string, string | number | boolean | Uint8Array>;
@@ -140,6 +140,7 @@ export async function readEventStream(
   signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
+  const stopCancelling = cancelOnAbort(reader, signal);
   const decoder = new EventStreamDecoder();
   const throwIfAborted = () => {
     if (signal?.aborted) {
@@ -171,5 +172,7 @@ export async function readEventStream(
   } catch (err) {
     try { await reader.cancel(); } catch {}
     throw err;
+  } finally {
+    stopCancelling();
   }
 }

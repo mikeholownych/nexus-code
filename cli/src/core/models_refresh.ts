@@ -7,6 +7,7 @@
  */
 import os from "node:os";
 import path from "node:path";
+import { cancelOnAbort } from "../protocols/common.js";
 import { writePrivateFile } from "./durable_file.js";
 import { parseSnapshot, type ModelsSnapshot, type ProviderPin, type SnapshotModel, type SnapshotProvider } from "./models_snapshot.js";
 
@@ -80,7 +81,7 @@ export interface RefreshResult {
 }
 
 /** The response body as text, refusing more than `maxBytes` bytes: by the declared length first, then while reading, so an oversized body is never held whole. */
-async function readCapped(res: Response, maxBytes: number): Promise<string> {
+async function readCapped(res: Response, maxBytes: number, signal: AbortSignal): Promise<string> {
   const declared = Number(res.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
     try { await res.body?.cancel(); } catch {}
@@ -94,15 +95,21 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
   const chunks: Buffer[] = [];
   let total = 0;
   const reader = res.body.getReader();
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    total += value.byteLength;
-    if (total > maxBytes) {
-      try { await reader.cancel(); } catch {}
-      throw new Error("models.dev data is larger than the 30 MiB limit");
+  const stopCancelling = cancelOnAbort(reader, signal);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      signal.throwIfAborted();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new Error("models.dev data is larger than the 30 MiB limit");
+      }
+      chunks.push(Buffer.from(value));
     }
-    chunks.push(Buffer.from(value));
+  } finally {
+    stopCancelling();
   }
   return Buffer.concat(chunks).toString("utf8");
 }
@@ -113,12 +120,13 @@ async function readCapped(res: Response, maxBytes: number): Promise<string> {
  */
 export async function refreshModelsCache(opts: { pins: Record<string, ProviderPin>; fetchImpl?: typeof fetch; home?: string; now?: Date; signal?: AbortSignal }): Promise<RefreshResult> {
   const doFetch = opts.fetchImpl ?? fetch;
-  const res = await doFetch(MODELS_API_URL, { signal: opts.signal ?? AbortSignal.timeout(30_000), redirect: "error" });
+  const signal = opts.signal ?? AbortSignal.timeout(30_000);
+  const res = await doFetch(MODELS_API_URL, { signal, redirect: "error" });
   if (!res.ok) {
     try { await res.body?.cancel(); } catch {}
     throw new Error(`models.dev answered HTTP ${res.status}`);
   }
-  const text = await readCapped(res, MAX_API_BYTES);
+  const text = await readCapped(res, MAX_API_BYTES, signal);
   let api: unknown;
   try {
     api = JSON.parse(text);

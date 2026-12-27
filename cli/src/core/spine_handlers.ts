@@ -904,7 +904,7 @@ Optionally return ONLY a JSON array of up to four findings (2048 UTF-8 bytes tot
       const detail = (kind: import("../protocol.js").ChildKind, text: string) => {
         if (dispatchId !== undefined) this.observer?.onChildDetail?.({ dispatch: dispatchId, kind, text });
       };
-      const gate = () => { if (dispatchId !== undefined) refreshChildGate(subagentConfig.workspace, detail); };
+      const gate = () => { if (dispatchId !== undefined && this.observer?.onChildDetail) refreshChildGate(subagentConfig.workspace, detail); };
       gate();
       detail("inputs", JSON.stringify(redactForPersistence({ hydration_source: ready.derivedDiff ? "tracked diff against HEAD" : "supplied inputs", ...ready.requestedInputs }), null, 2));
       detail("status", "running");

@@ -373,14 +373,20 @@ test("a lock whose holder cannot be identified is live while it is young; a dead
   assert.equal(lockIsStale(lock), true, "a holder that is gone");
   fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, started: "not this process's start time" }));
   assert.equal(lockIsStale(lock), true, "the pid was given to another process since");
-  // Where no start time can be read at all (no /proc), nothing is known about any pid: only age decides.
+  // Where no start time can be read at all (no /proc), only whether the pid is running decides, whatever the age.
   const blind = () => undefined;
   fs.writeFileSync(lock, dead);
-  assert.equal(lockIsStale(lock, blind), false, "a young lock is live, not 'always stale'");
+  assert.equal(lockIsStale(lock, blind), true, "a holder that is gone");
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.pid, started: "" }));
+  assert.equal(lockIsStale(lock, blind), false, "a live lock is not 'always stale'");
   const old = new Date(Date.now() - 31_000);
   fs.utimesSync(lock, old, old);
-  assert.equal(lockIsStale(lock, blind), true, "after 30 s it may be taken over");
-  // Content that names no holder: the same rule by age.
+  assert.equal(lockIsStale(lock, blind), false, "a holder that is still running keeps its lock, however long it takes");
+  // The same where one start time could not be read: that says nothing about a holder that is running.
+  assert.equal(lockIsStale(lock), false, "a running holder that could not record its start time");
+  fs.writeFileSync(lock, JSON.stringify({ pid: process.ppid, started: "1" }));
+  assert.equal(lockIsStale(lock, (pid) => (pid === process.pid ? "1" : undefined)), false, "a running holder whose start time cannot be read now");
+  // Content that names no holder: only age decides.
   fs.writeFileSync(lock, "");
   assert.equal(lockIsStale(lock), false);
   fs.utimesSync(lock, old, old);
