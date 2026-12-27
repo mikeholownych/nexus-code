@@ -43,20 +43,27 @@ function validDigest(value: unknown): value is string {
 // Reject prototype keys because that helper constructs ordinary objects.
 function validArguments(value: unknown): boolean {
   let remaining = 4096;
+  let remainingBytes = 1024 * 1024;
+  const charge = (bytes: number) => (remainingBytes -= bytes) >= 0;
+  const jsonBytes = (item: string | number | boolean | null) => Buffer.byteLength(JSON.stringify(item), "utf8");
   const ancestors = new Set<object>();
   function visit(item: unknown, depth: number): boolean {
     if (--remaining < 0 || depth > 32) return false;
-    if (item === null || typeof item === "boolean") return true;
-    if (typeof item === "string") return item.length <= 65_536;
-    if (typeof item === "number") return Number.isFinite(item);
+    if (item === null || typeof item === "boolean") return charge(jsonBytes(item));
+    if (typeof item === "string") return item.length <= 65_536 && charge(jsonBytes(item));
+    if (typeof item === "number") return Number.isFinite(item) && charge(jsonBytes(item));
     if (typeof item !== "object" || ancestors.has(item)) return false;
     if (!Array.isArray(item) && Object.getPrototypeOf(item) !== Object.prototype &&
         Object.getPrototypeOf(item) !== null) return false;
     ancestors.add(item);
-    const ok = Array.isArray(item)
-      ? item.length <= 4096 && Array.from(item).every(child => visit(child, depth + 1))
-      : Object.entries(item).every(([key, child]) => key.length <= 256 &&
-        !["__proto__", "constructor", "prototype"].includes(key) && visit(child, depth + 1));
+    const keys = Object.keys(item);
+    // Include delimiters and separators. The conservative extra comma per item
+    // bounds JSON encoding without constructing the complete serialized value.
+    const ok = keys.length <= remaining && charge(2 + keys.length) && (Array.isArray(item)
+      ? item.length === keys.length && item.length <= 4096 && keys.every((key, index) => key === String(index)) &&
+        item.every(child => visit(child, depth + 1))
+      : keys.every(key => key.length <= 256 && !["__proto__", "constructor", "prototype"].includes(key) &&
+        charge(jsonBytes(key) + 1) && visit((item as Record<string, unknown>)[key], depth + 1)));
     ancestors.delete(item);
     return ok;
   }

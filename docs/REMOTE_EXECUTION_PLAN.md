@@ -203,7 +203,7 @@ Independent deployed isolation and artifact qualification remain blocked.
 
 ### Source validation for the initial slice
 
-On Linux, Node 22.24.0 and 24.11.1 each passed 219 tests with six
+On Linux, Node 22.24.0 and 24.11.1 each passed 220 tests with six
 platform or sandbox availability skips in the existing sandbox profile suite.
 Each test file ran separately with a throwaway HOME and XDG configuration
 directory. The command was `node --import tsx --test test/<name>.test.ts`
@@ -214,10 +214,17 @@ The names were `remote_execution_discovery`, `remote_execution_binding`,
 `approval_policy`, `candidate_git_paths`, `delegation_preflight`,
 `operation_reconcile_effect`, `sandbox_profiles`, `quality_gate`,
 `quality_change_schema`, `quality_reviewer_runtime` and `capabilities`.
-The four new suites passed 24 tests on each Node version. The existing
+The four new suites passed 25 tests on each Node version. The existing
 sandbox profile suite passed 61 and skipped six on each version.
 
 `npm --prefix cli run typecheck` and `npm --prefix cli run build` exited
 zero. Full CI-equivalent testing, installed acceptance and live execution
 were not run. The CI-equivalent fixture setup requires privileged mounts.
 No Rust files changed. The PR records the source commit and review scope.
+
+
+A further source review found that individually bounded arguments could exceed
+a safe aggregate size. The binding now counts UTF-8 JSON encoding bytes before
+hashing, with regression coverage for multibyte and escaped strings. Discovery
+freshness is checked again before submit, while the provider remains responsible
+for current capacity and fencing.

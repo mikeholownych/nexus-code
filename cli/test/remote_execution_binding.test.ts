@@ -42,3 +42,11 @@ test("recovery never resubmits uncertain effects or trusts mismatched status", (
     { leaseEpoch: 2 }, { attemptId: "other" }, { requestHash: "wrong" }, { operationId: "other" }, { state: "unexpected" },
   ]) assert.equal(assessRemoteRecovery(bound, { ...status, ...change }), "stop_unknown");
 });
+
+test("aggregate UTF-8 and JSON escaping count toward the request budget", () => {
+  for (const text of ["é".repeat(32_768), "\\".repeat(32_768)]) {
+    const args = { values: Array.from({ length: 20 }, () => text) };
+    assert.throws(() => bindRemoteRequest({ ...request(), args }), /Invalid remote request binding/);
+  }
+  assert.doesNotThrow(() => bindRemoteRequest({ ...request(), args: { values: ["small", "é"] } }));
+});
