@@ -1,6 +1,6 @@
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -93,8 +93,35 @@ describe("Nexus's own Git calls run nothing a sandboxed command planted beside t
     assert.equal(getGitInfo(repo).isRepo, true);
     git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
     assert.equal(getGitInfo(repo).isRepo, true, "git-lfs's own settings are not a planted program");
-    git(repo, "config", "filter.planted.clean", "touch escaped; cat");
-    assert.match(getGitInfo(repo).refusal ?? "", /created during this session and .* names a program/);
+    const refused: Array<[string, string]> = [
+      ["filter.planted.clean", "touch escaped; cat"],
+      ["core.hooksPath", "git-lfs filter-process"], // an LFS value under another key is a directory a command can fill
+      ["hook.planted.command", "touch escaped"],
+      ["gpg.ssh.defaultKeyCommand", "touch escaped"],
+      ["lfs.extension.planted.clean", "touch escaped"],
+      ["submodule.planted.update", "!touch escaped"],
+    ];
+    for (const [key, value] of refused) {
+      git(repo, "config", key, value);
+      assert.match(getGitInfo(repo).refusal ?? "", /created during this session and .* names a program/, key);
+      git(repo, "config", "--unset", key);
+    }
+    git(repo, "config", "submodule.lib.update", "rebase");
+    assert.equal(getGitInfo(repo).isRepo, true);
+    fs.writeFileSync(path.join(repo, ".git/branch"), "[filter \"planted\"]\n\tclean = touch escaped; cat\n");
+    git(repo, "config", "includeIf.onbranch:main.path", "branch");
+    assert.match(getGitInfo(repo).refusal ?? "", /includes branch only under a condition/);
+  });
+
+  test("an index that is a link or a device is refused, not read", () => {
+    for (const name of ["index", "sharedindex.0000000000000000000000000000000000000000"]) {
+      const { base, repo } = repository();
+      const fifo = path.join(base, "fifo");
+      assert.equal(spawnSync("mkfifo", [fifo]).status, 0);
+      fs.rmSync(path.join(repo, ".git", name), { force: true });
+      fs.symlinkSync(fifo, path.join(repo, ".git", name));
+      assert.match(getGitInfo(repo).refusal ?? "", /is not a plain file/, name);
+    }
   });
 });
 

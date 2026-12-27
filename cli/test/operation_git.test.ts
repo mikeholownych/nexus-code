@@ -274,7 +274,8 @@ for (const sandbox of [undefined, "bwrap"] as const) {
     const result = await ops.runFrozenCandidateCheck(pending, candidate, definition);
     assert.equal(fs.existsSync(path.join(root, "escaped")), false, "the planted program must not run on the host");
     assert.equal(result.outcome, "ERROR");
-    assert.match(result.failureReason ?? "", /changed ownership during verification; inspect it before cleanup/);
+    // In the sandbox the pointer is read-only, so only the planted repository beside it is left to refuse.
+    assert.match(result.failureReason ?? "", sandbox ? /planted is a repository nested inside the linked worktree/ : /changed ownership during verification; inspect it before cleanup/);
   });
 }
 

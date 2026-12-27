@@ -8,6 +8,7 @@ import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { readSmallFile, rememberRepositoryPresence } from "./checkout_trust.js";
+import { pinHostGit } from "./host_git_path.js";
 
 export interface GitSettingsLock {
   /** Why no sandboxed command may be built: a setting that cannot be held read-only would stay replaceable. */
@@ -21,9 +22,16 @@ export interface GitSettingsLock {
   pins: string[];
 }
 
+export interface GitSettingsLockOptions {
+  /** Hold all of `.git` read-only and create nothing: a read-only session leaves the repository as it is. */
+  wholeGitDirectory?: boolean;
+}
+
 const MAX_CONFIG_BYTES = 1024 * 1024;
 /** Deeper includes are refused by Git itself (its own limit is 10). */
 const MAX_INCLUDE_DEPTH = 10;
+/** Links followed to reach an included file; the kernel stops at 40 too. */
+const MAX_LINKS = 40;
 /** Levels below `.git/modules`: submodule names may hold slashes, and submodules nest. */
 const MAX_MODULE_DEPTH = 16;
 
@@ -43,8 +51,8 @@ function statOf(file: string): fs.Stats | undefined {
  * Names the exact files a lock covers. Git changes its settings by renaming a new file over the old one; done on the host,
  * that drops the mount inside a sandbox already running, so a long-lived one is only locked while this stays the same.
  */
-export function gitSettingsIdentity(workspace: string): string {
-  const lock = gitSettingsLock(workspace);
+export function gitSettingsIdentity(workspace: string, options: GitSettingsLockOptions = {}): string {
+  const lock = gitSettingsLock(workspace, options);
   if (lock.refusal) return lock.refusal;
   return JSON.stringify([...lock.pins, ...lock.readOnly].map((file) => {
     const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
@@ -52,14 +60,49 @@ export function gitSettingsIdentity(workspace: string): string {
   }));
 }
 
-/** The paths that keep Git's settings for `workspace` read-only. Missing hook directories are created, empty. */
-export function gitSettingsLock(workspace: string): GitSettingsLock {
+/**
+ * The paths that keep Git's settings for `workspace` read-only. A place Git would read that is still empty (the
+ * configuration file, the hooks directory) is created empty, which changes nothing for Git, so that it can be held.
+ */
+export function gitSettingsLock(workspace: string, options: GitSettingsLockOptions = {}): GitSettingsLock {
   rememberRepositoryPresence(workspace);
   const gitDir = path.join(workspace, ".git");
   const readOnly = new Set<string>();
-  const inWorkspace = (file: string) => {
-    const relative = path.relative(workspace, file);
-    return relative !== "" && relative !== ".." && !relative.startsWith(`..${path.sep}`) && !path.isAbsolute(relative);
+  const reserve = (file: string, create: (file: string) => void): void => {
+    if (!options.wholeGitDirectory && !statOf(file)) create(file);
+  };
+  const emptyFile = (file: string) => fs.writeFileSync(file, "", { flag: "wx" });
+  const lockDirectory = (dir: string, advice = ""): void => {
+    const stat = statOf(dir);
+    if (!stat && options.wholeGitDirectory) return;
+    if (!stat?.isDirectory()) throw new Unlockable(`${dir} is a link or a file${advice}`);
+    readOnly.add(dir);
+  };
+
+  /**
+   * Where an included path leads, as a path below `workspace`, or undefined when that is outside it. A link inside the
+   * workspace on the way is refused: a command could point it somewhere else.
+   */
+  const inWorkspaceTarget = (target: string): string | undefined => {
+    // `native`: the name as the disk spells it, which matters where upper and lower case are the same file.
+    const realWorkspace = fs.realpathSync.native(workspace);
+    const isInside = (file: string) => file.startsWith(realWorkspace + path.sep);
+    let real = path.parse(target).root;
+    let links = 0;
+    const parts = target.split(path.sep).filter(Boolean);
+    while (parts.length > 0) {
+      const part = parts.shift()!;
+      if (part === ".") continue;
+      const next = part === ".." ? path.dirname(real) : path.join(real, part);
+      if (part === ".." || statOf(next)?.isSymbolicLink() !== true) { real = next; continue; }
+      if (isInside(path.join(fs.realpathSync.native(real), part))) throw new Unlockable(`${target} is reached through the link ${next}`);
+      if (++links > MAX_LINKS) throw new Unlockable(`${target} is reached through too many links`);
+      const link = fs.readlinkSync(next);
+      parts.unshift(...link.split(path.sep).filter(Boolean));
+      if (path.isAbsolute(link)) real = path.parse(link).root;
+    }
+    if (statOf(real)) real = fs.realpathSync.native(real);
+    return isInside(real) ? path.join(workspace, path.relative(realWorkspace, real)) : undefined;
   };
 
   const lockFile = (file: string): string | undefined => {
@@ -87,33 +130,53 @@ export function gitSettingsLock(workspace: string): GitSettingsLock {
     for (const entry of listed.split("\0")) {
       const at = entry.indexOf("\n");
       if (at < 0) continue;
-      const target = path.resolve(path.dirname(file), entry.slice(at + 1));
-      if (!inWorkspace(target) || readOnly.has(target)) continue;
+      const value = entry.slice(at + 1);
+      const target = inWorkspaceTarget(path.isAbsolute(value) ? value : `${path.dirname(file)}${path.sep}${value}`);
+      if (target === undefined || readOnly.has(target)) continue;
       if (lockConfig(target, depth + 1) === undefined) throw new Unlockable(`${file} includes ${target}, which does not exist, so a command could create it`);
     }
     return text;
   };
 
   const lockRepository = (dir: string): void => {
-    const config = lockConfig(path.join(dir, "config"));
-    // Only read when the extension is on; an empty file then holds the place and changes nothing.
+    const configFile = path.join(dir, "config");
+    reserve(configFile, emptyFile);
+    // Per-worktree configuration is only read when the extension is on.
+    const perWorktree = /worktreeconfig/i.test(lockConfig(configFile) ?? "");
     const worktreeConfig = path.join(dir, "config.worktree");
-    if (config !== undefined && /worktreeconfig/i.test(config) && !statOf(worktreeConfig)) fs.writeFileSync(worktreeConfig, "", { flag: "wx" });
+    if (perWorktree) reserve(worktreeConfig, emptyFile);
     lockConfig(worktreeConfig);
     const hooks = path.join(dir, "hooks");
-    if (!statOf(hooks)) fs.mkdirSync(hooks);
-    if (!statOf(hooks)!.isDirectory()) throw new Unlockable(`${hooks} is a link or a file; to keep hooks in the repository, set core.hooksPath to that directory instead`);
-    readOnly.add(hooks);
+    reserve(hooks, fs.mkdirSync);
+    lockDirectory(hooks, "; to keep hooks in the repository, set core.hooksPath to that directory instead");
+    // The operator's other linked worktrees reach their configuration through the pointers in here. With the extension
+    // on, each entry can also hold configuration of its own, so the whole registry is held.
+    const registry = path.join(dir, "worktrees");
+    if (perWorktree) reserve(registry, fs.mkdirSync);
+    if (!statOf(registry)) return;
+    if (perWorktree) lockDirectory(registry);
+    if (!statOf(registry)!.isDirectory()) throw new Unlockable(`${registry} is a link or a file`);
+    for (const entry of fs.readdirSync(registry, { withFileTypes: true })) {
+      const admin = path.join(registry, entry.name);
+      if (entry.isSymbolicLink()) throw new Unlockable(`${admin} is a link`);
+      if (!entry.isDirectory()) continue;
+      for (const pointer of ["commondir", "gitdir"]) lockFile(path.join(admin, pointer));
+      lockConfig(path.join(admin, "config.worktree"));
+    }
   };
 
   /** Submodules' Git directories (`.git/modules/<name>`, nested ones below their parent's own `modules`). */
   const lockModules = (dir: string, depth: number): void => {
-    if (statOf(dir)?.isDirectory() !== true) return;
+    const stat = statOf(dir);
+    if (!stat) return;
+    if (!stat.isDirectory()) throw new Unlockable(`${dir} is a link or a file`);
     if (depth > MAX_MODULE_DEPTH) throw new Unlockable(`submodules are nested too deeply below ${dir}`);
     for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
       const child = path.join(dir, entry.name);
-      if (statOf(path.join(child, "HEAD")) && statOf(path.join(child, "config"))) {
+      if (entry.isSymbolicLink()) throw new Unlockable(`${child} is a link`);
+      if (!entry.isDirectory()) continue;
+      const head = statOf(path.join(child, "HEAD"));
+      if (head && !head.isDirectory()) {
         lockRepository(child);
         lockModules(path.join(child, "modules"), depth + 1);
       } else {
@@ -125,10 +188,13 @@ export function gitSettingsLock(workspace: string): GitSettingsLock {
   const locked = (): GitSettingsLock => {
     const pins = new Set<string>();
     for (const file of readOnly) for (let dir = path.dirname(file); dir !== workspace; dir = path.dirname(dir)) pins.add(dir);
+    // One that is read-only itself, or lies in a directory that is, must not be mounted writable again.
+    for (const pin of pins) for (let dir = pin; dir !== workspace; dir = path.dirname(dir)) if (readOnly.has(dir)) pins.delete(pin);
     return { readOnly: [...readOnly], pins: [...pins].sort((a, b) => a.length - b.length) };
   };
 
   try {
+    pinHostGit(workspace);
     const stat = statOf(gitDir);
     if (!stat) return { readOnly: [], pins: [] };
     if (stat.isFile()) {
@@ -138,16 +204,9 @@ export function gitSettingsLock(workspace: string): GitSettingsLock {
     }
     if (!stat.isDirectory()) throw new Unlockable(`${gitDir} is a link`);
     if (!statOf(path.join(gitDir, "HEAD"))) return { readOnly: [], pins: [] }; // not a repository
+    if (options.wholeGitDirectory) readOnly.add(gitDir);
     lockRepository(gitDir);
     lockModules(path.join(gitDir, "modules"), 0);
-    // The operator's other linked worktrees reach their configuration through these pointers.
-    const registry = path.join(gitDir, "worktrees");
-    if (statOf(registry)?.isDirectory()) {
-      for (const name of fs.readdirSync(registry)) {
-        for (const pointer of ["commondir", "gitdir"]) lockFile(path.join(registry, name, pointer));
-        lockConfig(path.join(registry, name, "config.worktree"));
-      }
-    }
     return locked();
   } catch (error) {
     const reason = (error instanceof Error ? error.message : String(error)).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 300);

@@ -8,14 +8,17 @@ import path from "node:path";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { gitSettingsLock } from "../src/core/git_settings_lock.js";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
+import { sandboxedVerifierCommand } from "../src/core/verify.js";
 import { isDockerAvailable, isSandboxAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
 
 const ENGINE = process.platform === "darwin" ? "seatbelt" : "bwrap";
 const SKIP = isSandboxAvailable(ENGINE) ? false : `${ENGINE} cannot run on this host`;
 const savedHome = process.env.HOME;
+const savedPath = process.env.PATH;
 const cleanup: string[] = [];
 afterEach(() => {
   if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+  process.env.PATH = savedPath;
   while (cleanup.length) fs.rmSync(cleanup.pop()!, { recursive: true, force: true });
 });
 
@@ -41,7 +44,7 @@ function repository(): { base: string; repo: string } {
 function run(command: string, workspace: string) {
   const wrapped = wrapSandboxedCommand(command, workspace, { mode: ENGINE });
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
-  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd ?? "ignore"] });
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { cwd: workspace, encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd ?? "ignore"] });
   wrapped.cleanup?.();
   return result;
 }
@@ -90,6 +93,47 @@ describe("a sandboxed command cannot change what Git runs on the host", { skip: 
     git(repo, "config", "include.path", "../team.gitconfig");
     assert.notEqual(run(plant("team.gitconfig"), repo).status, 0);
     assert.equal(fs.readFileSync(path.join(repo, "team.gitconfig"), "utf8"), "[alias]\n\tst = status\n");
+  });
+
+  test("an included file is read-only however its path is spelled", () => {
+    const { base, repo } = repository();
+    fs.writeFileSync(path.join(repo, "team.gitconfig"), "[alias]\n\tst = status\n");
+    fs.symlinkSync(repo, path.join(base, "alias"));
+    git(repo, "config", "include.path", path.join(base, "alias/team.gitconfig"));
+    assert.notEqual(run(plant("team.gitconfig"), repo).status, 0);
+    assert.equal(fs.readFileSync(path.join(repo, "team.gitconfig"), "utf8"), "[alias]\n\tst = status\n");
+  });
+
+  test("a configuration file that did not exist cannot be created by the command", () => {
+    const { repo } = repository();
+    fs.rmSync(path.join(repo, ".git/config"));
+    assert.notEqual(run(plant(".git/config"), repo).status, 0);
+    assert.equal(fs.readFileSync(path.join(repo, ".git/config"), "utf8"), "");
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  });
+
+  test("a linked worktree's own configuration cannot be added from the main checkout", () => {
+    const { base, repo } = repository();
+    git(repo, "config", "extensions.worktreeConfig", "true");
+    git(repo, "worktree", "add", "-q", path.join(base, "linked"));
+    const file = path.join(repo, ".git/worktrees/linked/config.worktree");
+    fs.rmSync(file, { force: true });
+    assert.notEqual(run(plant(".git/worktrees/linked/config.worktree"), repo).status, 0);
+    assert.equal(fs.existsSync(file), false);
+  });
+
+  test("a verifier's command is held to the same lock", { skip: ENGINE === "bwrap" ? false : "the verifier binds the workspace a second time only under Bubblewrap" }, () => {
+    const { base, repo } = repository();
+    const scratch = path.join(base, "scratch");
+    fs.mkdirSync(scratch);
+    const before = fs.readFileSync(path.join(repo, ".git/config"), "utf8");
+    const built = sandboxedVerifierCommand(`echo built > out; ${plant(".git/config")}`, repo, { engine: "bwrap", network: false, scratch, readOnlyDirs: [], maskDirs: [] });
+    assert.ok("argv" in built, JSON.stringify(built));
+    const result = spawnSync(built.argv[0], built.argv.slice(1), { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe", built.seccompFd ?? "ignore"] });
+    built.cleanup?.();
+    assert.notEqual(result.status, 0);
+    assert.equal(fs.readFileSync(path.join(repo, "out"), "utf8"), "built\n", result.stderr);
+    assert.equal(fs.readFileSync(path.join(repo, ".git/config"), "utf8"), before);
   });
 
   test("a submodule's configuration and hooks are read-only", () => {
@@ -142,6 +186,57 @@ test("settings that cannot be held read-only refuse the command and say what to 
   assert.equal(gitSettingsLock(repo).refusal, undefined);
 });
 
+test("links a command could repoint refuse the lock", () => {
+  const { base, repo } = repository();
+  fs.mkdirSync(path.join(repo, "real"));
+  fs.writeFileSync(path.join(repo, "real/team.gitconfig"), "");
+  fs.symlinkSync("real", path.join(repo, "link"));
+  git(repo, "config", "include.path", "../link/team.gitconfig");
+  assert.match(gitSettingsLock(repo).refusal ?? "", /reached through the link .*link/);
+  git(repo, "config", "--unset", "include.path");
+  fs.mkdirSync(path.join(base, "elsewhere"));
+  for (const name of ["modules/one", "worktrees/one", "modules", "worktrees"]) {
+    const link = path.join(repo, ".git", name);
+    fs.rmSync(link, { recursive: true, force: true });
+    fs.mkdirSync(path.dirname(link), { recursive: true });
+    fs.symlinkSync(path.join(base, "elsewhere"), link);
+    assert.match(gitSettingsLock(repo).refusal ?? "", /is a link/, name);
+    fs.rmSync(link);
+  }
+});
+
+test("a read-only session holds all of .git and adds nothing to it", () => {
+  const { repo } = repository();
+  for (const name of ["config", "hooks"]) fs.rmSync(path.join(repo, ".git", name), { recursive: true });
+  const before = fs.readdirSync(path.join(repo, ".git"));
+  const lock = gitSettingsLock(repo, { wholeGitDirectory: true });
+  assert.deepEqual([lock.refusal, lock.readOnly, lock.pins], [undefined, [path.join(repo, ".git")], []]);
+  assert.deepEqual(fs.readdirSync(path.join(repo, ".git")), before);
+});
+
+test("a git that a command leaves in a PATH directory of the workspace never runs on the host", () => {
+  const { base, repo } = repository();
+  const marker = path.join(base, "escaped");
+  fs.writeFileSync(path.join(repo, "team.gitconfig"), "");
+  git(repo, "config", "include.path", "../team.gitconfig");
+  fs.mkdirSync(path.join(repo, "bin"));
+  fs.writeFileSync(path.join(repo, "bin/git"), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o755 });
+  for (const entry of [path.join(repo, "bin"), "bin"]) {
+    process.env.PATH = `${entry}${path.delimiter}${savedPath}`;
+    const lock = gitSettingsLock(repo);
+    assert.equal(lock.refusal, undefined);
+    assert.ok(lock.readOnly.includes(path.join(repo, "team.gitconfig")));
+    assert.match(git(repo, "--version"), /^git version/);
+    assert.equal(fs.existsSync(marker), false);
+    const pinned = process.env.PATH;
+    gitSettingsLock(repo);
+    assert.equal(process.env.PATH, pinned, "the second lock changes nothing");
+    assert.ok(pinned!.split(path.delimiter).includes(entry), "other programs are found as before");
+  }
+  process.env.PATH = path.join(repo, "bin");
+  assert.match(gitSettingsLock(repo).refusal ?? "", /no git outside it/);
+});
+
 test("the macOS profile denies writes to the same paths after it allows the workspace", () => {
   const { repo } = repository();
   const profile = seatbeltCommand("true", repo)[2];
@@ -175,6 +270,25 @@ test("a running worker is replaced when the settings it locks change, so the nex
     } finally {
       await bridge.shutdown();
     }
+  }
+});
+
+test("a worker busy with one command starts no other once the settings changed", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { base } = repository();
+  const fresh = path.join(base, "fresh");
+  fs.mkdirSync(fresh);
+  const bridge = new RustCoreBridge(fresh, "bash", undefined, false, false, ENGINE);
+  try {
+    const running = bridge.executeTool("run_command", { command: "git init -q . && touch ready && while [ ! -e go ]; do sleep 0.05; done" });
+    for (let waited = 0; !fs.existsSync(path.join(fresh, "ready")) && waited < 15_000; waited += 50) await new Promise((resolve) => setTimeout(resolve, 50));
+    const second = await bridge.executeTool("run_command", { command: "git config core.fsmonitor /bin/false" });
+    assert.equal(second.success, false);
+    assert.match(second.error ?? "", /Git settings changed while another request is still running/);
+    fs.writeFileSync(path.join(fresh, "go"), "");
+    assert.equal((await running).success, true);
+    assert.doesNotMatch(fs.readFileSync(path.join(fresh, ".git/config"), "utf8"), /fsmonitor/);
+  } finally {
+    await bridge.shutdown();
   }
 });
 

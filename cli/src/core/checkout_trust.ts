@@ -33,6 +33,11 @@ export function parseGitfilePointer(content: string): string | undefined {
  * `lstat` says it is a plain file of at most `maxBytes`, and it is opened non-blocking without following links.
  */
 export function readSmallFile(file: string, maxBytes: number): string | undefined {
+  return readPlainFile(file, maxBytes)?.toString("utf8");
+}
+
+/** The bytes of such a file (see `readSmallFile`), or undefined. */
+export function readPlainFile(file: string, maxBytes: number): Buffer | undefined {
   try {
     const stat = fs.lstatSync(file);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) return undefined;
@@ -40,7 +45,7 @@ export function readSmallFile(file: string, maxBytes: number): string | undefine
     try {
       const opened = fs.fstatSync(fd);
       if (!opened.isFile() || opened.size > maxBytes) return undefined;
-      return fs.readFileSync(fd, "utf8");
+      return fs.readFileSync(fd);
     } finally { fs.closeSync(fd); }
   } catch { return undefined; }
 }
@@ -177,10 +182,24 @@ export function verifyCheckout(cwd: string): { reason?: string; gitDir?: string;
   return pinned ?? {};
 }
 
-/** Keys whose value Git runs. `core.fsmonitor` may also be a boolean, which runs nothing of the repository's. */
-const PROGRAM_KEYS = "^(filter\\..*\\.(clean|smudge|process)|core\\.(fsmonitor|hookspath|sshcommand|gitproxy)|diff\\.external|diff\\..*\\.(command|textconv)|merge\\..*\\.driver|gpg\\.(.*\\.)?program|credential\\.(.*\\.)?helper)$";
+/**
+ * Keys whose value Git (or git-lfs) runs, and conditional includes: whether Git reads one depends on the branch or the
+ * directory it runs in, so what it holds cannot be judged here. `core.fsmonitor` may also be a boolean, which runs nothing.
+ */
+const PROGRAM_KEYS = `^(${[
+  "includeif\\..*\\.path",
+  "hook\\..*\\.command",
+  "filter\\..*\\.(clean|smudge|process)",
+  "core\\.(fsmonitor|hookspath|sshcommand|gitproxy|askpass|alternaterefscommand)",
+  "diff\\.external", "diff\\..*\\.(command|textconv)", "merge\\..*\\.driver",
+  "gpg\\.(.*\\.)?(program|defaultkeycommand)", "credential\\.(.*\\.)?helper",
+  "remote\\..*\\.(uploadpack|receivepack|vcs)", "protocol\\.(ext\\.)?allow", "submodule\\..*\\.update",
+  "lfs\\.(customtransfer\\..*\\.path|extension\\..*\\.(clean|smudge))",
+].join("|")})$`;
 /** What `git lfs install` writes: it names the operator's own git-lfs, not a program of the repository's. */
-const GIT_LFS_VALUES = new Set(["git-lfs clean -- %f", "git-lfs smudge -- %f", "git-lfs filter-process"]);
+const GIT_LFS_SETTINGS: Readonly<Record<string, string>> = {
+  "filter.lfs.clean": "git-lfs clean -- %f", "filter.lfs.smudge": "git-lfs smudge -- %f", "filter.lfs.process": "git-lfs filter-process",
+};
 
 /**
  * The setting in a repository's own configuration (included files and `config.worktree` too) that names a program, or
@@ -203,8 +222,10 @@ export function programSettingReason(gitDir: string): string | undefined {
       const at = entry.indexOf("\n");
       const key = at < 0 ? entry : entry.slice(0, at);
       const value = at < 0 ? "true" : entry.slice(at + 1);
-      if (value === "" || GIT_LFS_VALUES.has(value)) continue;
+      if (value === "" || GIT_LFS_SETTINGS[key] === value) continue;
+      if (key.startsWith("submodule.") && !value.startsWith("!")) continue; // a mode such as "rebase", not a command
       if (key === "core.fsmonitor" && /^(true|false|yes|no|on|off|0|1)$/i.test(value)) continue;
+      if (key.startsWith("includeif.")) return `${file} includes ${value} only under a condition, so what it sets cannot be checked`;
       return `${file} sets ${key}, which names a program for Git to run`;
     }
   }

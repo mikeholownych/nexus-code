@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { envWithoutConfiguredHooks } from "../core/git_hook_guard.js";
-import { MAX_POINTER_BYTES, PATHSPEC_MODE_ENV, parseGitfilePointer, parseSubmoduleStatus, programSettingReason, readSmallFile, untrustedCheckoutReason, verifyCheckout } from "../core/checkout_trust.js";
+import { MAX_POINTER_BYTES, PATHSPEC_MODE_ENV, parseGitfilePointer, parseSubmoduleStatus, programSettingReason, readPlainFile, readSmallFile, untrustedCheckoutReason, verifyCheckout } from "../core/checkout_trust.js";
 export { parseSubmoduleStatus, untrustedCheckoutReason };
 import { redactSecrets } from "../ui.js";
 
@@ -138,6 +138,8 @@ export function nestedRepositoryReason(dir: string, depth = 0): string | undefin
 
 /** An index entry's mode for a submodule, as the index file stores it. */
 const GITLINK_MODE = Buffer.from([0x00, 0x00, 0xe0, 0x00]);
+/** Several million files; the host reads the index whole. */
+const MAX_INDEX_BYTES = 512 * 1024 * 1024;
 
 /**
  * The same question for an ordinary repository. Git runs in a submodule's own directory, with that repository's
@@ -152,7 +154,13 @@ function plantedSubmoduleReason(dir: string, depth = 0): string | undefined {
   }
   const gitDir = fs.realpathSync(path.resolve(root, resolveGitDir(root)));
   const indexes = fs.readdirSync(gitDir).filter((name) => name === "index" || name.startsWith("sharedindex."));
-  if (!indexes.some((name) => fs.readFileSync(path.join(gitDir, name)).includes(GITLINK_MODE))) return undefined;
+  let hasSubmodule = false;
+  for (const name of indexes) {
+    const index = readPlainFile(path.join(gitDir, name), MAX_INDEX_BYTES);
+    if (index === undefined) return `${path.join(gitDir, name)} is not a plain file of at most ${MAX_INDEX_BYTES} bytes`;
+    if (index.includes(GITLINK_MODE)) hasSubmodule = true;
+  }
+  if (!hasSubmodule) return undefined;
   if (depth > MAX_SUBMODULE_DEPTH) return `submodules are nested more than ${MAX_SUBMODULE_DEPTH} levels deep below ${dir}`;
   const listed = spawnSync("git", [...PINNED_GIT_FLAGS, "ls-files", "-s", "-z"], { cwd: root, env: baseEnv(), timeout: 30_000, maxBuffer: LISTING_BUFFER });
   if (listed.status !== 0) return `the submodules of ${root} could not be listed`;

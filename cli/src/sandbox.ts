@@ -28,6 +28,8 @@ export interface SandboxOptions {
   readOnlyPaths?: readonly string[];
   /** Exact directory trees a sandboxed verifier must read without writing, such as linked dependencies. */
   readOnlyDirectories?: readonly string[];
+  /** Hold the whole Git directory read-only, not only its settings: for a read-only session, which must not add files to it. */
+  readOnlyGitDirectory?: boolean;
 }
 
 /** Internal command-construction seams for tests; production callers use the trusted host resolver. */
@@ -440,15 +442,23 @@ export function isSeatbeltAvailable(): boolean {
   }
 }
 
+/**
+ * The operator's own Git configuration is hidden from sandboxed commands. Bubblewrap makes it absent; under Seatbelt it
+ * exists and cannot be read, which Git treats as fatal, so Git is told to look elsewhere.
+ */
+export function seatbeltGitEnvironment(tempDirectory: string): Record<string, string> {
+  return { GIT_CONFIG_GLOBAL: "/dev/null", XDG_CONFIG_HOME: path.join(tempDirectory, ".config") };
+}
+
 /** Build a Seatbelt invocation without launching it. */
-export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories"> = {}): string[] {
+export function seatbeltCommand(cmd: string, workspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories" | "readOnlyGitDirectory"> = {}): string[] {
   const absWorkspace = resolveSeatbeltWorkspace(workspace);
   const state = stateRootPlan(absWorkspace);
   if (state?.refusal) throw new Error(state.refusal);
   return buildSeatbeltCommand(cmd, absWorkspace, options, state);
 }
 
-function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories">, state: StateRootPlan, tempDirectory?: string): string[] {
+function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<SandboxOptions, "network" | "shell" | "readOnlyHost" | "workspaceFd" | "hideDirectories" | "readOnlyPaths" | "readOnlyDirectories" | "readOnlyGitDirectory">, state: StateRootPlan, tempDirectory?: string): string[] {
   const overlays = sandboxWorkspaceOverlays(absWorkspace);
   const quoteProfilePath = (value: string) => `"${value.replace(/\\/g, "\\\\").replace(/"/g, "\\\"")}"`;
   const homeMounts = options.readOnlyHost ? [] : sandboxHomeMounts().mounts;
@@ -516,6 +526,8 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     for (const mount of homeMounts) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(mount.path)}))`);
     }
+    // Names the shell /bin/sh stands for; without it every shell prints an error first.
+    allow.push('(allow file-read* (subpath "/private/var/select"))');
     allow.push(`(allow file-read* (subpath ${quoteProfilePath(absWorkspace)}))`);
     if (tempDirectory) {
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(tempDirectory)}))`);
@@ -542,7 +554,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     deny.push(`(deny file-write* (subpath ${quoteProfilePath(dir)}))`);
   }
   if (!options.readOnlyHost) {
-    const settings = gitSettingsLock(absWorkspace);
+    const settings = gitSettingsLock(absWorkspace, { wholeGitDirectory: options.readOnlyGitDirectory });
     if (settings.refusal) throw new Error(settings.refusal);
     // Rules name paths: a directory above a locked file must not be replaced by one that brings its own.
     for (const dir of settings.pins) deny.push(`(deny file-write* (literal ${quoteProfilePath(dir)}))`);
@@ -596,7 +608,7 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   }
   const command = options.readOnlyHost ? `cd ${quoteForShell("/dev/fd/3")} && ${cmd}` : cmd;
   const script = tempDirectory && !options.readOnlyHost
-    ? `TMPDIR=${quoteForShell(tempDirectory)}; TMP=${quoteForShell(tempDirectory)}; TEMP=${quoteForShell(tempDirectory)}; export TMPDIR TMP TEMP; trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
+    ? `${Object.entries({ TMPDIR: tempDirectory, TMP: tempDirectory, TEMP: tempDirectory, ...seatbeltGitEnvironment(tempDirectory) }).map(([name, value]) => `${name}=${quoteForShell(value)}; export ${name}; `).join("")}trap 'rm -rf "$TMPDIR"' EXIT HUP INT TERM; ${quoteForShell(shell)} -c ${quoteForShell(command)}`
     : command;
   return [SEATBELT_EXECUTABLE, "-p", allow.join("\n"), shell, "-c", script];
 }
@@ -993,7 +1005,7 @@ export interface SandboxedWorkerLaunch {
   hostProxyEnvironment?: Record<string, string>;
 }
 
-export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network" | "hideDirectories"> {
+export interface SandboxedWorkerOptions extends Pick<SandboxOptions, "network" | "hideDirectories" | "readOnlyGitDirectory"> {
   /** Engines to try, in order. Default: Bubblewrap only. */
   engines?: readonly ("bwrap" | "docker" | "seatbelt")[];
   /** Injectable platform probes and resource creation for deterministic launch tests. */
@@ -1043,7 +1055,7 @@ function wrapSeatbeltWorker(workerPath: string, workerArgs: readonly string[], w
     return { sandboxed: false, engine: "none", warning, denial: { kind: "unavailable", category: "engine", reason: warning } };
   }
   const exec = `exec ${[canonicalWorkerPath, ...workerArgs].map(quoteForShell).join(" ")}`;
-  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, hideDirectories: options.hideDirectories, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
+  const wrapped = wrapSandboxedCommand(exec, workspace, { mode: "seatbelt", shell: "/bin/sh", network: options.network, hideDirectories: options.hideDirectories, readOnlyGitDirectory: options.readOnlyGitDirectory, readOnlyPaths: [canonicalWorkerPath] }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) {
     const warning = wrapped.warning ?? "The Seatbelt profile could not be built for the worker.";
     return { sandboxed: false, engine: "none", warning, denial: wrapped.denial ?? { kind: "unavailable", category: "engine", reason: warning } };
@@ -1064,6 +1076,7 @@ function wrapBwrapWorker(workerPath: string, workerArgs: readonly string[], work
     shell: "bash",
     network: options.network,
     hideDirectories: options.hideDirectories,
+    readOnlyGitDirectory: options.readOnlyGitDirectory,
     customBwrapArgs: ["--ro-bind", path.dirname(workerPath), path.dirname(workerPath)],
   }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "bwrap" || !wrapped.argv?.length) {
@@ -1257,7 +1270,7 @@ function wrapDockerWorker(workerPath: string, workerArgs: readonly string[], wor
     return refuse("The Docker daemon is not reachable, so the worker cannot run in a container.");
   }
   const placeholder = "true";
-  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network, hideDirectories: options.hideDirectories }, options.sandboxDependencies);
+  const wrapped = wrapSandboxedCommand(placeholder, workspace, { mode: "docker", network: options.network, hideDirectories: options.hideDirectories, readOnlyGitDirectory: options.readOnlyGitDirectory }, options.sandboxDependencies);
   if (!wrapped.sandboxed || wrapped.engine !== "docker" || !wrapped.argv?.length) {
     return refuse(wrapped.warning ?? "The Docker sandbox could not be built for the worker.", wrapped.denial);
   }
@@ -1326,8 +1339,12 @@ export function wrapSandboxedCommand(
   }
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
-  const gitSettings = options.readOnlyHost ? { readOnly: [], pins: [] } : gitSettingsLock(absWorkspace);
+  const gitSettings = options.readOnlyHost ? { readOnly: [], pins: [] } : gitSettingsLock(absWorkspace, { wholeGitDirectory: options.readOnlyGitDirectory });
   if (gitSettings.refusal) return refuseStateRoot(cmd, gitSettings.refusal);
+  const gitSettingsMounts = [
+    ...gitSettings.pins.flatMap((dir) => ["--bind", dir, dir]),
+    ...gitSettings.readOnly.flatMap((locked) => ["--ro-bind", locked, locked]),
+  ];
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
     if (networkRequested) {
       const reason = "Proxy-only network access is currently available only with Bubblewrap; Seatbelt network opt-in is refused.";
@@ -1496,8 +1513,7 @@ export function wrapSandboxedCommand(
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
-      for (const dir of gitSettings.pins) bwrapArgs.push("--bind", dir, dir);
-      for (const locked of gitSettings.readOnly) bwrapArgs.push("--ro-bind", locked, locked);
+      bwrapArgs.push(...gitSettingsMounts);
       // The workspace bind above would re-expose credential paths when the workspace is, or contains, $HOME.
       const overlays = sandboxWorkspaceOverlays(absWorkspace);
       for (const dir of overlays.dirs) bwrapArgs.push("--tmpfs", dir);
@@ -1532,7 +1548,11 @@ export function wrapSandboxedCommand(
         const reason = "Custom Bubblewrap network namespace arguments are incompatible with proxy-only network access.";
         return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "denied", category: "network", reason } };
       }
-      bwrapArgs.push(...options.customBwrapArgs);
+      // A verifier hides the workspace's parents and binds the workspace again, which would bring its Git settings back writable.
+      const custom = [...options.customBwrapArgs];
+      const rebind = custom.findIndex((arg, index) => arg === "--bind" && path.resolve(custom[index + 2] ?? "") === absWorkspace);
+      if (rebind >= 0) custom.splice(rebind + 3, 0, ...gitSettingsMounts);
+      bwrapArgs.push(...custom);
     }
     // Network opt-in remains isolated; only the mounted socket connects to the host proxy.
     bwrapArgs.push("--unshare-net");

@@ -1071,6 +1071,7 @@ export class RustCoreBridge {
         engines: this.workerEngines(),
         network: role === "files" ? false : undefined,
         hideDirectories: hideChildMemory,
+        readOnlyGitDirectory: this.readOnly,
         sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
@@ -1157,7 +1158,7 @@ export class RustCoreBridge {
       return channel.process;
     }
 
-    const gitSettings = this.workerSandboxMode() === "off" ? undefined : gitSettingsIdentity(this.workspace);
+    const gitSettings = this.workerSandboxMode() === "off" ? undefined : gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
     const launch = this.workerLaunch(["rpc"], this.roleOf(channel));
     if ("refused" in launch) {
       // Containment was requested and cannot be provided: do not start the worker outside the box. The caller reports it.
@@ -1527,9 +1528,14 @@ export class RustCoreBridge {
       return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
     }
     // Changed settings (the operator's `git config`, or a repository the last command created) need a new sandbox to be
-    // locked in. A request still running keeps the worker; the next one that finds it idle replaces it.
-    if (channel.process && channel.gitSettings !== undefined && channel.pending.size === 0 && !WORKER_CONTROL_METHODS.has(toolName) &&
-        channel.gitSettings !== gitSettingsIdentity(this.workspace)) this.cleanupChannel(channel);
+    // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
+    if (channel.process && channel.gitSettings !== undefined && !WORKER_CONTROL_METHODS.has(toolName) &&
+        channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
+      if (channel.pending.size > 0) {
+        return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+      }
+      this.cleanupChannel(channel);
+    }
     const daemon = this.ensureRpcDaemon(channel);
     if (!daemon || !daemon.stdin || daemon.stdin.destroyed) {
       return null;
