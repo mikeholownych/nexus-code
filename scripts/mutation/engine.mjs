@@ -47,6 +47,7 @@ function execute(snapshot, spec, options) {
   const args = ["--unshare-all", "--die-with-parent", "--new-session",
     "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
     "--ro-bind", "/lib", "/lib", "--ro-bind", "/lib64", "/lib64",
+    "--ro-bind", "/usr/share/git-core/templates", "/usr/share/git-core/templates",
     "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
     "--tmpfs", "/tmp", "--dir", "/tmp/home", "--dir", "/home", "--dir", "/runtime",
     "--ro-bind", process.execPath, "/runtime/node", "--dir", "/harness",
@@ -104,7 +105,7 @@ export async function runMutation(source, spec, options = {}) {
       else {
         fs.mkdirSync(snapshot);
         for (const name of options.files) {
-          if (/(^|\/)(?:\.git|\.env[^/]*|\.npmrc|\.netrc|credentials[^/]*|secrets[^/]*|\.nexus)(?:\/|$)/i.test(name))
+          if (/(^|\/)(?:\.git|\.env[^/]*|\.npmrc|\.netrc|credentials(?:\.json|\.env)?|secrets(?:\.json|\.env)?|\.nexus)(?:\/|$)/i.test(name))
             throw new Error("Sensitive snapshot input");
           const from = sourceFile(source, name);
           const to = path.join(snapshot, name);
@@ -112,14 +113,27 @@ export async function runMutation(source, spec, options = {}) {
           fs.copyFileSync(from, to, fs.constants.COPYFILE_EXCL);
           fs.chmodSync(to, fs.statSync(from).mode & 0o777);
         }
+        if (options.dependencies) {
+          const depPath = options.dependencyPath ?? "cli/node_modules";
+          if (!safePath(depPath)) throw new Error("Invalid dependency path");
+          fs.mkdirSync(path.join(snapshot, depPath), { recursive: true });
+        }
         const target = sourceFile(snapshot, spec.file);
+        const summary = r => ({ exit: r.exit, timeout: Boolean(r.timeout), overflow: Boolean(r.overflow),
+          targetPasses: r.events.filter(e => e.name === spec.name && e.type === "pass" && !e.skip).length,
+          targetAssertion: r.events.some(e => e.name === spec.name && e.type === "fail" &&
+            e.code === "ERR_ASSERTION" && e.message?.split("\n", 1)[0] === spec.marker),
+          failures: r.events.filter(e => e.type === "fail").length });
         const baseline = await execute(snapshot, spec, options);
+        result.baseline = summary(baseline);
         if (classify(baseline, baseline, baseline, spec) === "BLOCKED") result.classification = "BLOCKED";
         else {
           fs.writeFileSync(target, applyMutation(original, spec.before, spec.after));
           const mutant = await execute(snapshot, spec, options);
           fs.writeFileSync(target, original);
           const restored = await execute(snapshot, spec, options);
+          result.mutant = summary(mutant);
+          result.restored = summary(restored);
           result.classification = classify(baseline, mutant, restored, spec);
         }
         if (digest(fs.readFileSync(sourceFile(source, spec.file), "utf8")) !== result.sourceDigest)
