@@ -26,6 +26,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 - Fixed: when several Nexus processes trusted folders or withdrew trust at the same time, changes were lost, so a folder whose trust had been withdrawn could stay trusted. Changes now wait for each other.
 - Fixed: approvals of event triggers had the same problem, so a revoked trigger could stay approved.
+- Fixed: on macOS and Windows, a process that held the lock of an approval store for over 30 seconds, for example across a sleep, could lose the lock while still running. It now keeps the lock until it has finished or is gone.
 - Changed: a trusted-workspaces list that cannot be read is no longer replaced by the next `nexus trust`, which erased every other entry. `nexus trust` reports the problem and exits 1; the file is kept and nothing in it is trusted.
 
 ### Stopping a quiet reply

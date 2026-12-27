@@ -8,7 +8,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import { ensurePrivateDir, writePrivateFile } from "./durable_file.js";
-import { startedAt } from "./process_identity.js";
+import { processRunning, startedAt } from "./process_identity.js";
 import { decodeStrictUtf8, parseStrictJson, readHardenedFile } from "./strict_json.js";
 
 export const EXTENSION_TRUST_VERSION = 1;
@@ -138,7 +138,7 @@ function write(storePath: string, entries: ExtensionTrustEntry[]): void {
 }
 
 const LOCK_WAIT_MS = 30_000;
-/** A lock whose holder cannot be identified is taken over once it is this old. */
+/** A lock that names no holder is taken over once it is this old. */
 const LOCK_UNREADABLE_STALE_MS = 30_000;
 
 /**
@@ -156,7 +156,7 @@ export function withStoreLock<T>(storePath: string, change: () => T, store = "th
     const held = !fs.existsSync(lock) && createHeld(lock);
     if (!held) {
       if (takeOverStaleLock(lock, store)) continue;
-      if (Date.now() > deadline) throw new Error(`${store} is locked by another process (${lock})`);
+      if (Date.now() > deadline) throw new Error(`${store} is locked by another process (${lock}). If no Nexus process is running, remove that file, then try again.`);
       // A short, uneven pause: long enough not to spin, short and varied enough that no waiter is always late.
       Atomics.wait(pause, 0, 0, 1 + Math.floor(Math.random() * 4));
       continue;
@@ -175,7 +175,9 @@ export function withStoreLock<T>(storePath: string, change: () => T, store = "th
 
 /**
  * Whether the lock file is one whose holder is gone. A holder is named by pid and kernel start time; where start times
- * cannot be read at all (no /proc), nothing can be said about a pid, and a lock is live while it is younger than 30 s.
+ * cannot be read at all (no /proc), the lock is live while its pid is running. Age says nothing about a holder: one that
+ * was suspended goes on with its change when it wakes. A pid given to another process since then keeps the lock, and
+ * the waiter's error names the file.
  * `started` is how a pid's start time is read (tests).
  */
 export function lockIsStale(lock: string, started: (pid: number) => string | undefined = startedAt): boolean {
@@ -187,14 +189,14 @@ export function lockIsStale(lock: string, started: (pid: number) => string | und
 }
 
 function staleHolder(content: string, ageMs: number, started: (pid: number) => string | undefined): boolean {
-  // This process's own start time is the probe: if even that cannot be read, no pid can be judged.
-  if (started(process.pid) !== undefined) {
-    try {
-      const holder = JSON.parse(content);
-      if (Number.isInteger(holder?.pid) && typeof holder.started === "string") return started(holder.pid) !== holder.started;
-    } catch {
-      // not a lock of ours
+  try {
+    const holder = JSON.parse(content);
+    if (Number.isInteger(holder?.pid) && holder.pid > 0 && typeof holder.started === "string") {
+      // This process's own start time is the probe: if even that cannot be read, no pid's can.
+      return started(process.pid) === undefined ? !processRunning(holder.pid) : started(holder.pid) !== holder.started;
     }
+  } catch {
+    // not a lock of ours
   }
   return ageMs > LOCK_UNREADABLE_STALE_MS;
 }
@@ -248,10 +250,10 @@ const isStale = (file: string): boolean => {
  * removing it are two steps, and between them another taker may have removed it and a live holder taken its place;
  * a rename cannot tell the two files apart. So removal is done by one taker at a time, under a second lock, and the
  * lock is judged again there: while that is held nobody else removes a lock, so the file that is judged is the file
- * that is moved aside. Returns whether the caller should try again to take the lock.
+ * that is moved aside. Returns whether a stale lock was removed; if not, the caller waits, up to its deadline.
  */
 function takeOverStaleLock(lock: string, store: string): boolean {
-  if (fs.existsSync(lock) && !isStale(lock)) return false;
+  if (!isStale(lock)) return false;
   const guard = `${lock}.takeover`;
   if (!createHeld(guard)) {
     // Do not reap a stale guard by pathname. Two processes can both judge it stale; after one moves it, the other
@@ -264,7 +266,9 @@ function takeOverStaleLock(lock: string, store: string): boolean {
     return false;
   }
   try {
-    if (isStale(lock)) moveAside(lock);
+    if (!isStale(lock)) return false;
+    moveAside(lock);
+    return true;
   } finally {
     try {
       fs.unlinkSync(guard);
@@ -272,7 +276,6 @@ function takeOverStaleLock(lock: string, store: string): boolean {
       // already gone
     }
   }
-  return true;
 }
 
 /** Records the approval of exactly `entry.sha256`, replacing an earlier approval of the same item. A store that could not be read is replaced. */

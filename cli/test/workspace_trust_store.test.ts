@@ -9,7 +9,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
-import { inParallel } from "./helpers/parallel_processes.js";
+import { inParallel, whileHeldBeforeWriting } from "./helpers/parallel_processes.js";
+import { startedAt } from "../src/core/process_identity.js";
 import { getTrustStorePath, isWorkspaceListed, listTrustedWorkspaces, setWorkspaceTrusted } from "../src/workspace_trust.js";
 
 const cli = path.resolve(import.meta.dirname, "..");
@@ -69,7 +70,58 @@ test("trust withdrawn while other processes trust folders stays withdrawn", () =
   assert.deepEqual(listTrustedWorkspaces().sort(), added.flat().sort());
 }));
 
-test("a lock left by a process that is gone does not block a change", { skip: process.platform !== "linux" && "elsewhere a lock's holder cannot be identified and is waited for" }, () => withHome((_home, folder) => {
+test("trust withdrawn while another process is writing the list stays withdrawn", () => withHome(async (home, folder) => {
+  const [withdrawn, added] = [folder("old"), folder("new")];
+  setWorkspaceTrusted(withdrawn, true);
+  await whileHeldBeforeWriting<Change>(home, changeTrust, getTrustStorePath(), [added, true], [withdrawn, false]);
+  assert.deepEqual(listTrustedWorkspaces(), [added]);
+}));
+
+test("a project policy approved while another process is writing the approvals is kept", () => withHome(async (home, folder) => {
+  const folders = [folder("a"), folder("b")];
+  for (const dir of folders) fs.writeFileSync(path.join(dir, ".nexus-security.json"), "{}");
+  const store = path.join(home, ".config", "nexus", "policy_trust.json");
+  await whileHeldBeforeWriting<Change>(home, changeTrust, store, [folders[0], true], [folders[1], true]);
+  assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(store, "utf8")).workspaces).sort(), folders);
+}));
+
+/** Trusts `dir` in a process whose clock runs fast, so that the 30 seconds of waiting for a lock pass at once. */
+function trustWithoutPatience(home: string, dir: string) {
+  return spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import { setWorkspaceTrusted } from "./src/workspace_trust.ts";
+    const now = Date.now;
+    let skipped = 0;
+    Date.now = () => now() + (skipped += 5_000);
+    setWorkspaceTrusted(${JSON.stringify(dir)}, true);
+  `], { cwd: cli, env: { ...process.env, HOME: home }, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL" });
+}
+const LOCKED = /the trusted-workspaces list is locked by another process \(.*trusted_workspaces\.json\.lock\)/;
+
+test("a process that is still running keeps its lock, however long it has held it", () => withHome((home, folder) => {
+  const store = getTrustStorePath();
+  const lock = `${store}.lock`;
+  const holder = JSON.stringify({ pid: process.pid, started: startedAt(process.pid) ?? "" });
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  fs.writeFileSync(lock, holder);
+  const longAgo = new Date(Date.now() - 3_600_000);
+  fs.utimesSync(lock, longAgo, longAgo);
+
+  assert.match(trustWithoutPatience(home, folder("a")).stderr, LOCKED);
+  assert.equal(fs.readFileSync(lock, "utf8"), holder);
+  assert.equal(fs.existsSync(store), false, "nothing was changed");
+}));
+
+test("a lock file that is a broken link is reported after the wait, not retried for ever", () => withHome((home, folder) => {
+  const store = getTrustStorePath();
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  fs.symlinkSync(path.join(home, "nowhere"), `${store}.lock`);
+  const run = trustWithoutPatience(home, folder("a"));
+  assert.equal(run.signal, null, "it must not hang");
+  assert.match(run.stderr, LOCKED);
+  assert.equal(fs.existsSync(store), false, "nothing was changed");
+}));
+
+test("a lock left by a process that is gone does not block a change", () => withHome((_home, folder) => {
   const store = getTrustStorePath();
   fs.mkdirSync(path.dirname(store), { recursive: true });
   const gone = spawnSync(process.execPath, ["-e", ""]).pid;

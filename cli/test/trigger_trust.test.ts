@@ -9,7 +9,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
-import { inParallel } from "./helpers/parallel_processes.js";
+import { inParallel, whileHeldBeforeWriting } from "./helpers/parallel_processes.js";
 import {
   readTriggerTrustStore,
   approveTrigger,
@@ -285,21 +285,31 @@ test("DR213 counts formatted UTF-8 bytes including the newline before replacing 
   assert.deepEqual(readTriggerTrustStore(storePath), { entries: [lint, smaller] });
 });
 
+const changeApproval = `
+  import { approveTrigger, revokeTrigger } from "./src/core/trigger_trust.ts";
+  const apply = ([entry, approved]) => approved ? approveTrigger(entry, { workspaceTrusted: true }) : revokeTrigger(entry);
+`;
+
 test("approvals withdrawn while other processes approve triggers stay withdrawn, and no approval is lost", async () => {
   const entries = (prefix: string) => Array.from({ length: 10 }, (_, i) => entry(`${prefix}-${i}`));
   const withdrawn = entries("old");
   for (const e of withdrawn) approveTrigger(e, { workspaceTrusted: true });
   const added = ["a", "b", "c"].map(entries);
 
-  await inParallel(home, `
-    import { approveTrigger, revokeTrigger } from "./src/core/trigger_trust.ts";
-    const apply = ([entry, approved]) => approved ? approveTrigger(entry, { workspaceTrusted: true }) : revokeTrigger(entry);
-  `, [
+  await inParallel(home, changeApproval, [
     withdrawn.map((e) => [e, false] as const),
     ...added.map((batch) => batch.map((e) => [e, true] as const)),
   ]);
 
   const { entries: kept, problem } = readTriggerTrustStore();
   assert.equal(problem, undefined);
-  assert.deepEqual(kept.map((e) => e.key).sort(), added.flat().map((e) => e.key).sort());
+  const byKey = (list: TriggerTrustEntry[]) => list.toSorted((a, b) => a.key.localeCompare(b.key));
+  assert.deepEqual(byKey(kept), byKey(added.flat()));
+});
+
+test("an approval withdrawn while another process is writing the store stays withdrawn, and the other's approval is kept", async () => {
+  const [withdrawn, added] = [entry("old"), entry("new")];
+  approveTrigger(withdrawn, { workspaceTrusted: true });
+  await whileHeldBeforeWriting(home, changeApproval, storePath, [added, true], [withdrawn, false]);
+  assert.deepEqual(readTriggerTrustStore(), { entries: [added] });
 });
