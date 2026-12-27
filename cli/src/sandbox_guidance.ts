@@ -2,12 +2,18 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import { trustedSystemTool } from "./trusted_system_tool.js";
 
+const APPARMOR_PROFILE = "/etc/apparmor.d/bwrap-userns-restrict";
+/** Where the profile is prepared. AppArmor ignores names that start with a dot. */
+const APPARMOR_PROFILE_NEW = "/etc/apparmor.d/.bwrap-userns-restrict.new";
+
 /** What this Linux host shows about Bubblewrap. Read only to explain a refusal: nothing here decides whether a session may start. */
 export interface BubblewrapFacts {
   /** A root-owned `bwrap` exists in a system directory (the only kind Nexus runs). */
   installed: boolean;
   /** AppArmor restricts unprivileged user namespaces (the default since Ubuntu 23.10). */
   apparmorRestricted: boolean;
+  /** An AppArmor profile file for `bwrap` is already in place. It may be the administrator's own. */
+  apparmorProfile?: boolean;
   /** What `bwrap` printed when asked for a user namespace; undefined when that worked. */
   usernsError?: string;
   /** The first line of what the last full sandbox check printed when it failed. */
@@ -46,10 +52,11 @@ export function readBubblewrapFacts(): BubblewrapFacts {
   const apparmorRestricted = readText("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").trim() === "1";
   const bwrap = trustedSystemTool("bwrap");
   if (!bwrap) return { installed: false, apparmorRestricted, osRelease };
-  const userns = spawnSync(bwrap, ["--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "true"], { encoding: "utf8", timeout: 2000, env: { PATH: "/usr/bin:/bin" } });
+  const userns = spawnSync(bwrap, ["--ro-bind", "/", "/", "--unshare-user", "--unshare-net", "true"], { encoding: "utf8", timeout: 2000, killSignal: "SIGKILL", env: { PATH: "/usr/bin:/bin" } });
   return {
     installed: true,
     apparmorRestricted,
+    apparmorProfile: fs.existsSync(APPARMOR_PROFILE),
     osRelease,
     ...(probeError ? { probeError } : {}),
     ...(userns.status === 0 ? {} : { usernsError: (userns.stderr ?? "").trim().split(/\r?\n/)[0] || userns.error?.message || "bwrap did not start" }),
@@ -72,10 +79,21 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
     return {
       problem: `Bubblewrap (bwrap) is installed, but it was denied permission to create a sandbox, most likely by AppArmor (${facts.usernsError}).`,
       // The profile Ubuntu ships for exactly this; it lifts the restriction for bwrap only, not for the whole system.
-      steps: [
-        "sudo apt-get install -y apparmor-profiles",
-        "sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict",
-        "sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict",
+      // The `sed` adds the flag newer Ubuntu releases ship, unless it is there already. Without it, a program under bwrap
+      // that writes an unnamed file and links it into place is refused (Launchpad 2072811), which breaks saving in some
+      // Flatpak apps. Should a later profile have no flags to extend, it is loaded as Ubuntu ships it.
+      // `&&` stops at the first failure. A file that is already there is loaded, never replaced; `mv -n` keeps that true
+      // for one that appears while these steps run (some versions of `mv` call that a failure, hence the `test`).
+      // install.sh offers the same steps.
+      steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : !install?.includes("apt-get") ? [
+        "Load an AppArmor profile that lets bwrap create user namespaces. Your distribution's AppArmor documentation says how.",
+      ] : [
+        "sudo apt-get update &&",
+        "sudo apt-get install -y apparmor-profiles &&",
+        `sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ${APPARMOR_PROFILE_NEW} &&`,
+        `sudo sed -i '/mediate_deleted/!s/flags=(/flags=(mediate_deleted,/' ${APPARMOR_PROFILE_NEW} &&`,
+        `{ sudo mv -n ${APPARMOR_PROFILE_NEW} ${APPARMOR_PROFILE} || test -e ${APPARMOR_PROFILE}; } &&`,
+        `sudo apparmor_parser -r ${APPARMOR_PROFILE}`,
       ],
     };
   }

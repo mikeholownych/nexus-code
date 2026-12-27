@@ -677,7 +677,7 @@ const sandboxCheck: Check = async (ctx) => {
   }
   if (posture.engine !== "none" && !available(posture.engine)) {
     const help = sandboxHelp(posture.engine);
-    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available, so a session will not start. ${help.problem}`, [`source: ${posture.source}`], `${help.steps.join("; ")} (or explicitly pass --sandbox none to run unconfined)`);
+    return f("sandbox.confinement", "runtime", "warn", `Effective sandbox profile: ${posture.profile}, but ${posture.engine} is not available, so a session will not start. ${help.problem}`, [`source: ${posture.source}`], `${help.steps.join(" ")} (or explicitly pass --sandbox none to run unconfined)`);
   }
   const m = sandboxHomeMounts();
   // Read-only mode confines each command with Bubblewrap on Linux or Seatbelt on macOS whether or not --sandbox names an engine; the native worker and

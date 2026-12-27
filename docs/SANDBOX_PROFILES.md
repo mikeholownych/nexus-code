@@ -15,12 +15,31 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 | it could not create a sandbox | If the message is a permission error, allow unprivileged user namespaces. Inside a container, the container's own settings must allow them. |
 
 ```sh
-sudo apt-get install -y apparmor-profiles
-sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
+sudo apt-get update &&
+sudo apt-get install -y apparmor-profiles &&
+sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new &&
+sudo sed -i '/mediate_deleted/!s/flags=(/flags=(mediate_deleted,/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
+{ sudo mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict; } &&
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
-This lifts the restriction for `bwrap` only. Turning it off for the whole system with `sysctl` also works, but weakens every other program's protection.
+The `sed` line adds a flag that newer Ubuntu releases already ship. Without it, Ubuntu 24.04's profile stops programs under `bwrap`, including some Flatpak apps, from saving files in one common way ([Launchpad 2072811](https://bugs.launchpad.net/ubuntu/noble/+source/apparmor/+bug/2072811)).
+
+The installer checks whether AppArmor stops `bwrap` from creating a sandbox and, if so, offers to run these commands. It does not test saving files, or look for that flag in a profile that is already there. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
+
+This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To undo the steps, unload the profile, unless it was already loaded before you ran them:
+
+```sh
+sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+```
+
+If these steps created the profile file, delete it too, or the profile loads again at the next start. Keep a file that was there before: it is your system's own.
+
+```sh
+sudo rm /etc/apparmor.d/bwrap-userns-restrict
+```
+
+Turning the restriction off for the whole system with `sysctl` also works, but weakens every other program's protection.
 
 `nexus doctor` checks the result. `--sandbox none` runs without a sandbox: commands can then read and change everything your user can.
 
