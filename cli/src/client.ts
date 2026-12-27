@@ -33,7 +33,7 @@ import {
   type ProviderClassification,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
-import { readApiKey } from "./keychain.js";
+import { keychainNotice, readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
 import { ProviderStreamError, readResponseBodyWithSignal, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
@@ -208,6 +208,17 @@ export function storedCredentialFor(endpoint: string): string | null {
   if (endpointCredential?.origin === target) return endpointCredential.key;
   if (target === homes.envKeyOrigin && homes.envKey) return homes.envKey;
   return null;
+}
+
+/**
+ * Why the config.env key for `endpoint` was held back or is not in the keychain. Nothing when that key does not belong
+ * to the endpoint, or when `sent` is another credential.
+ */
+function storedKeyNotice(endpoint: string, sent: string | undefined): string | undefined {
+  const target = originOf(endpoint);
+  const homes = storedCredentialHomes();
+  if (!target || (target !== homes.gateway && !homes.listed.has(target))) return undefined;
+  return sent === undefined || sent === homes.configuredKey ? keychainNotice("LOCAL_LLM_API_KEY") : undefined;
 }
 
 /** True when `value` is one of the locally stored credentials (token file, config.env key, operator env key). */
@@ -1004,7 +1015,8 @@ export class LocalLlmClient {
       }
       if (this.conn.auth !== "none" && this.conn.auth !== "sigv4" && !this.credentialFor(url) && !this.declaredAuthless()) {
         const variable = operatorSettingKeyForAuth(this.conn.providerId);
-        throw new InferenceError("configuration_error", "client", `No credential for provider '${this.conn.providerId}': set ${variable}. Nexus never substitutes another provider's or the appliance's credential.`, {
+        const withheld = keychainNotice(variable);
+        throw new InferenceError("configuration_error", "client", `No credential for provider '${this.conn.providerId}': set ${variable}. Nexus never substitutes another provider's or the appliance's credential.${withheld ? ` ${withheld}` : ""}`, {
           requestId,
           failoverEligible: false,
           condition: "AUTH_FAILURE",
@@ -2146,7 +2158,7 @@ export class LocalLlmClient {
             retryAfter401 = true;
           } else if (!res.ok) {
             const errText = await readResponseBodyWithSignal(res, "text", watchdog.signal);
-            throw this.httpError(res.status, errText, requestId, res.headers);
+            throw this.httpError(url, res.status, errText, requestId, res.headers);
           } else {
             parsingSuccessfulJsonBody = true;
             data = await readResponseBodyWithSignal(res, "json", watchdog.signal);
@@ -2379,7 +2391,7 @@ export class LocalLlmClient {
         if (!res.ok || !res.body) {
           try {
             const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
-            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            const failure = this.httpError(url, res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
           } catch (err: unknown) {
@@ -2625,7 +2637,7 @@ export class LocalLlmClient {
         if (!res.ok || (stream && !res.body)) {
           try {
             const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
-            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            const failure = this.httpError(url, res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
           } catch (err: any) {
@@ -2732,7 +2744,7 @@ export class LocalLlmClient {
   }
 
   /** HTTP 5xx/429/408 are provider-side; other 4xx are request faults (client origin). */
-  private httpError(status: number, body: string, requestId: string, headers?: Headers): InferenceError {
+  private httpError(url: string, status: number, body: string, requestId: string, headers?: Headers): InferenceError {
     const providerSide = status >= 500 || status === 429 || status === 408;
     const hints = providerHints(headers, body);
     const shown = boundedProviderText(body);
@@ -2740,7 +2752,9 @@ export class LocalLlmClient {
     const ceiling = classification.condition === "CAPACITY_REJECTED"
       ? parseContextCeilingRejection(body, headers)
       : undefined;
-    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}`, {
+    // A rejected credential may be one the keychain kept back; the user sees only this message.
+    const withheld = (status === 401 || status === 403) && !this.conn.providerId ? storedKeyNotice(url, this.credentialFor(url)) : undefined;
+    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}${withheld ? ` ${withheld}` : ""}`, {
       httpStatus: status,
       requestId,
       hints,
