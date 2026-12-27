@@ -53,7 +53,7 @@ Development lands on the current release branch, `release/v<major>.<minor>.<patc
 
 ## Build and validate
 
-Use the supported environment and prerequisites in the [development guide](docs/DEVELOPMENT.md). Install locked dependencies with `npm ci --prefix cli`, then run `make build` before `make test`; some tests consume the built binaries. While developing, run one test file at a time through the test runner, which gives it a throwaway home directory and keeps it away from your keyring:
+Use the supported environment and prerequisites in the [development guide](docs/DEVELOPMENT.md). Install locked dependencies with `npm ci --prefix cli`, then run `make build` before `make test`; some tests consume the built binaries. While developing, run one test file at a time through the test runner, which gives it a throwaway home directory and no D-Bus session, so it cannot reach a Linux desktop keyring:
 
 ```sh
 cd cli && node scripts/run_tests.mjs test/<name>.test.ts

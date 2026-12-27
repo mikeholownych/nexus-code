@@ -731,6 +731,56 @@ describe("S-4 API key store with config.env fallback", () => {
     assert.equal(run(true)?.value, "sk-in-the-file", "the marker says the file is the authority");
   });
 
+  // The keychain was unlocked, or another Nexus saved a key, between the first lookup and the move.
+  test("never replaces a keychain key that appears while an unmarked config.env key is being moved", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    const entry = `${DEFAULT_KEYCHAIN_SERVICE}\0${keychainAccountFor(home, "OPENAI_API_KEY")}`;
+    let lookups = 0;
+    const options: KeychainEnvironment = {
+      platform: "darwin", env: {}, home, hasExecutable: () => true,
+      runner: (input) => {
+        if (input.args[0] === "find-generic-password" && ++lookups === 2) mac.entries.set(entry, "sk-newer-in-keychain");
+        return mac.runner(input);
+      },
+    };
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-older-in-file", home);
+
+    assert.deepEqual(readApiKey("OPENAI_API_KEY", options), { value: "sk-newer-in-keychain", storage: "keychain", backend: "macos-keychain" });
+    assert.equal(mac.entries.get(entry), "sk-newer-in-keychain");
+    assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), undefined, "the older copy is removed, as for any key found in the keychain");
+  });
+
+  test("prints a notice once while nothing changes, and drops it when config.env no longer has the key", (t) => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    mac.setFailure("get", { status: 36, stdout: "", stderr: "The keychain is locked." });
+    const options: KeychainEnvironment = { platform: "darwin", env: {}, home, hasExecutable: () => true, runner: mac.runner };
+    const printed: string[] = [];
+    t.mock.method(process.stderr, "write", (chunk: string) => { printed.push(chunk); return true; });
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-locked-away", home);
+
+    readApiKey("OPENAI_API_KEY", options);
+    readApiKey("OPENAI_API_KEY", options);
+    assert.equal(printed.length, 1);
+    assert.match(printed[0], /^nexus: OPENAI_API_KEY was not sent/);
+
+    // Every way to have no usable file key: the line is gone, or its fallback marker is invalid or has no key.
+    const file = path.join(home, ".config/nexus/config.env");
+    const marker = "NEXUS_KEYCHAIN_FALLBACK_OPENAI_API_KEY";
+    for (const content of ["", `${marker}=2\nOPENAI_API_KEY=sk-locked-away\n`, `${marker}=1\n`]) {
+      fs.rmSync(file);
+      writeConfigEnvSecret("OPENAI_API_KEY", "sk-locked-away", home);
+      readApiKey("OPENAI_API_KEY", options);
+      assert.ok(keychainNotice("OPENAI_API_KEY"));
+      fs.writeFileSync(file, content, { mode: 0o600 });
+      assert.equal(readApiKey("OPENAI_API_KEY", options), undefined);
+      assert.equal(keychainNotice("OPENAI_API_KEY"), undefined, `advice to use a copy that is not there: ${JSON.stringify(content)}`);
+    }
+  });
+
   test("does not blame the keychain when config.env is what could not be updated", () => {
     const home = makeTempHome();
     CLEANUPS.push(home);
