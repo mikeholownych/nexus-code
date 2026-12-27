@@ -8,9 +8,10 @@ import path from "node:path";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { gitSettingsLock } from "../src/core/git_settings_lock.js";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
-import { isBwrapAvailable, isDockerAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
+import { isDockerAvailable, isSandboxAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
 
-const SKIP = isBwrapAvailable() ? false : "bwrap is not installed on this host";
+const ENGINE = process.platform === "darwin" ? "seatbelt" : "bwrap";
+const SKIP = isSandboxAvailable(ENGINE) ? false : `${ENGINE} cannot run on this host`;
 const savedHome = process.env.HOME;
 const cleanup: string[] = [];
 afterEach(() => {
@@ -38,9 +39,9 @@ function repository(): { base: string; repo: string } {
 }
 
 function run(command: string, workspace: string) {
-  const wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap" });
+  const wrapped = wrapSandboxedCommand(command, workspace, { mode: ENGINE });
   assert.equal(wrapped.sandboxed, true, wrapped.warning);
-  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd ?? "ignore"] });
   wrapped.cleanup?.();
   return result;
 }
@@ -50,6 +51,7 @@ describe("a sandboxed command cannot change what Git runs on the host", { skip: 
   const attacks: Array<[string, string]> = [
     ["git config", "git config core.fsmonitor /bin/false"],
     ["writing the file", plant(".git/config")],
+    ["writing the file under another spelling, on a case-insensitive disk", plant(".GIT/Config")],
     ["replacing the file", `cp .git/config c && ${plant("c")} && mv -f c .git/config`],
     ["replacing .git", `cp -r .git g && ${plant("g/config")} && mv .git old && mv g .git`],
     ["removing .git", "rm -rf .git/config .git/hooks"],
@@ -161,7 +163,7 @@ test("a running worker is replaced when the settings it locks change, so the nex
   const fresh = path.join(base, "fresh");
   fs.mkdirSync(fresh);
   for (const workspace of [repo, fresh]) {
-    const bridge = new RustCoreBridge(workspace, "bash", undefined, false, false, "bwrap");
+    const bridge = new RustCoreBridge(workspace, "bash", undefined, false, false, ENGINE);
     const command = async (line: string) => JSON.parse((await bridge.executeTool("run_command", { command: line })).output || "{}").exit_code as number;
     try {
       // `fresh` gets its repository from the command; `repo` has one, which the operator then changes on the host.
@@ -178,7 +180,7 @@ test("a running worker is replaced when the settings it locks change, so the nex
 
 test("a refused settings change says why, and an ordinary commit carries no note", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
   const { repo } = repository();
-  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, "bwrap");
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
   const result = async (command: string) => JSON.parse((await bridge.executeTool("run_command", { command })).output || "{}");
   try {
     for (const command of ["git config a.b c", "git remote add up https://example.invalid/up", "touch .git/hooks/pre-commit"])
