@@ -22,6 +22,10 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 - Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
 - Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
 
+### Stored API keys
+
+- Fixed: with a locked keyring, an API key in `config.env` was silently not sent. When the keyring refuses to take the key, Nexus now uses the copy in `config.env` and says so. When the keyring cannot be read and may hold a newer key, Nexus still sends none and says why, on stderr and in the error for a rejected request that lacked that key.
+
 ### Workspace trust
 
 - Fixed: when several Nexus processes trusted folders or withdrew trust at the same time, changes were lost, so a folder whose trust had been withdrawn could stay trusted. Changes now wait for each other.

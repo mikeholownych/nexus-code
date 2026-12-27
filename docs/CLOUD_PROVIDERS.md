@@ -201,7 +201,13 @@ the service is unavailable or explicitly disabled, the fallback key is plaintext
 `nexus connect` to avoid writing a new key there when the keychain is available. Nexus creates missing config
 directories with mode `0700` and stores the file with mode `0600`; existing directories are accepted only when they are
 not group/world writable. Set `NEXUS_DISABLE_KEYCHAIN=1` to opt out of OS keychain use and use that protected-file
-fallback. A keychain write error while the service is available fails instead of silently storing the key in plaintext. Removing a key while the OS
+fallback. A keychain write error while the service is available fails instead of silently storing the key in plaintext.
+
+A locked keychain does not hide a key that is already in `config.env`. If the keychain refuses to take the key, Nexus
+keeps using the copy in the file and prints a notice. If the keychain cannot be read and may hold a newer key, Nexus
+sends no key and says why. Unlock the keychain, or set `NEXUS_DISABLE_KEYCHAIN=1` to use the copy in `config.env`.
+
+Removing a key while the OS
 keychain is unavailable removes any Nexus file fallback and reports that a keychain copy could not be ruled out; retry
 the removal when the keychain service is available.
 

@@ -48,6 +48,8 @@ const env = {
   // repository. Leaving it out makes CI and a developer's machine run the same path.
   GIT_CONFIG_NOSYSTEM: "1",
 };
+// The session bus reaches the operator's keyring whatever HOME says: a test could read it or store secrets in it.
+delete env.DBUS_SESSION_BUS_ADDRESS;
 // This process writes the durations file. A test that starts a nested runner must not inherit the path and write over it.
 delete env.NEXUS_TEST_DURATIONS_OUT;
 // Rust and Node toolchains installed per user keep working under the throwaway home.
