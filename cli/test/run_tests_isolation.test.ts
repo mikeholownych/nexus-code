@@ -46,9 +46,23 @@ test("temp directories a test leaves behind, read-only ones too, are removed wit
 });
 
 // The dedicated evaluator account reaches its staged runtime through this directory.
-test("another account can pass through the run's temp directory, but not list it", { skip: process.platform === "win32" }, () => {
-  assert.equal(fs.statSync(os.tmpdir()).mode & 0o011, 0o011);
-  assert.equal(fs.statSync(os.tmpdir()).mode & 0o044, 0);
+test("another account can pass through the run's temp directory, but not list it", { skip: process.platform === "win32" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-runner-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
+  const marker = path.join(root, "mode");
+  const fixture = path.join(root, "mode.test.ts");
+  fs.writeFileSync(fixture, `
+    import { test } from "node:test";
+    import fs from "node:fs";
+    import os from "node:os";
+    test("records the mode", () => {
+      fs.writeFileSync(${JSON.stringify(marker)}, String(fs.statSync(os.tmpdir()).mode & 0o777));
+    });
+  `);
+  const result = run(fixture);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(Number(fs.readFileSync(marker, "utf8")), 0o711);
 });
 
 // Tests of permission failures leave directories that refuse removal until the owner's bits are restored.
