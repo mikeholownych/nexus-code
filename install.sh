@@ -949,6 +949,8 @@ offer_sandbox_profile() {
   sandbox_find || return 0
   [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] || return 0
   command -v timeout >/dev/null 2>&1 || return 0
+  # This may run as root, so run only what Nexus itself would: a root-owned file that no one else can write.
+  [ -n "$(find -L "$sandbox_bwrap" -prune -type f -user 0 ! -perm -020 ! -perm -002 2>/dev/null)" ] || return 0
   if sandbox_error=$(sandbox_probe); then return 0; fi
   case "$sandbox_error" in
     *[Pp]"ermission denied"*|*[Oo]"peration not permitted"*|*[Nn]"o permissions"*) ;;
@@ -963,11 +965,11 @@ offer_sandbox_profile() {
     note "These commands load the AppArmor profile Ubuntu ships for it, with one fix from newer Ubuntu releases:"
     # Prepared under a name AppArmor ignores, then moved with `-n`: a profile that appears in the meantime is loaded as it is.
     # Some versions of `mv` call that a failure, hence the `test`.
-    sandbox_cmd="${sandbox_as_root}apt-get update
-${sandbox_as_root}apt-get install -y apparmor-profiles
-${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new
-${sandbox_as_root}sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/.bwrap-userns-restrict.new
-${sandbox_as_root}mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict
+    sandbox_cmd="${sandbox_as_root}apt-get update &&
+${sandbox_as_root}apt-get install -y apparmor-profiles &&
+${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new &&
+${sandbox_as_root}sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/.bwrap-userns-restrict.new &&
+{ ${sandbox_as_root}mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict; } &&
 ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   else return 0
   fi
@@ -976,7 +978,7 @@ ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   if ! sandbox_can_ask; then return 0; fi
   if ! sandbox_confirm "Run this now?"; then note "Nothing was changed. 'nexus doctor' prints the steps again."; return 0; fi
   sandbox_failed=
-  sh -ec "$sandbox_cmd" </dev/tty >&2 || sandbox_failed=1
+  sh -c "$sandbox_cmd" </dev/tty >&2 || sandbox_failed=1
   if sandbox_error=$(sandbox_probe); then good "Bubblewrap can create sandboxes now"
   elif [ -n "$sandbox_failed" ]; then warn "One of these commands failed, so Bubblewrap is still blocked. The error is above; commands after it were not run. 'nexus doctor' prints the steps that are left."
   else warn "The commands ran, but Bubblewrap still cannot create a sandbox ($(printf '%s\n' "${sandbox_error:-bwrap did not answer}" | sed 1q)). Run 'nexus doctor' to see what to do."

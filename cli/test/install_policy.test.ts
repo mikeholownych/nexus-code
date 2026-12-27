@@ -358,7 +358,7 @@ test("embedded installer validator rejects invalid compatibility metadata", () =
 const APPARMOR_STEPS = bubblewrapHelp({ installed: true, apparmorRestricted: true, usernsError: "Operation not permitted", osRelease: "ID=ubuntu\n" }).steps;
 
 /** The installer's sandbox step alone, with stand-in system commands. `answer` types into a pseudo-terminal; without it there is none. */
-function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean; profileAppears?: string; noTimeoutTool?: boolean }) {
+function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean; profileAppears?: string; noTimeoutTool?: boolean; installFails?: boolean; writableBwrap?: boolean }) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox step-"));
   // Printed commands name this path unquoted, as they do for the real one, so it holds no space.
   const etc = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-etc-"));
@@ -373,11 +373,12 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     // Installing Bubblewrap puts a working bwrap in place, unless the package manager's own question was answered with no.
     tool("apt-get", `echo "$*" >> '${base}/apt.log'; ${options.aptFails ? "exit 1" : options.aptDeclined ? "exit 0" : `case "$*" in ${options.profileAppears ? `*apparmor-profiles) echo '${options.profileAppears}' > '${profile}' ;; ` : ""}*bubblewrap) printf '#!/bin/sh\\n' > '${base}/bwrap'; chmod 755 '${base}/bwrap' ;; esac`}`);
     // Stand-ins for the AppArmor commands. bwrap is refused until the profile is loaded.
-    tool("install", `echo "install $*" >> '${base}/profile.log'; for last; do :; done; echo "profile bwrap flags=(attach_disconnected) {" > "$last"`);
+    tool("install", options.installFails ? "exit 1" : `echo "install $*" >> '${base}/profile.log'; for last; do :; done; echo "profile bwrap flags=(attach_disconnected) {" > "$last"`);
     tool("apparmor_parser", `echo "apparmor_parser $*" >> '${base}/profile.log'; ${options.parserFails ? "exit 1" : options.profileHasNoEffect ? "exit 0" : `touch '${base}/loaded'`}`);
     if (options.bwrap) {
       const refusal = options.bwrap === "broken" ? "bwrap: unknown option" : "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
       fs.writeFileSync(path.join(base, "bwrap"), `#!/bin/sh\n${options.bwrap === "works" ? "exit 0" : options.bwrap === "stuck" ? "trap '' TERM\nwhile :; do sleep 1; done" : `[ -e '${base}/loaded' ] && exit 0\necho '${refusal}' >&2\nexit 1`}\n`, { mode: 0o755 });
+      if (options.writableBwrap) fs.chmodSync(path.join(base, "bwrap"), 0o777);
     }
     fs.writeFileSync(path.join(base, "restrict"), options.restricted === false ? "0\n" : "1\n");
     if (options.profile !== undefined) fs.writeFileSync(profile, options.profile);
@@ -385,6 +386,8 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     // This host's own bwrap, AppArmor setting and profile must not decide the result.
     const step = source.slice(from, source.indexOf('\nif [ "$PLATFORM_OS" = linux ]', from) + 1)
       .replaceAll("/usr/bin /bin /usr/sbin /sbin", `'${base}'`)
+      // The stand-in bwrap belongs to whoever runs the tests.
+      .replaceAll("-type f -user 0 ", "-type f ")
       .replaceAll("timeout -k 2 10 ", "timeout -k 1 1 ")
       .replaceAll("command -v timeout", options.noTimeoutTool ? "command -v no-such-tool" : "command -v timeout")
       .replaceAll("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", `'${base}/restrict'`)
@@ -497,6 +500,14 @@ test("a Bubblewrap that never answers does not hold up the installer", { skip: p
   }
 });
 
+test("the installer does not run a bwrap that others could have changed", { skip: process.platform !== "linux" }, () => {
+  assert.match(source, /find -L "\$sandbox_bwrap" -prune -type f -user 0 ! -perm -020 ! -perm -002 /);
+  const run = sandboxStep({ answer: "y", bwrap: "blocked", writableBwrap: true });
+  assert.equal(run.status, 0, run.output);
+  assert.deepEqual([run.apt, run.commands], [[], []]);
+  assert.doesNotMatch(run.output, /AppArmor/);
+});
+
 test("a profile that appears while the installer's commands run is not replaced or edited", { skip: process.platform !== "linux" }, () => {
   const administrators = "profile mine flags=(attach_disconnected) {";
   const run = sandboxStep({ answer: "y", bwrap: "blocked", profileAppears: administrators });
@@ -517,7 +528,9 @@ test("installer loads a profile that is already there without replacing it", { s
 test("a failed AppArmor step is reported, stops the rest and does not fail the installer", { skip: process.platform !== "linux" }, () => {
   const apt = sandboxStep({ answer: "y", bwrap: "blocked", aptFails: true });
   assert.deepEqual(apt.commands, [], "nothing after the failed command runs");
-  for (const run of [apt, sandboxStep({ answer: "y", bwrap: "blocked", parserFails: true })]) {
+  const install = sandboxStep({ answer: "y", bwrap: "blocked", installFails: true });
+  assert.deepEqual([install.commands, install.profile], [[], undefined], "the `||` in a later command does not hide an earlier failure");
+  for (const run of [apt, install, sandboxStep({ answer: "y", bwrap: "blocked", parserFails: true })]) {
     assert.equal(run.status, 0, run.output);
     assert.match(run.output, /warn: One of these commands failed, so Bubblewrap is still blocked[\s\S]*finished/);
     assert.doesNotMatch(run.output, /good: /);

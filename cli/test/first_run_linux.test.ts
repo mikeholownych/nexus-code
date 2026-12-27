@@ -23,7 +23,8 @@ test("each way Bubblewrap can be unusable gets its own cause and fix", () => {
   const apparmor = bubblewrapHelp({ ...working, apparmorRestricted: true, usernsError: "bwrap: setting up uid map: Permission denied" });
   assert.match(apparmor.problem, /AppArmor.*setting up uid map/);
   assert.match(apparmor.steps.join("\n"), /bwrap-userns-restrict/);
-  assert.equal(apparmor.steps[0], "sudo apt-get update", "stale package lists would fail or install an old profile");
+  assert.equal(apparmor.steps[0], "sudo apt-get update &&", "stale package lists would fail or install an old profile");
+  assert.ok(apparmor.steps.slice(0, -1).every((step) => step.endsWith(" &&")), "pasted commands stop at the first failure");
   assert.doesNotMatch(apparmor.steps.join("\n"), /sysctl/, "the fix is for bwrap only, not the whole system");
 
   const present = bubblewrapHelp({ ...working, apparmorRestricted: true, apparmorProfile: true, usernsError: "bwrap: setting up uid map: Permission denied" });
