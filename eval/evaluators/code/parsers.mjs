@@ -5,8 +5,10 @@ import path from "node:path";
 
 /**
  * Built-in syntax parsers that need nothing beyond the evaluation host's own Node.js and Python:
- * - TypeScript (.ts, .mts, .cts): Node's built-in TypeScript parser (`module.stripTypeScriptTypes`, transform mode),
- *   which parses the whole file and throws on any syntax error. Requires Node.js >= 22.13; older hosts have no default.
+ * - TypeScript (.ts, .mts, .cts): Node's built-in TypeScript parser (`module.stripTypeScriptTypes`, strip mode, the only
+ *   mode on every supported Node.js), which parses the whole file and throws on any syntax error. Valid code that
+ *   stripping cannot erase (enum, namespace, parameter property) is reported only after that parse, so it passes.
+ *   Requires Node.js >= 22.13; older hosts have no default.
  * - JavaScript (.js, .mjs, .cjs): `node --check` of the source on stdin, as a module or as CommonJS following the file's
  *   extension and nearest package.json. An undeclared `.js` passes when it parses as either. (`node --check <file>` alone
  *   is not used: on a `.js` file with no declared type it accepts ESM syntax errors.)
@@ -27,11 +29,18 @@ function childFailure(result, what, timeoutMs) {
 }
 
 // Parsed in a child process: the parser is synchronous, so only a child can be stopped when a file takes too long.
-const TYPESCRIPT_CHILD = 'require("node:module").stripTypeScriptTypes(require("node:fs").readFileSync(0, "utf8"), { mode: "transform" })';
+const TYPESCRIPT_CHILD = `
+try { require("node:module").stripTypeScriptTypes(require("node:fs").readFileSync(0, "utf8")); }
+catch (error) {
+  if (error?.code !== "ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX") {
+    process.stderr.write(String(error?.code) + ": " + String(error?.message).replace(/\\s+/g, " ").slice(0, 500));
+    process.exitCode = 1;
+  }
+}`;
 
 function parseTypeScript(source, { timeoutMs = TIMEOUT_MS } = {}) {
   if (typeof module.stripTypeScriptTypes !== "function") throw new Error("no built-in TypeScript parser on this Node.js (requires >= 22.13)");
-  const result = spawnSync(process.execPath, ["-e", TYPESCRIPT_CHILD], { input: source, env: CHILD_ENV(), timeout: timeoutMs, encoding: "utf8", shell: false });
+  const result = spawnSync(process.execPath, ["--no-warnings", "-e", TYPESCRIPT_CHILD], { input: source, env: CHILD_ENV(), timeout: timeoutMs, encoding: "utf8", shell: false });
   if (result.status !== 0 || result.signal || result.error) throw new Error(childFailure(result, "TypeScript parser", timeoutMs));
   return { parser: "node:module.stripTypeScriptTypes" };
 }
