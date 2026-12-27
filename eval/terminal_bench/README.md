@@ -76,6 +76,9 @@ Things a reader of the scores should know:
 - A trial is *invalid* when something other than the agent's work decided it (`trialRow` in `score.mjs` holds the one
   rule for both agents). Invalid trials count as failures and are listed. If they exceed 5% for either agent, no
   comparison is made.
+- When the model server fails during a trial (it breaks off an answer, stays unavailable after the proxy's retries, or
+  keeps the agent waiting for more than a minute), the trial is voided and repeated, whatever its result, by the same
+  rule for both agents. The summary counts these. After ten repeats it counts as invalid.
 - When the model server refuses a request, for example because a filter finds a private key in the conversation, the
   trial is scored as it ended. The summary lists these trials, because a filter can end a run for either agent.
 - The difference in pass rate has a 95% interval from resampling whole tasks, because repeats of one task are not

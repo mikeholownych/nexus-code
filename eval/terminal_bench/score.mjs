@@ -4,7 +4,7 @@ import path from "node:path";
 
 /** Above this share of broken trials in either arm, the pass rates describe the setup and not the agents. */
 export const MAX_INVALID_SHARE = 0.05;
-const COUNTERS = ["requests", "answered", "upstreamFailures", "upstreamRetries", "rejected", "refusedForBudget", "inputTokens", "cachedInputTokens", "outputTokens", "costUsd", "estimatedRequests"];
+const COUNTERS = ["requests", "answered", "upstreamFailures", "upstreamRetries", "rejected", "interrupted", "waitedMs", "refusedForBudget", "inputTokens", "cachedInputTokens", "outputTokens", "costUsd", "estimatedRequests"];
 
 export function mergeProxyStats(before = {}, after = {}) {
   const merged = structuredClone(before);
@@ -18,6 +18,10 @@ export function mergeProxyStats(before = {}, after = {}) {
 
 const seconds = (phase) => phase?.started_at && phase?.finished_at ? (Date.parse(phase.finished_at) - Date.parse(phase.started_at)) / 1_000 : null;
 
+/** Waiting for the model server uses up the agent's time limit, so a long wait spoils a trial as much as a failure. */
+const MAX_WAIT_MS = 60_000;
+export const modelServerFailed = (model) => Boolean(model) && (model.interrupted > 0 || model.waitedMs > MAX_WAIT_MS);
+
 /**
  * One trial, judged by the same rule for every agent. `scored` means the task's verifier gave a verdict on work done
  * with a reachable model. Anything else is `invalid`, with the reason: it counts as a failure in the headline and is
@@ -30,7 +34,7 @@ export function trialRow(result, { agent, sample, proxy }) {
   let invalid = null;
   if (model?.refusedForBudget) invalid = "spending cap reached";
   else if (result.exception_info && !result.agent_execution) invalid = result.agent_setup ? "agent could not be installed" : "environment did not start";
-  else if (model && model.answered === 0 && model.upstreamFailures > 0) invalid = "model unreachable";
+  else if (modelServerFailed(model)) invalid = "model server failed during the trial";
   else if (!model?.requests) invalid = "agent never called the model";
   else if (reward === null) invalid = "no verdict from the verifier";
   return {
@@ -91,7 +95,7 @@ const median = (xs) => {
 };
 const sum = (rows, key) => rows.reduce((total, r) => total + (r.model?.[key] ?? 0), 0);
 
-export function summarise(rows, { agents, expectedTrials, spentUsd, stopped = null, scripted = false, excluded = [] }) {
+export function summarise(rows, { agents, expectedTrials, spentUsd, stopped = null, scripted = false, excluded = [], voided = [] }) {
   const [subject, rival] = agents;
   const tasks = [...new Set(rows.map((r) => r.task))].sort();
   const of = (agent, task) => rows.filter((r) => r.agent === agent && r.task === task);
@@ -111,6 +115,7 @@ export function summarise(rows, { agents, expectedTrials, spentUsd, stopped = nu
       timedOut: mine.filter((r) => r.timedOut).length,
       invalid: mine.filter((r) => r.invalid).map((r) => ({ task: r.task, sample: r.sample, reason: r.invalid, exception: r.exception })),
       rejected: mine.filter((r) => r.model?.rejected).map((r) => ({ task: r.task, sample: r.sample, requests: r.model.rejected, passed: r.passed })),
+      voided: voided.filter((v) => v.agent === agent).length,
       costUsd: sum(mine, "costUsd"), inputTokens: sum(mine, "inputTokens"), cachedInputTokens: sum(mine, "cachedInputTokens"), outputTokens: sum(mine, "outputTokens"), requests: sum(mine, "requests"),
       costPerPassUsd: passed ? sum(mine, "costUsd") / passed : null,
       medianAgentSeconds: median(mine.map((r) => r.agentSeconds)),
@@ -157,6 +162,7 @@ ${row("Pass rate in each sample", (a) => a.passRateBySample.map(pct).join(", "))
 ${row("Tasks that both passed and failed", (a) => a.tasksWithMixedResults)}
 ${row("Hit the task time limit", (a) => a.timedOut)}
 ${row("Invalid trials (counted as failures)", (a) => a.invalid.length)}
+${row("Trials voided and repeated because the model server failed", (a) => a.voided)}
 ${row("Trials where the model server refused a request", (a) => a.rejected.length)}
 ${row("Model cost", (a) => `$${a.costUsd.toFixed(2)}`)}
 ${row("Cost per pass", (a) => a.costPerPassUsd === null ? "n/a" : `$${a.costPerPassUsd.toFixed(3)}`)}

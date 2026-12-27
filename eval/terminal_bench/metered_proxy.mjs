@@ -79,16 +79,17 @@ export class Ledger {
   }
 }
 
-const emptyTrial = () => ({ requests: 0, answered: 0, upstreamFailures: 0, upstreamRetries: 0, rejected: 0, refusedForBudget: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: 0, estimatedRequests: 0, providers: {}, overwritten: {} });
+const emptyTrial = () => ({ requests: 0, answered: 0, upstreamFailures: 0, upstreamRetries: 0, rejected: 0, interrupted: 0, waitedMs: 0, refusedForBudget: 0, inputTokens: 0, cachedInputTokens: 0, outputTokens: 0, costUsd: 0, estimatedRequests: 0, providers: {}, overwritten: {} });
 
 /** Pulls the last `usage` object (and the serving provider) out of a streamed or whole answer as it passes. */
 function usageReader(streamed) {
   let pending = "";
   let bytes = 0;
-  const seen = { usage: null, provider: null };
+  const seen = { usage: null, provider: null, error: false };
   const take = (text) => {
     try {
       const event = JSON.parse(text);
+      if (event.error) seen.error = true;
       if (event.usage) seen.usage = event.usage;
       if (typeof event.provider === "string") seen.provider = event.provider;
     } catch { /* keep-alive comments, [DONE] */ }
@@ -229,8 +230,11 @@ export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream
       const advised = Number(answer?.headers["retry-after"]) * 1_000;
       answer?.resume();
       stats.upstreamRetries++;
-      await sleep(Math.min(60_000, Number.isFinite(advised) && advised > 0 ? advised : retryBaseMs * 2 ** attempt));
+      const wait = Math.min(60_000, Number.isFinite(advised) && advised > 0 ? advised : retryBaseMs * 2 ** attempt);
+      stats.waitedMs += wait;
+      await sleep(wait);
     }
+    if (failure || RETRYABLE.has(answer.statusCode)) stats.interrupted++;
     if (failure) {
       settle(null, false);
       return json(res, 502, { error: { type: "upstream_unreachable", message: `model endpoint unreachable (${failure.code ?? "error"})` } });
@@ -243,12 +247,15 @@ export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream
     for (const name of ["content-type", "retry-after"]) if (answer.headers[name]) headers[name] = answer.headers[name];
     if (!res.destroyed) res.writeHead(answer.statusCode, headers);
     let finished = false;
+    let ended = false;
     const finish = () => {
       if (finished) return;
       finished = true;
       reader.end();
       if (reader.seen.provider) stats.providers[reader.seen.provider] = (stats.providers[reader.seen.provider] ?? 0) + 1;
       if (!ok) return settle(null, false);
+      // The server broke off its answer. An agent that hangs up aborts the request, and that is not the server's doing.
+      if (reader.seen.error || (!ended && !abort.signal.aborted)) stats.interrupted++;
       if (reader.seen.usage) return settle(reader.seen.usage, false);
       settle({ prompt_tokens: estimatedInput, completion_tokens: Math.ceil(reader.bytes / BYTES_PER_TOKEN) }, true);
     };
@@ -259,7 +266,7 @@ export async function startMeteredProxy({ host = "127.0.0.1", port = 0, upstream
         res.once("drain", () => answer.resume());
       }
     });
-    answer.once("end", () => { finish(); res.end(); });
+    answer.once("end", () => { ended = true; finish(); res.end(); });
     answer.once("error", () => { finish(); res.destroy(); });
     answer.once("close", finish);
   });

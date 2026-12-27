@@ -130,6 +130,27 @@ test("an answer cut before its usage report is charged by estimate, not for free
   assert.equal(ledger.reservedUsd, 0);
 });
 
+test("a model server that breaks off or stays away is noted on the trial, an agent that hangs up is not", async (t) => {
+  const sse = (res, text) => { res.writeHead(200, { "content-type": "text/event-stream" }); res.write(text); };
+  const interrupted = async (answer, call = async (origin) => { await (await chat(origin, { stream: true })).text(); }) => {
+    const { proxy } = await proxyFor(t, await upstream(t, answer), 100, { retries: 1 });
+    await call(proxy.origin).catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    return proxy.stats()["trial-1"].interrupted;
+  };
+  const partial = 'data: {"choices":[{"delta":{"content":"a"}}]}\n\n';
+  assert.equal(await interrupted((res) => { sse(res, `${partial}data: {"error":{"message":"provider"}}\n\n`); res.end(); }), 1);
+  assert.equal(await interrupted((res) => { sse(res, partial); setTimeout(() => res.destroy(), 10); }), 1);
+  assert.equal(await interrupted((res) => { res.writeHead(503); res.end(); }), 1);
+  assert.equal(await interrupted((res) => { sse(res, partial); res.end("data: [DONE]\n\n"); }), 0);
+  assert.equal(await interrupted((res) => sse(res, partial), async (origin) => {
+    const hangUp = new AbortController();
+    const res = await fetch(`${origin}/v1/chat/completions`, { method: "POST", signal: hangUp.signal, headers: { authorization: "Bearer tok.trial-1" }, body: '{"messages":[],"stream":true}' });
+    await res.body.getReader().read();
+    hangUp.abort();
+  }), 0);
+});
+
 test("the proxy refuses to listen on every interface", async () => {
   await assert.rejects(startMeteredProxy({ ...settings, host: "0.0.0.0", upstream: "http://127.0.0.1:1/v1", ledger: new Ledger({ capUsd: 1 }) }), /every interface/);
 });
@@ -164,7 +185,8 @@ test("a self-hosted model is refused unless exactly the pinned weights answer to
   await check();
   digests = ["sha256:aa", "sha256:bb"];
   await assert.rejects(check(), /served by sha256:aa, sha256:bb/);
-  await assert.rejects(check({ model: "other" }), /served by nothing/);
+  await assert.rejects(check({ model: "other" }), (e) => /served by nothing/.test(e.message) && e.away === true);
+  await assert.rejects(check({ sha256: "cc" }), (e) => !e.away);
   await assert.rejects(check({ authToken: "x" }), /HTTP 401/);
 });
 
@@ -182,7 +204,7 @@ test("the agents take turns going first, and the estimate covers both of them", 
   assert.equal(plan.usd.expected, 40 * c.costPerTrialUsd.expected);
 });
 
-const usage = { requests: 2, answered: 2, upstreamFailures: 0, upstreamRetries: 0, rejected: 0, refusedForBudget: 0, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, costUsd: 0.1, estimatedRequests: 0, providers: { p: 2 }, overwritten: {} };
+const usage = { requests: 2, answered: 2, upstreamFailures: 0, upstreamRetries: 0, rejected: 0, interrupted: 0, waitedMs: 0, refusedForBudget: 0, inputTokens: 1, cachedInputTokens: 0, outputTokens: 1, costUsd: 0.1, estimatedRequests: 0, providers: { p: 2 }, overwritten: {} };
 const phase = { started_at: "2026-01-01T00:00:00Z", finished_at: "2026-01-01T00:01:00Z" };
 const result = (over = {}) => ({ task_name: "org/t", trial_name: "t__1", task_checksum: "c", agent_info: { version: "1" }, agent_setup: phase, agent_execution: phase, verifier_result: { rewards: { reward: 1 } }, exception_info: null, ...over });
 const rowOf = (over, model = usage) => trialRow(result(over), { agent: "nexus", sample: 1, proxy: model ? { t__1: model } : {} });
@@ -193,7 +215,9 @@ test("a trial is invalid for the same reasons whichever agent ran it", () => {
   assert.deepEqual([timeout.passed, timeout.invalid, timeout.timedOut], [false, null, true]);
   assert.equal(rowOf({ verifier_result: null }).invalid, "no verdict from the verifier");
   assert.equal(rowOf({}, null).invalid, "agent never called the model");
-  assert.equal(rowOf({}, { ...usage, answered: 0, upstreamFailures: 3 }).invalid, "model unreachable");
+  assert.equal(rowOf({}, { ...usage, interrupted: 1 }).invalid, "model server failed during the trial");
+  assert.equal(rowOf({}, { ...usage, waitedMs: 61_000 }).invalid, "model server failed during the trial");
+  assert.equal(rowOf({}, { ...usage, waitedMs: 15_000, upstreamFailures: 2 }).invalid, null);
   assert.equal(rowOf({}, { ...usage, refusedForBudget: 1 }).invalid, "spending cap reached");
   assert.equal(rowOf({ agent_execution: null, verifier_result: null, exception_info: { exception_type: "X" } }).invalid, "agent could not be installed");
   assert.equal(rowOf({ agent_setup: null, agent_execution: null, verifier_result: null, exception_info: { exception_type: "X" } }).invalid, "environment did not start");

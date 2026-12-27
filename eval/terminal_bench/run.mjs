@@ -12,14 +12,20 @@ import os from "node:os";
 import path from "node:path";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { Ledger, startMeteredProxy } from "./metered_proxy.mjs";
 import { startScriptedModel } from "./scripted_model.mjs";
-import { collectJob, mergeProxyStats, renderMarkdown, summarise } from "./score.mjs";
+import { collectJob, mergeProxyStats, modelServerFailed, renderMarkdown, summarise } from "./score.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const SHA256 = /^[0-9a-f]{64}$/;
+/** A trial that the model server spoiled is repeated this often before it counts as invalid. */
+const MAX_REPEATS = 10;
+const REPEAT_PAUSE_MS = 60_000;
+/** How long to wait for a model server that is away before giving up; the run can be resumed. */
+const SERVER_WAIT_MS = 60 * 60_000;
 const HARNESS_FILES = ["run.mjs", "metered_proxy.mjs", "agents.py", "score.mjs", "scripted_model.mjs"];
 
 export function validateConfig(config) {
@@ -139,10 +145,11 @@ export function selectTasks({ dataset, tasks, oracle }) {
 /** A self-hosted name can be pointed at other weights at any time. Fails unless only the pinned ones answer to it. */
 export async function checkArtifact({ upstream, authToken, model, sha256 }) {
   const response = await fetch(`${upstream.replace(/\/$/, "")}/models`, { headers: { authorization: `Bearer ${authToken}` } });
-  if (!response.ok) throw new Error(`the model server's list of models answered HTTP ${response.status}`);
+  if (!response.ok) throw Object.assign(new Error(`the model server's list of models answered HTTP ${response.status}`), { away: response.status >= 500 });
   const serving = (await response.json()).data?.find((m) => m.id === model)?.serving ?? [];
   const digests = [...new Set(serving.map((s) => s.artifact_digest))];
-  if (digests.length !== 1 || digests[0] !== `sha256:${sha256}`) throw new Error(`${model} is served by ${digests.join(", ") || "nothing"}, the configuration pins sha256:${sha256}`);
+  if (!digests.length) throw Object.assign(new Error(`${model} is served by nothing`), { away: true });
+  if (digests.length !== 1 || digests[0] !== `sha256:${sha256}`) throw new Error(`${model} is served by ${digests.join(", ")}, the configuration pins sha256:${sha256}`);
 }
 
 const writeJson = (file, value) => fs.writeFileSync(file, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 });
@@ -201,8 +208,18 @@ async function main() {
   if (!args.scripted && !apiKey) throw new Error("the model key is missing: set the environment variable that model.apiKeyEnv names in the configuration");
   const upstream = config.model.upstream ?? process.env[config.model.upstreamEnv];
   if (!args.scripted && !upstream) throw new Error("the model server's address is missing: set the environment variable that model.upstreamEnv names in the configuration");
+  let stopped = null;
   const verifyModel = async () => {
-    if (!args.scripted && config.model.artifactSha256) await checkArtifact({ upstream, authToken: apiKey, model: config.model.id, sha256: config.model.artifactSha256 });
+    if (args.scripted || !config.model.artifactSha256) return;
+    for (const deadline = Date.now() + SERVER_WAIT_MS; ;) {
+      try {
+        return await checkArtifact({ upstream, authToken: apiKey, model: config.model.id, sha256: config.model.artifactSha256 });
+      } catch (error) {
+        // fetch reports an unreachable server as a TypeError. Different weights are never waited out.
+        if (!(error.away || error instanceof TypeError) || Date.now() > deadline || stopped) throw error;
+        await sleep(REPEAT_PAUSE_MS);
+      }
+    }
   };
   const harborVersion = checkHarbor();
   const bridge = capture("docker", ["network", "inspect", "bridge", "--format", "{{(index .IPAM.Config 0).Gateway}}"]);
@@ -231,12 +248,11 @@ async function main() {
     if (fs.existsSync(out)) throw new Error("--out must be new; use --resume to continue a run");
     fs.mkdirSync(path.join(out, "jobs"), { recursive: true, mode: 0o700 });
     writeJson(manifestFile, { ...identity, startedAt: new Date().toISOString(), host: { cpus: os.cpus().length, memoryGb: Math.round(os.totalmem() / 2 ** 30), arch: os.arch(), kernel: os.release() } });
-    state = { spentUsd: 0, port: 0, runToken: randomBytes(24).toString("hex"), done: [], proxy: {} };
+    state = { spentUsd: 0, port: 0, runToken: randomBytes(24).toString("hex"), done: [], proxy: {}, voided: [], repeats: {} };
   }
   const saveState = () => writeJson(stateFile, state);
 
   let harbor = null;
-  let stopped = null;
   const stop = (reason) => {
     if (stopped) return;
     stopped = reason;
@@ -251,10 +267,10 @@ async function main() {
 
   const scripted = args.scripted ? await startScriptedModel() : null;
   try {
-    for (const { sample, agent } of schedule(Object.keys(config.agents), samples)) {
+    const queue = schedule(Object.keys(config.agents), samples).filter(({ sample, agent }) => !state.done.includes(`s${sample}-${agent}`));
+    while (queue.length && !stopped) {
+      const { sample, agent } = queue[0];
       const name = `s${sample}-${agent}`;
-      if (stopped) break;
-      if (state.done.includes(name)) continue;
       await verifyModel();
       // Harbor resumes a job from its saved configuration, so a resumed job must find the proxy where it left it.
       const proxy = await startMeteredProxy({ host: bridge, port: state.port, upstream: scripted?.url ?? upstream, authToken: apiKey ?? undefined, clientToken: state.runToken, ledger, model: config.model.id, limits: config.model.limits, sampling: config.model.sampling, upstreamBody: config.model.upstreamBody, dropMessageFields: config.model.dropMessageFields, prices: config.model.prices });
@@ -283,6 +299,22 @@ async function main() {
       await verifyModel();
       const rows = collectJob(jobDir, { agent, sample, proxy: state.proxy[name] });
       if (code !== 0 || rows.length !== plan.tasks) throw new Error(`${name}: Harbor exited ${code} with ${rows.length} of ${plan.tasks} trials; see ${name}.log, then use --resume`);
+      // Whatever its result, for either agent. Harbor runs a trial again when its directory is gone.
+      const spoiled = rows.filter((r) => modelServerFailed(r.model));
+      const repeats = state.repeats[name] ?? 0;
+      if (spoiled.length && repeats < MAX_REPEATS) {
+        fs.mkdirSync(path.join(out, "voided"), { recursive: true });
+        for (const r of spoiled) {
+          fs.renameSync(path.join(jobDir, r.trial), path.join(out, "voided", `${name}-${r.trial}`));
+          state.voided.push({ agent, sample, task: r.task, reward: r.reward });
+        }
+        state.repeats[name] = repeats + 1;
+        saveState();
+        console.log(`${new Date().toISOString()} ${name}: the model server failed during ${spoiled.length} trials, repeating them`);
+        await sleep(REPEAT_PAUSE_MS);
+        continue;
+      }
+      queue.shift();
       state.done.push(name);
       saveState();
       console.log(`${new Date().toISOString()} ${name}: ${rows.filter((r) => r.passed).length}/${rows.length} passed, $${state.spentUsd.toFixed(2)} spent`);
@@ -297,7 +329,7 @@ async function main() {
     rows.push(...collectJob(path.join(out, "jobs", name), { agent, sample, proxy: state.proxy[name] ?? {} }));
   }
   fs.writeFileSync(path.join(out, "results.jsonl"), rows.map((r) => `${JSON.stringify(r)}\n`).join(""), { mode: 0o600 });
-  const summary = summarise(rows, { agents: Object.keys(config.agents), expectedTrials: plan.tasks * samples, spentUsd: state.spentUsd, stopped, scripted: Boolean(args.scripted), excluded });
+  const summary = summarise(rows, { agents: Object.keys(config.agents), expectedTrials: plan.tasks * samples, spentUsd: state.spentUsd, stopped, scripted: Boolean(args.scripted), excluded, voided: state.voided });
   writeJson(path.join(out, "summary.json"), summary);
   fs.writeFileSync(path.join(out, "SUMMARY.md"), renderMarkdown(summary, config));
   console.log(renderMarkdown(summary, config));
