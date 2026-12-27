@@ -173,10 +173,8 @@ test("approved parallel write units run in separate worktrees and integrate the 
   const worktrees = new Set<string>();
   let release!: () => void;
   const both = new Promise<void>((resolve) => { release = resolve; });
-  const deadline = AbortSignal.timeout(30_000);
   const batch = new BatchOrchestrator(config, {
     resources,
-    signal: deadline,
     store: new OperationStore(workspace, join(root, "operations")),
     executor: {
       async run(unit, _resource, context) {
@@ -191,8 +189,15 @@ test("approved parallel write units run in separate worktrees and integrate the 
         }
         worktrees.add(context.workspace);
         if (worktrees.size === 2) release();
-        await Promise.race([both, new Promise<void>((resolve) => deadline.addEventListener("abort", () => resolve(), { once: true }))]);
-        deadline.throwIfAborted();
+        // Bounds only the rendezvous: the rest of the plan takes as long as the host needs.
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([both, new Promise<never>((_resolve, reject) => {
+            timer = setTimeout(reject, 30_000, new Error("the second unit never ran beside the first"));
+          })]);
+        } finally {
+          clearTimeout(timer);
+        }
         writeFileSync(join(context.workspace, `${unit.id}.md`), `Documentation for ${unit.id}`);
         return { kind: "completed", summary: "Wrote documentation.", outcome: "NOT_REQUIRED" };
       },
