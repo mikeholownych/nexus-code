@@ -28,6 +28,9 @@ const env = {
   XDG_STATE_HOME: path.join(home, ".local", "state"),
   XDG_CACHE_HOME: path.join(home, ".cache"),
   NEXUS_TEST_REAL_HOME: realHome,
+  // The host's system Git configuration (a Git LFS filter, on hosted runners) changes what Nexus will do in a
+  // repository. Leaving it out makes CI and a developer's machine run the same path.
+  GIT_CONFIG_NOSYSTEM: "1",
 };
 // This process writes the durations file. A test that starts a nested runner must not inherit the path and write over it.
 delete env.NEXUS_TEST_DURATIONS_OUT;
