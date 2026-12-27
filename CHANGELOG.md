@@ -38,9 +38,9 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 - Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
 - Fixed: a background job could leave a verification check running for a moment after the job had ended, and that check could still write to the state directory. It now stops with the process that started it.
 
-## [Unreleased]
+## [v1.4.1] - 2026-12-15
 
-Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
+Released from `v1.4.1-rc.2` (commit `bef36b3cb`) as a version-only commit. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. The installed Linux x86_64 TUI check passed on `rc.2` ([evidence](docs/evidence/v1.4.1/TUI.md)). [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial, and WSL2, evaluator, T4 fault-injection, macOS Seatbelt and other-distribution checks were not run. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
 
 ### Added
 
