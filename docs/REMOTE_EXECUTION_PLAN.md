@@ -1,0 +1,223 @@
+# Optional remote execution
+
+## Status and authority
+
+The owner accepted the NXE scope on 2026-12-27. This is a separate milestone
+following the v1.4.2 release. The release specification reserves unattended
+remote execution for a separate proposal. No release version is assigned.
+The release branch continues to receive the work listed in its own plan.
+
+Nexus owns tool admission, approvals, candidate identity, operation state,
+verification and user-facing results. The execution provider owns worker
+provisioning, isolation, capacity, leases and cleanup. Inference routing is
+independent. Local execution remains the default and has no remote dependency.
+
+The initial implementation provides internal, unconnected client boundaries
+and deterministic tests. It installs no transport, configuration flag, SDK
+method or dispatch route. Remote execution is unavailable to users until the
+remaining gates below are met. The internal types are not an EC-1 wire format.
+
+## Decisions
+
+* Reuse canonical capability and authority checks before dispatch and again
+  before effects. Never turn denial into backend fallback. A discovery result
+  establishes eligibility only. The provider must independently authorize and
+  reserve resources under a fenced lease.
+* Bind approvals to normalized arguments, operation and attempt, endpoint and
+  worker, workspace and candidate, policy, profile, deadline and lease epoch.
+  Keep raw arguments out of persisted bindings. The internal hash is not a
+  signature and is not a cross-repository canonicalization standard.
+* Persist intent through the existing operation store before submission.
+  Reconcile the same operation after a lost reply. An existing intent is never
+  resubmitted by the client. Cancellation requests cleanup and leaves unknown
+  effects unresolved until evidence establishes the outcome.
+* Transfer only an explicitly authorized candidate delta against a separately
+  authenticated base. The metadata planner never reads or exports files and
+  never claims to describe a complete snapshot. A transport must securely open,
+  rehash and revalidate every file and check for concurrent edits before export.
+* Receipt authentication establishes provenance of a report. Existing Nexus
+  verification and independent review establish acceptance. Separate verifier
+  identity, trusted verifier artifacts and enforced read-only isolation are
+  required for independent verification.
+* Browser interaction requires a task-scoped authenticated session and real
+  observations. HTTP fetch remains distinct. No shared profiles, public CDP,
+  VNC, personal credentials or simulated screenshots.
+
+## Existing seams and gaps
+
+The following references were reviewed at release base
+`54cbbb6f7a24b62a1b5aac1ddc7eca26b5ce7846`. Tests named here are existing
+regression coverage, except where the implementation column names new tests.
+
+| Area | Current behavior and evidence | Required work |
+| --- | --- | --- |
+| Admission | `cli/src/core/capability_availability.ts:89` applies role, read-only, trust and live CDP posture. `cli/src/core/dispatch_tool_call.ts:58` resolves approval. `cli/src/core/tool_pipeline.ts:902` handles operator confirmation. | Bind the selected backend after the same checks. Preserve command rules and deny unknown tools. Existing `cli/test/authority.test.ts` and `cli/test/approval_policy.test.ts` cover local policy. |
+| Process and sandbox | `cli/src/core/capability_definitions/proc.ts:3` defines command execution and `:52` test execution. `cli/src/tools.ts:2131` and `:2197` enforce local process and read-only paths. `cli/src/sandbox_profile.ts:8` names profiles. | Remote guarantees require independent enforcement and qualification. Local sandbox settings do not confine a remote worker. Unsupported background services and profiles remain refused. |
+| Candidate | `cli/src/core/candidate.ts:41` binds base, tracked and untracked changes. Its `:846` hashes the manifest. `cli/test/candidate_git_paths.test.ts` exercises path handling. | The new delta planner checks exact export allowlists, modes, hashes and limits. It excludes symlinks and type changes. It does not prove a complete base or transfer bytes. Recheck identity and secure file handles at transfer and application time. |
+| Durable operations | `cli/src/core/operation_runner.ts:534` reconciles interrupted runs. `cli/src/core/operation_runner_persistence.ts:156` owns durable storage. `cli/src/core/operation_identity.ts:18` fingerprints arguments. | The client accepts a journal interface. A production adapter to the existing store, fencing and recovery transitions remain required. The test journal is in-memory. |
+| Verification | `cli/src/core/verify.ts:692` constructs sandboxed verifier commands. `cli/src/core/verify_service.ts:241` owns verification service behavior. `cli/src/core/job_receipt.ts:267` validates job receipts. | Authenticate provider receipts, bind candidate and policy, and protect verifier inputs. Existing code quality, security and AI-slop checks retain their authority. No remote receipt grants acceptance. |
+| Browser | `cli/src/browser.ts:76` defines live CDP operations and `:194` owns the driver. `cli/src/core/capability_availability.ts:125` rejects absent interactive CDP. | Add an authenticated per-task adapter only after session lifecycle and artifact controls qualify. Preserve actual screenshot bytes and unknown effects. |
+| Delegation and workflows | `cli/src/core/delegation_contract.ts:4` defines authority and limits, `cli/src/core/delegation_preflight.ts:38` prepares inputs, and `cli/src/core/operation_runner.ts:835` treats interrupted work as uncertain. | Carry candidate and role bindings through goals, loops and batches without increasing budgets or authority. Verify restart and stop behavior. |
+| Quality and security | `cli/src/core/quality_gate.ts:193` evaluates existing quality evidence. `cli/src/core/quality_disposition.ts:12` governs finding disposition. `cli/src/core/operation_runner.ts:229` names the code, security and AI-slop reviewers. | Preserve existing reviewer contracts and candidate-bound evidence. Never treat a worker's success as review acceptance or allow deleted assertions to satisfy a gate. |
+| Usage and retrospective | `cli/src/core/operation_usage.ts:24` aggregates existing token records and marks incomplete accounting. `cli/src/core/operation_runner_diagnostics.ts:12` reports operation diagnostics. | Attribute environment recovery and interventions without inventing token totals or exporting private transcripts. |
+| SDK and diagnostics | `cli/src/sidecar.ts:43` binds turn receipts to candidate verification. `cli/src/doctor.ts:62` defines structured findings. `docs/v1.4.0/SDK.md` defines the versioned protocol. | Negotiate additive status fields through the existing protocol. Report configured, observed, admitted and verified separately. No readiness claim from configuration alone. |
+
+## Work packages and acceptance
+
+| Package | Current state | Next acceptance cells |
+| --- | --- | --- |
+| NXE-01 | Source slice implemented | `remote_execution_discovery.ts` checks freshness, identity, profile, resources and guarantees. Operator configuration, authenticated discovery and server reservation BLOCKED on contract and transport. |
+| NXE-02 | Source slice implemented | `remote_execution_client.ts` accepts explicit authority and journal adapters, binds and rechecks requests, and never falls back. Canonical dispatch integration and effective policy enforcement NOT ESTABLISHED. |
+| NXE-03 | Metadata slice implemented | `remote_candidate_plan.ts` binds a scoped delta and refuses unsafe paths. Secure transfer, base verification, concurrent-edit checks and controlled application BLOCKED. |
+| NXE-04 | Client slice implemented | Lost replies reconcile by operation identity. Cancellation requests bounded cleanup and returns unknown effects. Durable store adapter, real restart, lease fencing and cleanup proof NOT ESTABLISHED. |
+| NXE-05 | BLOCKED | Task-scoped browser sessions, actual artifacts, effect reconciliation and revocation require EC-1 and qualified browser isolation. Native desktop is optional. |
+| NXE-06 | BLOCKED | Authenticated receipts, independent identities and protected verifier artifacts require provider support and integration with existing verification. |
+| NXE-07 | NOT ESTABLISHED | Add version-negotiated SDK/status/doctor fields after routing is wired. Track bounded environment recovery, retries, intervention and verified completion without exporting prompts or code. |
+| NXE-08 | Source tests only | Run pinned shared fixtures, independent review, isolated runner and approved lab tests separately. Live interoperability and paired inference qualification remain BLOCKED. |
+
+## EC-1 agreement
+
+The companion design describes EW-01 enrollment and read-only diagnostics.
+It does not establish a runner API. EW-02 through EW-08 remain separate work.
+No wire schema or fixture digest has been agreed for this client.
+
+The provider owner should publish an immutable specification and digest with
+schemas, examples, compatibility matrix, error taxonomy, transition table,
+canonical encoding and domain-separated signature rules. Nexus will pin and
+validate those artifacts before adding a transport. The client and provider
+must pass the same positive and negative fixtures at exact commits and profile
+digests.
+
+Open decisions for the companion owner
+
+1. Which transport, identity issuer, trust roots and credential scopes are
+   supported? How are endpoint and worker identities authenticated?
+2. What exact fields and canonical encoding bind operation, attempt, tenant,
+   candidate, policy, profile, limits, expiry and lease epoch? Which signature
+   algorithm and key rotation rules are supported?
+3. How do atomic reservation, idempotency conflicts, fencing, status retention,
+   cancellation and unknown external effects behave across restart?
+4. How are authenticated artifact transfer, bounded events, cursors, truncation,
+   retention, revocation and independent verifier identities represented?
+5. Which profiles demonstrate read-only candidate and verifier protection,
+   network policy and process-tree cleanup under test?
+
+Unknown required features and incompatible versions must fail closed. The
+internal discovery version and hashes in this slice are local design choices,
+not proposed wire encodings. No endpoint, credentials or live lab access is
+configured.
+
+## Threat model
+
+Candidate files, tool arguments, provider messages and worker reports are
+untrusted. The operator controls policy, endpoint identity and export scope.
+The transport must authenticate and bound messages. A compromised worker can
+lie about execution, so receipt authentication alone cannot establish
+correctness. Independent verification must use trusted artifacts and distinct
+identities. Remote jobs must lack host management credentials, ambient HOME,
+SSH agents and other workspaces. Network access requires explicit policy.
+
+A changed candidate, policy, profile, endpoint, attempt or lease invalidates
+the bound approval. Reject missing or stale discovery, insufficient capacity,
+unqualified isolation and mismatched status. Discovery is not a reservation.
+On disconnect, cancellation or crash, reconcile before retrying. Never
+automatically replay uncertain Git pushes, browser actions or other external
+mutations. No exactly-once guarantee is made for external systems.
+
+The metadata planner accepts only exact authorized paths, regular files and
+deletions. It rejects traversal, symlinks and selected sensitive names.
+The revalidation helper recomputes the candidate from the workspace and compares
+the entire proposed plan. A caller-supplied candidate object alone is not proof.
+Filename checks cannot detect arbitrary secrets. A future exporter must require
+explicit scope and secret review, use race-resistant opens, verify base and
+content hashes, bound archive expansion and reject unsafe links. Returned
+changes require existing Nexus approval and conflict checks. No automatic
+synchronization is implemented.
+
+## Reference coding
+
+The local XERJ lexical searches used `process cancellation session execution
+permission` with the `goose` prefix and `permission tool execute abort session`
+with the `opencode` prefix. Goose returned
+`crates/goose/src/acp/provider.rs` and session display passages. OpenCode returned
+`packages/cli/src/acp/turn.ts:151` and transport passages. The indexed revision
+was not reported by the search results. Separately inspected Goose at
+`250d77def390b48065d22aa8841e1404361b69d8` (Apache-2.0),
+`crates/goose/src/acp/agent_session.rs:63`, and OpenCode at
+`f843ad66500c69e8238cb68542367836b12ab83a` (MIT),
+`packages/cli/src/acp/turn.ts:39` and `:197`. These revisions are not
+asserted to be the indexed revisions. The useful pattern is separate pending
+cancellation and session state. No peer code was copied, and neither result
+establishes remote isolation.
+
+The t3os reference at `d40d76f0d684dceb67251a382da00bfffab57d78` is MIT licensed.
+`bin/t3os-doctor:97` bounds subprocess probes and kills the owned process group.
+`stick/root/usr/local/bin/t3os-space:2` describes session-owned screens and a
+reconnect grace period. Its `:218` uses process identity checks before signals.
+`stick/root/usr/local/lib/t3os/desktop_mcp.py:68` scopes the connection and
+`:95` describes daemon restart. `stick/root/usr/local/lib/t3os/agent-shell.sh:5` selects session identity.
+`tests/test_agent_shell.py:14`, `tests/test_desktop_mcp.py:35` and
+`tests/test_doctor.py:22` cover observable behavior. The slice limits and
+`docs/security.md:8` also show the limits of shared host authority.
+
+Adopt bounded diagnostics, explicit session ownership, cleanup and observed
+results. Reject unrestricted sudo, shared identity and credentials, broad LAN
+trust, unauthenticated desktop access, automatic latest updates and weaker
+confinement. No installer was executed and no source was copied. XERJ feedback
+must omit private paths and inventory.
+
+## Qualification
+
+Source tests for this slice cover discovery rejection, approval and target
+binding, lost replies, duplicate intents, cancellation, failed journal writes,
+input bounds and candidate delta metadata. The fake transport and journal
+exist only in tests. These tests do not qualify a server, real durable store,
+artifact transfer, sandbox or installed product.
+
+| Gate | Status |
+| --- | --- |
+| Default local behavior | NOT ESTABLISHED for remote integration. No local dispatch path changed. |
+| Source compilation and focused tests | Record exact results in the PR for the tested commit. |
+| Authority and policy enforcement | Source guard tests only. Canonical integration and remote enforcement BLOCKED. |
+| Candidate transfer and artifacts | Metadata tests only. Transfer and concurrency qualification BLOCKED. |
+| Durable restart and cancellation | Fake response-loss and cancellation tests only. Real store and worker cleanup BLOCKED. |
+| Receipts and independent verification | BLOCKED pending authenticated format and separate qualified verifier. |
+| Browser and SDK compatibility | NOT ESTABLISHED. No new public surface. |
+| Shared EC-1 fixtures and live lab | BLOCKED pending pinned contract, server and owner-approved lab scope. |
+| Paired task quality and installed acceptance | BLOCKED pending explicit inference authorization and installed evidence. |
+
+The smallest next slice is a failing integration test connecting the intent
+journal to the existing operation store and proving restart never resubmits
+an uncertain effect. Follow it with canonical authority dispatch integration
+and a pinned EC-1 fixture adapter. Live testing requires separate approval.
+
+### Independent source review
+
+A read-only reviewer identified unbounded recursion before validation, recovery
+blocked by expired approval or drained discovery, a cancellation race, and
+unverified candidate metadata. The slice now validates input before cloning,
+exposes read-only reconciliation, classifies aborted transport errors and
+recomputes the candidate plan from the workspace. Regression tests cover each
+case. The reviewer rechecked the fixes and reported no further concrete defects.
+Independent deployed isolation and artifact qualification remain blocked.
+
+### Source validation for the initial slice
+
+On Linux, Node 22.24.0 and 24.11.1 each passed 219 tests with six
+platform or sandbox availability skips in the existing sandbox profile suite.
+Each test file ran separately with a throwaway HOME and XDG configuration
+directory. The command was `node --import tsx --test test/<name>.test.ts`
+from `cli`, with a per-worktree Cargo target directory.
+
+The names were `remote_execution_discovery`, `remote_execution_binding`,
+`remote_execution_client`, `remote_candidate_plan`, `authority`,
+`approval_policy`, `candidate_git_paths`, `delegation_preflight`,
+`operation_reconcile_effect`, `sandbox_profiles`, `quality_gate`,
+`quality_change_schema`, `quality_reviewer_runtime` and `capabilities`.
+The four new suites passed 24 tests on each Node version. The existing
+sandbox profile suite passed 61 and skipped six on each version.
+
+`npm --prefix cli run typecheck` and `npm --prefix cli run build` exited
+zero. Full CI-equivalent testing, installed acceptance and live execution
+were not run. The CI-equivalent fixture setup requires privileged mounts.
+No Rust files changed. The PR records the source commit and review scope.
