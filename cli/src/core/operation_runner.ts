@@ -2375,6 +2375,8 @@ export class OperationExistsError extends Error {
 
 export interface DriveOptions extends Omit<OperationRunnerOptions, "persist"> {
   store: OperationStore;
+  /** Internal offline qualification seam. No CLI or provider routing enables it. */
+  offlineRemoteJournal?: true;
   signal?: AbortSignal;
   /** Set by the goal lifecycle driver after goal-specific validation. */
   goalDriver?: boolean;
@@ -2601,7 +2603,7 @@ function assertGoalDriver(state: DurableOperationState, goalDriver?: boolean): v
 }
 
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
-  const { store, signal, entry, prepare, resumeAfterDecision, goalDriver, ...runnerOpts } = opts;
+  const { store, signal, entry, prepare, resumeAfterDecision, goalDriver, offlineRemoteJournal, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
   try {
     if (entry === "new" && store.has(state.id)) throw new OperationExistsError(state.id);
@@ -2624,10 +2626,11 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
     }
     if (state.status !== "COMPLETE" && state.status !== "CANCELLED") stampDriver(state);
     else clearDriver(state);
-    const result = await new OperationRunner(state, { ...runnerOpts, store, persist: (s) => store.save(s) }).run(signal);
+    const persist = (s: DurableOperationState) => offlineRemoteJournal ? store.saveDriverProgress(s) : store.save(s);
+    const result = await new OperationRunner(state, { ...runnerOpts, store, persist }).run(signal);
     if (result.status === "COMPLETE" || result.status === "CANCELLED" || result.status === "PAUSED" || result.status === "WAITING") {
       clearDriver(result);
-      store.save(result);
+      persist(result);
     }
     return result;
   } finally {

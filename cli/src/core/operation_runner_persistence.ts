@@ -196,6 +196,25 @@ export class OperationStore {
     withStateStoreGuard(this.manager.getBaseDir(), () => this.saveLocked(op, objective, goalJournal, goalProgress));
   }
 
+  /** Synchronous journal transactions share the publication guard with driver saves. */
+  remoteTransaction<T>(work: () => T): T {
+    return withStateStoreGuard(this.manager.getBaseDir(), work);
+  }
+
+  /** The driver owns scheduler fields. Remote transitions own their journal fields. */
+  saveDriverProgress(op: DurableOperationState): void {
+    this.remoteTransaction(() => {
+      const current = this.load(op.id);
+      if (current.nxeRemoteExecutions) {
+        if (op.status === "COMPLETE" && current.nxeRemoteExecutions.length)
+          throw new Error("Remote execution requires independently verified completion");
+        op.schemaVersion = 28;
+        op.nxeRemoteExecutions = structuredClone(current.nxeRemoteExecutions);
+      }
+      this.save(op);
+    });
+  }
+
   private saveLocked(
     op: DurableOperationState,
     objective?: NonNullable<DurableTaskState["objective"]>,

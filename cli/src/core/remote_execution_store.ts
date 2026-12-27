@@ -97,8 +97,7 @@ export class RemoteExecutionStore {
   constructor(private readonly store: OperationStore, private readonly parentId: string) {}
 
   private update<T>(fn: (rows: RemoteExecutionRecord[]) => { result: T; changed: boolean }): T {
-    const release = this.store.acquire(this.parentId);
-    try {
+    return this.store.remoteTransaction(() => {
       const op: ExtendedOperation = this.store.load(this.parentId);
       const rows = records(op);
       const { result, changed } = fn(rows);
@@ -116,7 +115,7 @@ export class RemoteExecutionStore {
         if (!isDeepStrictEqual(rows, persisted)) throw new Error("Remote execution state did not persist exactly");
       }
       return result;
-    } finally { release(); }
+    });
   }
 
   private find(rows: RemoteExecutionRecord[], binding: RemoteBinding): RemoteExecutionRecord {
