@@ -285,3 +285,35 @@ describe("tracker: equivalence, escalation and refusal", () => {
     assert.ok(!JSON.stringify(t.data.coverage).includes("l1\\nl2"), "only digests, never content");
   });
 });
+
+test("batch coverage requires every requested entry to deliver", () => {
+  const args = { paths: ["a", "b"] };
+  const file = (success: boolean) => ({ success, content: "    1 | text", total_lines: 1 });
+  for (const files of [[file(false), file(false)], [file(true), file(false)], [file(true)]]) {
+    assert.equal(readCoverage("batch_read", args, JSON.stringify({ files }), WS), undefined);
+  }
+  assert.equal(readCoverage("batch_read", args, JSON.stringify({ files: [file(true), file(true)] }), WS)?.length, 2);
+});
+
+test("delivery metadata distinguishes literal notices from clipped output", async () => {
+  const { withObservationDelivery, isTruncatedObservation, unseenTruncationNotice } = await import("../src/core/agent_support.js");
+  const message = { role: "tool" as const, tool_call_id: "id", content: "literal" + unseenTruncationNotice(1, 2) };
+  assert.equal(isTruncatedObservation(withObservationDelivery({ ...message }, true)), false);
+  assert.equal(isTruncatedObservation(withObservationDelivery({ ...message, content: "folded" }, false)), true);
+  assert.equal(isTruncatedObservation(JSON.parse(JSON.stringify(withObservationDelivery({ ...message }, false)))), true);
+  assert.equal(isTruncatedObservation(message), true, "legacy messages retain their context notice");
+});
+
+test("folded delivery cannot retain a complete observation after compaction", async () => {
+  const { foldVoluminousOutput, withObservationDelivery, observationPresence, observationKey } = await import("../src/core/agent_support.js");
+  for (const original of ["x".repeat(5000), Array(61).fill("x".repeat(1000)).join("\n")]) {
+    const folded = foldVoluminousOutput(original);
+    assert.notEqual(folded, original);
+    const message = withObservationDelivery({ role: "tool", name: "read_file", tool_call_id: "id", content: folded }, false);
+    const call = { id: "id", type: "function" as const, function: { name: "read_file", arguments: '{"path":"a"}' } };
+    const presence = observationPresence([{ role: "assistant", content: "", tool_calls: [call] }, message]);
+    const key = observationKey("read_file", { path: "a" });
+    assert.equal(presence.present.has(key), false);
+    assert.equal(presence.truncated.has(key), true);
+  }
+});

@@ -346,3 +346,22 @@ test("VC-3 differential: the operator verb runs it with the real sandboxed execu
     assert.ok(saves >= 2);
   } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
+
+
+test("requirements status cannot claim completion when the session was not saved", async () => {
+  const { SESSION_HANDLERS } = await import("../src/slash/session_commands.js");
+  const ledger = createLedger("fixture");
+  const host = {
+    sessionId: () => "session-fixture",
+    app: { getAgent: () => ({
+      getObjective: () => ledger,
+      getValidationCommandManager: () => ({ recoverChecks: async () => {} }),
+    }), getConfig: () => ({ workspace: "/fixture" }) },
+    saveSession: () => false,
+  };
+  const result = await SESSION_HANDLERS.requirements({ host, args: "status --json" } as never);
+  assert.equal(result.kind, "reply");
+  if (result.kind !== "reply") throw new Error("Expected a reply");
+  assert.equal(result.success, false);
+  assert.equal(JSON.parse(result.output).canClaimComplete, false);
+});

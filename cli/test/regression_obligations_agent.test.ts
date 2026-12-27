@@ -99,7 +99,7 @@ describe("DV-3 completion is refused while an authorised obligation is unmet", (
 
 describe("DV-3 weakening edits are recorded by the dispatch hook", () => {
   test("a file-tool edit that removes the obligated test is recorded", { timeout: 90_000 }, async () => {
-    await withAgent({ Makefile: MAKEFILE, [TEST_PATH]: TEST_BODY }, [call("write_file", { path: TEST_PATH, content: "// emptied\n", overwrite: true })], ledgerWithObligation(), async (agent) => {
+    await withAgent({ Makefile: MAKEFILE, [TEST_PATH]: TEST_BODY }, [call("read_file", { path: TEST_PATH }), call("write_file", { path: TEST_PATH, content: "// emptied\n", overwrite: true })], ledgerWithObligation(), async (agent) => {
       await agent.runTurn("continue");
       const w = agent.getObjective()!.obligations![0].weakenings;
       assert.equal(w.length, 1);
@@ -109,7 +109,7 @@ describe("DV-3 weakening edits are recorded by the dispatch hook", () => {
   });
 
   test("an edit that keeps the obligated test records nothing", { timeout: 90_000 }, async () => {
-    await withAgent({ Makefile: MAKEFILE, [TEST_PATH]: TEST_BODY }, [call("write_file", { path: TEST_PATH, content: `${TEST_BODY}// more\n`, overwrite: true })], ledgerWithObligation(), async (agent) => {
+    await withAgent({ Makefile: MAKEFILE, [TEST_PATH]: TEST_BODY }, [call("read_file", { path: TEST_PATH }), call("write_file", { path: TEST_PATH, content: `${TEST_BODY}// more\n`, overwrite: true })], ledgerWithObligation(), async (agent) => {
       await agent.runTurn("continue");
       assert.deepEqual(agent.getObjective()!.obligations![0].weakenings, []);
     });

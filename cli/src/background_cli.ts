@@ -13,7 +13,7 @@ import * as path from "node:path";
 import type { Command } from "commander";
 import pc from "picocolors";
 import { getBuildIdentity } from "./build_identity.js";
-import { JobRunner, loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, RunnerBusyError, runnerAlive, submitRequest } from "./core/job_runner.js";
+import { JobRunner, loadJobOperation, readReceipt, readRunnerInfo, requestRefusal, resumeOutcome, RunnerBusyError, runnerAlive, submitRequest } from "./core/job_runner.js";
 import { buildJobStatus } from "./core/job_receipt.js";
 import { buildJobSubmission, promptSpec } from "./core/job_submission.js";
 import { EVENT_LOG_LIMIT, runJobWorker } from "./core/job_worker.js";
@@ -487,13 +487,9 @@ export function registerBackgroundCommands(program: Command): void {
       if (record.state !== "BLOCKED") throw new BackgroundUsageError(`Job ${id} is ${record.state}; only a BLOCKED job can be resumed.`);
       requireRunner(paths);
       const requestId = submitRequest(paths, { kind: "resume", jobId: id });
-      const accepted = await waitFor(() => {
-        const current = readJob(paths, id);
-        if (current && current.state !== "BLOCKED") return current;
-        return requestRefusal(paths, requestId);
-      }, ACK_WAIT_MS);
-      if (typeof accepted === "string") throw new BackgroundUsageError(`The runner refused the resume: ${accepted}`);
-      if (!accepted) throw new Error(`The runner did not accept the resume within ${ACK_WAIT_MS / 1000} s; request ${requestId} remains available for inspection.`);
+      const outcome = await waitFor(() => resumeOutcome(paths, requestId, id), ACK_WAIT_MS);
+      if (outcome && "refused" in outcome) throw new BackgroundUsageError(`The runner refused the resume: ${outcome.refused}\nJob ${id} is unchanged. Once the cause is fixed, run \`nexus job resume ${id}\` again; \`nexus job status ${id}\` shows the job.`);
+      if (!outcome) throw new Error(`The runner did not accept the resume within ${ACK_WAIT_MS / 1000} s; request ${requestId} is still in the runner inbox. Check that \`nexus runner serve\` is running and look at its log, then \`nexus job status ${id}\` before retrying.`);
       console.log(`Job ${id} queued to resume.`);
     }));
 

@@ -8,6 +8,7 @@ import { test, describe, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import net from "node:net";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
@@ -18,7 +19,7 @@ import { SidecarServer } from "../src/sidecar.js";
 import { runDoctor } from "../src/doctor.js";
 import { DEFAULT_CONTINUATION, type HarnessConfig } from "../src/types.js";
 import { makeHome, makeRepo } from "./helpers/fixtures.js";
-import { hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
+import { containerControlSockets, hideDirectoryFromSandbox, isBwrapAvailable, isDockerAvailable, probeBwrapSandbox, quoteForShell, sandboxModesForAuto, sandboxNetworkEnabled, sandboxPostureInputFromConfig, sandboxStartupRefusal, sandboxWorkerEngines, sandboxWorkspaceOverlays, seatbeltCommand, setSandboxNetworkFlag, wrapSandboxedCommand, wrapSandboxedWorker } from "../src/sandbox.js";
 import { once } from "node:events";
 import { WorktreeManager } from "../src/worktree.js";
 import { runWorktreeCommand } from "../src/worktrunk/command.js";
@@ -936,7 +937,10 @@ test("durable recovery retries pending cleanup when an exit receipt has been rec
   const exitReceiptPath = path.join(checkDir, "exit.json");
   const logRef = path.join(checkDir, "output.log");
   fs.writeFileSync(config, "{}");
-  fs.writeFileSync(exitReceiptPath, JSON.stringify({ exitCode: 1, durationMs: 10, endedAt: new Date().toISOString() }));
+  fs.writeFileSync(exitReceiptPath, JSON.stringify({
+    version: 1, checkId: "check", exitCode: 1, signal: null, timedOut: false, cancelled: false,
+    durationMs: 10, endedAt: new Date().toISOString(), outputSha256: "a".repeat(64),
+  }));
   const manager = new ValidationCommandManager({ baseDir: path.join(root, "checks") });
   const reader = t.mock.method(fs, "readFileSync");
   syncBuiltinESMExports();
@@ -1027,6 +1031,22 @@ test("Seatbelt read-only command stays bound to the opened workspace after its p
     assert.doesNotMatch(command, new RegExp(workspace.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   } finally {
     fs.closeSync(fd);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a control socket reached through a symlinked directory is masked once, by its real path", { skip: process.platform === "win32" }, async () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nx-sock-")));
+  const server = net.createServer();
+  try {
+    fs.mkdirSync(path.join(root, "run"));
+    fs.symlinkSync(path.join(root, "run"), path.join(root, "var-run"));
+    const socket = path.join(root, "run", "docker.sock");
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+    fs.writeFileSync(path.join(root, "plain"), "");
+    assert.deepEqual(containerControlSockets([socket, path.join(root, "var-run", "docker.sock"), path.join(root, "plain"), path.join(root, "absent")]), [socket]);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
     fs.rmSync(root, { recursive: true, force: true });
   }
 });

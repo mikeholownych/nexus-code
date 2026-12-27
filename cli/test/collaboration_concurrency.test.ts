@@ -99,6 +99,7 @@ describe("V132-12: Collaborative Work and Concurrent Change Safety", () => {
         const file = path.join(repo, name);
         if (name === "deleted") {
           fs.writeFileSync(file, "original");
+          bridge.getConcurrencyCoordinator().recordRead(file);
           assert.ok((await bridge.executeTool("delete_file", { path: name })).success);
         } else {
           await bridge.executeTool("file_info", { path: name });
@@ -619,6 +620,7 @@ describe("V132-12: Collaborative Work and Concurrent Change Safety", () => {
       const file = path.join(repo, "edit.txt");
       const args = { path: "edit.txt", old_content: "old", new_content: "new" };
       fs.writeFileSync(file, "old");
+      coordinator.recordRead(file);
       const first = coordinator.prepareWrite("edit_file", file, args);
       fs.writeFileSync(file, "new");
       coordinator.recordUncertainOutcome(file);

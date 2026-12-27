@@ -46,12 +46,16 @@ export interface RulesResolution {
   readonly selection: RuleSelection;
   readonly obligations: readonly { readonly sourceId: string; readonly command: string; readonly checkId: string }[];
   readonly prompt: string | null;
+  /** The rendered block of every admitted source, in prompt order. */
+  readonly blocks: readonly { readonly sourceId: string; readonly text: string }[];
   readonly promptDigest: string | null;
   readonly warnings: readonly string[];
   readonly bytes: number;
   readonly tokens: number;
   readonly limits: Readonly<{ maxBytes: number; maxTokens: number }>;
   readonly knownComplete: boolean;
+  /** Rule modules, or their directory, that exist but could not be read; each may hold a required check. */
+  readonly unreadModules: readonly string[];
   readonly blocksCertification: boolean;
   readonly contextLimitReached: boolean;
   /** Source metadata before projection; kept for the compatibility facade and internal callers only. */
@@ -70,6 +74,8 @@ export interface ResolveRulesInput {
   readonly allowLocalOutsideGit?: boolean;
   /** Remaining input capacity for the active model; rules take at most 20% of it. */
   readonly availableInputTokens?: number;
+  /** Sources already in the conversation's startup prompt: they are charged first, so later matches never displace them. */
+  readonly admittedFirst?: ReadonlySet<string>;
 }
 
 interface InternalEntry {
@@ -433,8 +439,9 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
   const blockTokensBudget = Math.max(0, maxTokens - (warningTokens ? warningTokens + separatorTokens : 0));
 
   const activeEntries = internals.filter((entry) => entry.active && entry.body.trim() !== "").sort((a, b) => a.base.priority - b.base.priority || byteCompare(a.base.id, b.base.id));
+  const admittedFirst = (entry: InternalEntry): number => Number(input.admittedFirst?.has(entry.base.id) ?? false);
   const allocationOrder = [...activeEntries].sort((a, b) =>
-    Number(b.mandatory) - Number(a.mandatory) || b.base.priority - a.base.priority || byteCompare(a.base.id, b.base.id));
+    admittedFirst(b) - admittedFirst(a) || Number(b.mandatory) - Number(a.mandatory) || b.base.priority - a.base.priority || byteCompare(a.base.id, b.base.id));
   const budgetWarnings: string[] = [];
   let usedBytes = 0;
   let usedTokens = 0;
@@ -582,12 +589,16 @@ export function resolveRules(input: ResolveRulesInput): RulesResolution {
     selection,
     obligations: Object.freeze(obligations.map((item) => Object.freeze(item))),
     prompt,
+    blocks: Object.freeze(activeEntries.flatMap((entry) => entry.block ? [Object.freeze({ sourceId: entry.base.id, text: entry.block })] : [])),
     promptDigest: prompt === null ? null : createHash("sha256").update(prompt).digest("hex"),
     warnings: Object.freeze(warnings),
     bytes: promptBytes,
     tokens: promptTokens,
     limits: Object.freeze({ maxBytes, maxTokens }),
     knownComplete,
+    unreadModules: Object.freeze(discovery.skipped
+      .filter((skip) => skip.code !== "RULE_SOURCE_EMPTY" && (skip.relPath === ".nexus" || skip.relPath.startsWith(".nexus/rules")))
+      .map((skip) => `${cleanPath(skip.relPath)}: ${skip.code}`)),
     blocksCertification,
     contextLimitReached,
     includeSourceIds: Object.freeze(entries.filter((entry) => entry.projectionStatus === "INCLUDED" || entry.projectionStatus === "PARTIAL").map((entry) => entry.id)),

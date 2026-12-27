@@ -88,7 +88,7 @@ async function executePlanCommand(
       return { success: result.status === "COMPLETE", output: renderBatchResult(result) };
     }
     let draft: BatchPlanDraft;
-    if (words[0] === "show") {
+    if (action === "show") {
       draft = store.read(words[1]);
     } else {
       if (config.readOnly || config.approvalMode === "read-only" || config.dryRun) {

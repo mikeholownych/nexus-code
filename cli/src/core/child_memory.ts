@@ -42,6 +42,9 @@ export interface ChildMemorySnapshot {
   readonly revision: string;
   readonly entries: readonly ChildMemoryEntry[];
   readonly evidenceRefs: readonly string[];
+  /** What the admitted entries cost against `allowance.maxTokens`, and how many eligible ones did not fit. */
+  readonly usedTokens: number;
+  readonly omitted: number;
 }
 interface ParentMemory {
   readonly workspace: string;
@@ -180,22 +183,27 @@ export function captureChildMemory(workspace: string, role: string, batch?: obje
   const allowance: ChildMemoryAllowance = Object.freeze({ categories: Object.freeze(categories),
     paths, pathCompatible, allowUnscoped: allowUnscoped && pathCompatible, stage, stageCompatible, host, tools: Object.freeze(tools), maxTokens, write, pinnedOnly });
   const currentHost = os.hostname();
-  const eligible = parent.entries.filter(e => Boolean(parent.scope) && !e.invalidScope && allowance.pathCompatible && allowance.categories.includes(categoryFor(e)) &&
+  const eligible = parent.entries.filter(e => !e.invalidScope && allowance.pathCompatible && allowance.categories.includes(categoryFor(e)) &&
     (!allowance.pinnedOnly || e.pinned) &&
     allowance.stageCompatible && (!e.stages.length || (allowance.stage !== undefined && e.stages.includes(allowance.stage))) &&
     (!e.hosts.length || e.hosts.includes(allowance.host)) &&
     (!e.tools.length || e.tools.some(tool => allowance.tools.includes(tool))) &&
     pathAllowed(e.paths, allowance.paths, allowance.allowUnscoped) && allowance.host === currentHost);
   let usedBytes = Buffer.byteLength("### Parent memory snapshot (unverified, not evidence)\n", "utf8");
-  const entries = Object.freeze(eligible.filter(e => {
+  const fitting = Object.freeze(eligible.filter(e => {
     const bytes = Buffer.byteLength(`- [${categoryFor(e)}] ${e.key}: ${e.value}\n`, "utf8");
     if (usedBytes + bytes > allowance.maxTokens) return false;
     usedBytes += bytes;
     return true;
   }));
-  const id = hash([parent.revision, role, allowance, entries]);
+  // Identifies the memory this child may be given. The workspace fingerprint is left out: it moves with any write, and on
+  // macOS it is unavailable once there is an untracked file. `revision` covers it and is checked separately
+  // (assertChildMemoryCurrent). Without a fingerprint the entries are withheld, which only narrows what was admitted.
+  const id = hash([workspace, role, allowance, fitting]);
+  const entries = parent.scope ? fitting : Object.freeze([]);
   return Object.freeze({ workspace, role, scope: parent.scope, revision: parent.revision, allowance, entries,
-    id, evidenceRefs: Object.freeze([...new Set(entries.flatMap(e => e.refs))]) });
+    id, evidenceRefs: Object.freeze([...new Set(entries.flatMap(e => e.refs))]),
+    usedTokens: entries.length ? usedBytes : 0, omitted: eligible.length - entries.length });
 }
 
 export function assertChildMemoryCurrent(snapshot: ChildMemorySnapshot): void {
@@ -228,10 +236,11 @@ export function childMemoryPrompt(workspace?: string): string | undefined {
 
 export interface DistilledFinding {
   child_id: string; attempt_id: string; snapshot_id: string;
-  category: "architecture" | "build_env" | "invariant" | "pitfall" | "user_correction";
+  category: "architecture" | "build_env" | "invariant" | "pitfall";
   scope_paths: string[]; statement: string; evidence_ref: string;
 }
-const categories = new Set(["architecture", "build_env", "invariant", "pitfall", "user_correction"]);
+/** What a child may propose. `user_correction` is the operator's own statement, so a child never offers one. */
+const categories = new Set(["architecture", "build_env", "invariant", "pitfall"]);
 /** Reject the entire response on malformed or excessive output; never slice JSON or evidence. */
 export function parseDistillation(raw: string, binding: { child: string; attempt: string; snapshot: string }): DistilledFinding[] {
   if (Buffer.byteLength(raw, "utf8") > 2048) throw new Error("Distillation exceeds 2 KiB");

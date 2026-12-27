@@ -43,6 +43,8 @@ function makeAgent(opts: { mode?: "review" | "auto"; role?: string; fullAccess?:
 
 let seq = 0;
 async function call(agent: AutonomousAgent, name: string, args: Record<string, unknown>, onConfirm?: (tool: string, a: any) => Promise<boolean>) {
+  // The model has read the file it changes: an existing file without a read baseline is refused before the guard matters.
+  (agent as any).bridge.getConcurrencyCoordinator().recordRead(path.join(repo, String(args.path)));
   const toolCall = { id: `c${++seq}`, type: "function", function: { name, arguments: JSON.stringify(args) } };
   return (await (agent as any).dispatchToolCall(toolCall, 1, "agent", onConfirm)).receipt;
 }
