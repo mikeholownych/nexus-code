@@ -230,6 +230,7 @@ function createResumeParityHarness(savedId: string, savedMessages: Array<{ role:
     restoreConversation(session: typeof record) { liveMessages = [...session.messages]; },
     setActivePlan() {},
     getActivePlan: () => [],
+    getSettledTurns: () => 0,
     getMessages: () => liveMessages,
     getTurnLifecycle: () => undefined,
     hasUnverifiedChanges: () => false,

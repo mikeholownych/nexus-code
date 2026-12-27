@@ -10,7 +10,7 @@
 ## Verification
 
 - How the endpoint and model ids were verified, without committing any key:
-- `cd cli && HOME=$(mktemp -d) node --import tsx --test test/providers_catalog.test.ts` result:
+- `cd cli && node scripts/run_tests.mjs test/providers_catalog.test.ts` result:
 - Does the provider need a new or changed host pin in `cli/src/providers.pins.json`? (The maintainer makes pin changes.)
 
 After release, someone runs the released `nexus` once to confirm the provider is listed, and records it here.

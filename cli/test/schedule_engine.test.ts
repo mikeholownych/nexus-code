@@ -9,11 +9,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { readReceipt } from "../src/core/job_runner.js";
+import { readReceipt, requestRefusal, resumeOutcome } from "../src/core/job_runner.js";
 import { DEFAULT_JOB_BUDGETS, isTerminal, listJobs, type JobRecord } from "../src/core/runner_store.js";
 import { MAX_SLOT_SCAN } from "../src/core/schedule.js";
+import { submissionFor } from "../src/core/schedule_engine.js";
+import { transition, writeJob } from "../src/core/runner_store.js";
 import { ensureScheduleDir, newScheduleState, readSchedule, readSchedulePointer, schedulePaths, writeSchedule, type ScheduleRecord } from "../src/core/schedule_store.js";
 import { makeRepo } from "./helpers/fixtures.js";
+import { submitRequest } from "../src/core/job_runner.js";
 import { bench, type Bench, type StandIn } from "./helpers/runner_fixture.js";
 
 const T0 = Date.parse("2026-11-24T00:00:00.000Z");
@@ -37,12 +40,13 @@ interface World {
   cleanup(): Promise<void>;
 }
 
-function world(options: { listed?: () => boolean } = {}): World {
+function world(options: { listed?: () => boolean; maxJobs?: number } = {}): World {
   const repo = fs.realpathSync(makeRepo({ "README.md": "x\n" }));
   const b = bench(repo);
   const clock = { ms: T0 };
   const stand = { current: ENDS };
   const runner = b.runner({
+    ...(options.maxJobs ? { maxJobs: options.maxJobs } : {}),
     now: () => new Date(clock.ms),
     standIn: (job) => stand.current(job),
     schedules: { scanMs: 0, graceMs: 30_000, workspaceListed: options.listed ?? (() => true) },
@@ -442,6 +446,210 @@ test("a runner without schedules serves jobs only", async () => {
     runner.tick();
     assert.equal(listJobs(b.paths).jobs.length, 0);
   } finally { await b.cleanup(); fs.rmSync(repo, { recursive: true, force: true }); }
+});
+
+// DR45 (D81): one active job per schedule, also across a resume and a dispatch.
+const scheduled = (w: World) => w.jobs().filter((j) => j.origin.kind === "schedule");
+const active = (w: World) => scheduled(w).filter((j) => !isTerminal(j.state));
+const blocked = async (w: World, slot: number) => {
+  w.clock.ms = T0 + slot * HOUR + 1_000;
+  w.runner.tick();
+  const job = scheduled(w).at(-1)!;
+  await settle(w, () => w.b.job(job.id).state === "BLOCKED");
+  return job.id;
+};
+
+test("resuming an older blocked job is refused while a newer job of the same schedule is active or queued, and its receipt stays", async () => {
+  const w = world();
+  try {
+    w.put();
+    const first = await blocked(w, 1);
+    w.stand.current = STAYS;
+    w.clock.ms = T0 + 2 * HOUR + 1_000;
+    w.runner.tick();
+    const newer = scheduled(w).at(-1)!.id;
+    assert.notEqual(newer, first);
+    const receipt = fs.readFileSync(w.b.paths.receipt(first));
+
+    const refused = submitRequest(w.b.paths, { kind: "resume", jobId: first });
+    w.runner.tick();
+    assert.match(requestRefusal(w.b.paths, refused) ?? "", /already has an active job/);
+    assert.equal(w.b.job(first).state, "BLOCKED");
+    assert.deepEqual(fs.readFileSync(w.b.paths.receipt(first)), receipt, "the refused job keeps its receipt");
+    assert.equal(active(w).length, 1);
+
+    // After the sibling settles, a normal resume goes through.
+    submitRequest(w.b.paths, { kind: "stop", jobId: newer });
+    await settle(w, () => w.b.job(newer).state === "CANCELLED");
+    const accepted = submitRequest(w.b.paths, { kind: "resume", jobId: first });
+    w.runner.tick();
+    assert.ok(resumeOutcome(w.b.paths, accepted, first) && "accepted" in resumeOutcome(w.b.paths, accepted, first)!);
+  } finally { await w.cleanup(); }
+});
+
+test("a queued sibling also refuses a resume, and an unrelated schedule does not", async () => {
+  const w = world({ maxJobs: 1 });
+  try {
+    w.put();
+    w.put({ id: "other" });
+    const first = await blocked(w, 1);
+    w.stand.current = (job) => (job.origin.kind === "cli" ? STAYS(job) : ENDS(job));
+    w.b.submit();
+    w.runner.tick();
+    w.clock.ms = T0 + 2 * HOUR + 1_000;
+    w.runner.tick();
+    const queued = scheduled(w).find((j) => j.id !== first && j.state === "QUEUED");
+    assert.ok(queued, "the newer job waits for the only slot");
+    const refused = submitRequest(w.b.paths, { kind: "resume", jobId: first });
+    w.runner.tick();
+    assert.match(requestRefusal(w.b.paths, refused) ?? "", /already has an active job/);
+    assert.equal(w.b.job(first).state, "BLOCKED");
+  } finally { await w.cleanup(); }
+});
+
+test("two simultaneous resumes of a schedule's blocked jobs, with two worker slots, start one job", async () => {
+  const w = world({ maxJobs: 2 });
+  try {
+    w.put();
+    const a = await blocked(w, 1);
+    const b = await blocked(w, 2);
+    w.stand.current = STAYS;
+    const ra = submitRequest(w.b.paths, { kind: "resume", jobId: a });
+    const rb = submitRequest(w.b.paths, { kind: "resume", jobId: b });
+    w.runner.tick();
+    const outcomes = [resumeOutcome(w.b.paths, ra, a), resumeOutcome(w.b.paths, rb, b)];
+    assert.equal(outcomes.filter((o) => o && "accepted" in o).length, 1, JSON.stringify(outcomes));
+    assert.equal(outcomes.filter((o) => o && "refused" in o).length, 1);
+    w.runner.tick();
+    assert.equal(active(w).length, 1);
+    assert.equal(w.b.workers.filter((x) => x.jobId === a || x.jobId === b).length, 2 /* the two first attempts */ + 1);
+  } finally { await w.cleanup(); }
+});
+
+test("dispatch starts one of two queued jobs of the same schedule, whatever put them in the queue", async () => {
+  const w = world({ maxJobs: 2 });
+  try {
+    w.stand.current = STAYS;
+    w.put();
+    const slot = (n: number) => ({ origin: { kind: "schedule" as const, scheduleId: "hourly", dueAt: iso(T0 + n * HOUR) } });
+    const one = w.b.submit(slot(1), new Date(T0));
+    const two = w.b.submit(slot(2), new Date(T0));
+    w.runner.tick();
+    w.runner.tick();
+    const states = [w.b.job(one).state, w.b.job(two).state].sort();
+    assert.deepEqual(states, ["QUEUED", "STARTING"], JSON.stringify(states));
+    assert.equal(active(w).filter((j) => j.state !== "QUEUED").length, 1);
+    const other = w.b.submit({ origin: { kind: "schedule" as const, scheduleId: "other", dueAt: iso(T0 + HOUR) } }, new Date(T0));
+    w.runner.tick();
+    assert.notEqual(w.b.job(other).state, "QUEUED", "another schedule is not held back");
+  } finally { await w.cleanup(); }
+});
+
+// DR45 (D79): a removed name reused is a different schedule; its jobs are not the old one's.
+test("a schedule recreated under a removed name does not inherit the old schedule's jobs, outcome or pointer", async () => {
+  const w = world();
+  try {
+    // The old schedule's jobs outlive its removal: one ended, a newer one is still running.
+    const slot = (n: number) => ({ origin: { kind: "schedule" as const, scheduleId: "hourly", dueAt: iso(T0 + n * HOUR) } });
+    w.stand.current = (job) => (job.origin.kind === "schedule" && job.origin.dueAt === iso(T0 + HOUR) ? ENDS(job) : STAYS(job));
+    const ended1 = w.b.submit(slot(1), new Date(T0 + HOUR));
+    const running = w.b.submit(slot(2), new Date(T0 + 2 * HOUR));
+    await settle(w, () => w.b.job(ended1).state === "BLOCKED" && !["QUEUED", "BLOCKED"].includes(w.b.job(running).state));
+
+    // The same name, added later with another task.
+    w.clock.ms = T0 + 5 * HOUR;
+    w.put({ instanceId: "c".repeat(16), createdAt: iso(w.clock.ms), task: { prompt: "something else" }, state: newScheduleState(iso(w.clock.ms + HOUR)) });
+    w.runner.tick();
+    assert.equal(w.schedule().state.lastOutcome ?? null, null, "no inherited outcome");
+    assert.equal(readSchedulePointer(w.paths, "hourly"), undefined, "no inherited pointer");
+    assert.equal(w.b.job(ended1).state, "BLOCKED", "the old jobs stay reachable");
+
+    // The old schedule's running job is not an overlap for the new schedule's first slot.
+    w.clock.ms = T0 + 6 * HOUR + 1_000;
+    w.runner.tick();
+    const state = w.schedule().state;
+    assert.equal(state.lastFire?.kind, "scheduled", JSON.stringify(state));
+    assert.notEqual(state.lastOutcome, "SKIPPED_OVERLAP");
+    assert.notEqual(state.lastFire?.jobId, running);
+  } finally { await w.cleanup(); }
+});
+
+test("a schedule recreated in another workspace does not take the old workspace's jobs", async () => {
+  const w = world();
+  const elsewhere = fs.realpathSync(makeRepo({ "README.md": "y\n" }));
+  try {
+    const old = w.b.submit({ origin: { kind: "schedule" as const, scheduleId: "hourly", dueAt: iso(T0 + HOUR) } }, new Date(T0 + HOUR));
+    await settle(w, () => w.b.job(old).state === "BLOCKED");
+    w.clock.ms = T0 + 2 * HOUR;
+    w.put({ createdAt: iso(T0), workspace: elsewhere });
+    w.runner.tick();
+    assert.equal(w.schedule().state.lastOutcome ?? null, null, "a job from another workspace is not this schedule's");
+  } finally {
+    await w.cleanup();
+    fs.rmSync(elsewhere, { recursive: true, force: true });
+  }
+});
+
+// DR45 review cycle 1. Spec: docs/SCHEDULES.md "Overlap" (two jobs of one schedule never run at once) and "Schedule instance".
+test("a manual run made while the clock was behind the record's creation still counts as the schedule's active job", async () => {
+  const w = world();
+  try {
+    const record = w.put();
+    w.stand.current = STAYS;
+    // run-now submits this under the lock, tagged by the schedule's own durable identity, whatever the clock says.
+    w.clock.ms = T0 - 60_000;
+    const manual = submissionFor(record, iso(w.clock.ms));
+    submitRequest(w.b.paths, { kind: "start", job: manual.job, spec: manual.spec }, new Date(w.clock.ms));
+    w.runner.tick();
+    assert.equal(w.b.job(manual.job.id).state, "STARTING");
+    w.clock.ms = T0 + HOUR + 1_000;
+    w.runner.tick();
+    assert.equal(active(w).length, 1, "the next slot does not start a second worker");
+    assert.equal(w.schedule().state.lastOutcome, "SKIPPED_OVERLAP");
+    assert.equal(w.b.workers.length, 1);
+  } finally { await w.cleanup(); }
+});
+
+test("a schedule recreated with the very same creation time is a different schedule: it inherits nothing, even a pointer", async () => {
+  const w = world();
+  try {
+    const old = w.put({ instanceId: "a".repeat(16) });
+    w.clock.ms = T0 + HOUR + 1_000;
+    w.runner.tick();
+    await settle(w, ended(w));
+    w.runner.tick();
+    const first = w.jobs()[0];
+    assert.equal(first.origin.kind === "schedule" && first.origin.instanceId, old.instanceId, "the job carries its schedule's instance");
+    for (const name of fs.readdirSync(w.paths.dir)) if (name.startsWith("hourly")) fs.rmSync(path.join(w.paths.dir, name), { force: true });
+    w.put({ instanceId: "b".repeat(16), createdAt: old.createdAt, task: { prompt: "something else" } });
+    w.runner.tick();
+    assert.equal(w.schedule().state.lastOutcome ?? null, null);
+    assert.equal(readSchedulePointer(w.paths, "hourly"), undefined);
+  } finally { await w.cleanup(); }
+});
+
+test("a restart does not start two jobs of one schedule that were both STARTING when the runner died", async () => {
+  const w = world({ maxJobs: 2 });
+  try {
+    w.stand.current = STAYS;
+    w.put();
+    const slot = (n: number) => ({ origin: { kind: "schedule" as const, scheduleId: "hourly", dueAt: iso(T0 + n * HOUR) } });
+    const one = w.b.submit(slot(1), new Date(T0));
+    const two = w.b.submit(slot(2), new Date(T0));
+    w.runner.tick();
+    // The earlier build let both start: put the second in STARTING as that build left it, then the runner dies.
+    const queued = w.b.job([one, two].find((id) => w.b.job(id).state === "QUEUED")!);
+    const attempt = { n: 1, startedAt: new Date(T0).toISOString(), pid: 2_000_000, startTicks: "1", bootId: "dead-boot" };
+    writeJob(w.b.paths, transition(queued, "STARTING", new Date(T0), { attempts: [attempt] }));
+    w.runner.abandon();
+    const before = [w.b.job(one), w.b.job(two)].map((job) => job.attempts.length);
+    const again = w.b.runner({ now: () => new Date(w.clock.ms), standIn: STAYS, schedules: false, maxJobs: 2 });
+    again.start();
+    again.tick();
+    again.tick();
+    const after = [w.b.job(one), w.b.job(two)].map((job) => job.attempts.length);
+    assert.equal(after[0] - before[0] + (after[1] - before[1]), 1, `one new attempt per schedule after a restart: ${JSON.stringify({ before, after })}`);
+  } finally { await w.cleanup(); }
 });
 
 

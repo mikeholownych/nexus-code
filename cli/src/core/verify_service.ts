@@ -17,7 +17,7 @@ import { VERIFY_RESULT_SCHEMA_VERSION, type VerifyJsonResult } from "../verify_c
 import { git } from "../worktrunk/git.js";
 import type { EffectivePolicy } from "./managed_policy.js";
 import { humanRequirementForEffect, managedPolicy } from "./policy_runtime.js";
-import { descendants, processStartTicks as startedAt } from "./process_identity.js";
+import { descendants, hostProcessIdentity } from "./process_identity.js";
 
 export const VERIFY_SERVICE_VERSION = 1;
 export const VERIFY_RECEIPT_STORE_SIZE = 32;
@@ -165,11 +165,11 @@ function forkRunner(workerModule: URL, killGraceMs: number): VerifyRunner {
       const send = (pid: number, signal: NodeJS.Signals) => { try { process.kill(pid, signal); } catch { /* already gone */ } };
       // Once the worker has exited, its pid may belong to another process: it is then neither signalled nor searched.
       const workerPid = child.exitCode === null && child.signalCode === null ? child.pid : undefined;
-      const survivors = () => [...seen].filter(([pid, started]) => startedAt(pid) === started).map(([pid]) => pid);
+      const survivors = () => [...seen].filter(([pid, started]) => hostProcessIdentity.startTicks(pid) === started).map(([pid]) => pid);
       const list = () => {
         const remembered = survivors();
         const found = [...new Set([...remembered, ...descendants([...(workerPid === undefined ? [] : [workerPid]), ...remembered])])];
-        for (const pid of found) if (!seen.has(pid)) { const started = startedAt(pid); if (started !== undefined) seen.set(pid, started); }
+        for (const pid of found) if (!seen.has(pid)) { const started = hostProcessIdentity.startTicks(pid); if (started !== undefined) seen.set(pid, started); }
         return found;
       };
       // One listing cannot promise that nothing is missed: a process on the list may fork after it was listed (timeout

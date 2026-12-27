@@ -663,7 +663,7 @@ export function loadMemoryState(input: MemoryLoadInput): MemoryLoadResult {
           for (const name of scan.names) {
             const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
             // Only canonical digest filenames are owned by retention/recall; unrelated backups keep their bytes.
-            if (digest && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push(digest);
+            if (digest && digest.store_id === storeDestinationIdentity(paths, "project") && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push(digest);
           }
           decoded.sort((a, b) => b.timestamp.localeCompare(a.timestamp) || a.session_id.localeCompare(b.session_id));
           digests.push(...decoded.slice(0, MEMORY_LIMITS.sessionDigests));
@@ -932,31 +932,43 @@ function writeCanonical<T extends MemoryKind>(paths: MemoryPaths, root: string, 
   }
 }
 
-function archiveContentBytes(root: string, archive: string, facts: readonly MemoryFact[]): Buffer {
-  if (!facts.length) return Buffer.alloc(0);
-  const newFacts = facts.map((fact) => redactForPersistence(fact));
-  const newIds = new Set(newFacts.map((fact) => fact.id));
+function archiveContentBytes(root: string, archive: string, facts: readonly MemoryFact[]): Buffer | null {
   const existing = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
   if (existing.status === "invalid") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable");
-  const existingText = existing.status === "ok" ? existing.bytes!.toString("utf8") : "";
-  const endsWithNewline = existingText.endsWith("\n");
-  const oldLines = existingText.split("\n");
-  const records: string[] = [];
-  for (const line of oldLines) {
+  if (!facts.length) return existing.status === "ok" ? existing.bytes! : null;
+  const newFacts = facts.map((fact) => redactForPersistence(fact));
+  const newIds = new Set(newFacts.map((fact) => fact.id));
+  const oldBytes = existing.status === "ok" ? existing.bytes! : Buffer.alloc(0);
+  const oldLines: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < oldBytes.length; i++) {
+    if (oldBytes[i] === 0x0a) {
+      oldLines.push(oldBytes.subarray(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < oldBytes.length) oldLines.push(oldBytes.subarray(start));
+  const records = oldLines.filter((lineBytes) => {
+    const line = lineBytes[lineBytes.length - 1] === 0x0a ? lineBytes.subarray(0, -1).toString("utf8") : lineBytes.toString("utf8");
     try {
       const parsed = JSON.parse(line) as { id?: unknown };
-      if (typeof parsed.id === "string" && newIds.has(parsed.id)) continue;
+      if (typeof parsed.id === "string" && newIds.has(parsed.id)) return false;
     } catch {}
-    records.push(line);
+    return true;
+  });
+  const appended = Buffer.from(`${newFacts.map((fact) => JSON.stringify(fact)).join("\n")}\n`, "utf8");
+  const assemble = (): Buffer => {
+    const prefix = Buffer.concat(records);
+    const separator = prefix.length > 0 && prefix[prefix.length - 1] !== 0x0a ? Buffer.from("\n") : Buffer.alloc(0);
+    return Buffer.concat([prefix, separator, appended]);
+  };
+  let output = assemble();
+  while (records.length > 0 && output.length > MEMORY_LIMITS.archiveBytes) {
+    records.shift();
+    output = assemble();
   }
-  for (const fact of newFacts) records.push(JSON.stringify(fact));
-  while (records.length > 0 && Buffer.byteLength(records.join("\n") + "\n", "utf8") > MEMORY_LIMITS.archiveBytes) records.shift();
-  const output = records.length === 0
-    ? ""
-    : endsWithNewline
-      ? records.join("\n") + "\n"
-      : records.join("\n");
-  return Buffer.from(output, "utf8");
+  if (output.length > MEMORY_LIMITS.archiveBytes) throw new MemoryStoreError("MEMORY_ARCHIVE_FULL", "memory archive cannot fit the new records within its size limit");
+  return output;
 }
 
 function bytesDigest(bytes: Buffer | null): string {
@@ -1005,7 +1017,7 @@ interface MemoryAddTransaction {
   readonly oldArchiveDigest: string;
   readonly newArchiveDigest: string;
   readonly newActiveBase64: string;
-  readonly newArchiveBase64: string;
+  readonly newArchiveBase64: string | null;
 }
 const TRANSACTION_LIMIT = MEMORY_LIMITS.archiveBytes * 2 + MEMORY_LIMITS.projectBytes * 2 + 4096;
 
@@ -1021,8 +1033,9 @@ function readTransaction(file: string, root: string): MemoryAddTransaction | nul
   try { parsed = JSON.parse(read.bytes!.toString("utf8")); } catch { throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid"); }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
   const item = parsed as Record<string, unknown>;
-  const textKeys = ["id", "tier", "destination", "oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest", "newActiveBase64", "newArchiveBase64"] as const;
+  const textKeys = ["id", "tier", "destination", "oldActiveDigest", "newActiveDigest", "oldArchiveDigest", "newArchiveDigest", "newActiveBase64"] as const;
   for (const key of textKeys) if (typeof item[key] !== "string") throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
+  if (item.newArchiveBase64 !== null && typeof item.newArchiveBase64 !== "string") throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
   if (item.schemaVersion !== 1 || (item.tier !== "global" && item.tier !== "project")) throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal is invalid");
   if (typeof item.destination !== "string" || !/^[a-f0-9]{64}$/.test(item.destination)) {
     throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal destination is not a valid store digest");
@@ -1068,11 +1081,11 @@ function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: str
       (archiveDigest !== journal.oldArchiveDigest && archiveDigest !== journal.newArchiveDigest)) {
     throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction found conflicting bytes; refusing to overwrite");
   }
-  if (activeDigest === journal.oldActiveDigest && archiveDigest === journal.newArchiveDigest) {
+  if (activeDigest === journal.oldActiveDigest && archiveDigest === journal.newArchiveDigest && journal.oldArchiveDigest !== journal.newArchiveDigest) {
     throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction found conflicting publication ordering");
   }
   const newActive = Buffer.from(journal.newActiveBase64, "base64");
-  const newArchive = Buffer.from(journal.newArchiveBase64, "base64");
+  const newArchive = journal.newArchiveBase64 === null ? null : Buffer.from(journal.newArchiveBase64, "base64");
   if (bytesDigest(newActive) !== journal.newActiveDigest || bytesDigest(newArchive) !== journal.newArchiveDigest) {
     throw new MemoryStoreError("MEMORY_TRANSACTION_CONFLICT", "memory transaction journal content does not match its digest");
   }
@@ -1080,11 +1093,16 @@ function reconcileAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: str
   if (activeDigest === journal.newActiveDigest) fsyncDirectoryDurably(path.dirname(activePath));
   if (archiveDigest === journal.newArchiveDigest) fsyncDirectoryDurably(path.dirname(archivePath));
   if (activeDigest === journal.oldActiveDigest) writeBytesAtomic(root, activePath, newActive, "MEMORY_WRITE_FAILED");
-  writeBytesAtomic(root, archivePath, newArchive, "MEMORY_ARCHIVE_FAILED");
+  if (archiveDigest !== journal.newArchiveDigest) {
+    if (newArchive === null) {
+      try { fs.unlinkSync(archivePath); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new MemoryStoreError("MEMORY_ARCHIVE_FAILED", "memory archive could not be removed during recovery"); }
+      fsyncDirectoryDurably(path.dirname(archivePath));
+    } else writeBytesAtomic(root, archivePath, newArchive, "MEMORY_ARCHIVE_FAILED");
+  }
   clearTransaction(journalPath, root);
 }
 
-function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: string, activePath: string, newActive: Buffer, archivePath: string, newArchive: Buffer): void {
+function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: string, activePath: string, newActive: Buffer, archivePath: string, newArchive: Buffer | null): void {
   const activeLimit = tier === "global" ? MEMORY_LIMITS.userBytes : MEMORY_LIMITS.projectBytes;
   const oldActive = readOptionalRegular(activePath, activeLimit, root);
   const oldArchive = readOptionalRegular(archivePath, MEMORY_LIMITS.archiveBytes, root);
@@ -1093,7 +1111,7 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
     schemaVersion: 1, id: randomUUID(), tier, destination: storeDestinationIdentity(paths, tier),
     oldActiveDigest: bytesDigest(oldActive), newActiveDigest: bytesDigest(newActive),
     oldArchiveDigest: bytesDigest(oldArchive), newArchiveDigest: bytesDigest(newArchive),
-    newActiveBase64: newActive.toString("base64"), newArchiveBase64: newArchive.toString("base64"),
+    newActiveBase64: newActive.toString("base64"), newArchiveBase64: newArchive?.toString("base64") ?? null,
   };
   // Prepare both complete temp files before journaling/publishing so an unwritable target cannot change either file.
   const activeDir = path.dirname(activePath);
@@ -1102,7 +1120,7 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
   ensureContainedDirectory(root, archiveDir);
   if (!contained(root, activePath) || !contained(root, archivePath)) throw new MemoryStoreError("MEMORY_PATH_ESCAPE", "memory transaction target escapes its authorized root");
   const activeTemp = path.join(activeDir, `.${path.basename(activePath)}.${randomUUID()}.tmp`);
-  const archiveTemp = path.join(archiveDir, `.${path.basename(archivePath)}.${randomUUID()}.tmp`);
+  const archiveTemp = newArchive === null ? undefined : path.join(archiveDir, `.${path.basename(archivePath)}.${randomUUID()}.tmp`);
   const prepare = (temp: string, bytes: Buffer): void => {
     let fd: number | undefined;
     try {
@@ -1118,10 +1136,12 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
     }
   };
   const cleanupTemps = (): void => {
-    for (const temp of [activeTemp, archiveTemp]) { try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
+    for (const temp of [activeTemp, archiveTemp]) { if (temp) try { if (fs.existsSync(temp)) fs.unlinkSync(temp); } catch {} }
   };
   prepare(activeTemp, newActive);
-  try { prepare(archiveTemp, newArchive); } catch (error) { cleanupTemps(); throw error; }
+  if (archiveTemp && newArchive) {
+    try { prepare(archiveTemp, newArchive); } catch (error) { cleanupTemps(); throw error; }
+  }
   try {
     writeTransaction(journalPath, root, journal);
   } catch (error) {
@@ -1136,7 +1156,9 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
     activePublished = true;
     try { fs.chmodSync(activePath, 0o600); } catch {}
     fsyncDirectoryDurably(activeDir);
-    fs.renameSync(archiveTemp, archivePath);
+    if (newArchive === null) {
+      try { fs.unlinkSync(archivePath); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
+    } else if (archiveTemp) fs.renameSync(archiveTemp, archivePath);
     archivePublished = true;
     try { fs.chmodSync(archivePath, 0o600); } catch {}
     fsyncDirectoryDurably(archiveDir);
@@ -1162,6 +1184,13 @@ function publishAddTransaction(paths: MemoryPaths, tier: MemoryTier, root: strin
       throw new MemoryStoreError("MEMORY_TRANSACTION_INCOMPLETE", "memory transaction failed and rollback could not be completed; recovery journal retained");
     }
   }
+}
+
+/** Publish a single active-fact update through the same recoverable journal as archive-changing adds. */
+function publishFactStore(paths: MemoryPaths, tier: MemoryTier, root: string, kind: MemoryFactKind, activePath: string, facts: readonly MemoryFact[]): void {
+  const archivePath = tier === "global" ? paths.operatorArchive : paths.projectArchive;
+  const oldArchive = readOptionalRegular(archivePath, MEMORY_LIMITS.archiveBytes, root);
+  publishAddTransaction(paths, tier, root, activePath, encodeMemory(kind, [...facts]), archivePath, oldArchive);
 }
 
 type GitProbe = "inside" | "outside" | "indeterminate";
@@ -1396,7 +1425,7 @@ export function addMemoryFact(input: AddMemoryFactInput): AddMemoryFactResult {
       const newArchive = archiveContentBytes(root, archive, displaced);
       publishAddTransaction(paths, tier, root, target, newActive, archive, newArchive);
     } else {
-      writeCanonical(paths, root, target, kind, kept);
+      publishFactStore(paths, tier, root, kind, target, kept);
     }
     if (evicted.length) warnings.push(`evicted ${evicted.length} unpinned fact(s) to stay within the project store cap`);
     return { status: "added", fact, superseded, evicted, warnings, revision };
@@ -1517,21 +1546,28 @@ function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: s
   if (read.status === "absent") return 0;
   if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion was not committed");
   const bytes = read.bytes!;
-  const text = bytes.toString("utf8");
-  const endsWithNewline = text.endsWith("\n");
-  const lines = text.split("\n").filter(Boolean);
-  const kept: string[] = [];
+  const lines: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0a) {
+      lines.push(bytes.subarray(start, i + 1));
+      start = i + 1;
+    }
+  }
+  if (start < bytes.length) lines.push(bytes.subarray(start));
+  const kept: Buffer[] = [];
   let purged = 0;
-  for (const line of lines) {
+  for (const lineBytes of lines) {
     let matches = false;
     try {
+      const line = lineBytes[lineBytes.length - 1] === 0x0a ? lineBytes.subarray(0, -1).toString("utf8") : lineBytes.toString("utf8");
       const parsed = JSON.parse(line) as { id?: unknown };
       matches = parsed.id === id;
     } catch {
       matches = false;
     }
     if (matches) purged++;
-    else kept.push(line);
+    else kept.push(lineBytes);
   }
   if (purged === 0) return 0;
   const dir = path.dirname(archive);
@@ -1540,14 +1576,10 @@ function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: s
   const temp = path.join(dir, `.evicted.${randomUUID()}.tmp`);
   let renamed = false;
   try {
-    const output = kept.length === 0
-      ? ""
-      : endsWithNewline
-        ? kept.join("\n") + "\n"
-        : kept.join("\n");
+    const output = Buffer.concat(kept);
     const fd = fs.openSync(temp, "wx", 0o600);
     try {
-      writeFully(fd, Buffer.from(output, "utf8"), "Could not rewrite memory archive");
+      writeFully(fd, output, "Could not rewrite memory archive");
       fs.fsyncSync(fd);
     } finally {
       fs.closeSync(fd);
@@ -1561,9 +1593,18 @@ function purgeArchiveId(paths: MemoryPaths, root: string, archive: string, id: s
   }
   const verify = readBoundedRegular(archive, MEMORY_LIMITS.archiveBytes, root);
   if (verify.status !== "ok") throw new MemoryStoreError("MEMORY_DELETE_INCOMPLETE", "memory archive purge could not be verified; deletion was not committed");
-  for (const line of verify.bytes!.toString("utf8").split("\n")) {
-    if (!line) continue;
+  let verifyStart = 0;
+  const verifyLines: Buffer[] = [];
+  for (let i = 0; i < verify.bytes!.length; i++) {
+    if (verify.bytes![i] === 0x0a) {
+      verifyLines.push(verify.bytes!.subarray(verifyStart, i + 1));
+      verifyStart = i + 1;
+    }
+  }
+  if (verifyStart < verify.bytes!.length) verifyLines.push(verify.bytes!.subarray(verifyStart));
+  for (const lineBytes of verifyLines) {
     try {
+      const line = lineBytes[lineBytes.length - 1] === 0x0a ? lineBytes.subarray(0, -1).toString("utf8") : lineBytes.toString("utf8");
       const parsed = JSON.parse(line) as { id?: unknown };
       if (parsed.id === id) throw new MemoryStoreError("MEMORY_DELETE_INCOMPLETE", "memory archive still contains the deleted record; deletion was not committed");
     } catch (error) {
@@ -1578,24 +1619,25 @@ function archiveDigestAfterPurge(root: string, archive: string, id: string): str
   if (read.status === "absent") return "absent";
   if (read.status !== "ok") throw new MemoryStoreError("MEMORY_ARCHIVE_INVALID", "memory archive is not readable; deletion requires archive access");
   const bytes = read.bytes!;
-  const text = bytes.toString("utf8");
-  const endsWithNewline = text.endsWith("\n");
-  const lines = text.split("\n").filter(Boolean);
-  const kept: string[] = [];
-  let changed = false;
-  for (const line of lines) {
-    let matches = false;
-    try { matches = (JSON.parse(line) as { id?: unknown }).id === id; } catch {}
-    if (matches) changed = true;
-    else kept.push(line);
+  const lines: Buffer[] = [];
+  let start = 0;
+  for (let i = 0; i < bytes.length; i++) {
+    if (bytes[i] === 0x0a) {
+      lines.push(bytes.subarray(start, i + 1));
+      start = i + 1;
+    }
   }
-  if (!changed) return bytesDigest(bytes);
-  const output = kept.length === 0
-    ? ""
-    : endsWithNewline
-      ? kept.join("\n") + "\n"
-      : kept.join("\n");
-  return bytesDigest(Buffer.from(output, "utf8"));
+  if (start < bytes.length) lines.push(bytes.subarray(start));
+  const kept: Buffer[] = [];
+  for (const lineBytes of lines) {
+    let matches = false;
+    try {
+      const line = lineBytes[lineBytes.length - 1] === 0x0a ? lineBytes.subarray(0, -1).toString("utf8") : lineBytes.toString("utf8");
+      matches = (JSON.parse(line) as { id?: unknown }).id === id;
+    } catch {}
+    if (!matches) kept.push(lineBytes);
+  }
+  return bytesDigest(Buffer.concat(kept));
 }
 
 export interface MemoryDeletePreview {
@@ -1850,7 +1892,7 @@ export function setMemoryPin(input: FactMutationInput & { readonly pinned: boole
     const next = loaded.facts.map((fact, i) => i === index ? { ...fact, pinned: input.pinned } : fact);
     checkPinCap(next, targetTier);
     if (targetTier === "project") requireProjectIgnorePolicy(paths.workspace, true);
-    writeCanonical(paths, root, target, kind, next);
+    publishFactStore(paths, targetTier, root, kind, target, next);
     return next[index]!;
   });
 }
@@ -1941,7 +1983,7 @@ export function pruneMemoryFacts(input: PruneMemoryInput): PruneMemoryResult {
     const kept = current.facts.filter((fact) => !ids.has(fact.id));
     if (kept.length !== current.facts.length) {
       if (tier === "project") requireProjectIgnorePolicy(paths.workspace, true);
-      writeCanonical(paths, root, target, kind, kept);
+      publishFactStore(paths, tier, root, kind, target, kept);
     }
     return { tier, dryRun: false, candidates: current.candidates, removed: current.candidates, retainedPins: current.retainedPins, warnings: [], revision: current.revision };
   });
@@ -1985,10 +2027,11 @@ function deleteSessionDigestFiles(paths: MemoryPaths, names: readonly string[]):
 
 function decodeCanonicalSessionDigests(paths: MemoryPaths, names: readonly string[]): Array<{ name: string; digest: SessionDigest }> {
   const decoded: Array<{ name: string; digest: SessionDigest }> = [];
+  const storeId = storeDestinationIdentity(paths, "project");
   for (const name of names) {
     const diagnostics: MemoryDiagnostic[] = [];
     const digest = decodeSingle("digest", path.join(paths.sessionsDir, name), paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-    if (digest && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push({ name, digest });
+    if (digest && digest.store_id === storeId && path.basename(name) === name && name === sessionDigestFileName(digest.session_id)) decoded.push({ name, digest });
   }
   return decoded;
 }
@@ -1999,6 +2042,10 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
   // Validate the incoming record before touching the directory or removing any retained record on publication failure.
   encodeMemory("digest", input.digest);
   const paths = memoryPaths(input.workspace, input.homeDir);
+  const storeId = storeDestinationIdentity(paths, "project");
+  const storedDigest: SessionDigest = { ...input.digest, store_id: storeId };
+  // Binding adds serialized bytes; reject an oversized stored form before retention recovery can prune anything.
+  encodeMemory("digest", storedDigest);
   const name = sessionDigestFileName(input.digest.session_id);
   let retention: SessionDigestRetention = { pruned: 0, incomplete: true };
   withMemoryLock(paths, "project", () => {
@@ -2009,15 +2056,17 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
     }
     const destination = path.join(paths.sessionsDir, name);
     const destinationExists = fs.lstatSync(destination, { throwIfNoEntry: false }) !== undefined;
+    let replacesLegacyDestination = false;
     if (destinationExists) {
       const diagnostics: MemoryDiagnostic[] = [];
       const existingDestination = decodeSingle("digest", destination, paths.workspace, MEMORY_LIMITS.digestBytes, "session", `.nexus/memory/sessions/${name}`, diagnostics);
-      if (!existingDestination || existingDestination.session_id !== input.digest.session_id) {
+      if (!existingDestination || existingDestination.session_id !== input.digest.session_id || (existingDestination.store_id !== undefined && existingDestination.store_id !== storeId)) {
         throw new MemoryStoreError("MEMORY_DIGEST_CONFLICT", "session digest destination belongs to a different or unreadable session; refusing to overwrite");
       }
+      replacesLegacyDestination = existingDestination.store_id === undefined;
     }
     if (sessionsState === "absent") {
-      writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
+      writeCanonical(paths, paths.workspace, destination, "digest", storedDigest);
       retention = { pruned: 0, incomplete: false };
       return;
     }
@@ -2053,8 +2102,10 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
     const retainedNames = new Set(candidates.slice(0, MEMORY_LIMITS.sessionDigests).map((entry) => entry.name));
     const retainedExistingCount = candidates.slice(0, MEMORY_LIMITS.sessionDigests).filter((entry) => entry.name !== name).length;
     const retainedIncoming = retainedNames.has(name) ? 1 : 0;
-    const nonOwnedEntries = scan.entriesRead - existing.length;
-    const nonOwnedJsonNames = scan.names.length - existing.length;
+    // The authorized unbound legacy destination is omitted from canonical records but replaced by this write.
+    const replacedLegacyEntry = replacesLegacyDestination ? 1 : 0;
+    const nonOwnedEntries = scan.entriesRead - existing.length - replacedLegacyEntry;
+    const nonOwnedJsonNames = scan.names.length - existing.length - replacedLegacyEntry;
     const finalEntries = nonOwnedEntries + retainedExistingCount + retainedIncoming;
     const finalJsonNames = nonOwnedJsonNames + retainedExistingCount + retainedIncoming;
     // Account for the incoming entry and planned prune: post-retention state must remain within both scan bounds.
@@ -2062,7 +2113,7 @@ export function saveSessionDigest(input: { workspace: string; homeDir: string; t
       throw new MemoryStoreError("MEMORY_RETENTION_INCOMPLETE", "session digest directory has no room within the bounded retention scan; no new digest was written");
     }
     // Publish before pruning, retaining the ten newest records; a failed publication leaves every existing record intact.
-    writeCanonical(paths, paths.workspace, destination, "digest", input.digest);
+    writeCanonical(paths, paths.workspace, destination, "digest", storedDigest);
     const toDelete = new Set<string>();
     for (const entry of existing) if (!retainedNames.has(entry.name)) toDelete.add(entry.name);
     if (!retainedNames.has(name)) toDelete.add(name);

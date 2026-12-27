@@ -29,12 +29,15 @@ import {
   canonicalizeTriggerSpec,
   describeTriggerBounds,
 } from "./trigger_spec.js";
+import { withStoreLock } from "./content_trust.js";
 import { writePrivateFile } from "./durable_file.js";
 import { decodeStrictUtf8, parseStrictJson, readHardenedFile } from "./strict_json.js";
 import { envTrustRequested, isWorkspaceListed } from "../workspace_trust.js";
 
 export const TRIGGER_TRUST_VERSION = 1;
 const STORE_LIMIT = 256 * 1024;
+/** What a lock error calls the store. */
+const LOCKED_STORE = "the trigger approval store";
 
 export interface TriggerTrustStoreDoc {
   version: 1;
@@ -88,6 +91,7 @@ export function triggerTrustEntry(
 
 // A failed read grants no authority for execution. Mutations must also
 // preserve the original file so a transient failure cannot erase approvals.
+// Called under the store's lock: of several processes, none undoes another's change.
 function entriesForUpdate(storePath: string): TriggerTrustEntry[] {
   const { entries, problem } = readTriggerTrustStore(storePath);
   if (problem !== undefined) throw new Error("Cannot update trigger trust store: " + problem);
@@ -122,8 +126,10 @@ export function approveTrigger(
   if (!triggerTrustEntryOf(entry))
     throw new Error("approveTrigger: the entry is not a valid approval (sha256 must be 64 lowercase hexadecimal digits)");
   const storePath = options.storePath ?? triggerTrustStorePath();
-  const kept = entriesForUpdate(storePath).filter((other) => !sameTriggerId(other, entry));
-  write(storePath, [...kept, entry]);
+  withStoreLock(storePath, () => {
+    const kept = entriesForUpdate(storePath).filter((other) => !sameTriggerId(other, entry));
+    write(storePath, [...kept, entry]);
+  }, LOCKED_STORE);
 }
 
 /** Removes the approval of `id` in `scope`. Returns whether there was one. */
@@ -131,11 +137,13 @@ export function revokeTrigger(
   id: TriggerTrustId,
   storePath = triggerTrustStorePath(),
 ): boolean {
-  const entries = entriesForUpdate(storePath);
-  const kept = entries.filter((other) => !sameTriggerId(other, id));
-  if (kept.length === entries.length) return false;
-  write(storePath, kept);
-  return true;
+  return withStoreLock(storePath, () => {
+    const entries = entriesForUpdate(storePath);
+    const kept = entries.filter((other) => !sameTriggerId(other, id));
+    if (kept.length === entries.length) return false;
+    write(storePath, kept);
+    return true;
+  }, LOCKED_STORE);
 }
 
 /** Builds a trust entry for a spec: the SHA-256 of its canonical bytes plus a one-line summary. */

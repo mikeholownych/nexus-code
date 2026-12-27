@@ -64,7 +64,7 @@ const VARIES: Record<string, Record<string, string>> = {
   // `commands` is the slash catalogue of this build, not part of the session; the schema still checks each entry.
   hello: { pid: "<any:number>", commands: "<any:array>" },
   // `context_tokens` is an estimate over the system prompt, which changes with the prompt text and the host.
-  "session.state": { session: "<id:session>", context_tokens: "<any:number>" },
+  "session.state": { session: "<id:session>", "rules.session": "<id:session>", "memory.session_id": "<id:session>", context_tokens: "<any:number>" },
   "turn.result": {
     "turn.finishedAt": "<id:finished>",
     "turn.tokenAccounting.lastRequest.promptTokens": "<any:number>",

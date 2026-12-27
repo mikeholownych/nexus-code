@@ -603,7 +603,7 @@ function v4Record(): Record<string, any> {
 }
 
 test("schema: this build writes operation document version 26 and adds request accounting to older records", () => {
-  assert.equal(CURRENT_OPERATION_SCHEMA_VERSION, 26);
+  assert.equal(CURRENT_OPERATION_SCHEMA_VERSION, 27);
   const v4 = v4Record();
   v4.schemaVersion = 6;
   v4.origin = { kind: "job", jobId: "job-pa2", unattended: true };
@@ -613,7 +613,7 @@ test("schema: this build writes operation document version 26 and adds request a
   delete v4.policy.maxInferenceCalls;
   const before = JSON.parse(JSON.stringify(v4));
   const migrated = migrateOperationState(v4);
-  assert.equal(migrated.schemaVersion, 26);
+  assert.equal(migrated.schemaVersion, 27);
   assert.equal(migrated.inferenceCalls, 0);
   assert.equal(migrated.historyKnown, false, "pre-v9 inference usage is unknown");
   assert.equal(migrated.policy.maxInferenceCalls, undefined);

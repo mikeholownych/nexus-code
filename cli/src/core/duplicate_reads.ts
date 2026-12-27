@@ -1,3 +1,4 @@
+import { batchReadDelivered } from "./observation_identity.js";
 import { fileSignature, shellReadDependency } from "./observation_identity.js";
 import type { ToolCall } from "../types.js";
 import { READ_ONLY_TOOLS } from "./agent_support.js";
@@ -119,6 +120,11 @@ export class DuplicateReads {
     }
   }
 
+  /** The model no longer sees these results in full, so reading the same thing again is not a duplicate. */
+  release(calls: ReadonlySet<string>): void {
+    for (const [key, id] of this.seen) if (calls.has(id)) { this.seen.delete(key); this.keyOf.delete(id); }
+  }
+
   /** `fingerprint` is asked for only by a read: see `readFingerprint`. */
   before(call: ToolCall, fingerprint: () => string | undefined = () => ""): string | undefined {
     const { name, arguments: args } = call.function;
@@ -141,6 +147,13 @@ export class DuplicateReads {
     }
     this.consecutive = 0;
     return undefined;
+  }
+
+  /** Keep a reservation only after the corresponding invocation delivered its read. */
+  settle(call: ToolCall, success: boolean, output: string): void {
+    if (!success || (call.function.name === "batch_read" && !batchReadDelivered(call.function.arguments, output))) {
+      this.failed(call);
+    }
   }
 
   failed(call: ToolCall): void {

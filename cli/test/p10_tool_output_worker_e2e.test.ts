@@ -20,10 +20,12 @@ test("V132-07: real Rust worker outputs stay bounded through sequential and para
     { name: "file_tree", args: { path: ".", max_depth: 1 } },
   ];
 
-  const inspect = async (plan: Array<Array<(typeof tools)[number]>>) => {
+  const inspect = async (plan: Array<Array<{ name: string; args: Record<string, unknown> }>>) => {
     const world = makeWorld();
     t.after(() => world.close());
     fs.writeFileSync(path.join(world.repo, "a.txt"), `${"a deliberately large diff line\n".repeat(5_000)}`);
+    // Short lines fill a read up to the last few bytes, so formatting added after the core measured it shows.
+    fs.writeFileSync(path.join(world.repo, "short-lines.txt"), "x\n".repeat(5_000));
     for (let i = 0; i < 1_000; i++) {
       fs.writeFileSync(path.join(world.repo, `entry-${String(i).padStart(4, "0")}.txt`), "x\n");
     }
@@ -75,4 +77,12 @@ test("V132-07: real Rust worker outputs stay bounded through sequential and para
   assert.ok(parsedResults.get("git_diff").omitted_bytes > 0);
   assert.ok(parsedResults.get("list_dir").omitted_entries > 0);
   assert.ok(parsedResults.get("file_tree").omitted_entries > 0);
+
+  // On its own: together with the three results above it would not fit in the model's window.
+  const readOutput = (await inspect([[{ name: "read_file", args: { path: "short-lines.txt" } }]])).get("read_file");
+  assert.ok(readOutput, "read_file output is present");
+  const readBytes = Buffer.byteLength(readOutput);
+  assert.ok(readBytes <= MODEL_RESULT_LIMIT, `read_file model-visible output is ${readBytes} bytes`);
+  const read = JSON.parse(resultJson(readOutput));
+  assert.equal(read.next_start_line, read.end_line + 1);
 });

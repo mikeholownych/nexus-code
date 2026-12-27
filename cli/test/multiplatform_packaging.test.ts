@@ -227,7 +227,8 @@ test("install.sh platform detection and shasum fallback handle supported and uns
 test(".github/workflows/release.yml defines package-linux-arm64, package-macos-arm64, and multi-arch publish", () => {
   const workflow = fs.readFileSync(releaseWorkflowPath, "utf8");
   assert.match(workflow, /^ {2}package-linux-arm64:$/m);
-  assert.match(workflow, /^ {4}runs-on: ubuntu-24\.04-arm$/m);
+  assert.match(workflow, /^ {4}runs-on: ubuntu-22\.04-arm$/m);
+  assert.match(workflow, /run: test "\$\(getconf GNU_LIBC_VERSION\)" = "glibc 2\.35"$/m, "the ARM64 build runs on the oldest supported glibc");
   assert.match(workflow, /^ {2}package-macos-arm64:$/m);
   assert.match(workflow, /^ {4}runs-on: macos-15$/m);
   assert.match(workflow, /^ {2}publish:$/m);
@@ -244,6 +245,16 @@ test("DR33 host packaging stages only this Cargo build's native Linux executable
   for (const sub of ["bin", "scripts", "cli/dist", "core/target/release", "selected target/release"])
     fs.mkdirSync(path.join(dir, sub), { recursive: true });
   for (const file of ["package.json", "package-lock.json"]) fs.writeFileSync(path.join(dir, "cli", file), "{}");
+  for (const sub of ["core", "cli/src", "cli/dist", "cli/node_modules/.bin", "docs/v1.3.2/engineering-quality-prompts/v1"])
+    fs.mkdirSync(path.join(dir, sub), { recursive: true });
+  for (const file of ["package.json", "cli/package.json"])
+    fs.writeFileSync(path.join(dir, file), JSON.stringify({ version: "1.4.2" }));
+  fs.writeFileSync(path.join(dir, "core/Cargo.toml"), 'version = "1.4.2"\n');
+  fs.writeFileSync(path.join(dir, "cli/dist/build-info.json"), "{}");
+  for (const name of ["ai-slop.md", "security.md", "code.md"])
+    fs.writeFileSync(path.join(dir, "docs/v1.3.2/engineering-quality-prompts/v1", name), name);
+  fs.writeFileSync(path.join(dir, "cli/node_modules/.bin/tsc"),
+    '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do case "$1" in --outDir|--declarationDir) mkdir -p "$2"; shift 2;; *) shift;; esac; done\n', { mode: 0o755 });
   const script = path.join(dir, "scripts/package-linux.sh");
   fs.copyFileSync(packageLinuxScript, script);
   const shim = (name: string, body: string) =>
@@ -291,4 +302,90 @@ test("DR33 host packaging stages only this Cargo build's native Linux executable
   assert.match(run("aarch64", "arm64", [62, 183]).stderr, /harness-core.*architecture/);
   assert.match(run("x86_64", "amd64", [62]).stderr, /missing.*nexus-tui/);
   assert.equal(fs.existsSync(path.join(dir, "observed")), false);
+});
+
+test("packaging rejects mismatched source tags before installing dependencies", () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-package-home-"));
+  try {
+    for (const script of [packageLinuxScript, packageMacosScript]) {
+      const result = spawnSync("bash", [script, "v99.0.0", path.join(home, "out")], {
+        env: { ...process.env, HOME: home, XDG_CONFIG_HOME: path.join(home, ".config") }, encoding: "utf8",
+      });
+      assert.equal(result.status, 2, result.stderr);
+      assert.match(result.stderr, /source versions/);
+    }
+    assert.match(fs.readFileSync(path.join(root, "packaging/homebrew/nexus-code.rb.tmpl"), "utf8"), /all_of: \["MIT", "Apache-2.0"\]/);
+  } finally { fs.rmSync(home, { recursive: true, force: true }); }
+});
+
+test("checksum lists require a unique matching filename and preserve existing output on failure", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-brew-check-"));
+  try {
+    const sums = path.join(dir, "sums"), out = path.join(dir, "formula");
+    const expected = "nexus-linux-x86_64-v1.3.2.tar.gz";
+    const run = () => spawnSync(process.execPath, [rendererScript, "--version", "1.3.2", "--macos-arm64-sha256", MACOS_SHA,
+      "--linux-x86_64-sha256-file", sums, "--linux-arm64-sha256", LINUX_ARM64_SHA, "--output", out], { encoding: "utf8" });
+    fs.writeFileSync(out, "original");
+    fs.writeFileSync(sums, MACOS_SHA + "  unrelated\n" + LINUX_X64_SHA + "  other\n");
+    assert.equal(run().status, 1);
+    assert.equal(fs.readFileSync(out, "utf8"), "original");
+    fs.writeFileSync(sums, MACOS_SHA + "  *" + expected + "\n" + LINUX_X64_SHA + "  " + expected + "\n");
+    assert.equal(run().status, 1);
+    fs.writeFileSync(sums, MACOS_SHA + "  other\n" + LINUX_X64_SHA + "  *" + expected + "\n");
+    assert.equal(run().status, 0);
+    assert.match(fs.readFileSync(out, "utf8"), new RegExp(LINUX_X64_SHA));
+    fs.writeFileSync(sums, LINUX_X64_SHA + "\n");
+    assert.equal(run().status, 0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("package manifests preserve names and nested manifest files with both checksum tools", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-inventory-"));
+  try {
+    fs.mkdirSync(path.join(dir, "nested"), { recursive: true });
+    for (const name of ["release notes.txt", "quote'and\"double.txt", "nested/MANIFEST.sha256"]) {
+      fs.writeFileSync(path.join(dir, name), name);
+    }
+    const manifest = (script: string, tool: string) => {
+      const command = fs.readFileSync(script, "utf8").split("\n").find(line => line.startsWith('(cd "$PKG" && find . -type f'));
+      assert.ok(command);
+      const result = spawnSync("bash", ["-c", 'SHA256_CMD=(shasum -a 256); ' + command], {
+        env: { ...process.env, PKG: dir }, encoding: "utf8",
+      });
+      // Linux uses sha256sum and macOS uses SHA256_CMD.
+      assert.equal(result.status, 0, result.stderr);
+      const check = spawnSync("bash", ["-c", tool + " -c MANIFEST.sha256"], { cwd: dir, encoding: "utf8" });
+      assert.equal(check.status, 0, check.stderr);
+      return fs.readFileSync(path.join(dir, "MANIFEST.sha256"), "utf8");
+    };
+    const linux = manifest(packageLinuxScript, "sha256sum");
+    const mac = manifest(packageMacosScript, "shasum -a 256");
+    assert.equal(linux, mac);
+    assert.match(linux, /nested\/MANIFEST\.sha256/);
+    assert.match(linux, /release notes\.txt/);
+    assert.equal(linux.trim().split("\n").length, 3);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("Linux glibc inspection fails closed for both architectures", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-glibc-check-"));
+  try {
+    const source = fs.readFileSync(packageLinuxScript, "utf8");
+    const start = source.indexOf("command -v readelf");
+    const end = source.indexOf('\nbash "$ROOT/scripts/stage-package-license.sh"', start);
+    assert.ok(start >= 0 && end > start);
+    const script = source.slice(start, end);
+    fs.mkdirSync(path.join(dir, "lib/core"), { recursive: true });
+    const readelf = path.join(dir, "readelf");
+    fs.writeFileSync(readelf, '#!/bin/sh\n[ "$GLIBC" != fail ] || exit 1\n[ "$GLIBC" != empty ] || exit 0\nprintf "  Name: GLIBC_%s\\n" "$GLIBC"\n', { mode: 0o755 });
+    for (const arch of ["linux-x86_64", "linux-arm64"]) {
+      for (const [glibc, ok] of [["2.35", true], ["2.36", false], ["empty", false], ["fail", false]] as const) {
+        const result = spawnSync("bash", ["-c", script], {
+          env: { ...process.env, PATH: dir + path.delimiter + process.env.PATH, PKG: dir, PLATFORM_KEY: arch, GLIBC: glibc },
+          encoding: "utf8",
+        });
+        assert.equal(result.status === 0, ok, arch + " " + glibc + ": " + result.stderr);
+      }
+    }
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
