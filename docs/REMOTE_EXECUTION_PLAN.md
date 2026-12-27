@@ -218,8 +218,8 @@ The four new suites passed 25 tests on each Node version. The existing
 sandbox profile suite passed 61 and skipped six on each version.
 
 `npm --prefix cli run typecheck` and `npm --prefix cli run build` exited
-zero. Full CI-equivalent testing, installed acceptance and live execution
-were not run. The CI-equivalent fixture setup requires privileged mounts.
+zero. Installed acceptance and live execution were not run. The full local
+CI-equivalent fixture setup requires privileged mounts.
 No Rust files changed. The PR records the source commit and review scope.
 
 
@@ -228,3 +228,18 @@ a safe aggregate size. The binding now counts UTF-8 JSON encoding bytes before
 hashing, with regression coverage for multibyte and escaped strings. Discovery
 freshness is checked again before submit, while the provider remains responsible
 for current capacity and fencing.
+
+### Coverage gate correction
+
+Hosted CI on `f163c36196485a7c03b3940726085002dac276cb` passed its test
+matrices but failed diff coverage at 0/487 lines. The new test files were
+missing from the explicit unit tier. They are now included in that tier.
+The coverage command initially failed locally because the isolated core
+binary was outside the default lookup path. Repeating with `NEXUS_CORE_BIN`
+pointing at the built binary passed 1604 tests with seven skips and zero
+failures on Node 22.24.0. The commands were
+`node cli/scripts/run_coverage.mjs --tier=unit --out coverage/unit-lcov.info`
+and `node cli/scripts/diff_coverage.mjs --lcov cli/coverage/unit-lcov.info --base origin/release/v1.4.2 --min 6.37`.
+The latter measured 483/487 added lines (99.18%). Each used a throwaway HOME
+and a per-worktree Cargo target. Hosted results for the correction must be
+checked against its exact head.
