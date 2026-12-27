@@ -12,7 +12,7 @@ export const readFileCapability: CanonicalCapability = {
     "type": "function",
     "function": {
       "name": "read_file",
-      "description": "Read the contents of a file with line numbers. Use inclusive one-based lines (end clamped at EOF), or byte paging, never both. Without end_line a result stops at 32 KiB and next_start_line says where to continue. Byte pages number lines from 1 locally, set total_lines to null and return byte_page with offset, end_exclusive, page_lines and next_offset (null at EOF). Empty reads have line bounds 0, 0.",
+      "description": "Read the contents of a file with line numbers. Use inclusive one-based lines (end clamped at EOF), or byte paging, never both. A line read without end_line stops at 32 KiB and next_start_line says where to continue. Byte pages number lines from 1 locally, set total_lines to null and return byte_page with offset, end_exclusive, page_lines and next_offset (null at EOF). Empty reads have line bounds 0, 0.",
       "parameters": {
         "type": "object",
         "properties": {
