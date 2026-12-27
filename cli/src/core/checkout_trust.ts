@@ -195,8 +195,8 @@ export function programSettingReason(gitDir: string): string | undefined {
     try {
       listed = execFileSync("git", ["config", "--file", file, "--includes", "-z", "--get-regexp", PROGRAM_KEYS],
         { cwd: path.parse(file).root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 });
-    } catch (error: any) {
-      if (error?.status === 1) continue; // no such key
+    } catch (error) {
+      if ((error as { status?: number }).status === 1) continue; // no such key
       return `${file} could not be read`;
     }
     for (const entry of listed.split("\0").filter(Boolean)) {

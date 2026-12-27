@@ -32,8 +32,9 @@ class Unlockable extends Error {}
 function statOf(file: string): fs.Stats | undefined {
   try {
     return fs.lstatSync(file);
-  } catch (error: any) {
-    if (error?.code === "ENOENT" || error?.code === "ENOTDIR") return undefined;
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return undefined;
     throw error;
   }
 }
@@ -80,8 +81,8 @@ export function gitSettingsLock(workspace: string): GitSettingsLock {
     try {
       listed = execFileSync("git", ["config", "--file", file, "--no-includes", "--type=path", "-z", "--get-regexp", "^include(if\\..*)?\\.path$"],
         { cwd: path.parse(file).root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 });
-    } catch (error: any) {
-      if (error?.status !== 1) throw new Unlockable(`the files ${file} includes could not be listed`); // 1: no such key
+    } catch (error) {
+      if ((error as { status?: number }).status !== 1) throw new Unlockable(`the files ${file} includes could not be listed`); // 1: no such key
     }
     for (const entry of listed.split("\0")) {
       const at = entry.indexOf("\n");
@@ -148,8 +149,8 @@ export function gitSettingsLock(workspace: string): GitSettingsLock {
       }
     }
     return locked();
-  } catch (error: any) {
-    const reason = String(error?.message ?? error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 300);
+  } catch (error) {
+    const reason = (error instanceof Error ? error.message : String(error)).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 300);
     return { readOnly: [], pins: [], refusal: `The repository's Git settings could not be made read-only for the sandbox: ${reason}. A sandboxed command could otherwise make Git run a program outside it.` };
   }
 }
