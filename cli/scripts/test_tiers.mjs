@@ -12,6 +12,7 @@ export const UNIT_FILES = [
   "test/file_guard.test.ts",
   "test/protocol.test.ts",
   "test/run_failure_reason.test.ts",
+  "test/delegation_snapshot.test.ts",
   "test/session_bound_resume_save.test.ts",
   "test/protocol_golden.test.ts",
   "test/tui_titles.test.ts",
