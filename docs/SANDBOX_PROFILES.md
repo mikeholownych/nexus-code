@@ -17,8 +17,9 @@ On Linux a session runs commands under Bubblewrap (`bwrap`) unless you choose an
 ```sh
 sudo apt-get update
 sudo apt-get install -y apparmor-profiles
-sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
-sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/bwrap-userns-restrict
+sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new
+sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/.bwrap-userns-restrict.new
+sudo mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict
 sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict
 ```
 
@@ -26,10 +27,15 @@ The `sed` line adds a flag that newer Ubuntu releases already ship. Without it, 
 
 The installer checks for this and offers to run these commands. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
 
-This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To undo it:
+This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To unload it:
 
 ```sh
 sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
+```
+
+If these steps created the profile file, delete it too, or the profile loads again at the next start. Keep a file that was there before: it is your system's own.
+
+```sh
 sudo rm /etc/apparmor.d/bwrap-userns-restrict
 ```
 

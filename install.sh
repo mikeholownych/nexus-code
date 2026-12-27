@@ -937,18 +937,18 @@ offer_sandbox_install() {
   else warn "Bubblewrap was not installed. To try again: $sandbox_cmd"
   fi
 }
-# Whether bwrap can create a sandbox here; it prints why not. The time limit keeps a stuck bwrap from holding up the installer.
+# Whether bwrap can create a sandbox here; it prints why not. A bwrap that is stuck, or ignores the first signal, is killed
+# so that it cannot hold up the installer. offer_sandbox_profile checks that `timeout` exists.
 # `</dev/null`: under `curl | sh`, stdin is the rest of this script.
 sandbox_probe() {
-  if command -v timeout >/dev/null 2>&1; then timeout 10 "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
-  else "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
-  fi
+  timeout -k 2 10 "$sandbox_bwrap" --ro-bind / / --unshare-user --unshare-net true 2>&1 </dev/null
 }
 # Ubuntu 23.10 and newer let AppArmor refuse an installed bwrap. Offer the profile Ubuntu ships for it, with the steps
 # `nexus doctor` prints (cli/src/sandbox_guidance.ts, which explains the `sed`). Any other failure is left to `nexus doctor`.
 offer_sandbox_profile() {
   sandbox_find || return 0
   [ "$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns 2>/dev/null)" = 1 ] || return 0
+  command -v timeout >/dev/null 2>&1 || return 0
   if sandbox_error=$(sandbox_probe); then return 0; fi
   case "$sandbox_error" in
     *[Pp]"ermission denied"*|*[Oo]"peration not permitted"*|*[Nn]"o permissions"*) ;;
@@ -961,10 +961,13 @@ offer_sandbox_profile() {
     sandbox_cmd="${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   elif command -v apt-get >/dev/null 2>&1; then
     note "These commands load the AppArmor profile Ubuntu ships for it, with one fix from newer Ubuntu releases:"
+    # Prepared under a name AppArmor ignores, then moved with `-n`: a profile that appears in the meantime is loaded as it is.
+    # Some versions of `mv` call that a failure, hence the `test`.
     sandbox_cmd="${sandbox_as_root}apt-get update
 ${sandbox_as_root}apt-get install -y apparmor-profiles
-${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/bwrap-userns-restrict
-${sandbox_as_root}sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/bwrap-userns-restrict
+${sandbox_as_root}install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict /etc/apparmor.d/.bwrap-userns-restrict.new
+${sandbox_as_root}sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' /etc/apparmor.d/.bwrap-userns-restrict.new
+${sandbox_as_root}mv -n /etc/apparmor.d/.bwrap-userns-restrict.new /etc/apparmor.d/bwrap-userns-restrict || test -e /etc/apparmor.d/bwrap-userns-restrict
 ${sandbox_as_root}apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"
   else return 0
   fi

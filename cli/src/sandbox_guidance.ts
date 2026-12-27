@@ -3,6 +3,8 @@ import * as fs from "node:fs";
 import { trustedSystemTool } from "./trusted_system_tool.js";
 
 const APPARMOR_PROFILE = "/etc/apparmor.d/bwrap-userns-restrict";
+/** Where the profile is prepared. AppArmor ignores names that start with a dot. */
+const APPARMOR_PROFILE_NEW = "/etc/apparmor.d/.bwrap-userns-restrict.new";
 
 /** What this Linux host shows about Bubblewrap. Read only to explain a refusal: nothing here decides whether a session may start. */
 export interface BubblewrapFacts {
@@ -79,12 +81,14 @@ export function bubblewrapHelp(facts: BubblewrapFacts): { problem: string; steps
       // The profile Ubuntu ships for exactly this; it lifts the restriction for bwrap only, not for the whole system.
       // The `sed` adds the flag newer Ubuntu releases ship. Without it, a program under bwrap that writes an unnamed
       // file and links it into place is refused (Launchpad 2072811), which breaks saving in some Flatpak apps.
-      // A file that is already there is loaded, never replaced. install.sh offers the same steps.
+      // A file that is already there is loaded, never replaced; `mv -n` keeps that true for one that appears
+      // while these steps run (some versions of `mv` call that a failure, hence the `test`). install.sh offers the same steps.
       steps: facts.apparmorProfile ? [`sudo apparmor_parser -r ${APPARMOR_PROFILE}`] : [
         "sudo apt-get update",
         "sudo apt-get install -y apparmor-profiles",
-        `sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ${APPARMOR_PROFILE}`,
-        `sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' ${APPARMOR_PROFILE}`,
+        `sudo install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict ${APPARMOR_PROFILE_NEW}`,
+        `sudo sed -i 's/flags=(attach_disconnected)/flags=(attach_disconnected,mediate_deleted)/' ${APPARMOR_PROFILE_NEW}`,
+        `sudo mv -n ${APPARMOR_PROFILE_NEW} ${APPARMOR_PROFILE} || test -e ${APPARMOR_PROFILE}`,
         `sudo apparmor_parser -r ${APPARMOR_PROFILE}`,
       ],
     };

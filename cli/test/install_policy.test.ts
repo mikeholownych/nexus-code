@@ -358,11 +358,12 @@ test("embedded installer validator rejects invalid compatibility metadata", () =
 const APPARMOR_STEPS = bubblewrapHelp({ installed: true, apparmorRestricted: true, usernsError: "Operation not permitted", osRelease: "ID=ubuntu\n" }).steps;
 
 /** The installer's sandbox step alone, with stand-in system commands. `answer` types into a pseudo-terminal; without it there is none. */
-function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean }) {
+function sandboxStep(options: { answer?: string; env?: Record<string, string>; aptFails?: boolean; aptDeclined?: boolean; bwrap?: "blocked" | "works" | "broken" | "stuck"; restricted?: boolean; profile?: string; parserFails?: boolean; profileHasNoEffect?: boolean; profileAppears?: string; noTimeoutTool?: boolean }) {
   const base = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox step-"));
   // Printed commands name this path unquoted, as they do for the real one, so it holds no space.
   const etc = fs.mkdtempSync(path.join(os.tmpdir(), "sandbox-etc-"));
   const profile = path.join(etc, "bwrap-userns-restrict");
+  const prepared = path.join(etc, ".bwrap-userns-restrict.new");
   try {
     const bin = path.join(base, "bin");
     fs.mkdirSync(bin);
@@ -370,13 +371,13 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     tool("id", "echo 1000");
     tool("sudo", 'exec "$@"');
     // Installing Bubblewrap puts a working bwrap in place, unless the package manager's own question was answered with no.
-    tool("apt-get", `echo "$*" >> '${base}/apt.log'; ${options.aptFails ? "exit 1" : options.aptDeclined ? "exit 0" : `case "$*" in *bubblewrap) printf '#!/bin/sh\\n' > '${base}/bwrap'; chmod 755 '${base}/bwrap' ;; esac`}`);
+    tool("apt-get", `echo "$*" >> '${base}/apt.log'; ${options.aptFails ? "exit 1" : options.aptDeclined ? "exit 0" : `case "$*" in ${options.profileAppears ? `*apparmor-profiles) echo '${options.profileAppears}' > '${profile}' ;; ` : ""}*bubblewrap) printf '#!/bin/sh\\n' > '${base}/bwrap'; chmod 755 '${base}/bwrap' ;; esac`}`);
     // Stand-ins for the AppArmor commands. bwrap is refused until the profile is loaded.
     tool("install", `echo "install $*" >> '${base}/profile.log'; for last; do :; done; echo "profile bwrap flags=(attach_disconnected) {" > "$last"`);
     tool("apparmor_parser", `echo "apparmor_parser $*" >> '${base}/profile.log'; ${options.parserFails ? "exit 1" : options.profileHasNoEffect ? "exit 0" : `touch '${base}/loaded'`}`);
     if (options.bwrap) {
       const refusal = options.bwrap === "broken" ? "bwrap: unknown option" : "bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted";
-      fs.writeFileSync(path.join(base, "bwrap"), `#!/bin/sh\n${options.bwrap === "works" ? "exit 0" : options.bwrap === "stuck" ? "exec sleep 60" : `[ -e '${base}/loaded' ] && exit 0\necho '${refusal}' >&2\nexit 1`}\n`, { mode: 0o755 });
+      fs.writeFileSync(path.join(base, "bwrap"), `#!/bin/sh\n${options.bwrap === "works" ? "exit 0" : options.bwrap === "stuck" ? "trap '' TERM\nwhile :; do sleep 1; done" : `[ -e '${base}/loaded' ] && exit 0\necho '${refusal}' >&2\nexit 1`}\n`, { mode: 0o755 });
     }
     fs.writeFileSync(path.join(base, "restrict"), options.restricted === false ? "0\n" : "1\n");
     if (options.profile !== undefined) fs.writeFileSync(profile, options.profile);
@@ -384,9 +385,11 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
     // This host's own bwrap, AppArmor setting and profile must not decide the result.
     const step = source.slice(from, source.indexOf('\nif [ "$PLATFORM_OS" = linux ]', from) + 1)
       .replaceAll("/usr/bin /bin /usr/sbin /sbin", `'${base}'`)
-      .replaceAll("timeout 10 ", "timeout 1 ")
+      .replaceAll("timeout -k 2 10 ", "timeout -k 1 1 ")
+      .replaceAll("command -v timeout", options.noTimeoutTool ? "command -v no-such-tool" : "command -v timeout")
       .replaceAll("/proc/sys/kernel/apparmor_restrict_unprivileged_userns", `'${base}/restrict'`)
-      .replaceAll("/etc/apparmor.d/bwrap-userns-restrict", profile);
+      .replaceAll("/etc/apparmor.d/bwrap-userns-restrict", profile)
+      .replaceAll("/etc/apparmor.d/.bwrap-userns-restrict.new", prepared);
     const script = path.join(base, "step.sh");
     fs.writeFileSync(script, `set -eu\ngood() { echo "good: $*" >&2; }\nnote() { echo "note: $*" >&2; }\nwarn() { echo "warn: $*" >&2; }\n${step}offer_sandbox_install\noffer_sandbox_profile\necho finished >&2\n`);
     const { CI: _ci, ...inherited } = process.env;
@@ -397,10 +400,10 @@ function sandboxStep(options: { answer?: string; env?: Record<string, string>; a
       ? spawnSync("sh", [], { input: fs.readFileSync(script), env, encoding: "utf8", timeout: 20_000 })
       : spawnSync("python3", ["-c", python, script, options.answer], { env, encoding: "utf8", timeout: 20_000, input: "" });
     const apt = fs.existsSync(path.join(base, "apt.log")) ? fs.readFileSync(path.join(base, "apt.log"), "utf8").trim().split("\n") : [];
-    const commands = fs.existsSync(path.join(base, "profile.log")) ? fs.readFileSync(path.join(base, "profile.log"), "utf8").replaceAll(profile, "PROFILE").trim().split("\n") : [];
+    const commands = fs.existsSync(path.join(base, "profile.log")) ? fs.readFileSync(path.join(base, "profile.log"), "utf8").replaceAll(profile, "PROFILE").replaceAll(prepared, "PREPARED").trim().split("\n") : [];
     return {
       status: result.status, apt, commands,
-      output: `${result.stdout}${result.stderr}`.replaceAll("\r", "").replaceAll(profile, "/etc/apparmor.d/bwrap-userns-restrict"),
+      output: `${result.stdout}${result.stderr}`.replaceAll("\r", "").replaceAll(profile, "/etc/apparmor.d/bwrap-userns-restrict").replaceAll(prepared, "/etc/apparmor.d/.bwrap-userns-restrict.new"),
       profile: fs.existsSync(profile) ? fs.readFileSync(profile, "utf8") : undefined,
     };
   } finally {
@@ -446,7 +449,7 @@ test("a failed Bubblewrap install is reported and does not fail the installer", 
   }
 });
 
-const LOAD_PROFILE = ["install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict PROFILE", "apparmor_parser -r PROFILE"];
+const LOAD_PROFILE = ["install -m 0644 /usr/share/apparmor/extra-profiles/bwrap-userns-restrict PREPARED", "apparmor_parser -r PROFILE"];
 
 test("installer loads Ubuntu's profile for a blocked Bubblewrap only after an explicit yes", { skip: process.platform !== "linux" }, () => {
   const yes = sandboxStep({ answer: "y", bwrap: "blocked" });
@@ -486,10 +489,21 @@ test("installer says nothing about AppArmor unless AppArmor is the likely cause"
 });
 
 test("a Bubblewrap that never answers does not hold up the installer", { skip: process.platform !== "linux" }, () => {
-  const run = sandboxStep({ answer: "y", bwrap: "stuck" });
+  // This one ignores the first signal too. Without a tool to stop it, bwrap is not run at all.
+  for (const run of [sandboxStep({ answer: "y", bwrap: "stuck" }), sandboxStep({ answer: "y", bwrap: "stuck", noTimeoutTool: true })]) {
+    assert.equal(run.status, 0, run.output);
+    assert.match(run.output, /finished/);
+    assert.deepEqual([run.apt, run.commands], [[], []]);
+  }
+});
+
+test("a profile that appears while the installer's commands run is not replaced or edited", { skip: process.platform !== "linux" }, () => {
+  const administrators = "profile mine flags=(attach_disconnected) {";
+  const run = sandboxStep({ answer: "y", bwrap: "blocked", profileAppears: administrators });
   assert.equal(run.status, 0, run.output);
-  assert.match(run.output, /finished/);
-  assert.deepEqual([run.apt, run.commands], [[], []]);
+  assert.equal(run.profile, `${administrators}\n`);
+  assert.equal(run.commands.at(-1), "apparmor_parser -r PROFILE", "it is loaded as it is");
+  assert.match(run.output, /good: Bubblewrap can create sandboxes now[\s\S]*finished/);
 });
 
 test("installer loads a profile that is already there without replacing it", { skip: process.platform !== "linux" }, () => {
