@@ -93,6 +93,7 @@ describe("Nexus's own Git calls run nothing a sandboxed command planted beside t
     assert.equal(getGitInfo(repo).isRepo, true);
     git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
     assert.equal(getGitInfo(repo).isRepo, true, "git-lfs's own settings are not a planted program");
+    fs.writeFileSync(path.join(repo, "file"), "one\n"); // something for a commit to stage
     const refused: Array<[string, string]> = [
       ["filter.planted.clean", "touch escaped; cat"],
       ["core.hooksPath", "git-lfs filter-process"], // an LFS value under another key is a directory a command can fill
@@ -104,6 +105,9 @@ describe("Nexus's own Git calls run nothing a sandboxed command planted beside t
     for (const [key, value] of refused) {
       git(repo, "config", key, value);
       assert.match(getGitInfo(repo).refusal ?? "", /created during this session and .* names a program/, key);
+      if (key.startsWith("hook.")) git(repo, "config", "hook.planted.event", "pre-commit");
+      assert.equal(commitChanges(repo, "x").success, false, key);
+      assert.equal(fs.existsSync(path.join(repo, "escaped")), false, key);
       git(repo, "config", "--unset", key);
     }
     git(repo, "config", "submodule.lib.update", "rebase");
