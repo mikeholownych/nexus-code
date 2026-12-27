@@ -20,14 +20,33 @@ const files = process.argv.length > 2
   ? process.argv.slice(2)
   : listCliTestFiles(cli);
 
+// Node reports a missing file and then the run waits for the watchdog, so refuse it before anything starts.
+const missing = files.filter((file) => !fs.existsSync(path.resolve(cli, file)));
+if (missing.length) {
+  console.error(`no such test file: ${missing.join(", ")}`);
+  fs.rmSync(home, { recursive: true, force: true });
+  process.exit(2);
+}
+// Tests make directories under the temp directory and do not all remove them. Each run gets its own, removed at the
+// end. The name is short because socket paths made below it have a length limit. The dot keeps the secret detector from
+// reading a fixture's path, two random names long, as a credential: a background job refuses to start under such a path.
+const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nxt."));
+// mkdtemp makes it owner-only. The dedicated evaluator account reaches its staged runtime through it, so others may
+// pass through, without listing it.
+fs.chmodSync(temp, 0o711);
+
 const env = {
   ...process.env,
   HOME: home,
+  TMPDIR: temp,
   XDG_CONFIG_HOME: path.join(home, ".config"),
   XDG_DATA_HOME: path.join(home, ".local", "share"),
   XDG_STATE_HOME: path.join(home, ".local", "state"),
   XDG_CACHE_HOME: path.join(home, ".cache"),
   NEXUS_TEST_REAL_HOME: realHome,
+  // The host's system Git configuration (a Git LFS filter, on hosted runners) changes what Nexus will do in a
+  // repository. Leaving it out makes CI and a developer's machine run the same path.
+  GIT_CONFIG_NOSYSTEM: "1",
 };
 // This process writes the durations file. A test that starts a nested runner must not inherit the path and write over it.
 delete env.NEXUS_TEST_DURATIONS_OUT;
@@ -44,7 +63,30 @@ function killGroup(child) {
   try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
 }
 
-function cleanupHome() {
+/** Gives this user full access to every directory below `dir`, so what a test left read-only can be removed. */
+function unlockDirectories(dir) {
+  fs.chmodSync(dir, 0o700);
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) unlockDirectories(path.join(dir, entry.name));
+  }
+}
+
+/** Removes the run's temp directory. What cannot be removed is named, and never changes the result of the tests. */
+function removeTemp() {
+  try {
+    fs.rmSync(temp, { recursive: true, force: true });
+  } catch {
+    try {
+      unlockDirectories(temp);
+      fs.rmSync(temp, { recursive: true, force: true });
+    } catch (error) {
+      console.error(`test temp directory not removed: ${temp} (${error.code ?? error.message})`);
+    }
+  }
+}
+
+function cleanup() {
+  removeTemp();
   if (process.env.NEXUS_KEEP_TEST_HOME === "1") console.error(`test home kept at ${home}`);
   else fs.rmSync(home, { recursive: true, force: true });
 }
@@ -52,7 +94,7 @@ function cleanupHome() {
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.on(signal, () => {
     if (current) killGroup(current);
-    cleanupHome();
+    cleanup();
     process.exit(1);
   });
 }
@@ -115,7 +157,7 @@ if (process.env.NEXUS_TEST_DURATIONS_OUT) {
   fs.writeFileSync(out, `${JSON.stringify(measured, null, 2)}\n`);
   console.error(`[test-durations] wrote ${Object.keys(measured).length} measured files to ${out}`);
 }
-cleanupHome();
+cleanup();
 const bad = failures > 0 || timedOut.length > 0 || crashed;
 if (timedOut.length || crashed) console.error(`\ntimed out: ${timedOut.join(", ") || "none"}${crashed ? "; the test driver exited without a result" : ""}; tests (completed segments): ${tests}, fail: ${failures}`);
 process.exit(bad ? 1 : 0);

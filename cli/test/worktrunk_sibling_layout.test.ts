@@ -9,7 +9,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { verifyCheckout } from "../src/core/checkout_trust.js";
+import { replacedWorktreeReason, verifyCheckout } from "../src/core/checkout_trust.js";
 import { getGitInfo } from "../src/git.js";
 
 function git(cwd: string, ...args: string[]): string {
@@ -41,4 +41,28 @@ test("a sibling-layout worktree with a replaced .git is refused without the repo
     assert.equal(getGitInfo(sibling).isRepo, false);
     assert.equal(fs.existsSync(marker), false, "a planted configuration command ran on the host");
   } finally { fs.rmSync(root, { recursive: true, force: true }); }
+});
+
+test("the sibling lookup needs no listing of the parent directory and covers every dotted prefix", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-wtsibling-")));
+  const parent = path.join(root, "parent");
+  try {
+    // Only the registry is needed: the lookup reads `<main>/.git/worktrees/<name>/gitdir`.
+    const register = (main: string, worktree: string) => {
+      const entry = path.join(parent, main, ".git", "worktrees", "w");
+      fs.mkdirSync(entry, { recursive: true });
+      fs.mkdirSync(path.join(worktree, ".git"), { recursive: true });
+      fs.writeFileSync(path.join(entry, "gitdir"), path.join(worktree, ".git") + "\n");
+    };
+    register("proj.v1", path.join(parent, "proj.v1.feat.two"));
+    register("plain", path.join(parent, "plain.feat"));
+    // Search permission without read permission: the names in the parent cannot be listed, but each can be opened.
+    fs.chmodSync(parent, 0o311);
+    assert.match(String(replacedWorktreeReason(path.join(parent, "proj.v1.feat.two"))), /registered in .*proj\.v1 whose \.git file was replaced/);
+    assert.match(String(replacedWorktreeReason(path.join(parent, "plain.feat"))), /registered in .*plain whose \.git file was replaced/);
+    assert.equal(replacedWorktreeReason(path.join(parent, "..dotted.name")), undefined);
+  } finally {
+    fs.chmodSync(parent, 0o755);
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });

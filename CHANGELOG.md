@@ -28,6 +28,11 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 - Fixed: approvals of event triggers had the same problem, so a revoked trigger could stay approved.
 - Changed: a trusted-workspaces list that cannot be read is no longer replaced by the next `nexus trust`, which erased every other entry. `nexus trust` reports the problem and exits 1; the file is kept and nothing in it is trusted.
 
+### Stopping a quiet reply
+
+- Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
+- Fixed: a background job could leave a verification check running for a moment after the job had ended, and that check could still write to the state directory. It now stops with the process that started it.
+
 ## [Unreleased]
 
 Work for v1.4.1 lands on `release/v1.4.1`. It is unreleased. [X-1](docs/evidence/v1.4.1/X1.md) passed on source commit `7fa0b60e5`. [S-2](docs/evidence/v1.4.1/S2_NETWORK.md) remains partial and installed checks are pending. See [`docs/v1.4.1/PLAN.md`](docs/v1.4.1/PLAN.md).
