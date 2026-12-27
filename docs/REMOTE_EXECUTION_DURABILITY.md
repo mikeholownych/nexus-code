@@ -237,3 +237,40 @@ owned PID. The local XERJ service remained responsive to its HTTP health
 probe. The reference was inspected directly at the revision above as the
 documented fallback. Earlier XERJ lexical searches and separately inspected
 revisions are recorded in the reference coding section.
+
+## Qualification evidence
+
+The merged source revision `56bcd3f4e239f7c426b42830355f7ee92f219ade`
+includes release head `1fe38b52fb82b18241ee0aa780369d265d822fc6`.
+The [hosted run](https://github.com/mikeholownych/nexus-code/actions/runs/52177599785)
+completed successfully at that source revision. Both Node test matrices,
+Linux x86_64, macOS arm64, diff coverage, TypeScript and security checks
+succeeded. The retry jobs were skipped because the primary macOS job passed.
+This is source qualification, and establishes no installed or live worker gate.
+
+With isolated HOME and XDG directories, an isolated Cargo target, and matching
+built binaries, `make build`, `make lint`, `make security-scan`,
+`make audit` and `make sbom` all exited 0 on the merged source.
+The audit reported zero vulnerabilities and the CycloneDX document validated.
+
+The focused Node 24 run passed 245 tests without skips. The equivalent Node 22
+run reported 229 passes and 16 cancellations following a pending promise in
+the semantic-conflict suite. Running
+`node --import tsx --test test/operation_semantic_conflict.test.ts`
+separately on Node 22 passed all 17 tests. Earlier focused runs on the prior
+source revision passed 127 tests on each Node version without skips.
+
+The local `make test-ci` attempt at
+`449d3eeb0d86d5fbee07f6fc436feaa8d00d6e61` reached its 5400-second
+limit. Its Rust tests passed, and the CLI run reported failures in the progress
+stress test, TUI launch check, pinned evaluator configuration and npm sandbox
+inspection. This run is incomplete and is not a local full-suite pass.
+After merging the release changes, matching installed binaries and a publicly
+traversable temporary copy of the trusted Node/npm runtime were used without
+changing sandbox policy. The following separate runs passed without skips.
+
+- `node --import tsx --test test/code_evaluators.test.ts test/doctor.test.ts test/readonly_command_paths.test.ts` passed 138 tests on Node 24.
+- `node --import tsx --test --test-name-pattern='a progressing objective runs beyond 300 steps' test/compaction_continuity.test.ts` passed the selected stress test on Node 24 in approximately 626 seconds.
+
+The hosted source run supplies the full-suite and cross-platform evidence.
+No local macOS execution or live inference was performed.
