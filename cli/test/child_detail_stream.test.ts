@@ -1,6 +1,7 @@
 import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import { ChildDetailStream, CHILD_DETAIL_MAX_BYTES, CHILD_DETAIL_MAX_EVENTS } from "../src/core/child_detail_stream.js";
 import { parseCommand } from "../src/protocol.js";
 import { AutonomousAgent } from "../src/agent.js";
@@ -63,8 +64,17 @@ test("DX3 never restarts an active child's sequence when the journal is full", (
   assert.ok(stream.append(b, "status", "running"));
   assert.equal(stream.snapshot({ ...a, child: "0" }), undefined);
 });
-test("DX3 forwards actual child tool activity under the parent dispatch", { timeout: 30_000 }, async () => {
+for (const followed of [true, false]) test(followed
+  ? "DX3 forwards actual child tool activity under the parent dispatch"
+  : "DX3 does not inspect the receipt gate of a child that nobody follows", { timeout: 30_000 }, async (t) => {
   const repo = makeRepo({ "notes.txt": "A note.\n" });
+  let probes = 0;
+  const spawn = (ChildProcess.prototype as any).spawn;
+  t.mock.method(ChildProcess.prototype as any, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
+    // By checkout: a probe that the test before this one queued can still start here.
+    if (options.args?.some(arg => arg.includes("gate_probe")) && options.args.includes(repo)) probes++;
+    return spawn.call(this, options);
+  });
   const gateway = await startGateway((_n, request) => {
     const messages = request.messages ?? [];
     const child = messages.some((m: any) => String(m.content ?? "").includes("[Subagent Objective]"));
@@ -84,11 +94,13 @@ test("DX3 forwards actual child tool activity under the parent dispatch", { time
   const details: Array<{ dispatch: number; kind: string; text: string }> = [];
   agent.setObserver({
     onToolStart: e => { if (e.tool === "spawn_subagent") starts.push(e.dispatch); },
-    onChildDetail: e => details.push(e),
+    ...(followed ? { onChildDetail: (e: { dispatch: number; kind: string; text: string }) => { details.push(e); } } : {}),
   });
   try {
     await agent.runTurn("Inspect the note with a delegate.");
     assert.equal(starts.length, 1);
+    assert.equal(probes > 0, followed);
+    if (!followed) return;
     assert.ok(details.every(e => e.dispatch === starts[0]));
     assert.ok(details.some(e => e.kind === "inputs"));
     assert.ok(details.some(e => e.kind === "rules"));

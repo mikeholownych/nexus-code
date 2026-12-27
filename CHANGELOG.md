@@ -18,7 +18,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ### First run on Linux
 
-- A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints steps to fix it, with commands where they are known. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer offers to install a missing Bubblewrap: it asks first, and only prints the command in CI or without a terminal. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).
+- A session that cannot start without a sandbox now says why (Bubblewrap missing, or blocked by AppArmor or the system) and prints steps to fix it, with commands where they are known. It still refuses to start; nothing runs unconfined unless `--sandbox none` is passed. `nexus doctor` gives the same steps, and the installer offers to install a missing Bubblewrap: it asks first, and only prints the command in CI or without a terminal. When AppArmor blocks Bubblewrap, as it does by default on Ubuntu 24.04, the installer offers the fix the same way: it shows the commands that load Ubuntu's own profile for `bwrap` and runs them only after a yes. See [Linux setup](docs/SANDBOX_PROFILES.md#linux-setup).
 - Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
 - Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
 
@@ -37,6 +37,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 - Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
 - Fixed: a background job could leave a verification check running for a moment after the job had ended, and that check could still write to the state directory. It now stops with the process that started it.
+- Fixed: batch and goal runs, and helpers started where nothing shows their details, no longer start a verification check after every tool call. Nobody read the result, and the last check could delay the exit.
 
 ## [v1.4.1] - 2026-12-15
 

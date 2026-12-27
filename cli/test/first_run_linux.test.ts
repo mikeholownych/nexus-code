@@ -23,7 +23,16 @@ test("each way Bubblewrap can be unusable gets its own cause and fix", () => {
   const apparmor = bubblewrapHelp({ ...working, apparmorRestricted: true, usernsError: "bwrap: setting up uid map: Permission denied" });
   assert.match(apparmor.problem, /AppArmor.*setting up uid map/);
   assert.match(apparmor.steps.join("\n"), /bwrap-userns-restrict/);
+  assert.equal(apparmor.steps[0], "sudo apt-get update &&", "stale package lists would fail or install an old profile");
+  assert.ok(apparmor.steps.slice(0, -1).every((step) => step.endsWith(" &&")), "pasted commands stop at the first failure");
   assert.doesNotMatch(apparmor.steps.join("\n"), /sysctl/, "the fix is for bwrap only, not the whole system");
+
+  const present = bubblewrapHelp({ ...working, apparmorRestricted: true, apparmorProfile: true, usernsError: "bwrap: setting up uid map: Permission denied" });
+  assert.deepEqual(present.steps, ["sudo apparmor_parser -r /etc/apparmor.d/bwrap-userns-restrict"], "an existing profile is loaded, not replaced");
+
+  const withoutApt = bubblewrapHelp({ ...working, apparmorRestricted: true, osRelease: "ID=arch\n", usernsError: "bwrap: setting up uid map: Permission denied" });
+  assert.match(withoutApt.steps.join("\n"), /AppArmor profile/);
+  assert.doesNotMatch(withoutApt.steps.join("\n"), /apt-get/, "no commands this host does not have");
 
   const timeout = bubblewrapHelp({ ...working, apparmorRestricted: true, usernsError: "spawnSync /usr/bin/bwrap ETIMEDOUT" });
   assert.match(timeout.problem, /ETIMEDOUT/);
