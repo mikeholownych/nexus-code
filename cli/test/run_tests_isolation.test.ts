@@ -33,6 +33,40 @@ test("temp directories a test leaves behind are removed with the run", (t) => {
   assert.equal(fs.existsSync(fs.readFileSync(marker, "utf8")), false);
 });
 
+// The dedicated evaluator account reaches its staged runtime through this directory.
+test("another account can pass through the run's temp directory, but not list it", { skip: process.platform === "win32" }, () => {
+  assert.equal(fs.statSync(os.tmpdir()).mode & 0o011, 0o011);
+  assert.equal(fs.statSync(os.tmpdir()).mode & 0o044, 0);
+});
+
+// Tests of permission failures leave directories that refuse removal until the owner's bits are restored.
+test("directories a test left without owner permissions are still removed", { skip: process.platform === "win32" }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-runner-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(root, "package.json"), JSON.stringify({ type: "module" }));
+  const marker = path.join(root, "left-behind");
+  const fixture = path.join(root, "locks.test.ts");
+  fs.writeFileSync(fixture, `
+    import { test } from "node:test";
+    import fs from "node:fs";
+    import os from "node:os";
+    import path from "node:path";
+    test("leaves a locked directory", () => {
+      const top = fs.mkdtempSync(path.join(os.tmpdir(), "locked-"));
+      for (const mode of [0o600, 0o000, 0o500]) {
+        const dir = path.join(top, "m" + mode.toString(8));
+        fs.mkdirSync(path.join(dir, "nested"), { recursive: true });
+        fs.writeFileSync(path.join(dir, "nested", "file"), "x");
+        fs.chmodSync(dir, mode);
+      }
+      fs.writeFileSync(${JSON.stringify(marker)}, top);
+    });
+  `);
+  const result = run(fixture);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.equal(fs.existsSync(fs.readFileSync(marker, "utf8")), false);
+});
+
 test("a test file that does not exist is refused by name, not waited for", () => {
   const result = run("test/no_such_file.test.ts", { NEXUS_TEST_FILE_TIMEOUT_SECS: "120" });
   assert.equal(result.status, 2, result.stdout + result.stderr);

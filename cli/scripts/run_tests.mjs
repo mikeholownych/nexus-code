@@ -30,6 +30,9 @@ if (missing.length) {
 // Tests make directories under the temp directory and do not all remove them. Each run gets its own, removed at the
 // end. The name is short because socket paths made below it have a length limit.
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nxt-"));
+// mkdtemp makes it owner-only. The dedicated evaluator account reaches its staged runtime through it, so others may
+// pass through, without listing it.
+fs.chmodSync(temp, 0o711);
 
 const env = {
   ...process.env,
@@ -56,7 +59,19 @@ function killGroup(child) {
   try { process.kill(-child.pid, "SIGKILL"); } catch { try { child.kill("SIGKILL"); } catch {} }
 }
 
+// Tests of permission failures leave directories that refuse removal until the owner's bits are restored. Only our own
+// are changed: another account's leftovers make the removal fail, by name. Symlinks are not followed.
+function restoreOwnerAccess(directory) {
+  const stat = fs.lstatSync(directory);
+  if (!stat.isDirectory()) return;
+  if (stat.uid === process.getuid?.() && (stat.mode & 0o700) !== 0o700) fs.chmodSync(directory, stat.mode | 0o700);
+  for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+    if (entry.isDirectory()) restoreOwnerAccess(path.join(directory, entry.name));
+  }
+}
+
 function cleanup() {
+  restoreOwnerAccess(temp);
   fs.rmSync(temp, { recursive: true, force: true });
   if (process.env.NEXUS_KEEP_TEST_HOME === "1") console.error(`test home kept at ${home}`);
   else fs.rmSync(home, { recursive: true, force: true });
