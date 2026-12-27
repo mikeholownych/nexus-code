@@ -99,6 +99,21 @@ See [MANAGED_POLICY.md](MANAGED_POLICY.md) for the keys and the refusal text.
 
 `nexus verify --sandbox` confines verification processes and accepts only `auto`, `bwrap`, `docker` or `none`. A profile there is a usage error (`--sandbox takes auto, bwrap, docker or none`). Verification keeps its own defaults and its own `--sandbox-network` rule (decision D-SB1-5).
 
+## Git settings and hooks
+
+Git runs programs that its configuration and hooks name, and Nexus runs Git on your behalf outside the sandbox. So a sandboxed command cannot change them:
+
+- `.git/config`, `.git/config.worktree`, `.git/hooks`, files the configuration includes from inside the workspace, and the same files of submodules and linked worktrees are read-only. Everything else in `.git` stays writable: commits, branches, merges and stashes work.
+- `git config`, `git remote add`, `git submodule add` and setting an upstream branch fail. The command's result carries a `sandbox_note` with the reason. Make the change in your own terminal; the next command sees it. For one command, `git -c name=value` works.
+- A command does not start when the lock cannot be made: `.git/hooks` is a symbolic link, or the configuration includes a file inside the workspace that does not exist.
+- Nexus's own Git calls refuse a repository whose configuration was redirected, a submodule whose own settings name a program, and, for a repository made during the session, any hook or setting that names a program. The settings Git LFS writes are accepted. The refusal names the file.
+
+Limits:
+
+- A command that is already running when you change a setting yourself is no longer held to the lock; the next command is.
+- A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
+- Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
+
 ## Residual holes
 
 What each profile does not protect against, as `nexus doctor` prints it. A sandbox here is a mount and network namespace, not a second account.
@@ -112,7 +127,7 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 **`:workspace` and `:network`**
 
 - broad host reads: `/` is bound read-only, so `/etc`, `/usr` and every other world-readable file outside `$HOME` can be read
-- the writable workspace includes `.git` (hooks, config) and ignored trees such as `node_modules`, which tools run later on the host may execute
+- the writable workspace includes the rest of `.git` (see [Git settings and hooks](#git-settings-and-hooks)) and ignored trees such as `node_modules`, which tools run later on the host may execute
 - toolchain directories under `$HOME` (`PATH` entries and the fixed list) are readable
 - under engine `auto` with no engine available the native worker runs unconfined, while commands are still refused
 

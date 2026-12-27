@@ -1,0 +1,136 @@
+import { afterEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { commitChanges, getGitInfo, trustedGitArgs, workspaceChangedPaths } from "../src/git.js";
+import { workspaceFingerprint } from "../src/loop.js";
+import { computeCandidateIdentitySync } from "../src/core/candidate.js";
+import { rememberRepositoryPresence } from "../src/core/checkout_trust.js";
+import { HunkStager } from "../src/stager.js";
+import { WorktreeManager } from "../src/worktree.js";
+
+const cleanup: string[] = [];
+afterEach(() => { while (cleanup.length) fs.rmSync(cleanup.pop()!, { recursive: true, force: true }); });
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+function init(dir: string): void {
+  git(path.dirname(dir), "init", "-q", "-b", "main", dir);
+  git(dir, "config", "user.name", "Fixture");
+  git(dir, "config", "user.email", "fixture@example.invalid");
+}
+function repository(): { base: string; repo: string; marker: string } {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-host-git-")));
+  cleanup.push(base);
+  const repo = path.join(base, "repo");
+  init(repo);
+  fs.writeFileSync(path.join(repo, "file"), "base\n");
+  git(repo, "add", "file");
+  git(repo, "commit", "-qm", "base");
+  fs.writeFileSync(path.join(repo, "file"), "changed\n");
+  return { base, repo, marker: path.join(base, "escaped") };
+}
+/** A repository inside the workspace, recorded in its index as a submodule, whose own filter names a program. */
+function plantSubmodule(repo: string, marker: string): void {
+  const sub = path.join(repo, "sub");
+  init(sub);
+  fs.writeFileSync(path.join(sub, ".gitattributes"), "* filter=planted\n");
+  fs.writeFileSync(path.join(sub, "x"), "one\n");
+  git(sub, "add", ".");
+  git(sub, "commit", "-qm", "sub");
+  git(repo, "add", "sub");
+  git(sub, "config", "filter.planted.clean", `touch '${marker}'; cat`);
+  const later = new Date(Date.now() + 5_000);
+  fs.writeFileSync(path.join(sub, "x"), "two\n");
+  fs.utimesSync(path.join(sub, "x"), later, later);
+}
+
+describe("Nexus's own Git calls run nothing a sandboxed command planted beside the locked settings", () => {
+  const calls: Array<[string, (repo: string) => unknown]> = [
+    ["status in the header", (repo) => { const info = getGitInfo(repo); assert.equal(info.isRepo, false); assert.match(info.refusal ?? "", /names a program/); }],
+    ["changed paths", (repo) => assert.throws(() => workspaceChangedPaths(repo), /names a program/)],
+    ["commit", (repo) => assert.equal(commitChanges(repo, "x").success, false)],
+    ["unstaged diff", (repo) => assert.equal(new HunkStager(repo).getUnstagedDiff(), "")],
+    ["loop fingerprint", (repo) => assert.equal(workspaceFingerprint(repo), undefined)],
+    ["candidate identity", (repo) => assert.throws(() => computeCandidateIdentitySync(repo), /names a program/)],
+  ];
+  for (const [name, call] of calls) {
+    test(`a submodule with a planted filter: ${name}`, () => {
+      const { repo, marker } = repository();
+      plantSubmodule(repo, marker);
+      call(repo);
+      assert.equal(fs.existsSync(marker), false, "the planted program must not run");
+    });
+  }
+
+  test("the planted filter does run when nothing checks (the test's own control)", () => {
+    const { repo, marker } = repository();
+    plantSubmodule(repo, marker);
+    git(repo, "status", "--porcelain");
+    assert.equal(fs.existsSync(marker), true);
+  });
+
+  test("a commondir file in the main Git directory is refused", () => {
+    const { repo, marker } = repository();
+    fs.cpSync(path.join(repo, ".git"), path.join(repo, "planted"), { recursive: true });
+    git(repo, "--git-dir=planted", "config", "filter.planted.clean", `touch '${marker}'; cat`);
+    fs.writeFileSync(path.join(repo, ".gitattributes"), "* filter=planted\n");
+    fs.writeFileSync(path.join(repo, ".git/commondir"), "../planted\n");
+    assert.match(getGitInfo(repo).refusal ?? "", /redirects the repository's configuration/);
+    assert.equal(fs.existsSync(marker), false);
+  });
+
+  test("a repository created during the session is used only while its settings name no program", () => {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-host-git-")));
+    cleanup.push(base);
+    const repo = path.join(base, "repo");
+    fs.mkdirSync(repo);
+    rememberRepositoryPresence(repo);
+    init(repo);
+    assert.equal(getGitInfo(repo).isRepo, true);
+    git(repo, "config", "filter.lfs.clean", "git-lfs clean -- %f");
+    assert.equal(getGitInfo(repo).isRepo, true, "git-lfs's own settings are not a planted program");
+    git(repo, "config", "filter.planted.clean", "touch escaped; cat");
+    assert.match(getGitInfo(repo).refusal ?? "", /created during this session and .* names a program/);
+  });
+});
+
+test("ordinary repositories and submodules keep working, with the operator's own settings", () => {
+  const { base, repo } = repository();
+  git(repo, "config", "filter.mine.clean", "cat");
+  assert.equal(getGitInfo(repo).dirtyCount, 1);
+  git(repo, "commit", "-qam", "changed");
+  git(base, "clone", "-q", "--bare", repo, "lib.git");
+  git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", path.join(base, "lib.git"), "libs/one");
+  const result = commitChanges(repo, "add a submodule");
+  assert.equal(result.success, true, result.error);
+  assert.equal(getGitInfo(repo).dirtyCount, 0);
+  fs.writeFileSync(path.join(repo, "libs/one/file"), "edited\n");
+  assert.equal(getGitInfo(repo).dirtyCount, 1, "an edited submodule still shows as changed");
+  assert.deepEqual(trustedGitArgs(repo), ["-c", "core.fsmonitor=false"]);
+});
+
+test("a hook in a repository created during the session does not run, for a commit or a new worktree", () => {
+  for (const hook of ["pre-commit", "post-checkout"]) {
+    const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-host-git-")));
+    cleanup.push(base);
+    const repo = path.join(base, "repo");
+    const marker = path.join(base, "escaped");
+    fs.mkdirSync(repo);
+    rememberRepositoryPresence(repo);
+    init(repo);
+    fs.writeFileSync(path.join(repo, "file"), "base\n");
+    git(repo, "add", "file");
+    git(repo, "commit", "-qm", "base");
+    fs.writeFileSync(path.join(repo, "file"), "changed\n");
+    fs.writeFileSync(path.join(repo, ".git/hooks", hook), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+    assert.equal(commitChanges(repo, "x").success, false, hook);
+    assert.throws(() => new WorktreeManager(repo).createWorktree("t1"), new RegExp(`created during this session and .*${hook}`));
+    assert.equal(fs.existsSync(marker), false, hook);
+    fs.rmSync(path.join(repo, ".git/hooks", hook));
+    assert.equal(new WorktreeManager(repo).createWorktree("t1").created, true);
+  }
+});

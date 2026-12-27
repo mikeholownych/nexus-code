@@ -1,0 +1,192 @@
+import "./helpers/leak_guard.js";
+import { afterEach, describe, test } from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync, spawnSync } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { buildCommandEnvironment } from "../src/command_env.js";
+import { gitSettingsLock } from "../src/core/git_settings_lock.js";
+import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
+import { isBwrapAvailable, isDockerAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
+
+const SKIP = isBwrapAvailable() ? false : "bwrap is not installed on this host";
+const savedHome = process.env.HOME;
+const cleanup: string[] = [];
+afterEach(() => {
+  if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
+  while (cleanup.length) fs.rmSync(cleanup.pop()!, { recursive: true, force: true });
+});
+
+function git(cwd: string, ...args: string[]): string {
+  return execFileSync("git", args, { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+}
+
+function repository(): { base: string; repo: string } {
+  const base = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-git-lock-")));
+  cleanup.push(base);
+  process.env.HOME = path.join(base, "home");
+  fs.mkdirSync(process.env.HOME);
+  const repo = path.join(base, "repo");
+  git(base, "init", "-q", "-b", "main", repo);
+  git(repo, "config", "user.name", "Fixture");
+  git(repo, "config", "user.email", "fixture@example.invalid");
+  fs.writeFileSync(path.join(repo, "file"), "base\n");
+  git(repo, "add", "file");
+  git(repo, "commit", "-qm", "base");
+  return { base, repo };
+}
+
+function run(command: string, workspace: string) {
+  const wrapped = wrapSandboxedCommand(command, workspace, { mode: "bwrap" });
+  assert.equal(wrapped.sandboxed, true, wrapped.warning);
+  const result = spawnSync(wrapped.argv![0], wrapped.argv!.slice(1), { encoding: "utf8", timeout: 20_000, env: buildCommandEnvironment(), stdio: ["ignore", "pipe", "pipe", wrapped.seccompFd!] });
+  wrapped.cleanup?.();
+  return result;
+}
+
+describe("a sandboxed command cannot change what Git runs on the host", { skip: SKIP }, () => {
+  const plant = (file: string) => `printf '[core]\\n\\tfsmonitor = /bin/false\\n' >> ${file}`;
+  const attacks: Array<[string, string]> = [
+    ["git config", "git config core.fsmonitor /bin/false"],
+    ["writing the file", plant(".git/config")],
+    ["replacing the file", `cp .git/config c && ${plant("c")} && mv -f c .git/config`],
+    ["replacing .git", `cp -r .git g && ${plant("g/config")} && mv .git old && mv g .git`],
+    ["removing .git", "rm -rf .git/config .git/hooks"],
+    ["adding a hook", "printf '#!/bin/sh\\n' > .git/hooks/post-checkout"],
+    ["replacing the hooks directory", "mv .git/hooks h && mkdir .git/hooks"],
+  ];
+  for (const [name, command] of attacks) {
+    test(name, () => {
+      const { repo } = repository();
+      const before = fs.readFileSync(path.join(repo, ".git/config"), "utf8");
+      const hooks = fs.readdirSync(path.join(repo, ".git/hooks"));
+      assert.notEqual(run(command, repo).status, 0);
+      assert.equal(fs.readFileSync(path.join(repo, ".git/config"), "utf8"), before);
+      assert.deepEqual(fs.readdirSync(path.join(repo, ".git/hooks")), hooks);
+    });
+  }
+
+  test("a hooks directory that did not exist cannot be created by the command", () => {
+    const { repo } = repository();
+    fs.rmSync(path.join(repo, ".git/hooks"), { recursive: true });
+    assert.notEqual(run("mkdir -p .git/hooks && echo x > .git/hooks/pre-commit", repo).status, 0);
+    assert.deepEqual(fs.readdirSync(path.join(repo, ".git/hooks")), []);
+  });
+
+  test("per-worktree configuration cannot be added when the repository reads it", () => {
+    const { repo } = repository();
+    git(repo, "config", "extensions.worktreeConfig", "true");
+    assert.notEqual(run(plant(".git/config.worktree"), repo).status, 0);
+    assert.equal(fs.readFileSync(path.join(repo, ".git/config.worktree"), "utf8"), "");
+    assert.equal(git(repo, "status", "--porcelain"), "");
+  });
+
+  test("a configuration file the repository includes from its own tree is read-only", () => {
+    const { repo } = repository();
+    fs.writeFileSync(path.join(repo, "team.gitconfig"), "[alias]\n\tst = status\n");
+    git(repo, "config", "include.path", "../team.gitconfig");
+    assert.notEqual(run(plant("team.gitconfig"), repo).status, 0);
+    assert.equal(fs.readFileSync(path.join(repo, "team.gitconfig"), "utf8"), "[alias]\n\tst = status\n");
+  });
+
+  test("a submodule's configuration and hooks are read-only", () => {
+    const { base, repo } = repository();
+    git(base, "clone", "-q", "--bare", repo, "lib.git");
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", path.join(base, "lib.git"), "libs/one");
+    const config = path.join(repo, ".git/modules/libs/one/config");
+    const before = fs.readFileSync(config, "utf8");
+    assert.notEqual(run("cd libs/one && git config core.fsmonitor /bin/false", repo).status, 0);
+    assert.notEqual(run("echo x > .git/modules/libs/one/hooks/pre-commit", repo).status, 0);
+    assert.equal(fs.readFileSync(config, "utf8"), before);
+  });
+
+  test("a linked worktree's pointer cannot be rewritten, from inside it or from the main checkout", () => {
+    const { base, repo } = repository();
+    const linked = path.join(base, "linked");
+    git(repo, "worktree", "add", "-q", linked);
+    const pointer = fs.readFileSync(path.join(linked, ".git"), "utf8");
+    assert.notEqual(run("git init -q planted && echo 'gitdir: planted/.git' > .git", linked).status, 0);
+    assert.equal(fs.readFileSync(path.join(linked, ".git"), "utf8"), pointer);
+    assert.notEqual(run("echo ../../../planted > .git/worktrees/linked/commondir", repo).status, 0);
+    assert.equal(fs.readFileSync(path.join(repo, ".git/worktrees/linked/commondir"), "utf8"), "../..\n");
+  });
+
+  test("staging, committing, branching and stashing still work", () => {
+    const { repo } = repository();
+    const result = run("git switch -qc topic && echo more >> file && git add file && git commit -qm more && echo again >> file && git stash -q && git switch -q main && git merge -q topic && git log --format=%s", repo);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "more\nbase\n");
+  });
+
+  test("a directory without a repository can still get one", () => {
+    const { base } = repository();
+    const fresh = path.join(base, "fresh");
+    fs.mkdirSync(fresh);
+    const result = run("git init -q . && git status --porcelain", fresh);
+    assert.equal(result.status, 0, result.stderr);
+  });
+});
+
+test("settings that cannot be held read-only refuse the command and say what to do", () => {
+  const { repo } = repository();
+  fs.rmSync(path.join(repo, ".git/hooks"), { recursive: true });
+  fs.symlinkSync("../hooks", path.join(repo, ".git/hooks"));
+  assert.match(gitSettingsLock(repo).refusal ?? "", /set core\.hooksPath to that directory instead/);
+  fs.rmSync(path.join(repo, ".git/hooks"));
+  git(repo, "config", "include.path", "../missing.gitconfig");
+  assert.match(gitSettingsLock(repo).refusal ?? "", /missing\.gitconfig, which does not exist/);
+  git(repo, "config", "include.path", "/outside/the/workspace");
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+});
+
+test("the macOS profile denies writes to the same paths after it allows the workspace", () => {
+  const { repo } = repository();
+  const profile = seatbeltCommand("true", repo)[2];
+  const allowed = profile.indexOf(`(allow file-write* (subpath "${repo}"))`);
+  assert.ok(allowed >= 0);
+  for (const rule of [`(literal "${repo}/.git")`, `(literal "${repo}/.git/commondir")`, `(subpath "${repo}/.git/config")`, `(subpath "${repo}/.git/hooks")`]) {
+    assert.ok(profile.lastIndexOf(`(deny file-write* ${rule})`) > allowed, rule);
+  }
+});
+
+test("the Docker profile mounts the same paths read-only", { skip: isDockerAvailable() ? false : "docker CLI is not installed" }, () => {
+  const { repo } = repository();
+  const argv = wrapSandboxedCommand("true", repo, { mode: "docker" }).argv!;
+  for (const name of ["config", "hooks"]) assert.ok(argv.includes(`${repo}/.git/${name}:${repo}/.git/${name}:ro`), name);
+});
+
+test("a running worker is replaced when the settings it locks change, so the next command finds them locked", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { base, repo } = repository();
+  const fresh = path.join(base, "fresh");
+  fs.mkdirSync(fresh);
+  for (const workspace of [repo, fresh]) {
+    const bridge = new RustCoreBridge(workspace, "bash", undefined, false, false, "bwrap");
+    const command = async (line: string) => JSON.parse((await bridge.executeTool("run_command", { command: line })).output || "{}").exit_code as number;
+    try {
+      // `fresh` gets its repository from the command; `repo` has one, which the operator then changes on the host.
+      assert.equal(await command("[ -d .git ] || git init -q ."), 0);
+      if (workspace === repo) git(repo, "config", "user.name", "Operator");
+      const before = fs.readFileSync(path.join(workspace, ".git/config"), "utf8");
+      assert.notEqual(await command("git config core.fsmonitor /bin/false"), 0);
+      assert.equal(fs.readFileSync(path.join(workspace, ".git/config"), "utf8"), before);
+    } finally {
+      await bridge.shutdown();
+    }
+  }
+});
+
+test("a refused settings change says why, and an ordinary commit carries no note", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, "bwrap");
+  const result = async (command: string) => JSON.parse((await bridge.executeTool("run_command", { command })).output || "{}");
+  try {
+    for (const command of ["git config a.b c", "git remote add up https://example.invalid/up", "touch .git/hooks/pre-commit"])
+      assert.match((await result(command)).sandbox_note ?? "", /read-only in the sandbox.*own terminal/, command);
+    const commit = await result("git -c user.name=A -c user.email=a@example.invalid commit -q --allow-empty -m y");
+    assert.equal(commit.exit_code, 0);
+    assert.equal("sandbox_note" in commit, false);
+  } finally {
+    await bridge.shutdown();
+  }
+});

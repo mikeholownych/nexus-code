@@ -8,6 +8,7 @@ import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFla
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
 import { recordBubblewrapProbeError, sandboxHelp, sandboxRefusalText } from "./sandbox_guidance.js";
+import { gitSettingsLock } from "./core/git_settings_lock.js";
 import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
 import { fileURLToPath } from "node:url";
 
@@ -539,6 +540,15 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
   }
   for (const dir of state.pins) {
     deny.push(`(deny file-write* (subpath ${quoteProfilePath(dir)}))`);
+  }
+  if (!options.readOnlyHost) {
+    const settings = gitSettingsLock(absWorkspace);
+    if (settings.refusal) throw new Error(settings.refusal);
+    // Rules name paths: a directory above a locked file must not be replaced by one that brings its own.
+    for (const dir of settings.pins) deny.push(`(deny file-write* (literal ${quoteProfilePath(dir)}))`);
+    // Git never creates this file in a main repository; it would redirect the configuration.
+    deny.push(`(deny file-write* (literal ${quoteProfilePath(path.join(absWorkspace, ".git", "commondir"))}))`);
+    for (const locked of settings.readOnly) deny.push(`(deny file-write* (subpath ${quoteProfilePath(locked)}))`);
   }
   if (!options.readOnlyHost) {
     allow.push(`(allow file-write* (subpath ${quoteProfilePath(absWorkspace)}))`);
@@ -1316,6 +1326,8 @@ export function wrapSandboxedCommand(
   }
   const state = stateRootPlan(absWorkspace);
   if (state.refusal) return refuseStateRoot(cmd, state.refusal);
+  const gitSettings = options.readOnlyHost ? { readOnly: [], pins: [] } : gitSettingsLock(absWorkspace);
+  if (gitSettings.refusal) return refuseStateRoot(cmd, gitSettings.refusal);
   if (mode === "seatbelt" || (mode === "auto" && process.platform === "darwin" && seatbeltAvailable())) {
     if (networkRequested) {
       const reason = "Proxy-only network access is currently available only with Bubblewrap; Seatbelt network opt-in is refused.";
@@ -1484,6 +1496,8 @@ export function wrapSandboxedCommand(
       bwrapArgs.push("--bind", absWorkspace, absWorkspace);
       // The state root's ancestors inside the workspace become mount points: they cannot be renamed away and replaced.
       for (const dir of state.pins) bwrapArgs.push("--bind", dir, dir);
+      for (const dir of gitSettings.pins) bwrapArgs.push("--bind", dir, dir);
+      for (const locked of gitSettings.readOnly) bwrapArgs.push("--ro-bind", locked, locked);
       // The workspace bind above would re-expose credential paths when the workspace is, or contains, $HOME.
       const overlays = sandboxWorkspaceOverlays(absWorkspace);
       for (const dir of overlays.dirs) bwrapArgs.push("--tmpfs", dir);
@@ -1643,6 +1657,8 @@ export function wrapSandboxedCommand(
     dockerArgs.push("-v", `${absWorkspace}:${absWorkspace}`);
     // Ancestors of the state root inside the workspace are nested bind mounts, so they cannot be renamed or removed.
     for (const dir of state.pins) dockerArgs.push("-v", `${dir}:${dir}`);
+    for (const dir of gitSettings.pins) dockerArgs.push("-v", `${dir}:${dir}`);
+    for (const locked of gitSettings.readOnly) dockerArgs.push("-v", `${locked}:${locked}:ro`);
     // When the workspace is HOME or above it, the bind would bring credential paths back (same hole as bwrap's
     // workspace bind, see sandboxWorkspaceOverlays). Docker mounts by destination depth, so these nested mounts sit
     // on top of the workspace mount. The docker socket and /run/user cannot lie inside a workspace bind, so they
