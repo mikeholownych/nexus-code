@@ -45,7 +45,10 @@ export function readPlainFile(file: string, maxBytes: number): Buffer | undefine
     try {
       const opened = fs.fstatSync(fd);
       if (!opened.isFile() || opened.size > maxBytes) return undefined;
-      return fs.readFileSync(fd);
+      const bytes = Buffer.allocUnsafe(opened.size + 1); // one more than expected: filling it means the file is growing
+      let length = 0;
+      for (let read = -1; read !== 0 && length < bytes.length; length += read) read = fs.readSync(fd, bytes, length, bytes.length - length, null);
+      return length > opened.size ? undefined : bytes.subarray(0, length);
     } finally { fs.closeSync(fd); }
   } catch { return undefined; }
 }

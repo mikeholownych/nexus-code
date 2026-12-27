@@ -116,7 +116,7 @@ Limits:
 - A command that is already running when you change a setting yourself is no longer held to the lock; the next command is.
 - A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
 - Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
-- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from the other directories. Other programs that Nexus or your own shell starts by name can still come from the workspace.
+- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`. Other programs that Nexus or your own shell starts by name can still come from the workspace.
 
 ## Residual holes
 

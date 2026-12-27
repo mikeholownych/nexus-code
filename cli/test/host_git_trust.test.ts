@@ -1,13 +1,14 @@
-import { afterEach, describe, test } from "node:test";
+import { afterEach, describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import path from "node:path";
 import { commitChanges, getGitInfo, trustedGitArgs, workspaceChangedPaths } from "../src/git.js";
 import { workspaceFingerprint } from "../src/loop.js";
 import { computeCandidateIdentitySync } from "../src/core/candidate.js";
-import { rememberRepositoryPresence } from "../src/core/checkout_trust.js";
+import { readPlainFile, rememberRepositoryPresence } from "../src/core/checkout_trust.js";
 import { HunkStager } from "../src/stager.js";
 import { WorktreeManager } from "../src/worktree.js";
 
@@ -127,6 +128,28 @@ describe("Nexus's own Git calls run nothing a sandboxed command planted beside t
       assert.match(getGitInfo(repo).refusal ?? "", /is not a plain file/, name);
     }
   });
+});
+
+test("a file that grows after its size was checked is refused, not read to its end", () => {
+  const { base } = repository();
+  const file = path.join(base, "index");
+  fs.writeFileSync(file, "12345678");
+  assert.equal(readPlainFile(file, 8)?.toString(), "12345678");
+  assert.equal(readPlainFile(file, 7), undefined);
+  const fstat = fs.fstatSync;
+  mock.method(fs, "fstatSync", (fd: number) => {
+    const stat = fstat(fd);
+    fs.appendFileSync(file, "9".repeat(1000));
+    return stat;
+  });
+  syncBuiltinESMExports();
+  try {
+    assert.equal(readPlainFile(file, 8), undefined);
+  } finally {
+    mock.restoreAll();
+    syncBuiltinESMExports();
+  }
+  assert.equal(fs.statSync(file).size, 1008);
 });
 
 test("ordinary repositories and submodules keep working, with the operator's own settings", () => {

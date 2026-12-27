@@ -18,17 +18,35 @@ function realOrSame(file: string): string {
   try { return fs.realpathSync(file); } catch { return file; }
 }
 
+const MAX_LINKS = 40;
+
+/** Whether `file` lies in one of `roots`, or is reached through a link that does: a command could point that elsewhere. */
+function leadsInto(roots: readonly string[], file: string): boolean {
+  let real = path.parse(file).root;
+  const parts = file.slice(real.length).split(path.sep);
+  for (let links = 0; parts.length > 0;) {
+    const next = path.join(real, parts.shift()!);
+    if (roots.some((root) => isWithin(root, next))) return true;
+    let target: string;
+    try { target = fs.readlinkSync(next); } catch { real = next; continue; } // not a link
+    if (++links > MAX_LINKS) return true;
+    if (path.isAbsolute(target)) real = path.parse(target).root;
+    parts.unshift(...target.slice(path.isAbsolute(target) ? real.length : 0).split(path.sep));
+  }
+  return false;
+}
+
 /**
- * When PATH leads into `workspace` (or is relative), puts a directory first that holds links to the programs found
+ * When PATH, or a program below on it, leads into `workspace` (or PATH is relative), puts a directory first that holds links to the programs found
  * elsewhere on PATH. It lies in the state directory, which the sandbox hides. Every other program is found as before.
  * Throws when there is no `git` outside the workspace, because the host would then run whatever a command puts there.
  */
 export function pinHostGit(workspace: string): void {
   const entries = (process.env.PATH ?? "").split(path.delimiter);
   const roots = [path.resolve(workspace), realOrSame(path.resolve(workspace))];
-  const outside = (file: string) => !roots.some((root) => isWithin(root, file));
-  const trusted = (dir: string) => path.isAbsolute(dir) && outside(path.resolve(dir)) && outside(realOrSame(path.resolve(dir)));
-  if (entries.every(trusted)) return;
+  const trusted = (dir: string) => path.isAbsolute(dir) && !leadsInto(roots, path.resolve(dir));
+  const trustedProgram = (dir: string, name: string) => !leadsInto(roots, path.join(dir, name));
+  if (entries.every((dir) => trusted(dir) && PINNED_PROGRAMS.every((name) => trustedProgram(dir, name)))) return;
   const pinned = path.join(path.resolve(resolveStateRoot({})), "host-bin");
   const searched = entries.filter((dir) => trusted(dir) && !isWithin(pinned, dir));
   const find = (name: string): string | undefined => {
@@ -36,12 +54,12 @@ export function pinHostGit(workspace: string): void {
       const file = path.join(dir, name);
       try {
         fs.accessSync(file, fs.constants.X_OK);
-        if (fs.statSync(file).isFile() && outside(fs.realpathSync(file))) return file;
+        if (fs.statSync(file).isFile() && trustedProgram(dir, name)) return file;
       } catch { /* not here: the next directory */ }
     }
     return undefined;
   };
-  if (find("git") === undefined) throw new Error("PATH has a directory inside the workspace and no git outside it");
+  if (find("git") === undefined) throw new Error("PATH leads into the workspace and has no git outside it");
   const programs = PINNED_PROGRAMS.map((name) => [name, find(name)] as const).filter((entry): entry is readonly [string, string] => entry[1] !== undefined);
   const key = createHash("sha256").update(JSON.stringify(programs)).digest("hex").slice(0, 16);
   const directory = path.join(pinned, key);

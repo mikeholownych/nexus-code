@@ -221,7 +221,15 @@ test("a git that a command leaves in a PATH directory of the workspace never run
   git(repo, "config", "include.path", "../team.gitconfig");
   fs.mkdirSync(path.join(repo, "bin"));
   fs.writeFileSync(path.join(repo, "bin/git"), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o755 });
-  for (const entry of [path.join(repo, "bin"), "bin"]) {
+  // Directories outside the workspace whose git leads into it: to the program itself, and through a link a command could change.
+  const direct = path.join(base, "direct");
+  const chained = path.join(base, "chained");
+  fs.mkdirSync(direct);
+  fs.mkdirSync(chained);
+  fs.symlinkSync(path.join(repo, "bin/git"), path.join(direct, "git"));
+  fs.symlinkSync(execFileSync("which", ["git"], { encoding: "utf8" }).trim(), path.join(repo, "current"));
+  fs.symlinkSync(path.join(repo, "current"), path.join(chained, "git"));
+  for (const entry of [path.join(repo, "bin"), "bin", direct, chained]) {
     process.env.PATH = `${entry}${path.delimiter}${savedPath}`;
     const lock = gitSettingsLock(repo);
     assert.equal(lock.refusal, undefined);
@@ -229,6 +237,7 @@ test("a git that a command leaves in a PATH directory of the workspace never run
     assert.match(git(repo, "--version"), /^git version/);
     assert.equal(fs.existsSync(marker), false);
     const pinned = process.env.PATH;
+    assert.notEqual(pinned!.split(path.delimiter)[0], entry);
     gitSettingsLock(repo);
     assert.equal(process.env.PATH, pinned, "the second lock changes nothing");
     assert.ok(pinned!.split(path.delimiter).includes(entry), "other programs are found as before");
