@@ -243,3 +243,10 @@ and `node cli/scripts/diff_coverage.mjs --lcov cli/coverage/unit-lcov.info --bas
 The latter measured 483/487 added lines (99.18%). Each used a throwaway HOME
 and a per-worktree Cargo target. Hosted results for the correction must be
 checked against its exact head.
+
+The corrected head passed hosted diff coverage and Linux checks. The macOS
+retry failed the real Git candidate test because descriptor-relative traversal
+is Linux-only. The test now asserts the existing fail-closed behavior on
+unsupported hosts and retains all binary and deletion checks on Linux. The
+targeted test passed on Linux with Node 22.24.0 and 24.11.1, and TypeScript
+typechecking passed. The next hosted run must establish macOS behavior.

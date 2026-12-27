@@ -48,7 +48,7 @@ test("candidate delta refuses omitted, unsafe, duplicate and oversized paths", (
   assert.throws(() => planRemoteCandidateDelta({ ...candidate(), isGit: false }, policy()));
 });
 
-test("a real Git candidate preserves binary content and deletions in delta metadata", async () => {
+test("a real Git candidate preserves delta metadata or refuses unsupported traversal", async () => {
   const fs = await import("node:fs");
   const os = await import("node:os");
   const path = await import("node:path");
@@ -67,6 +67,14 @@ test("a real Git candidate preserves binary content and deletions in delta metad
     fs.rmSync(path.join(dir, "old.txt"));
     fs.writeFileSync(path.join(dir, "main.txt"), "changed");
     fs.writeFileSync(path.join(dir, "image.bin"), Buffer.from([0, 255, 0, 128]));
+    // The existing candidate reader requires Linux descriptor-relative traversal.
+    // Unsupported hosts must reject both identity computation and revalidation.
+    if (process.platform !== "linux" || !fs.existsSync("/proc/self/fd")) {
+      const unavailable = /Platform cannot enforce descriptor-relative candidate traversal/;
+      assert.throws(() => computeCandidateIdentitySync(dir, { includeUntracked: true }), unavailable);
+      assert.throws(() => revalidateRemoteCandidateDelta(dir, policy(), planRemoteCandidateDelta(candidate(), policy())), unavailable);
+      return;
+    }
     const identity = computeCandidateIdentitySync(dir, { includeUntracked: true });
     const plan = planRemoteCandidateDelta(identity, { ...policy(), expectedCandidateId: identity.candidateId,
       allowedPaths: ["old.txt", "main.txt", "image.bin"] });
