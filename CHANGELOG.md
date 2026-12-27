@@ -26,6 +26,13 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 - Fixed: with a locked keyring, an API key in `config.env` was silently not sent. When the keyring refuses to take the key, Nexus now uses the copy in `config.env` and says so. When the keyring cannot be read and may hold a newer key, Nexus still sends none and says why, on stderr and in the error for a rejected request that lacked that key.
 
+### Workspace trust
+
+- Fixed: when several Nexus processes trusted folders or withdrew trust at the same time, changes were lost, so a folder whose trust had been withdrawn could stay trusted. Changes now wait for each other.
+- Fixed: approvals of event triggers had the same problem, so a revoked trigger could stay approved.
+- Fixed: on macOS and Windows, a process that held the lock of an approval store for over 30 seconds, for example across a sleep, could lose the lock while still running. It now keeps the lock until it has finished or is gone.
+- Changed: a trusted-workspaces list that cannot be read is no longer replaced by the next `nexus trust`, which erased every other entry. `nexus trust` reports the problem and exits 1; the file is kept and nothing in it is trusted.
+
 ### Stopping a quiet reply
 
 - Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.
