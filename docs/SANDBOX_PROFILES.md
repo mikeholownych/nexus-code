@@ -27,7 +27,7 @@ The `sed` line adds a flag that newer Ubuntu releases already ship. Without it, 
 
 The installer checks for this and offers to run these commands. It shows them first and runs them only if you answer yes; in CI or without a terminal it only prints them. If the profile file is already there, it offers to load that file and does not replace it.
 
-This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To unload it:
+This lifts the restriction for `bwrap` only. The profile applies to every program that uses `bwrap`, such as Flatpak. To undo the steps, unload the profile, unless it was already loaded before you ran them:
 
 ```sh
 sudo apparmor_parser -R /etc/apparmor.d/bwrap-userns-restrict
