@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { ChildProcess } from "node:child_process";
 import test from "node:test";
 import fs from "node:fs";
 import os from "node:os";
@@ -10,7 +11,13 @@ import type { ResourceDescriptor } from "../src/core/resources.js";
 import type { HarnessConfig } from "../src/types.js";
 import { startGateway } from "./helpers/fixtures.js";
 
-test("durable batch executes through a minimal OpenAI-compatible chat contract", async () => {
+test("durable batch executes through a minimal OpenAI-compatible chat contract", async (t) => {
+  const started: string[] = [];
+  const spawn = (ChildProcess.prototype as any).spawn;
+  t.mock.method(ChildProcess.prototype as any, "spawn", function (this: ChildProcess, options: { args?: string[] }) {
+    started.push((options.args ?? []).join(" "));
+    return spawn.call(this, options);
+  });
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-batch-provider-home-"));
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-batch-provider-workspace-"));
   const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-batch-provider-state-"));
@@ -56,6 +63,7 @@ test("durable batch executes through a minimal OpenAI-compatible chat contract",
 
     assert.equal(result.status, "COMPLETE", JSON.stringify(result.operation.units.map((unit) => ({ status: unit.status, blocked: unit.blocked, result: unit.result }))));
     assert.equal(store.load("batch-minimal-provider").status, "COMPLETE");
+    assert.deepEqual(started.filter((command) => command.includes("gate_probe")), [], "nobody follows this batch, so its receipt gate is not inspected");
     assert.equal(gateway.requests.length, 1);
     const request = gateway.requests[0] as { model: string; messages: unknown[]; stream: boolean; tools: unknown[] };
     assert.equal(request.model, "fixture-model");

@@ -946,11 +946,12 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
-      onDelegateDetail: (kind, text) => {
+      // Left out when nobody follows the units: collecting the details starts a gate inspection after every tool call.
+      ...(this.opts.onDelegate ? { onDelegateDetail: (kind, text) => {
         if (!unit.role) return;
         try { this.opts.onDelegate?.({ unitId: unit.id, profile: unit.role, detail: { kind, text } }); }
         catch { reportOperationDiagnostic(this.opts.onDiagnostic, "scheduler", "event_callback_failed"); }
-      },
+      } } : {}),
       operationId: this.state.id,
       memoryBatch,
       memoryWorkspace: this.opts.workspace ?? this.state.git?.repoRoot,

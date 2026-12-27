@@ -733,6 +733,9 @@ export function sandboxAvailable() {
   }
 }
 
+// None of the launchers passes --new-session: the runners spawn detached (so there is no controlling terminal to
+// protect) and stop a sandbox by signalling its process group. A second session inside bwrap leaves that group, and
+// --die-with-parent cannot cover a timeout that lands before the inner process has armed it (issue 1657).
 export function isolatedArgv({ cwd, home, command, timeoutSec = 300, readOnlySubpaths = [], hiddenSubpaths = [], protectedCorpusPaths = [] }) {
   const workspace = fs.realpathSync(cwd);
   const hiddenSources = hiddenSubpaths.map((relative) => confinedPath(workspace, relative));
@@ -748,8 +751,7 @@ export function isolatedArgv({ cwd, home, command, timeoutSec = 300, readOnlySub
   const hiddenGuestPaths = hiddenSources.map((source) => path.posix.join("/workspace", path.relative(workspace, source).split(path.sep).join("/")));
   let executionCommand = command;
   const args = [
-    "--unshare-user", "--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent",
-    "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
+    "--unshare-user", "--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp",
   ];
   let localPrefixCreated = false;
   for (const source of SYSTEM_BINARIES) {
@@ -918,7 +920,7 @@ export function agentSandboxArgv({ cwd, home, proxyDirectory, readOnlyPaths = []
     throw new Error("trusted evaluator Node.js runtime is unavailable");
   }
   const workspace = mountSources.runtimeSources.cwd;
-  const args = ["--unshare-user", "--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
+  const args = ["--unshare-user", "--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
   for (const source of mountSources.systemDirectories) {
     if (source === "/usr/local/lib") args.push("--dir", "/usr/local");
     args.push("--ro-bind", source, source);
@@ -971,7 +973,7 @@ export function isolatedProcessArgv({ cwd, command, argv = [], readOnlyPaths = [
   const mountProblem = runtimeMountProblem(readOnlyPaths, allowedRoots, allowedFiles);
   if (mountProblem) throw new Error(mountProblem);
   const workspace = fs.realpathSync(cwd);
-  const args = ["--unshare-user", "--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent", "--new-session", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
+  const args = ["--unshare-user", "--unshare-pid", "--unshare-net", "--disable-userns", "--die-with-parent", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"];
   for (const source of systemDirectories) {
     try {
       if (fs.statSync(source).isDirectory()) {

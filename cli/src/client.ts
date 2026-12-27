@@ -33,10 +33,10 @@ import {
   type ProviderClassification,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
-import { readApiKey } from "./keychain.js";
+import { keychainNotice, readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
-import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
+import { ProviderStreamError, readResponseBodyWithSignal, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
 import { serializedOutputTokenLimit, wireProtocol } from "./protocols/index.js";
 import { GcpAuthError, gcpTokenSource, resolveVertexTarget, vertexPath } from "./protocols/gcp_adc.js";
 import { buildChatRequest, chatStreamParser, chatUsage, ChatErrorFrame, parseChatResponse, readChatStream } from "./protocols/openai_chat.js";
@@ -208,6 +208,17 @@ export function storedCredentialFor(endpoint: string): string | null {
   if (endpointCredential?.origin === target) return endpointCredential.key;
   if (target === homes.envKeyOrigin && homes.envKey) return homes.envKey;
   return null;
+}
+
+/**
+ * Why the config.env key for `endpoint` was held back or is not in the keychain. Nothing when that key does not belong
+ * to the endpoint, or when `sent` is another credential.
+ */
+function storedKeyNotice(endpoint: string, sent: string | undefined): string | undefined {
+  const target = originOf(endpoint);
+  const homes = storedCredentialHomes();
+  if (!target || (target !== homes.gateway && !homes.listed.has(target))) return undefined;
+  return sent === undefined || sent === homes.configuredKey ? keychainNotice("LOCAL_LLM_API_KEY") : undefined;
 }
 
 /** True when `value` is one of the locally stored credentials (token file, config.env key, operator env key). */
@@ -443,32 +454,6 @@ const MAX_TIMER_MS = 2_147_483_647;
 /** Whole-inference deadline, including streams that continue sending chunks and never become idle. */
 export const DEFAULT_INFERENCE_TOTAL_TIMEOUT_MS = 900_000;
 export const MAX_INFERENCE_TOTAL_TIMEOUT_MS = 3_600_000;
-
-/** Read a Fetch Response body while enforcing an AbortSignal bound even if the runtime stream stalls on abort. */
-async function readResponseBodyWithSignal<T>(res: Response, read: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  const abortError = () => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-  if (signal.aborted) {
-    res.body?.cancel(abortError()).catch(() => {});
-    throw abortError();
-  }
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      const reason = abortError();
-      res.body?.cancel(reason).catch(() => {});
-      reject(reason);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  const pending = read();
-  // Prevent unhandled rejection if the abort promise settles first and `read()` rejects later.
-  pending.catch(() => {});
-  try {
-    return await Promise.race([pending, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
 
 export function inferenceTotalTimeoutMs(raw: string | undefined = process.env.LOCAL_LLM_TIMEOUT_MS): number {
   const configured = raw === undefined || raw === "" ? Number.NaN : Number(raw);
@@ -1030,7 +1015,8 @@ export class LocalLlmClient {
       }
       if (this.conn.auth !== "none" && this.conn.auth !== "sigv4" && !this.credentialFor(url) && !this.declaredAuthless()) {
         const variable = operatorSettingKeyForAuth(this.conn.providerId);
-        throw new InferenceError("configuration_error", "client", `No credential for provider '${this.conn.providerId}': set ${variable}. Nexus never substitutes another provider's or the appliance's credential.`, {
+        const withheld = keychainNotice(variable);
+        throw new InferenceError("configuration_error", "client", `No credential for provider '${this.conn.providerId}': set ${variable}. Nexus never substitutes another provider's or the appliance's credential.${withheld ? ` ${withheld}` : ""}`, {
           requestId,
           failoverEligible: false,
           condition: "AUTH_FAILURE",
@@ -1564,15 +1550,15 @@ export class LocalLlmClient {
           signal: retrySignal,
           ...this.fetchPolicy(),
         });
-        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, () => retryRes.json(), retrySignal));
+        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, "json", retrySignal));
       }
 
       if (!res.ok) {
-        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
+        const text = await readResponseBodyWithSignal(res, "text", reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
 
-      return modelIds(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
+      return modelIds(await readResponseBodyWithSignal(res, "json", reqSignal));
     });
   }
 
@@ -1582,10 +1568,10 @@ export class LocalLlmClient {
       const reqSignal = metadataSignal(signal);
       const res = await fetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: reqSignal, ...this.fetchPolicy() });
       if (!res.ok) {
-        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
+        const text = await readResponseBodyWithSignal(res, "text", reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
-      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, "json", reqSignal)) as { data?: Awaited<ReturnType<LocalLlmClient["listModelCatalog"]>> };
       return Array.isArray(data.data) ? data.data : [];
     });
   }
@@ -1668,7 +1654,7 @@ export class LocalLlmClient {
       if (!res.ok) {
         return { state: "unavailable", detail: `HTTP ${res.status}` };
       }
-      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, "json", reqSignal)) as { data?: Array<Record<string, any>> };
       const entry = Array.isArray(data?.data) ? data.data.find((e) => e?.id === this.model) : undefined;
       // A catalog that cannot identify this model provides no contradictory identity evidence.
       if (!entry) {
@@ -1774,7 +1760,7 @@ export class LocalLlmClient {
         ...this.fetchPolicy(),
       });
       if (!res.ok) return undefined;
-      return parseVllmVersion(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
+      return parseVllmVersion(await readResponseBodyWithSignal(res, "json", reqSignal));
     } catch (err: any) {
       if (signal?.aborted) throw abortedError(randomUUID());
       return undefined;
@@ -1794,7 +1780,7 @@ export class LocalLlmClient {
         signal: versionSignal,
         ...this.fetchPolicy(),
       });
-      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, () => versionResponse.json(), versionSignal))) return false;
+      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, "json", versionSignal))) return false;
       const showSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
       const showResponse = await fetch(showUrl, {
         method: "POST",
@@ -1804,7 +1790,7 @@ export class LocalLlmClient {
         ...this.fetchPolicy(),
       });
       if (!showResponse.ok) return false;
-      const show = await readResponseBodyWithSignal(showResponse, () => showResponse.json(), showSignal);
+      const show = await readResponseBodyWithSignal(showResponse, "json", showSignal);
       if (!show || typeof show !== "object" || Array.isArray(show)) return false;
       const showRecord = show as Record<string, unknown>;
       if (typeof showRecord.model === "string" && showRecord.model !== this.model) return false;
@@ -1849,7 +1835,7 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
         if (!res.ok) continue;
-        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, () => res.json(), reqSignal), this.model);
+        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, "json", reqSignal), this.model);
         if (found) {
           LocalLlmClient.serverContextCache.set(cacheKey, found);
           return found;
@@ -1912,7 +1898,7 @@ export class LocalLlmClient {
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
       }
       try {
-        text = await readResponseBodyWithSignal(res, () => res!.text(), requestSignal);
+        text = await readResponseBodyWithSignal(res, "text", requestSignal);
       } catch (err: any) {
         if (signal?.aborted) throw new TokenCountError("aborted", "cancelled");
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
@@ -1980,7 +1966,7 @@ export class LocalLlmClient {
         signal: reqSignal,
         ...this.fetchPolicy(),
       });
-      const body = await readResponseBodyWithSignal(res, () => res.text(), reqSignal);
+      const body = await readResponseBodyWithSignal(res, "text", reqSignal);
       if (res.status < 500 && res.status !== 429 && res.status !== 408) {
         return { available: true, condition: "AVAILABLE", httpStatus: res.status };
       }
@@ -2171,11 +2157,11 @@ export class LocalLlmClient {
             watchdog.done();
             retryAfter401 = true;
           } else if (!res.ok) {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), watchdog.signal);
-            throw this.httpError(res.status, errText, requestId, res.headers);
+            const errText = await readResponseBodyWithSignal(res, "text", watchdog.signal);
+            throw this.httpError(url, res.status, errText, requestId, res.headers);
           } else {
             parsingSuccessfulJsonBody = true;
-            data = await readResponseBodyWithSignal(res, () => res.json(), watchdog.signal);
+            data = await readResponseBodyWithSignal(res, "json", watchdog.signal);
             parsingSuccessfulJsonBody = false;
           }
         } catch (err: any) {
@@ -2404,8 +2390,8 @@ export class LocalLlmClient {
 
         if (!res.ok || !res.body) {
           try {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
-            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
+            const failure = this.httpError(url, res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
           } catch (err: unknown) {
@@ -2650,8 +2636,8 @@ export class LocalLlmClient {
         const requestWatchdog = watchdog!;
         if (!res.ok || (stream && !res.body)) {
           try {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
-            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
+            const failure = this.httpError(url, res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
           } catch (err: any) {
@@ -2668,7 +2654,7 @@ export class LocalLlmClient {
         if (!stream) {
           let data: any;
           try {
-            data = await readResponseBodyWithSignal(res, () => res.json(), requestWatchdog.signal);
+            data = await readResponseBodyWithSignal(res, "json", requestWatchdog.signal);
             settleLease("response_received");
           } catch (err: any) {
             if (err instanceof InferenceAdmissionPersistenceError) throw err;
@@ -2758,7 +2744,7 @@ export class LocalLlmClient {
   }
 
   /** HTTP 5xx/429/408 are provider-side; other 4xx are request faults (client origin). */
-  private httpError(status: number, body: string, requestId: string, headers?: Headers): InferenceError {
+  private httpError(url: string, status: number, body: string, requestId: string, headers?: Headers): InferenceError {
     const providerSide = status >= 500 || status === 429 || status === 408;
     const hints = providerHints(headers, body);
     const shown = boundedProviderText(body);
@@ -2766,7 +2752,9 @@ export class LocalLlmClient {
     const ceiling = classification.condition === "CAPACITY_REJECTED"
       ? parseContextCeilingRejection(body, headers)
       : undefined;
-    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}`, {
+    // A rejected credential may be one the keychain kept back; the user sees only this message.
+    const withheld = (status === 401 || status === 403) && !this.conn.providerId ? storedKeyNotice(url, this.credentialFor(url)) : undefined;
+    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}${withheld ? ` ${withheld}` : ""}`, {
       httpStatus: status,
       requestId,
       hints,
@@ -2830,13 +2818,13 @@ export class LocalLlmClient {
       });
 
       if (!res.ok) {
-        const responseText = await readResponseBodyWithSignal(res, () => res.text(), requestSignal);
+        const responseText = await readResponseBodyWithSignal(res, "text", requestSignal);
         const message = `Embedding request failed (${res.status}): ${boundedProviderText(responseText)}`;
         if (res.status === 404 || res.status === 501) this.embeddingsUnsupported = `${message} (embeddings are off for this session)`;
         throw new Error(message);
       }
 
-      const data: any = await readResponseBodyWithSignal(res, () => res.json(), requestSignal);
+      const data = (await readResponseBodyWithSignal(res, "json", requestSignal)) as { data?: Array<{ embedding?: number[] }> };
       if (data.data && Array.isArray(data.data) && data.data[0]?.embedding) {
         return data.data[0].embedding;
       }

@@ -1,4 +1,4 @@
-import { execFile } from "node:child_process";
+import { execFile, type ChildProcess } from "node:child_process";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import type { inspectGate } from "./verification.js";
@@ -11,6 +11,12 @@ const here = fileURLToPath(import.meta.url);
 const probe = path.join(path.dirname(here), "gate_probe" + path.extname(here));
 const inFlight = new Map<string, Promise<Inspected>>();
 const queued = new Map<string, Promise<Inspected>>();
+const probes = new Set<ChildProcess>();
+
+/** A probe left running would write its lock into the state directory after this process, such as a job worker, has ended. */
+function stopProbes(): void {
+  for (const child of probes) child.kill("SIGKILL");
+}
 
 /** Only the module loaders, so a child started under `tsx` can read TypeScript; test-runner flags stay behind. */
 function loaderArgs(): string[] {
@@ -48,12 +54,16 @@ export function inspectGateAsync(cwd: string, branch?: string, options: { fresh?
     return next;
   }
   const started = new Promise<Inspected>((resolve, reject) => {
-    execFile(process.execPath, [...loaderArgs(), probe, cwd, branch ?? ""], {
+    if (probes.size === 0) process.once("exit", stopProbes);
+    const child = execFile(process.execPath, [...loaderArgs(), probe, cwd, branch ?? ""], {
       timeout: TIMEOUT_MS, maxBuffer: OUTPUT_LIMIT, windowsHide: true, env: process.env,
     }, (error, stdout) => {
+      probes.delete(child);
+      if (probes.size === 0) process.off("exit", stopProbes);
       if (error) return reject(error);
       try { resolve(JSON.parse(stdout) as Inspected); } catch (parseError) { reject(parseError); }
     });
+    probes.add(child);
   }).finally(() => { inFlight.delete(key); });
   inFlight.set(key, started);
   return started;
