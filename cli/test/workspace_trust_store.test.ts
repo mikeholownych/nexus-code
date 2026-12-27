@@ -85,10 +85,13 @@ test("a project policy approved while another process is writing the approvals i
   assert.deepEqual(Object.keys(JSON.parse(fs.readFileSync(store, "utf8")).workspaces).sort(), folders);
 }));
 
-/** Trusts `dir` in a process whose clock runs fast, so that the 30 seconds of waiting for a lock pass at once. */
-function trustWithoutPatience(home: string, dir: string) {
+/** Trusts `dir`, after `before`, in a process whose clock runs fast, so that the 30 seconds of waiting for a lock pass at once. */
+function trustWithoutPatience(home: string, dir: string, before = "") {
   return spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
     import { setWorkspaceTrusted } from "./src/workspace_trust.ts";
+    ${before}
     const now = Date.now;
     let skipped = 0;
     Date.now = () => now() + (skipped += 5_000);
@@ -130,6 +133,26 @@ test("a lock left by a process that is gone does not block a change", () => with
   setWorkspaceTrusted(dir, true);
   assert.deepEqual(listTrustedWorkspaces(), [dir]);
   assert.deepEqual(fs.readdirSync(path.dirname(store)), ["trusted_workspaces.json"], "no lock is left behind");
+}));
+
+test("a dead process's lock that cannot be removed is reported after the wait, not retried for ever", () => withHome((home, folder) => {
+  const store = getTrustStorePath();
+  const lock = `${store}.lock`;
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  const gone = spawnSync(process.execPath, ["-e", ""]).pid;
+  fs.writeFileSync(lock, JSON.stringify({ pid: gone, started: "1" }));
+  // What an immutable lock file answers; file modes would not stop a test that runs as root.
+  const run = trustWithoutPatience(home, folder("a"), `
+    const rename = fs.renameSync;
+    fs.renameSync = (from, to) => {
+      if (from === ${JSON.stringify(lock)}) throw Object.assign(new Error("EPERM"), { code: "EPERM" });
+      return rename(from, to);
+    };
+    syncBuiltinESMExports();
+  `);
+  assert.equal(run.signal, null, "it must not hang");
+  assert.match(run.stderr, LOCKED);
+  assert.deepEqual(fs.readdirSync(path.dirname(store)), [path.basename(lock)], "nothing was changed or left behind");
 }));
 
 for (const [what, content] of [

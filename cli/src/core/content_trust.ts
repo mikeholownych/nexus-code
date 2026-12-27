@@ -226,15 +226,24 @@ function createHeld(file: string): boolean {
   }
 }
 
-/** Moves `file` aside under a name of this process's own and removes it. Only one rename of a given file succeeds. */
-function moveAside(file: string): void {
+/**
+ * Moves `file` aside under a name of this process's own and removes it. Only one rename of a given file succeeds.
+ * Returns whether this call moved it.
+ */
+function moveAside(file: string): boolean {
   const aside = `${file}.stale-${process.pid}-${++takeovers}`;
   try {
     fs.renameSync(file, aside);
+  } catch {
+    // another taker moved it first, or it cannot be moved at all
+    return false;
+  }
+  try {
     fs.unlinkSync(aside);
   } catch {
-    // another taker moved it first
+    // out of the way all the same
   }
+  return true;
 }
 
 const isStale = (file: string): boolean => {
@@ -267,8 +276,7 @@ function takeOverStaleLock(lock: string, store: string): boolean {
   }
   try {
     if (!isStale(lock)) return false;
-    moveAside(lock);
-    return true;
+    return moveAside(lock);
   } finally {
     try {
       fs.unlinkSync(guard);
