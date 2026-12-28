@@ -1,0 +1,52 @@
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { runObservedScenario } from "./helpers/ec1_observed_scenario.js";
+
+const scenario = { id: "example", initialState: { count: 0 }, fault: null,
+  steps: [{ operation: "increment", input: 1, expected: 1 }], finalState: { count: 1 }, effects: ["write"] };
+test("EC1 asynchronous scenarios observe actual responses and cleanup", async () => {
+  let count = 0, closes = 0;
+  const open = async () => ({
+    async invoke(_operation: string, input: unknown) { count += Number(input); return count; },
+    async snapshot() { return { state: { count }, effects: ["write"] }; },
+    async close() { closes++; },
+  });
+  assert.equal((await runObservedScenario(scenario, open)).status, "PASSED");
+  assert.equal(closes, 1);
+});
+test("EC1 distinguishes mismatches from adapter and cleanup failures", async () => {
+  let closes = 0;
+  const session = { invoke: async () => 0, snapshot: async () => ({ state: {}, effects: [] }),
+    close: async () => { closes++; } };
+  assert.equal((await runObservedScenario(scenario, async () => session)).status, "FAILED");
+  assert.equal(closes, 1);
+  assert.equal((await runObservedScenario(scenario, async () => { throw Error("offline"); })).status, "BLOCKED");
+  assert.equal((await runObservedScenario(scenario, async () => ({ ...session,
+    close: async () => { throw Error("cleanup"); } }))).status, "BLOCKED");
+});
+test("EC1 bounds a hung adapter and still attempts cleanup", async () => {
+  let closes = 0;
+  const result = await runObservedScenario(scenario, async () => ({
+    invoke: async () => new Promise(() => {}), snapshot: async () => ({ state: {}, effects: [] }),
+    close: async () => { closes++; },
+  }), 30);
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(closes, 1);
+});
+
+test("EC1 does not continue invoking a closed session after timeout", async () => {
+  let settle!: (v: unknown) => void;
+  const pending = new Promise<unknown>(resolve => { settle = resolve; });
+  const calls: string[] = [];
+  const result = await runObservedScenario({ ...scenario, steps: [
+    { operation: "first", input: null, expected: 1 }, { operation: "second", input: null, expected: 2 },
+  ] }, async () => ({
+    async invoke(operation) { calls.push(operation); return operation === "first" ? pending : 2; },
+    snapshot: () => ({ state: {}, effects: [] }),
+    close: () => { calls.push("close"); },
+  }), 30);
+  assert.equal(result.status, "BLOCKED");
+  settle(1);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(calls, ["first", "close"]);
+});

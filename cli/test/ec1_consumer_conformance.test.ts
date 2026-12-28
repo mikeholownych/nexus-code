@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { checkConsumerBundle, REQUIRED_SCENARIOS } from "./helpers/ec1_consumer_conformance.js";
+import { checkConsumerBundle, checkConsumerBundleAsync, REQUIRED_SCENARIOS } from "./helpers/ec1_consumer_conformance.js";
 
 const digest = (b: Uint8Array) => createHash("sha256").update(b).digest("hex");
 const bytes = (v: unknown) => Buffer.from(JSON.stringify(v));
@@ -157,7 +157,7 @@ test("EC1 checks step order and closes after a response mismatch", () => {
 });
 
 test("EC1 rejects numbers that cannot be represented by the consumer", () => {
-  for (const number of ["1e400", "1e-400", "9007199254740993"]) {
+  for (const number of ["1e400", "1e-400", "9007199254740993", "1.0000000000000001", "0.10000000000000001"]) {
     const f = fixture();
     f.files.set("vectors.json", Buffer.from('[{"id":"overflow","value":' + number + ',"utf8Hex":"7b7d","sha256":"' + digest(Buffer.from("{}")) + '"}]'));
     const adapter = { ...f.adapters, encodeCanonical: () => Buffer.from("{}") };
@@ -214,4 +214,13 @@ test("Proposed companion digest vectors are independently reproducible and curre
   assert.equal(digest(Buffer.from("{}")), "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a");
   assert.equal(digest(Buffer.from('{"a":1,"b":2}')), "43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777");
   assert.notEqual(digest(Buffer.from("{}")), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+});
+
+test("EC1 asynchronous bundle uses bounded observers and distinguishes adapter failure", async () => {
+  const f = fixture();
+  const open = f.adapters.openScenario;
+  assert.equal((await checkConsumerBundleAsync(f.make(), { ...f.adapters,
+    openScenario: async (id, initial, fault) => open(id, initial, fault) })).status, "PASSED");
+  assert.equal((await checkConsumerBundleAsync(f.make(), { ...f.adapters,
+    openScenario: async () => { throw Error("adapter unavailable"); } })).status, "BLOCKED");
 });

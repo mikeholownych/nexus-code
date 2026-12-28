@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
-import { validateAgainstJsonSchema } from "../../src/core/json_schema.js";
+import { compileConsumerSchemas } from "./ec1_schema_dialect.js";
+import { runObservedScenario, type ObservedScenario, type OpenObservedSession } from "./ec1_observed_scenario.js";
 
 // Local test inventory identifiers. These are not EC-1 messages or error codes.
 export const REQUIRED_SCENARIOS = [
@@ -45,14 +46,31 @@ const identifier = (v: unknown): v is string => typeof v === "string" && /^[a-zA
 const safePath = (v: unknown): v is string =>
   typeof v === "string" && v.length <= 200 && /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*\.json$/.test(v);
 
+// Local fixture policy requires decimal values to round-trip through the
+// shortest binary64 representation. JCS itself permits numeric rounding.
+function decimalIdentity(token: string): string {
+  const [mantissa, exponent = "0"] = token.toLowerCase().split("e");
+  const negative = mantissa.startsWith("-");
+  const [whole, fraction = ""] = (negative ? mantissa.slice(1) : mantissa).split(".");
+  let digits = (whole + fraction).replace(/^0+/, "");
+  if (!digits) return "0";
+  const trailing = digits.length - digits.replace(/0+$/, "").length;
+  digits = digits.slice(0, digits.length - trailing);
+  const scale = Number(exponent) - fraction.length + trailing;
+  demand(Number.isSafeInteger(scale));
+  return (negative ? "-" : "") + digits + "e" + scale;
+}
+
 // JSON.parse accepts duplicate keys. Reject them in pinned fixture data so
 // different parsers cannot disagree about the meaning of a case.
-function parseJson(data: Uint8Array): unknown {
+export function parseFixtureJson(data: Uint8Array): unknown {
   const source = new TextDecoder("utf-8", { fatal: true }).decode(data);
   const value: unknown = JSON.parse(source, (_key, item: unknown) => {
+    if (typeof item === "string") demand(item.isWellFormed());
     if (typeof item === "number") {
       demand(Number.isFinite(item) && (!Number.isInteger(item) || Number.isSafeInteger(item)));
     }
+    demand(_key.isWellFormed());
     return item;
   });
   const tokens = source.match(/"(?:\\.|[^"\\])*"|[{}\[\],:]|[^\s{}\[\],:]+/g) ?? [];
@@ -60,9 +78,8 @@ function parseJson(data: Uint8Array): unknown {
   function scan(depth: number): void {
     demand(depth <= 64 && i < tokens.length);
     const token = tokens[i++];
-    // A nonzero JSON number must not silently underflow to zero.
-    if (/^-?[0-9]/.test(token) && Number(token) === 0) {
-      demand(!/[1-9]/.test(token.split(/[eE]/, 1)[0]));
+    if (/^-?[0-9]/.test(token)) {
+      demand(decimalIdentity(token) === decimalIdentity(String(Number(token))));
     }
     if (token === "{") {
       const seen = new Set<string>();
@@ -88,49 +105,15 @@ function parseJson(data: Uint8Array): unknown {
   return value;
 }
 
-// The existing tool validator supports a subset of JSON Schema. Admit only
-// keywords whose semantics it enforces here. Other schemas need a separately
-// qualified validator before a real contract can pass.
-function supportedSchema(schema: unknown, depth = 0): void {
-  if (depth > 16 || !record(schema) || typeof schema.type !== "string") throw new Unsupported();
-  const type = schema.type;
-  const allowed = type === "object" ? ["type", "properties", "required", "additionalProperties"]
-    : type === "array" ? ["type", "items", "minItems", "maxItems"]
-    : type === "integer" || type === "number" ? ["type", "minimum", "maximum"]
-    : type === "string" || type === "boolean" ? ["type"] : undefined;
-  if (!allowed || Object.keys(schema).some(k => !allowed.includes(k))) throw new Unsupported();
-  if (type === "object") {
-    if (!record(schema.properties) || typeof schema.additionalProperties !== "boolean" ||
-        !Array.isArray(schema.required) || new Set(schema.required).size !== schema.required.length) throw new Unsupported();
-    for (const key of Object.keys(schema.properties)) {
-      if (key in Object.prototype || key === "prototype") throw new Unsupported();
-      supportedSchema(schema.properties[key], depth + 1);
-    }
-    if (schema.required.some(k => typeof k !== "string" || !Object.hasOwn(schema.properties as object, k))) throw new Unsupported();
-  }
-  if (type === "array") {
-    supportedSchema(schema.items, depth + 1);
-    for (const k of ["minItems", "maxItems"]) {
-      if (schema[k] !== undefined && (!Number.isSafeInteger(schema[k]) || (schema[k] as number) < 0)) throw new Unsupported();
-    }
-  }
-  if (type === "integer" || type === "number") {
-    for (const k of ["minimum", "maximum"]) {
-      if (schema[k] !== undefined && (typeof schema[k] !== "number" || !Number.isFinite(schema[k]))) throw new Unsupported();
-    }
-  }
-}
-
-/** Offline fixture tooling only. The caller supplies an independently approved
- * pin and adapters. This function never establishes provider qualification. */
-export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result {
-  try {
+// Structural validation is shared by synchronous synthetic tests and the
+// bounded asynchronous observer. Neither path establishes provider qualification.
+function prepareConsumerBundle(bundle: Bundle, adapters: Pick<Adapters, "encodeCanonical">): RecordValue[] {
     demand(/^[a-z0-9.-]+\/[a-zA-Z0-9_-]+\/[a-zA-Z0-9_.-]+$/.test(bundle.pin.repository) &&
       /^[a-f0-9]{40}$/.test(bundle.pin.revision) && hexDigest(bundle.pin.sha256));
     demand(bundle.manifestBytes.byteLength <= 1024 * 1024);
     const manifestBytes = Buffer.from(bundle.manifestBytes);
     demand(hash(manifestBytes) === bundle.pin.sha256);
-    const manifest = parseJson(manifestBytes);
+    const manifest = parseFixtureJson(manifestBytes);
     keys(manifest, ["format", "repository", "revision", "files"]);
     demand(manifest.format === "nexus.ec1-consumer-fixtures.v1" && manifest.repository === bundle.pin.repository &&
       manifest.revision === bundle.pin.revision);
@@ -155,15 +138,17 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
       demand(total <= 8 * 1024 * 1024);
       entries.push({ path: item.path, kind: item.kind, bytes });
     }
-    for (const entry of entries) documents.set(entry.path, { kind: entry.kind, value: parseJson(entry.bytes) });
+    for (const entry of entries) documents.set(entry.path, { kind: entry.kind, value: parseFixtureJson(entry.bytes) });
     const schemas = new Map<string, unknown>();
     for (const [path, doc] of documents) {
       if (doc.kind === "schema") {
-        supportedSchema(doc.value);
         schemas.set(path, doc.value);
       }
     }
     demand(schemas.size > 0);
+    let validators: ReturnType<typeof compileConsumerSchemas>;
+    try { validators = compileConsumerSchemas(schemas); }
+    catch { throw new Unsupported(); }
     function collection(kind: string): unknown[] {
       const matches = [...documents.values()].filter(d => d.kind === kind);
       demand(matches.length === 1 && Array.isArray(matches[0].value));
@@ -179,7 +164,7 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
       demand(identifier(c.id) && !caseIds.has(c.id) && typeof c.schema === "string" &&
         schemas.has(c.schema) && typeof c.valid === "boolean" && Object.hasOwn(c, "value"));
       caseIds.add(c.id);
-      const actual = validateAgainstJsonSchema(schemas.get(c.schema), c.value).valid;
+      const actual = Boolean(validators.get(c.schema)!(c.value));
       demand(actual === c.valid);
       const outcomes = coverage.get(c.schema) ?? new Set<boolean>();
       outcomes.add(actual);
@@ -208,11 +193,25 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
     if ([...schemas.keys()].some(k => coverage.get(k)?.size !== 2) || !vectors.length ||
         REQUIRED_SCENARIOS.some(id => !scenarioIds.has(id)) ||
         [...scenarioIds].some(id => !(REQUIRED_SCENARIOS as readonly string[]).includes(id)) ||
-        !adapters.encodeCanonical || !adapters.openScenario) throw new Unsupported();
+        !adapters.encodeCanonical) throw new Unsupported();
     for (const v of vectors as RecordValue[]) {
       const actual = adapters.encodeCanonical(v.value);
       demand(actual instanceof Uint8Array && Buffer.from(actual).toString("hex") === v.utf8Hex);
     }
+    return scenarios as RecordValue[];
+}
+
+function bundleFailure(error: unknown): Result {
+    return error instanceof Unsupported
+      ? { status: "BLOCKED", reason: "Unsupported schema or incomplete conformance coverage" }
+      : { status: "FAILED", reason: "Invalid bundle or conformance mismatch" };
+}
+
+/** Offline fixture tooling only. Synthetic adapters qualify the harness alone. */
+export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result {
+  try {
+    if (!adapters.openScenario) throw new Unsupported();
+    const scenarios = prepareConsumerBundle(bundle, adapters);
     for (const s of scenarios as RecordValue[]) {
       const session = adapters.openScenario(s.id as string, structuredClone(s.initialState), structuredClone(s.fault));
       try {
@@ -227,9 +226,20 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
       }
     }
     return { status: "PASSED" };
-  } catch (error) {
-    return error instanceof Unsupported
-      ? { status: "BLOCKED", reason: "Unsupported schema or incomplete conformance coverage" }
-      : { status: "FAILED", reason: "Invalid bundle or conformance mismatch" };
-  }
+  } catch (error) { return bundleFailure(error); }
+}
+
+export async function checkConsumerBundleAsync(bundle: Bundle, adapters: {
+  encodeCanonical?: Adapters["encodeCanonical"];
+  openScenario?: OpenObservedSession;
+}, timeoutMs = 30_000): Promise<Result> {
+  try {
+    if (!adapters.openScenario) throw new Unsupported();
+    const scenarios = prepareConsumerBundle(bundle, adapters);
+    for (const scenario of scenarios) {
+      const result = await runObservedScenario(scenario as unknown as ObservedScenario, adapters.openScenario, timeoutMs);
+      if (result.status !== "PASSED") return result;
+    }
+    return { status: "PASSED" };
+  } catch (error) { return bundleFailure(error); }
 }

@@ -260,3 +260,10 @@ is Linux-only. The test now asserts the existing fail-closed behavior on
 unsupported hosts and retains all binary and deletion checks on Linux. The
 targeted test passed on Linux with Node 22.24.0 and 24.11.1, and TypeScript
 typechecking passed. The next hosted run must establish macOS behavior.
+
+## Offline EC-1 qualification continuation
+
+See the [qualification record](EC1_CONSUMER_QUALIFICATION.md) for the
+proposed contract inventory, consumer tests, mutation traceability and
+remaining provider-dependent gates. No runtime route or accepted wire pin
+is enabled by this work.

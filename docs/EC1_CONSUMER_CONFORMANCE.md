@@ -1,149 +1,111 @@
-# EC-1 consumer conformance
+# Offline EC-1 consumer qualification
 
-## Scope and authority
+Nexus remains local by default. This slice adds offline test tooling, not a
+transport, routing option, credential configuration or accepted wire pin.
+The [NXE plan](REMOTE_EXECUTION_PLAN.md) remains authoritative for release
+scope and production gates.
 
-Nexus remains local by default. This work adds offline test infrastructure and
-an agreement plan. It creates no transport, credentials, runtime route or
-provider authorization. The local NXE request hash is not an EC-1 digest.
-The companion [PR 68](https://github.com/mikeholownych/homelab-ai/pull/68)
-at `150d6edf9ef8b81fd888d72cb10abecc4692ad8f` is proposed and EW-01
-acceptance is not established. No consumer contract pin is approved.
+## Contract identity and decisions
 
-The owner approved bounded JSON over HTTPS, mutual TLS, Ed25519 receipts,
-configurable event retention with a 30-day default, and configurable renewable
-individual leases with a one-hour default. These choices do not settle the
-wire bytes, signature preimage, or provider behavior.
+[Homelab-AI PR 68](https://github.com/mikeholownych/homelab-ai/pull/68) remains
+at `150d6edf9ef8b81fd888d72cb10abecc4692ad8f`. The separately inspected
+remediation revision `66fe9d18815008521a52d9680a42e1670f7e83a8` is a descendant
+proposal, not an agreed contract. Its Git tree is
+`b3912621a59de068e16932945cb1d8a3e8f1ae9b`.
 
-## Offline fixture infrastructure
+The [review inventory](EC1_PROPOSAL_66FE_INVENTORY.json) lists 29 source
+blobs and their Git object IDs, sizes and SHA-256 values. The GitHub Git API
+provided the commit-to-tree and tree-to-path associations. Each downloaded
+blob was checked against its Git object ID and SHA-256. The inventory digest
+is `e4c95d6bd3ba051dc3fab1ab000c441e787d7fa3ec40334a8a5bc92d79972190`.
+It hashes compact UTF-8 JSON of the ordered file entries with keys
+`gitBlob,path,sha256,size`. The inventory lives in Nexus, outside the
+upstream commit, so it does not require a self-referential hash. It records
+the stated scope of the review and is **not** an accepted EC-1 contract pin.
+Completeness of that scope depends on the reviewed upstream tree inventory.
 
-`cli/test/helpers/ec1_consumer_conformance.ts` is test-only. Its manifest
-format `nexus.ec1-consumer-fixtures.v1` is a local test inventory, not a
-wire format or a provider contract. A caller must supply the independently
-approved repository, full revision and manifest SHA-256. The helper checks
-those values, the exact file inventory, per-file hashes, bounded sizes and
-safe relative names before interpreting data. It rejects duplicate JSON
-keys, invalid UTF-8, non-finite numbers and unsafe integers. It accepts bytes
-in memory and never fetches or
-extracts an archive.
+The five owner-approved decisions remain HTTPS with bounded JSON, mTLS,
+Ed25519 receipts, configurable event retention with a 30-day default, and
+renewable configurable individual leases with a one-hour default. Wire
+encoding, signature preimage, trust-root rotation and behavioral agreement
+remain open.
 
-The local inventory identifies schema, case, vector and scenario documents.
-Cases must include positive and negative results for every schema. Vectors
-require exact canonical bytes and their independently computed SHA-256.
-A separately supplied canonical encoder must produce those bytes. No encoder
-is supplied for EC-1. The schema checker uses the existing Nexus tool
-validator only for an explicitly restricted subset. Unsupported keywords,
-references, nullable types and other schema features block qualification.
-The proposed companion schemas use features outside that subset. A full
-qualified validator or a reviewed exact-dialect adapter is required before
-those schemas can pass.
-
-Each scenario opens an isolated adapter with initial state and fault inputs.
-The harness compares ordered responses, final durable state and side effects,
-and closes the session even after a mismatch. The adapter receives no expected
-results. Required scenario names are local coverage labels. A future adapter
-must map the agreed shared fixture format and exercise actual consumer
-enforcement. Synthetic tests qualify harness behavior alone. They establish
-neither shared fixture conformance nor provider behavior.
-
-## Agreement and compatibility matrix
-
-| Area | Companion evidence at the proposed revision | Nexus state and exit evidence |
+| Area | Status | Required resolution |
 | --- | --- | --- |
-| Identity | Proposed schemas and canonical spec | BLOCKED until immutable repository revision, complete manifest digest, dialect and all fixture hashes are agreed independently. |
-| Encoding | Canonical spec sections 2 and 6 | BLOCKED. Section 2 calls UTF-8 byte ordering JCS. RFC 8785 sorts UTF-16 code units. Test non-BMP keys, escaping, numbers and invalid Unicode after the owner resolves the profile. |
-| Digest vectors | Section 6 lists a digest for `{}` that is the empty-byte SHA-256 | FAILED for the proposed vector. SHA-256 of UTF-8 `{}` is `44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a`. The proposed object vector also differs from SHA-256 of `{"a":1,"b":2}`, `43258cff783fe7036d8a43033f830adfc60ec037382473548ac742b888292777`. |
-| Schema | Draft 2020-12 schema and proposed fixtures | BLOCKED for full dialect support. Qualify required fields, unknown fields, references, types and bounds against independent positive and negative vectors. |
-| Negotiation | Proposed version and feature rules | BLOCKED until incompatible versions and unknown required features fail closed. Optional features require explicit agreement. |
-| Identity and policy | Proposed request, candidate and limit digests | BLOCKED until effective arguments, resource and network limits, endpoint, worker, attempt, candidate, profile, deadline and artifact permissions are bound to authoritative policy. |
-| Idempotency and leases | Proposed duplicate and changed-key fixtures | BLOCKED until same-key same-content, changed content, expired and replayed leases, restart and lost reply are exercised against durable provider state. |
-| Cancellation | Proposed cancel race and lost-reply fixtures | BLOCKED pending the ordering requirements below and both implementations' evidence. |
-| Errors | Proposed response and event schemas | BLOCKED until errors distinguish denial before submission, accepted, running, terminal, cleanup pending, lost and unknown effects. Unknown never proves non-execution. |
-| Receipts and artifacts | Proposed receipt and integrity requirements | BLOCKED until Ed25519 verification binds the complete request, worker, lease, candidate, policy, limits, output completeness and artifact permissions. Cross-session access must fail. |
-| Authentication | Approved mutual TLS | BLOCKED until trust roots, scoped client identity, authorization and rotation are qualified. No host management credentials in jobs. |
-| Retention | Approved configurable 30-day event default | BLOCKED until cursor ordering, duplicate events, gaps, expiry and status retention are tested. Missing retained data leaves effects unknown. |
+| Immutable identity | PARTIALLY VERIFIED | Review inventory verifies source bytes. Provider must publish an agreed complete inventory and both sides must pin it. |
+| Canonical encoding | BLOCKED | Proposal specifies UTF-8 key order and slash escaping. [RFC 8785](https://www.rfc-editor.org/rfc/rfc8785) uses UTF-16 code-unit ordering and leaves slash unescaped. Agree the profile and numeric rules. |
+| Schema | PARTIALLY VERIFIED | Eight proposed Draft 2020-12 schemas compile offline with strict Ajv. Of 14 fixture envelopes, 10 mapped request steps include 9 invalid requests and 4 steps have no mapped schema. Envelope validity does not establish behavioral conformance. |
+| Receipt | BLOCKED | ADR 003 requires limits and observation timestamps in signed evidence. The proposal's preimage omits them and response schemas allow missing security fields. Agree domain separation, signature bytes, key IDs, scoped trust and rotation. |
+| Negotiation | BLOCKED | Reject incompatible versions and unknown required features. Optional features need explicit negotiation without downgrade. |
+| Identity and policy | BLOCKED | Agree coverage for request, candidate, worker, endpoint, lease, effective limits, network, artifacts and deadline. Local operation hashes are not wire digests. |
+| Admission and recovery | BLOCKED | Require durable idempotency, lease fences, status retention and explicit unknown effects. |
+| Cancellation | BLOCKED | Atomic provider admission and durable cancellation tombstones must prevent late submission across restart. Local checks cannot close the distributed race. |
+| Artifacts | BLOCKED | Define bound authenticated read/write and integrity checks, cross-session denial and controlled application. |
 
-The proposed source is [canonical encoding](https://github.com/mikeholownych/homelab-ai/blob/150d6edf9ef8b81fd888d72cb10abecc4692ad8f/docs/specs/ec-1-canonical-encoding.md),
-[protocol](https://github.com/mikeholownych/homelab-ai/blob/150d6edf9ef8b81fd888d72cb10abecc4692ad8f/docs/specs/ec-1-protocol.md)
-and [fixture schema](https://github.com/mikeholownych/homelab-ai/blob/150d6edf9ef8b81fd888d72cb10abecc4692ad8f/schemas/ec1/conformance-fixture.schema.json).
-These links identify review inputs only. They are not a negotiated pin.
+The [coordination comment](https://github.com/mikeholownych/homelab-ai/pull/68#issuecomment-8146851101)
+records the requested corrections. No provider acceptance is implied.
 
-## Consumer acceptance rules
+## Offline tools
 
-Version negotiation must compare an explicitly supported protocol version
-and the complete required feature set before admission. Unknown required
-features, incompatible versions, malformed messages and unrecognized
-security-relevant fields fail closed. Optional features need a mutually
-recorded selection. Discovery and negotiation never grant execution authority.
+`cli/test/ec1_proposal_audit.ts` verifies the pinned review inventory against
+locally supplied source bytes before compiling the eight schemas and checking
+fixture envelopes and mapped requests. It exits nonzero for findings. It
+does not validate response semantics or execute provider scenarios. It has
+no network fetch or extraction path. Reproduce with a directory containing
+the listed source files.
 
-For each receipt, a future consumer must verify the Ed25519 signature against
-the configured, scoped and current trust root using the agreed byte
-preimage. It must compare protocol version, operation, attempt, worker,
-endpoint, lease epoch and fence, candidate and base, request and effective
-policy/profile digests, limits, output and artifact digests, timestamps,
-expiry and completeness. Missing, stale, conflicting or mismatched evidence
-cannot establish verified completion. Signature validity establishes report
-provenance only. Existing Nexus acceptance and independent verification still
-decide correctness.
+```sh
+cd cli
+node --import tsx test/ec1_proposal_audit.ts <proposal-source-directory>
+```
 
-The consumer's internal outcomes must preserve these distinctions. Wire
-error names remain subject to agreement.
+Ajv 8.21.0 and ajv-formats 3.0.1 are pinned test dependencies. The validator
+uses Draft 2020-12, strict schema checks, own properties and full formats.
+Only supplied schemas are registered. Unresolved references, unknown
+keywords or formats, asynchronous schemas and other unsupported semantics
+fail closed. Size, depth and node limits bound the inventory. Schema regex
+execution still requires an isolated process for untrusted schemas.
 
-| Observation | Consumer action |
-| --- | --- |
-| Denied before invocation | Record denial and its bound reason. No remote effect is inferred. |
-| Accepted or running | Poll the same identity under the current lease and deadline. |
-| Terminal report | Preserve the report and independently validate receipt and acceptance evidence. |
-| Transport loss after invocation | Reconcile the original identity. Stop unsafe continuation while effects are unknown. |
-| Cancel acknowledged | Record the acknowledgement. Require separate cleanup and effect evidence. |
-| Missing status, expired retention or stale lease | Preserve uncertainty. Do not create a new attempt automatically. |
+The RFC 8785 candidate is qualified against fixed UTF-8 and SHA-256 vectors
+in TypeScript and independently with Python `rfc8785` 0.1.4. The Python
+wheel is hash-pinned in `cli/test/ec1-jcs-requirements.txt`. These vectors
+cover non-BMP ordering, escaping, nested values, negative zero and exponent
+forms. This is a candidate standard check, not a wire-format decision.
+The local fixture parser additionally rejects unsafe integers and decimal
+tokens that do not round-trip through the shortest binary64 representation.
+It rejects duplicate keys and unpaired surrogates. RFC 8785 itself permits
+rounding of parsed numbers.
 
-## Provider cancellation requirements
+The synchronous fixture runner remains for synthetic regression tests.
+The asynchronous runner bounds opening, observations and cleanup, keeps
+expected values away from adapters, and distinguishes mismatch from
+infrastructure failure. A timeout requests abort and cleanup. It cannot
+prove termination of an uncooperative adapter. An adapter that returns
+fabricated observations can still fool an in-process harness. Scenario
+labels alone do not establish coverage. The real Nexus tests exercise
+canonical admission, candidate checks, durable budget reservation, the
+operation store, lost replies and cancellation with a simulated transport.
+They do not qualify a complete shared fixture bundle, active driver
+integration, authenticated transport or provider behavior. Separate process
+crash and competing claims are covered by
+`remote_execution_store.test.ts`.
 
-The provider must atomically serialize admission and cancellation against a
-durable record bound to operation, attempt, endpoint, worker and lease.
-A tombstone or equivalent fence must survive provider restart and prevent
-later admission of the same cancelled attempt. Nexus's final local check
-cannot close the distributed race.
+## Cancellation and recovery
 
-| Situation | Required evidence and behavior |
-| --- | --- |
-| Cancel before submission | Persist a bound fence before acknowledging. Subsequent submit rejects without execution. |
-| Cancel during admission | Atomically choose the admitted or cancelled transition. If admitted, request bounded process cleanup and report external effects separately. |
-| Cancel after acceptance | Stop the intended process tree, report cleanup confirmation and preserve any already observed external effects. |
-| Lost acknowledgement | Reconcile the same identity. Do not resubmit or claim cleanup from a missing reply. |
-| Provider restart | Recover the admission and cancellation fence before accepting requests. |
-| Duplicate or stale cancel | Same-bound duplicate is idempotent. Reject mismatched endpoint, attempt or lease without altering another job. |
-| Completion race | Preserve authoritative terminal evidence and report the resolved outcome. Conflicting evidence requires reconciliation. |
-| Retention expiry | Missing status or tombstone cannot establish non-execution. Refuse unsafe replay and surface unknown effects. |
+The provider must serialize admission and cancellation against the same
+operation, attempt, endpoint, worker and lease identity. A durable tombstone
+or equivalent fence must precede acknowledgement of cancellation before
+submission. During admission, the provider must either reject the submission
+or stop the admitted process tree and report cleanup separately from external
+effects. Duplicate bound cancellation is idempotent only when the provider
+guarantees it. Reject stale identity or lease changes. Lost acknowledgements,
+restarts, conflicting terminal evidence and expired retention require
+reconciliation of the original identity. Missing status cannot establish
+non-execution. Never replay uncertain effects automatically.
 
-## Qualification sequence
+## Qualification and limits
 
-1. Resolve the encoding, vector, digest coverage and signature preimage
-   questions with the provider owner. Require reproducible vectors including
-   Unicode, escaping, numbers and domain separation.
-2. Obtain immutable source revisions and a content manifest covering the
-   specification, schemas, fixtures, transitions and security model. Verify
-   the complete bytes independently. Never auto-update a pin.
-3. Qualify the schema dialect and map shared fixture sequences to the actual
-   Nexus consumer and independently implemented provider. Exercise version
-   negotiation, authorization, cancellation, restart, retention and artifacts.
-4. Bind evidence to both commits, worker profile, contract digest and tested
-   capability subset. Preserve the existing 100% critical mutation gate.
-   A10, E03 and E05 remain blocked until their production controls exist and
-   independent behavioral mutations qualify them.
-5. Request independent review of the adapters, fixture attribution, security
-   boundaries and evidence. Require separate provider fencing, authenticated
-   receipt, artifact and verifier-isolation qualification before any routing.
-   Live interoperability and production readiness remain blocked.
-
-## Reference coding
-
-XERJ lexical search `canonical JSON schema validation fixture` under
-`opencode` returned encoding context at
-`packages/ai/src/protocols/open-responses-continuation.ts:45`. The search
-did not establish an indexed revision. Separately inspected OpenCode
-`f843ad66500c69e8238cb68542367836b12ab83a` (MIT). Its equality helper
-illustrates why key ordering and special numeric values need explicit
-semantics. We did not copy code or adopt its equality rules as EC-1
-canonicalization. Nexus reuses its existing restricted validator and
-requires the provider's independently agreed encoder.
+The [qualification record](EC1_CONSUMER_QUALIFICATION.md) maps invariants to
+tests, mutations and remaining gates. A10, E03 and E05 remain blocked.
+Authenticated receipts, provider-side fencing, installed qualification,
+live interoperability and production readiness remain unestablished.
