@@ -199,8 +199,16 @@ test("a linked worktree's command sees no setting that Git does not define", { s
     assert.equal(accepted.status, 0, `'${value}': ${accepted.stderr}`);
     assert.match(accepted.stdout, new RegExp(`worktreeconfig = ${shown}\n`, "i"));
   }
+  // Git accepts the lowest 32-bit number in some versions and refuses it in others, so it is not asked here.
+  const settings = path.join(repo, ".git", "config");
+  const before = fs.readFileSync(settings, "utf8");
+  for (const value of ["-2147483648", "-2g"]) {
+    fs.writeFileSync(settings, `${before}[extensions]\n\tpreciousObjects = ${value}\n`);
+    assert.match(run(`cat ${config}`).stdout, /preciousobjects = true\n/i, value);
+  }
+  fs.writeFileSync(settings, before);
   // What Git does not accept is not shown as a yes or no.
-  for (const value of ["2147483648", "2g", "08", "1.5", "1kb"]) {
+  for (const value of ["2147483648", "-2147483649", "2g", "-3g", "08", "1.5", "1kb"]) {
     git(repo, "config", "extensions.worktreeConfig", "true");
     fs.appendFileSync(path.join(repo, ".git", "config"), `[extensions]\n\tnoop = ${value}\n`);
     assert.throws(() => git(repo, "config", "--type=bool", "extensions.noop"), `Git's reading of '${value}'`);
@@ -263,6 +271,12 @@ for (const [layout, spoil] of [
   ["an included file among Git's own state", (dir: string) => {
     fs.writeFileSync(path.join(dir, "objects", "private.inc"), "[test]\n\tprivate = fixture-secret\n");
     fs.appendFileSync(path.join(dir, "config"), "[includeIf \"onbranch:main\"]\n\tpath = objects/private.inc\n");
+  }],
+  ["an included file among Git's own state that another one names", (dir: string) => {
+    fs.writeFileSync(path.join(dir, "objects", "private.inc"), "[test]\n\tprivate = fixture-secret\n");
+    fs.symlinkSync("objects/private.inc", path.join(dir, "link.inc"));
+    fs.writeFileSync(path.join(dir, "private.inc"), "[include]\n\tpath = private.inc\n\tpath = missing.inc\n[includeIf \"onbranch:main\"]\n\tpath = link.inc\n");
+    fs.appendFileSync(path.join(dir, "config"), "[include]\n\tpath = private.inc\n");
   }],
   ["a linked per-worktree configuration", (dir: string) => fs.symlinkSync("config", path.join(dir, "config.worktree"))],
 ] as const) {

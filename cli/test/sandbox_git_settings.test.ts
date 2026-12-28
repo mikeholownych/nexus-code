@@ -524,6 +524,13 @@ test("settings the host changes in a linked worktree's repository stay hidden fr
     assert.equal(after.stdout, "new\n");
     assert.equal(after.sandbox_note, undefined);
     assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
+    // An included file, written in place, now names one among Git's state, which the sandbox shows.
+    fs.writeFileSync(path.join(common, "objects", "nested.inc"), "[test]\n\tprivate = fixture-secret\n");
+    fs.writeFileSync(path.join(common, "other.inc"), "");
+    git(repo, "config", "include.path", "other.inc");
+    assert.equal((await command(`test -e '${common}/objects'`)).exit_code, 0);
+    fs.writeFileSync(path.join(common, "other.inc"), "[include]\n\tpath = objects/nested.inc\n");
+    assert.notEqual((await command(`test -e '${common}/objects'`)).exit_code, 0);
   } finally {
     await bridge.shutdown();
   }

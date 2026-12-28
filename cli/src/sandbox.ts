@@ -452,11 +452,12 @@ type ExtensionValue = (value: string) => string | undefined;
 const gitBoolean: ExtensionValue = (value) => {
   if (/^(?:true|yes|on)$/i.test(value)) return "true";
   if (/^(?:false|no|off|)$/i.test(value)) return "false";
-  // Git reads a C integer: hexadecimal after 0x, octal after 0, up to 2^31 - 1 with its unit.
-  const [, digits, unit] = /^\s*[+-]?(0x[\da-f]+|0[0-7]*|[1-9]\d*)([kmg]?)$/i.exec(value) ?? [];
+  // Git reads a C integer: hexadecimal after 0x, octal after 0, in 32 bits with its unit.
+  const [, sign, digits, unit] = /^\s*([+-]?)(0x[\da-f]+|0[0-7]*|[1-9]\d*)([kmg]?)$/i.exec(value) ?? [];
   if (digits === undefined) return undefined;
   const number = /^0[0-7]/.test(digits) ? parseInt(digits, 8) : Number(digits);
-  return number * 1024 ** " kmg".indexOf(unit.toLowerCase() || " ") < 2 ** 31 ? String(number !== 0) : undefined;
+  const limit = sign === "-" ? 2 ** 31 : 2 ** 31 - 1;
+  return number * 1024 ** " kmg".indexOf(unit.toLowerCase() || " ") <= limit ? String(number !== 0) : undefined;
 };
 const oneOf = (allowed: RegExp): ExtensionValue => (value) => (allowed.test(value) ? value : undefined);
 const gitObjectFormat = oneOf(/^sha(?:1|256)$/);
@@ -477,6 +478,7 @@ const GIT_EXTENSIONS: ReadonlyMap<string, ExtensionValue> = new Map([
 const GIT_STATE = /^(?:[A-Z]+(?:_[A-Z]+)*|(?:index|HEAD|packed-refs|shallow)(?:\.lock)?|sharedindex\..+|gc\.(?:pid|log)(?:\.lock)?|commondir|gitdir|locked|description|objects|refs|reftable|logs|info|worktrees|rebase-merge|rebase-apply|sequencer)$/;
 const GIT_INFO = /^(?:exclude|attributes|sparse-checkout|grafts|refs)(?:\.lock)?$/;
 const MAX_HIDDEN_GIT_ENTRIES = 500;
+const MAX_INCLUDED_CONFIGS = 50;
 
 /** The entries of a linked worktree's Git directory that a command must not see, or undefined when they cannot be told. */
 function hiddenLinkedGitEntries({ common, gitDir }: { common: string; gitDir: string }): { files: string[]; directories: string[] } | undefined {
@@ -511,8 +513,11 @@ export function sandboxGitIdentity(workspace: string, options: GitSettingsLockOp
   if (!linked) return own;
   try {
     const hidden = hiddenLinkedGitEntries(linked);
-    const covered = [path.join(linked.common, "config"), ...(hidden ? [...hidden.files, ...hidden.directories] : [])];
-    return JSON.stringify([own, hidden !== undefined, covered.map((file) => {
+    const git = trustedSystemTool("git");
+    const config = path.join(linked.common, "config");
+    const shown = hidden !== undefined && git !== undefined && !includesGitState(git, linked.common, config);
+    const covered = [config, ...(hidden ? [...hidden.files, ...hidden.directories] : [])];
+    return JSON.stringify([own, shown, covered.map((file) => {
       const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       return [file, stat ? `${stat.dev}:${stat.ino}` : "missing"];
     })]);
@@ -534,6 +539,32 @@ function linkedGitMounts(workspace: string): { common: string; mounts: string[];
   return readableLinkedGitMounts(linked) ?? { common: linked.common, mounts: ["--tmpfs", linked.common] };
 }
 
+/** Whether a file that `config` includes, at any depth and whatever the condition, lies among the state in `common`. */
+function includesGitState(git: string, common: string, config: string): boolean {
+  const seen = new Set([config]);
+  for (const file of seen) {
+    if (seen.size > MAX_INCLUDED_CONFIGS) return true;
+    let listed = "";
+    try {
+      listed = execFileSync(git, ["config", "--no-includes", "--file", file, "--type=path", "--null", "--get-regexp", "^include(if\\..*)?\\.path$"], {
+        cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: process.env.HOME || os.homedir() }, timeout: 2_000, maxBuffer: 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
+      });
+    } catch (error) {
+      if ((error as { status?: number }).status !== 1) return true; // 1: it includes nothing
+    }
+    for (const entry of listed.split("\0").filter(Boolean)) {
+      const target = path.resolve(path.dirname(file), entry.slice(entry.indexOf("\n") + 1));
+      const exists = fs.existsSync(target);
+      for (const place of exists ? [target, fs.realpathSync(target)] : [target]) {
+        const [top, inner = ""] = path.relative(common, place).split(path.sep);
+        if (top === "info" ? GIT_INFO.test(inner) : GIT_STATE.test(top)) return true;
+      }
+      if (exists) seen.add(target);
+    }
+  }
+  return false;
+}
+
 function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: string }): { common: string; mounts: string[]; directory: string } | undefined {
   const git = trustedSystemTool("git");
   if (!git) return undefined;
@@ -544,16 +575,13 @@ function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: s
     const listed = execFileSync(git, ["config", "--no-includes", "--file", config, "--null", "--list"], {
       cwd: "/", env: { PATH: "/usr/bin:/bin", HOME: "/nonexistent" }, timeout: 2_000, maxBuffer: 1024 * 1024, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     });
+    // Included files are hidden by their place. One that lies among Git's state is not, so nothing is shown then.
+    if (includesGitState(git, common, config)) return undefined;
     const lines = ["[core]", "\tbare = false"];
     const extensions = ["[extensions]"];
     let version = "0";
     for (const entry of listed.split("\0")) {
       const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
-      // Included files are hidden by their place. One that lies among Git's state is not, so nothing is shown then.
-      if (/^include(?:if\.[^]*)?\.path$/i.test(key)) {
-        const [top, inner = ""] = path.relative(common, path.resolve(common, value)).split(path.sep);
-        if (top === "info" ? GIT_INFO.test(inner) : GIT_STATE.test(top)) return undefined;
-      }
       const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
       // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
