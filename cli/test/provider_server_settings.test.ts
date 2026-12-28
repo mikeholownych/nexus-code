@@ -1,4 +1,5 @@
 /** What a gateway's manifest sets is used for that gateway alone: per model, per connection, and across restarts. */
+import "./helpers/leak_guard.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
