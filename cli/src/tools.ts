@@ -893,23 +893,28 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
 
 /**
  * A command's result with what the sandbox has to say about it: `notes` (emptied once told), and the reason when its Git
- * settings lock refused a change, which Git reports as a busy device.
+ * settings lock refused a change, which Git reports as a busy device. The notes belong to this command, so they are told
+ * with it whatever its outcome: one whose worker was lost or timed out has no JSON result to carry them.
  */
 function withSandboxNote(result: ExecutionResult, notes: string[]): ExecutionResult {
   const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks|commondir)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
   if (notes.length === 0 && !refused.test(result.output || "")) return result;
+  let command: Record<string, unknown> | undefined;
   try {
     const parsed = JSON.parse(result.output);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
-    const told = notes.splice(0);
-    // A command can quote such a message (a log, a search result), so it counts only when the command failed.
-    if (parsed.exit_code !== 0 && [parsed.stderr, parsed.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name, and .git/commondir stays as Nexus made it. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
-    if (told.length === 0) return result;
-    parsed.sandbox_note = told.join(" ");
-    return { ...result, output: JSON.stringify(parsed) };
-  } catch {
-    return result; // not a command's JSON result
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) command = parsed;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
   }
+  const told = notes.splice(0);
+  // A command can quote such a message (a log, a search result), so it counts only when the command failed.
+  if (command && command.exit_code !== 0 && [command.stderr, command.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name, and .git/commondir stays as Nexus made it. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
+  if (told.length === 0) return result;
+  const note = told.join(" ");
+  const noted = command ? { ...result, output: JSON.stringify({ ...command, sandbox_note: note }) } : result;
+  // The model is shown the error of a failed call, and the output of any other.
+  if (!result.success) return { ...noted, error: `${result.error || "Unknown error"}\n${note}` };
+  return command ? noted : { ...result, output: `${note}\n${result.output}` };
 }
 
 /** Requests about processes the current worker started: a new worker could not answer them. */

@@ -2,7 +2,7 @@ import "./helpers/leak_guard.js";
 import "./helpers/throwaway_home.js";
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -458,6 +458,28 @@ test("the next command says which services ended with the old sandbox", { skip: 
     assert.doesNotMatch(notes[0], /read-only in the sandbox/, "a successful command can quote a refusal");
     assert.equal((await command("true")).sandbox_note, undefined, "told once");
     assert.match((await command("git config a.b c")).sandbox_note, /read-only in the sandbox/);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  const marker = path.join(repo, "started");
+  try {
+    assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
+    git(repo, "config", "user.name", "Operator");
+    const running = bridge.executeTool("run_command", { command: "touch started; sleep 60" });
+    for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(fs.existsSync(marker), true, "precondition: the command runs in the new sandbox");
+    (Reflect.get(bridge, "rpcProcess") as ChildProcess).kill("SIGKILL");
+    const lost = await running;
+    assert.equal(lost.success, false);
+    assert.equal(lost.output, "", "precondition: there is no JSON result to carry the note");
+    assert.match(lost.error ?? "", /ended with it: web\. Start them again/);
+    const next = await bridge.executeTool("run_command", { command: "true" });
+    assert.doesNotMatch(next.output + (next.error ?? ""), /Start them again/, "told once");
   } finally {
     await bridge.shutdown();
   }
