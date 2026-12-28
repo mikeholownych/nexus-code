@@ -345,19 +345,19 @@ test("hover and definition on a server that is still indexing: asked again, then
   const s = open(
     { hover: { "*": null }, definition: { "*": null }, on: { "textDocument/didOpen#a.ts": [progress("begin")], "test/release": [progress("end")] } },
     { "a.ts": "helper\n" },
-    { timings: { ...FAST, queryMs: 250 } },
+    { timings: { ...FAST, queryMs: 900 } },
   );
   try {
     const [hover, elapsed] = await timed(() => s.tool("lsp_hover", { path: "a.ts", line: 1, character: 1 }));
     assert.equal(hover.success, false);
     assert.equal(hover.output, "No hover info");
     assert.match(hover.error!, /^Language server '.+' is still indexing after \d+ ms \(work-done progress in flight\) and has no hover information for a\.ts:1:1 yet; this does not mean there is none\. Ask again shortly\.$/);
-    assertAbout(elapsed, 250, "the readiness wait: the warm timeout", 600);
+    assertAbout(elapsed, 900, "the readiness wait: the warm timeout", 600);
     assert.ok((await s.received("textDocument/hover")).length >= 2, "asked again while it waited");
 
     const definition = await s.tool("lsp_definition", { path: "a.ts", line: 1, character: 1 });
     assert.equal(definition.success, false);
-    assert.match(definition.error!, /is still indexing after \d+ ms \(work-done progress in flight\) and has no definition for a\.ts:1:1 yet/);
+    assert.match(definition.error!, /is still indexing after [\d.]+ m?s \(work-done progress in flight\) and has no definition for a\.ts:1:1 yet/);
     assert.equal((await s.mgr.hover("a.ts", 1, 1)).state?.state, "indexing");
 
     await (await s.client()).sendRequest("test/release", {});

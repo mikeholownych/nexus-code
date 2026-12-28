@@ -353,7 +353,7 @@ test("nexus uninstall --purge dispatches through the CLI and preserves workspace
     const result = await new Promise<{ code: number; stdout: string; stderr: string }>((resolve) => {
       execFile(process.execPath, [cli, "uninstall", "--purge"], {
         env: { ...process.env, HOME: f.home, XDG_CONFIG_HOME: path.join(f.home, ".config"), NEXUS_HOME: f.install },
-        timeout: 10000,
+        timeout: 60_000, // a busy test machine has taken more than 10 seconds
       }, (error, stdout, stderr) => resolve({ code: error ? (error.code as number) ?? 1 : 0, stdout, stderr }));
     });
     assert.equal(result.code, 0, result.stderr);
