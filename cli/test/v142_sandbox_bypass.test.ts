@@ -314,7 +314,7 @@ test("audit export includes the recorded bypass posture", t => {
   const sessionsDir = path.join(root, "sessions");
   const identity = WorkspacePath.fromSelectedWorkspace(root);
   const manager = new SessionManager(sessionsDir, () => identity);
-  manager.saveSession({ id: "test-session", workspace: root, model: "test",
+  manager.saveSession({ id: "test-session", workspace: root, model: "test", messages: [{ role: "user", content: "hello" }],
     sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
   const result = exportAuditBundle({ id: "test-session", store: "sessions", sessionsDir,
     tasksDir: path.join(root, "tasks"), out: path.join(root, "bundle"), workspace: root });
@@ -322,9 +322,7 @@ test("audit export includes the recorded bypass posture", t => {
   assert.deepEqual(posture, { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
 
   // A fork that ran in the sandbox says what its source did, and does not claim that for itself.
-  manager.saveSession({ id: "test-fork", workspace: root, model: "test",
-    forkedFrom: { sessionId: "test-session", atMessage: 1, at: "2026-12-27T00:00:00.000Z", sourceBypass: true } });
-  const fork = exportAuditBundle({ id: "test-fork", store: "sessions", sessionsDir,
+  const fork = exportAuditBundle({ id: manager.forkSession("test-session").id, store: "sessions", sessionsDir,
     tasksDir: path.join(root, "tasks"), out: path.join(root, "fork-bundle"), workspace: root });
   assert.deepEqual(JSON.parse(fs.readFileSync(path.join(fork.written.dir, "receipts", "execution-posture.json"), "utf8")),
     { source_sandbox_mode: "dangerously_bypassed" });
