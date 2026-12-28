@@ -3407,8 +3407,9 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
         )),
         _ => {
             // (priority, spans, fuller wording used when room is left over): lower numbers are kept first.
+            // Only the warning that approvals and the sandbox are off has priority 0: nothing else may push it out.
             let mut segments: Vec<(u8, Vec<Span>, Option<Vec<Span>>)> = vec![(
-                0,
+                1,
                 vec![Span::styled(
                     format!("  {}", session.workspace_name),
                     Style::default()
@@ -5545,6 +5546,16 @@ mod tests {
             let shown = terminal.backend().to_string();
             assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
             assert!(shown.contains("[Inspector ^B]"), "{shown}");
+        }
+        // A terminal too low for the header has a status line, where the warning goes before the workspace's name.
+        state.session.workspace_name = "sample-workspace".into();
+        for width in [100, 40, 28] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal
+                .draw(|frame| render_status_legacy(frame, frame.area(), &state))
+                .unwrap();
+            let shown = terminal.backend().to_string();
+            assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
         }
         assert!(format_posture_summary(&state).contains("DANGEROUS BYPASS"));
     }
