@@ -43,16 +43,20 @@ function leadsInto(roots: readonly string[], file: string): boolean {
   return false;
 }
 
+/** Every workspace sandboxed commands could write since this process started: a program left in an earlier one is no better. */
+const writableRoots = new Set<string>();
+
 /**
- * When PATH, or a program below on it, leads into `workspace` (or PATH is relative), puts a directory first that holds a
+ * When PATH, or a program below on it, leads into `workspace` or one used before it (or PATH is relative), puts a directory first that holds a
  * script for each program found elsewhere on PATH, and for one found nowhere else a stand-in that fails: a command could
  * add it to the workspace later. They are files, not links, because an upgrade refuses to back up a link.
  * It lies in the state directory, which the sandbox hides. Every other program is found as before.
- * Throws when there is no `git` outside the workspace, because the host would then run whatever a command puts there.
+ * Throws when there is no `git` outside those workspaces, because the host would then run whatever a command puts there.
  */
 export function pinHostGit(workspace: string): void {
   const entries = (process.env.PATH ?? "").split(path.delimiter);
-  const roots = [path.resolve(workspace), realOrSame(path.resolve(workspace))];
+  for (const root of [path.resolve(workspace), realOrSame(path.resolve(workspace))]) writableRoots.add(root);
+  const roots = [...writableRoots];
   const trusted = (dir: string) => path.isAbsolute(dir) && !leadsInto(roots, dir);
   const trustedProgram = (dir: string, name: string) => !leadsInto(roots, dir + path.sep + name);
   if (entries.every((dir) => trusted(dir) && PINNED_PROGRAMS.every((name) => trustedProgram(dir, name)))) return;

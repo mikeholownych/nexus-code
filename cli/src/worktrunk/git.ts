@@ -19,7 +19,7 @@ import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { envWithoutConfiguredHooks } from "../core/git_hook_guard.js";
-import { MAX_POINTER_BYTES, PATHSPEC_MODE_ENV, parseGitfilePointer, parseSubmoduleStatus, programSettingReason, readPlainFile, readSmallFile, untrustedCheckoutReason, verifyCheckout } from "../core/checkout_trust.js";
+import { MAX_POINTER_BYTES, PATHSPEC_MODE_ENV, parseGitfilePointer, parseSubmoduleStatus, programSettingReason, readSmallFile, redirectReason, untrustedCheckoutReason, verifyCheckout } from "../core/checkout_trust.js";
 export { parseSubmoduleStatus, untrustedCheckoutReason };
 import { redactSecrets } from "../ui.js";
 
@@ -136,15 +136,16 @@ export function nestedRepositoryReason(dir: string, depth = 0): string | undefin
   return undefined;
 }
 
-/** An index entry's mode for a submodule, as the index file stores it. */
-const GITLINK_MODE = Buffer.from([0x00, 0x00, 0xe0, 0x00]);
-/** Several million files; the host reads the index whole. */
+/** The file type of a submodule in an index entry's mode. Git goes by the type and ignores what the other bits say. */
+const GITLINK_TYPE = 0o160000;
+const FILE_TYPE = 0o170000;
+/** Several million files; Git reads the index whole. */
 const MAX_INDEX_BYTES = 512 * 1024 * 1024;
 
 /**
  * The same question for an ordinary repository. Git runs in a submodule's own directory, with that repository's
  * configuration, when it reports status or stages, and a sandboxed command can put a repository of its own in the index.
- * The index files are searched for a submodule's mode first, so a repository without any pays for no Git call.
+ * Git itself lists the entries: reading the index here could miss one that Git sees.
  */
 function plantedSubmoduleReason(dir: string, depth = 0): string | undefined {
   let root = path.resolve(dir);
@@ -154,24 +155,23 @@ function plantedSubmoduleReason(dir: string, depth = 0): string | undefined {
   }
   const gitDir = fs.realpathSync(path.resolve(root, resolveGitDir(root)));
   const indexes = fs.readdirSync(gitDir).filter((name) => name === "index" || name.startsWith("sharedindex."));
-  let hasSubmodule = false;
+  if (indexes.length === 0) return undefined;
   for (const name of indexes) {
-    const index = readPlainFile(path.join(gitDir, name), MAX_INDEX_BYTES);
-    if (index === undefined) return `${path.join(gitDir, name)} is not a plain file of at most ${MAX_INDEX_BYTES} bytes`;
-    if (index.includes(GITLINK_MODE)) hasSubmodule = true;
+    const stat = fs.lstatSync(path.join(gitDir, name), { throwIfNoEntry: false });
+    if (stat && (!stat.isFile() || stat.size > MAX_INDEX_BYTES)) return `${path.join(gitDir, name)} is not a plain file of at most ${MAX_INDEX_BYTES} bytes`;
   }
-  if (!hasSubmodule) return undefined;
   if (depth > MAX_SUBMODULE_DEPTH) return `submodules are nested more than ${MAX_SUBMODULE_DEPTH} levels deep below ${dir}`;
   const listed = spawnSync("git", [...PINNED_GIT_FLAGS, "ls-files", "-s", "-z"], { cwd: root, env: baseEnv(), timeout: 30_000, maxBuffer: LISTING_BUFFER });
   if (listed.status !== 0) return `the submodules of ${root} could not be listed`;
   for (const entry of listed.stdout.toString("utf8").split("\0")) {
-    if (!entry.startsWith("160000 ")) continue;
+    if ((Number.parseInt(entry, 8) & FILE_TYPE) !== GITLINK_TYPE) continue;
     if (entry.includes("\uFFFD")) return `a submodule path below ${root} is not valid UTF-8; it cannot be checked for a planted repository`;
     const sub = path.join(root, entry.slice(entry.indexOf("\t") + 1));
     if (!fs.lstatSync(path.join(sub, ".git"), { throwIfNoEntry: false })) continue; // not initialised here
     let subGitDir: string;
     try { subGitDir = fs.realpathSync(path.resolve(sub, resolveGitDir(sub))); } catch { return `${path.join(sub, ".git")} could not be verified`; }
-    if (fs.lstatSync(path.join(subGitDir, "commondir"), { throwIfNoEntry: false })) return `${path.join(subGitDir, "commondir")} redirects a submodule's configuration`;
+    const redirect = redirectReason(subGitDir);
+    if (redirect) return redirect;
     // The one hook that reporting a submodule's status can run; the others, which git-lfs also installs, need a command there.
     const hook = path.join(subGitDir, "hooks", "post-index-change");
     if (fs.lstatSync(hook, { throwIfNoEntry: false })) return `the submodule ${sub} has the Git hook ${hook}`;

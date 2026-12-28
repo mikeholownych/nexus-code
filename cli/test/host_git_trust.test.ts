@@ -1,6 +1,7 @@
 import { afterEach, describe, mock, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
@@ -226,5 +227,22 @@ test("a hook in a repository created during the session does not run, for a comm
     assert.equal(fs.existsSync(marker), false, hook);
     fs.rmSync(path.join(repo, ".git/hooks", hook));
     assert.equal(new WorktreeManager(repo).createWorktree("t1").created, true);
+  }
+});
+
+test("a planted submodule is found whatever else its index mode says", () => {
+  // The type alone makes it a submodule for Git; the other bits, and those above them, can hold anything.
+  for (const mode of [0o160000, 0o160001, 0o160244, 0o360000]) {
+    const { repo, marker } = repository();
+    plantSubmodule(repo, marker);
+    const file = path.join(repo, ".git/index");
+    const index = fs.readFileSync(file);
+    const at = index.indexOf(Buffer.from([0x00, 0x00, 0xe0, 0x00]));
+    index.writeUInt32BE(mode, at);
+    createHash("sha1").update(index.subarray(0, -20)).digest().copy(index, index.length - 20);
+    fs.writeFileSync(file, index);
+    assert.match(git(repo, "ls-files", "-s", "sub"), new RegExp(`^${mode.toString(8)} `));
+    assert.match(getGitInfo(repo).refusal ?? "", /names a program/, mode.toString(8));
+    assert.equal(fs.existsSync(marker), false);
   }
 });

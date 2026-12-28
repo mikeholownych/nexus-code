@@ -842,6 +842,8 @@ interface WorkerChannel {
   refusal?: string;
   /** The Git settings the running sandboxed worker holds read-only (gitSettingsIdentity). */
   gitSettings?: string;
+  /** Names of the background services started in the running worker; they end with it. */
+  services: Set<string>;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
@@ -863,7 +865,7 @@ function workerDigest(value: Record<string, unknown>): string | undefined {
   return typeof value.content_sha256 === "string" ? value.content_sha256 : undefined;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, cleanupByProcess: new Map() });
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, services: new Set(), cleanupByProcess: new Map() });
 
 function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform !== "win32" && worker.pid !== undefined) {
@@ -889,16 +891,21 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
   }
 }
 
-/** A command's result, with the reason added when the sandbox's Git settings lock refused a change: Git reports it as a busy device. */
-function withGitSettingsNote(result: ExecutionResult): ExecutionResult {
-  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
-  if (!refused.test(result.output || "")) return result;
+/**
+ * A command's result with what the sandbox has to say about it: `notes` (emptied once told), and the reason when its Git
+ * settings lock refused a change, which Git reports as a busy device.
+ */
+function withSandboxNote(result: ExecutionResult, notes: string[]): ExecutionResult {
+  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks|commondir)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
+  if (notes.length === 0 && !refused.test(result.output || "")) return result;
   try {
     const parsed = JSON.parse(result.output);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
-    // Standard output can quote such a message (a log, a search result), so it counts only when the command failed.
-    if (!refused.test(String(parsed.stderr ?? "")) && (parsed.exit_code === 0 || !refused.test(String(parsed.stdout ?? "")))) return result;
-    parsed.sandbox_note = "Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.";
+    const told = notes.splice(0);
+    // A command can quote such a message (a log, a search result), so it counts only when the command failed.
+    if (parsed.exit_code !== 0 && [parsed.stderr, parsed.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
+    if (told.length === 0) return result;
+    parsed.sandbox_note = told.join(" ");
     return { ...result, output: JSON.stringify(parsed) };
   } catch {
     return result; // not a command's JSON result
@@ -1264,6 +1271,7 @@ export class RustCoreBridge {
     channel.pending.clear();
     channel.buffer = "";
     channel.handshakePromise = null;
+    channel.services.clear();
   }
 
   /**
@@ -1349,6 +1357,9 @@ export class RustCoreBridge {
       }
     }
   }
+
+  /** What to tell the model with its next command result about the sandbox. */
+  private readonly sandboxNotes: string[] = [];
 
   private lsp?: import("./lsp.js").LspBridgeManager;
 
@@ -1537,6 +1548,9 @@ export class RustCoreBridge {
       if (channel.pending.size > 0) {
         return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
       }
+      if (channel.services.size > 0) {
+        this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${[...channel.services].join(", ")}. Start them again if they are still needed.`);
+      }
       this.cleanupChannel(channel);
     }
     const daemon = this.ensureRpcDaemon(channel);
@@ -1616,6 +1630,8 @@ export class RustCoreBridge {
       const resolve = (result: ExecutionResult) => {
         signal?.removeEventListener("abort", onAbort);
         if (cancelTimer) clearTimeout(cancelTimer);
+        if (toolName === "run_command" && args.background && result.success) channel.services.add(String(args.service_name).trim());
+        if (toolName === "end_background" && result.success) channel.services.clear();
         outerResolve(signal?.aborted && toolName === "run_command" ? { ...result, cancelled: true } : result);
       };
       signal?.addEventListener("abort", onAbort, { once: true });
@@ -2399,7 +2415,7 @@ export class RustCoreBridge {
       }
     }
 
-    const finalResult = applyNotice(commandSandboxed ? withGitSettingsNote(rawResult) : rawResult);
+    const finalResult = applyNotice(commandSandboxed ? withSandboxNote(rawResult, this.sandboxNotes) : rawResult);
 
     const requestedPath = typeof args.path === "string" ? args.path : "";
     const trimmedRequestPath = requestedPath.trim();

@@ -35,7 +35,7 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ### Security: Git settings in the sandbox
 
-- Fixed: a sandboxed command could change the workspace's Git settings, and Nexus's own Git calls outside the sandbox could then run a program those settings named. Git settings and hooks are now read-only in the sandbox on Bubblewrap, Docker and Seatbelt, and Nexus refuses repositories and submodules planted with such settings. A repository that a command creates at the top of the workspace is held from the next command on; one nested below it is not, but Nexus checks it before its own Git calls read it. v1.4.1 is affected.
+- Fixed: a sandboxed command could change the workspace's Git settings, and Nexus's own Git calls outside the sandbox could then run a program those settings named. Git settings and hooks are now read-only in the sandbox on Bubblewrap, Docker and Seatbelt, and so is the file with which Git can be sent to another repository's settings (`.git/commondir`, created if it is missing). Nexus refuses repositories and submodules planted with such settings. A repository that a command creates at the top of the workspace is held from the next command on; one nested below it is not, but Nexus checks it before its own Git calls read it. v1.4.1 is affected.
 - Changed: `git config`, `git remote add` and `git submodule add` no longer work in a sandboxed command; commits, branches, merges and stashes do. The command's result says why in `sandbox_note`. See [Git settings and hooks](docs/SANDBOX_PROFILES.md#git-settings-and-hooks).
 - Fixed: on macOS every Git command in the sandbox failed, because Git stopped at your own Git configuration, which the sandbox hides. As on Linux, sandboxed commands now run without it.
 

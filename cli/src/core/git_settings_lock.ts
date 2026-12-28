@@ -7,7 +7,7 @@
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { readSmallFile, rememberRepositoryPresence } from "./checkout_trust.js";
+import { readSmallFile, redirectReason, rememberRepositoryPresence } from "./checkout_trust.js";
 import { pinHostGit } from "./host_git_path.js";
 
 export interface GitSettingsLock {
@@ -62,7 +62,8 @@ export function gitSettingsIdentity(workspace: string, options: GitSettingsLockO
 
 /**
  * The paths that keep Git's settings for `workspace` read-only. A place Git would read that is still empty (the
- * configuration file, the hooks directory) is created empty, which changes nothing for Git, so that it can be held.
+ * configuration file, the hooks directory) is created empty, and the pointer to another repository's settings
+ * (`commondir`) is created naming this one. That changes nothing for Git, and lets each be held.
  */
 export function gitSettingsLock(workspace: string, options: GitSettingsLockOptions = {}): GitSettingsLock {
   rememberRepositoryPresence(workspace);
@@ -139,6 +140,15 @@ export function gitSettingsLock(workspace: string, options: GitSettingsLockOptio
   };
 
   const lockRepository = (dir: string): void => {
+    // Git reads its settings from the directory this names. In place, and naming the repository itself, it changes nothing.
+    const redirect = path.join(dir, "commondir");
+    reserve(redirect, (file) => {
+      const written = `${file}.${process.pid}.tmp`; // renamed into place: Git stops when it reads the file still empty
+      fs.rmSync(written, { force: true }); // a command can leave a link there: never write through it
+      fs.writeFileSync(written, ".\n", { flag: "wx" });
+      fs.renameSync(written, file);
+    });
+    if (lockFile(redirect) !== undefined && redirectReason(dir)) throw new Unlockable(`${redirect} makes Git read its settings from another place. Git does not create it there; delete it`);
     const configFile = path.join(dir, "config");
     reserve(configFile, emptyFile);
     // Per-worktree configuration is only read when the extension is on.

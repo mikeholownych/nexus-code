@@ -114,9 +114,9 @@ Git runs programs that its configuration and hooks name, and Nexus runs Git on y
 - `.git/config`, `.git/config.worktree`, `.git/hooks`, files the configuration includes from inside the workspace, and the same files of submodules and linked worktrees are read-only. Everything else in `.git` stays writable: commits, branches, merges and stashes work.
 - `git config`, `git remote add`, `git submodule add` and setting an upstream branch fail. The command's result carries a `sandbox_note` with the reason. Make the change in your own terminal; the next command sees it. For one command, `git -c name=value` works.
 - A repository that uses `extensions.worktreeConfig` also has `.git/worktrees` read-only, so `git worktree add` fails there.
-- A missing `.git/config` or `.git/hooks` is created empty, so that it can be held. A read-only session creates nothing and holds all of `.git`.
+- A missing `.git/config` or `.git/hooks` is created empty, so that it can be held. So is `.git/commondir`, a file with which Git can be sent to another directory's settings: Nexus creates it naming the repository itself, which changes nothing for Git. You can delete it; the next sandboxed command creates it again. A read-only session creates nothing and holds all of `.git`.
 - A command does not start when the lock cannot be made. The message names the cause: `.git/hooks`, `.git/modules` or `.git/worktrees` is or contains a symbolic link, the configuration includes a file inside the workspace that does not exist or that is reached through a link there, or `PATH` leads into the workspace and no `git` is installed elsewhere.
-- A command also does not start while another one is running in a workspace whose Git settings just changed. Run it again when the first has finished.
+- A command also does not start while another one is running in a workspace whose Git settings just changed. Run it again when the first has finished. Background services started before the change end with the old sandbox; the next command's `sandbox_note` names them.
 - Nexus's own Git calls refuse a repository whose configuration was redirected, a submodule whose own settings name a program or that has a `post-index-change` hook, and, for a repository made during the session, any hook, conditional include or setting that names a program. The settings Git LFS writes are accepted. The refusal names the file.
 
 Limits:
@@ -126,7 +126,7 @@ Limits:
 - A repository nested below the workspace's own, other than a submodule kept in `.git/modules`, is not locked: every later command can change its settings and hooks too. An earlier review does not cover those changes, so review again before each use of Git there.
 - A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
 - Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
-- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`; one that is not installed elsewhere fails instead. Other programs that Nexus or your own shell starts by name can still come from the workspace.
+- When `PATH` has a directory inside the workspace, or inside another one used since Nexus started (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`; one that is not installed elsewhere fails instead. Other programs that Nexus or your own shell starts by name can still come from the workspace.
 
 ## Residual holes
 

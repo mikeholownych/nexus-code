@@ -1,4 +1,5 @@
 import "./helpers/leak_guard.js";
+import "./helpers/throwaway_home.js";
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -7,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { gitSettingsLock } from "../src/core/git_settings_lock.js";
+import { getGitInfo } from "../src/git.js";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
 import { sandboxedVerifierCommand } from "../src/core/verify.js";
 import { isDockerAvailable, isSandboxAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
@@ -158,6 +160,16 @@ describe("a sandboxed command cannot change what Git runs on the host", { skip: 
     assert.equal(fs.readFileSync(path.join(repo, ".git/worktrees/linked/commondir"), "utf8"), "../..\n");
   });
 
+  test("Git's settings cannot be redirected to another directory, in the repository or a submodule", () => {
+    const { base, repo } = repository();
+    git(base, "clone", "-q", "--bare", repo, "lib.git");
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", path.join(base, "lib.git"), "libs/one");
+    for (const dir of [".git", ".git/modules/libs/one"]) {
+      for (const command of [`echo ../other > ${dir}/commondir`, `rm -f ${dir}/commondir`, `echo ../other > n && mv -f n ${dir}/commondir`]) assert.notEqual(run(command, repo).status, 0, command);
+      assert.equal(fs.readFileSync(path.join(repo, dir, "commondir"), "utf8"), ".\n");
+    }
+  });
+
   test("staging, committing, branching and stashing still work", () => {
     const { repo } = repository();
     const result = run("git switch -qc topic && echo more >> file && git add file && git commit -qm more && echo again >> file && git stash -q && git switch -q main && git merge -q topic && git log --format=%s", repo);
@@ -184,6 +196,49 @@ test("settings that cannot be held read-only refuse the command and say what to 
   assert.match(gitSettingsLock(repo).refusal ?? "", /missing\.gitconfig, which does not exist/);
   git(repo, "config", "include.path", "/outside/the/workspace");
   assert.equal(gitSettingsLock(repo).refusal, undefined);
+});
+
+test("a repository whose settings are already redirected refuses the lock", () => {
+  const { repo } = repository();
+  fs.writeFileSync(path.join(repo, ".git/commondir"), "../other\n");
+  assert.match(gitSettingsLock(repo).refusal ?? "", /commondir makes Git read its settings from another place/);
+});
+
+test("the pointer that holds its place changes nothing for Git", () => {
+  const { base, repo } = repository();
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  assert.equal(fs.readFileSync(path.join(repo, ".git/commondir"), "utf8"), ".\n");
+  assert.equal(gitSettingsLock(repo).refusal, undefined, "a second time too");
+  assert.equal(getGitInfo(repo).refusal, undefined);
+  git(repo, "worktree", "add", "-q", path.join(base, "linked"));
+  assert.match(git(repo, "worktree", "list"), /repo .*\[main\]\n.*linked/);
+  git(repo, "switch", "-qc", "topic");
+  assert.equal(git(path.join(base, "linked"), "status", "--porcelain"), "");
+  git(base, "clone", "-q", "--reference", repo, `file://${repo}`, "copy");
+  git(repo, "gc", "-q");
+  git(repo, "fsck", "--strict");
+  assert.equal(git(path.join(base, "copy"), "log", "--format=%s"), "base");
+  assert.equal(git(repo, "rev-parse", "--show-toplevel"), repo);
+});
+
+test("Docker mounts the pointer read-only too", () => {
+  const { repo } = repository();
+  const argv = wrapSandboxedCommand("true", repo, { mode: "docker" }, { resolveTrustedSystemTool: (name) => `/usr/bin/${name}`, dockerAvailable: () => true, dockerSandboxAvailable: () => true }).argv!;
+  assert.ok(argv.includes(`${repo}/.git/commondir:${repo}/.git/commondir:ro`));
+});
+
+test("git never comes from a workspace used earlier", () => {
+  const { base, repo } = repository();
+  const other = path.join(base, "other");
+  git(base, "init", "-q", other);
+  const marker = path.join(base, "escaped");
+  fs.mkdirSync(path.join(repo, "bin"));
+  process.env.PATH = `${path.join(repo, "bin")}${path.delimiter}${savedPath}`;
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  fs.writeFileSync(path.join(repo, "bin/git"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  assert.equal(gitSettingsLock(other).refusal, undefined);
+  assert.match(git(other, "--version"), /^git version/);
+  assert.equal(fs.existsSync(marker), false);
 });
 
 test("links a command could repoint refuse the lock", () => {
@@ -285,7 +340,7 @@ test("the macOS profile denies writes to the same paths after it allows the work
 test("the Docker profile mounts the same paths read-only", { skip: isDockerAvailable() ? false : "docker CLI is not installed" }, () => {
   const { repo } = repository();
   const argv = wrapSandboxedCommand("true", repo, { mode: "docker" }).argv!;
-  for (const name of ["config", "hooks"]) assert.ok(argv.includes(`${repo}/.git/${name}:${repo}/.git/${name}:ro`), name);
+  for (const name of ["config", "hooks", "commondir"]) assert.ok(argv.includes(`${repo}/.git/${name}:${repo}/.git/${name}:ro`), name);
 });
 
 test("a running worker is replaced when the settings it locks change, so the next command finds them locked", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
@@ -341,6 +396,24 @@ test("a refused settings change says why, and an ordinary commit carries no note
     assert.equal(quoted.exit_code, 0);
     assert.equal("sandbox_note" in quoted, false, "a log that quotes the message");
     assert.match((await result("git config a.b c 2>&1")).sandbox_note ?? "", /read-only in the sandbox/, "a failure reported on standard output");
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("the next command says which services ended with the old sandbox", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  const command = async (line: string, more: Record<string, unknown> = {}) => JSON.parse((await bridge.executeTool("run_command", { command: line, ...more })).output || "{}");
+  try {
+    assert.equal((await command("sleep 60", { background: true, service_name: "web" })).exit_code, 0);
+    assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
+    git(repo, "config", "user.name", "Operator");
+    const next = await command("echo '.git/config: Operation not permitted' >&2");
+    assert.match(next.sandbox_note, /ended with it: web\. Start them again/);
+    assert.doesNotMatch(next.sandbox_note, /read-only in the sandbox/, "a successful command can quote a refusal");
+    assert.equal((await command("true")).sandbox_note, undefined, "told once");
+    assert.match((await command("git config a.b c")).sandbox_note, /read-only in the sandbox/);
   } finally {
     await bridge.shutdown();
   }
