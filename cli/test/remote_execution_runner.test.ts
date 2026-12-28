@@ -38,14 +38,13 @@ test("the operation driver preserves journal transitions while its driver lock i
 });
 
 test("a cross-process cancellation between the final read and submit requires provider fencing", async t => {
-  const { spawnSync } = await import("node:child_process");
+  const { spawn } = await import("node:child_process");
   const { dispatchRemoteRequest } = await import("../src/core/remote_execution_client.js");
   const { bindRemoteRequest } = await import("../src/core/remote_execution_binding.js");
   const { remotePolicyDigest } = await import("../src/core/remote_execution_policy.js");
   const { testRemotePolicy } = await import("./helpers/remote_policy_fixture.js");
   for (const mode of ["tombstone", "no-tombstone"]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "nxe-race-"));
-    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
     const tasks = path.join(root, "tasks");
     const store = new OperationStore(root, tasks, root);
     const journal = new RemoteExecutionStore(store, "parent");
@@ -57,6 +56,25 @@ test("a cross-process cancellation between the final read and submit requires pr
     const bound = bindRemoteRequest(request);
     const state = newOperation("parent", "race fixture", [{ id: "unit", prompt: "fixture" }], [resource], 1000);
     let armed = false, raced = false, readsAfterReserve = 0, effects = 0, submissions = 0;
+    let barrierError: string | undefined;
+    const child = spawn(process.execPath, ["--import", "tsx", new URL("./helpers/remote_cancel_race_worker.ts", import.meta.url).pathname,
+      root, tasks, root, JSON.stringify(bound), mode], { stdio: "ignore" });
+    let finished = false;
+    const exited = new Promise<number | null>(resolve => {
+      child.once("exit", code => { finished = true; resolve(code); });
+      child.once("error", () => { finished = true; resolve(null); });
+    });
+    t.after(async () => {
+      if (!finished) child.kill("SIGTERM");
+      await exited;
+      fs.rmSync(root, { recursive: true, force: true });
+    });
+    const readyDeadline = Date.now() + 120_000;
+    while (!fs.existsSync(path.join(root, "ready")) && !finished && Date.now() < readyDeadline) {
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+    assert.ok(fs.existsSync(path.join(root, "ready")), "cancellation worker must be ready");
+    const pause = new Int32Array(new SharedArrayBuffer(4));
     const racingJournal = {
       intent: journal.intent.bind(journal), claim: journal.claim.bind(journal),
       denyBeforeSubmit: journal.denyBeforeSubmit.bind(journal), requestCancel: journal.requestCancel.bind(journal),
@@ -65,9 +83,15 @@ test("a cross-process cancellation between the final read and submit requires pr
         const snapshot = journal.read(b);
         if (armed && ++readsAfterReserve === 2 && !raced) {
           raced = true;
-          const child = spawnSync(process.execPath, ["--import", "tsx", new URL("./helpers/remote_cancel_race_worker.ts", import.meta.url).pathname,
-            root, tasks, root, JSON.stringify(b), mode], { encoding: "utf8", timeout: 30_000 });
-          assert.equal(child.status, 0, "cancellation process must finish before submit");
+          fs.writeFileSync(path.join(root, "go"), "");
+          const deadline = Date.now() + 120_000;
+          while (!fs.existsSync(path.join(root, "done"))) {
+            if (fs.existsSync(path.join(root, "failed")) || Date.now() >= deadline) {
+              barrierError = "cancellation worker failed or timed out";
+              throw Error(barrierError);
+            }
+            Atomics.wait(pause, 0, 0, 10);
+          }
         }
         return snapshot;
       },
@@ -96,6 +120,8 @@ test("a cross-process cancellation between the final read and submit requires pr
         return { kind: "cancelled" };
       } } });
     assert.equal(raced, true);
+    assert.equal(barrierError, undefined, "cancellation process must finish before submit");
+    assert.equal(await exited, 0, "cancellation process must exit successfully");
     assert.equal(submissions, 1, "the local final read cannot close the distributed race");
     assert.equal(effects, mode === "tombstone" ? 0 : 1, "only provider-side fencing prevents the effect");
     assert.equal((result as { action: string }).action, "stop_unknown");
