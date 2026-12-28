@@ -628,8 +628,8 @@ async function traceWorkerTree(trace: SandboxLifecycleTrace, root: number | unde
           queue.push({ pid: child, depth: depth + 1 });
         }
       }
-    } catch {
-      trace.add("probe-error", { pid });
+    } catch (error) {
+      trace.add("probe-error", { pid, code: (error as NodeJS.ErrnoException).errno });
     }
   }
 }
@@ -658,7 +658,7 @@ function observeSandboxWorker(bridge: RustCoreBridge, trace: SandboxLifecycleTra
       sample(pid);
       child.on("exit", (code, signal) => trace.add("exit", { pid, code, signal: signal ? os.constants.signals[signal] : 0 }));
       child.on("close", (code, signal) => trace.add("close", { pid, code, signal: signal ? os.constants.signals[signal] : 0 }));
-      child.on("error", () => trace.add("process-error", { pid }));
+      child.on("error", (error) => trace.add("process-error", { pid, code: (error as NodeJS.ErrnoException).errno }));
     }
     return child;
   };
