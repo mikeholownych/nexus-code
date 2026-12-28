@@ -380,6 +380,8 @@ export class AutonomousAgent {
   /** Full-access intent captured at construction; effective only while the mode permits it and read-only is off. */
   private configuredFullAccess: boolean = false;
   private hadDangerousBypass = false;
+  /** Set once this conversation's own record was read or a new one begun: an earlier task record then says nothing about it. */
+  private bypassHistoryKnown = false;
   /** Evidence from the verifier run that covers the current workspace changes. Cleared by any later mutation. */
   private verificationEvidence?: VerificationEvidence;
   private lastTypecheck?: TypecheckEvidence;
@@ -1404,6 +1406,12 @@ export class AutonomousAgent {
     return this.readOnlyForMode(this.config.approvalMode ?? "review");
   }
 
+  /** What a record of this conversation says about a bypass. `earlier` is the task's record so far. */
+  public bypassMarker(earlier?: { sandbox_mode?: string }): { sandbox_mode?: "dangerously_bypassed"; approvals_bypassed?: true } {
+    if (!this.bypassHistoryKnown && earlier?.sandbox_mode === "dangerously_bypassed") this.hadDangerousBypass = true;
+    return this.hadDangerousBypass || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed", approvals_bypassed: true } : {};
+  }
+
   private initTaskState(): void {
     if (!this.durable || !this.stateManager) return;
     try {
@@ -1416,6 +1424,7 @@ export class AutonomousAgent {
         workspacePath: this.workspacePathIdentity.value,
         workspace: this.workspacePathIdentity.value,
         model: this.config.model,
+        ...this.bypassMarker(),
         endpoint: persistableEndpoint(this.config.endpoint),
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
@@ -1496,7 +1505,7 @@ export class AutonomousAgent {
       workspacePath: this.activeWorktree ? this.primaryWorkspacePathIdentity.value : this.workspacePathIdentity.value,
       workspace: this.activeWorktree ? this.primaryWorkspacePathIdentity.value : this.workspacePathIdentity.value,
       model: this.config.model,
-      ...(this.hadDangerousBypass || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
+      ...this.bypassMarker(),
       endpoint: persistableEndpoint(this.config.endpoint),
       createdAt: new Date().toISOString(),
       updatedAt: new Date().toISOString(),
@@ -1567,11 +1576,7 @@ export class AutonomousAgent {
         const existing = this.stateManager.loadTaskState(this.currentTaskId);
         state.milestones = existing.milestones || [];
         state.createdAt = existing.createdAt;
-        if (existing.sandbox_mode === "dangerously_bypassed") {
-          this.hadDangerousBypass = true;
-          state.sandbox_mode = "dangerously_bypassed";
-          state.approvals_bypassed = true;
-        }
+        Object.assign(state, this.bypassMarker(existing));
         if (!state.validationReceipts.length && existing.validationReceipts) {
           state.validationReceipts = existing.validationReceipts;
         }
@@ -1618,6 +1623,8 @@ export class AutonomousAgent {
 
     const state = recoveryResult.state;
     this.currentTaskId = state.taskId;
+    this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || state.sandbox_mode === "dangerously_bypassed");
+    this.bypassHistoryKnown = true;
     // Enter a validated binding before restoring the conversation: setWorkspace
     // resets messages, so the order is part of session recovery correctness.
     this.restoreSessionWorktree(recoveryResult);
@@ -2824,6 +2831,7 @@ export class AutonomousAgent {
 
   public resetConversation(): void {
     this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox);
+    this.bypassHistoryKnown = true;
     this.maskedObservations.clear();
     this.trimmedOutputs.clear();
     this.countedMasks.clear();
@@ -3712,6 +3720,7 @@ export class AutonomousAgent {
     this.restoringConversation = true;
     try {
       this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || session.sandbox_mode === "dangerously_bypassed");
+      this.bypassHistoryKnown = true;
       this.rememberResumedProviderWait(session.lastTurn);
       this.adoptRecordedModel(session.model, session.endpoint);
       const committedIds: string[] = Array.isArray(session.history?.committedCompactions) ? session.history.committedCompactions.filter((id: unknown): id is string => typeof id === "string") : [];

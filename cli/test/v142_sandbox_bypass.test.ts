@@ -230,10 +230,10 @@ test("normalized mode and network options enforce bypass conflicts", t => {
   for (const mode of ["Review", " REVIEW ", " READ-ONLY "]) {
     assert.throws(() => buildConfig({ workspace: root, mode }, { dangerousBypass: true }), /cannot be combined/);
   }
-  for (const options of [{ sandbox: "none" }, { sandbox: "bwrap", readOnly: true }]) {
+  for (const options of [{ sandbox: "none" }, { sandbox: "bwrap", readOnly: true }, { sandbox: "bwrap", mode: "read-only" }]) {
     assert.throws(() => buildConfig({ workspace: root, ...options, sandboxNetwork: true }), /writable sandbox/);
   }
-  assert.ok(buildConfig({ workspace: root, sandbox: "bwrap", sandboxNetwork: true }).sandbox);
+  for (const mode of [undefined, "review"]) assert.ok(buildConfig({ workspace: root, sandbox: "bwrap", mode, sandboxNetwork: true }).sandbox);
 });
 
 test("sidecar refuses review mode under dangerous bypass", async t => {
@@ -281,4 +281,28 @@ test("verification policy asks require an operator decision even under bypass", 
     assert.equal(result.receipt.success, false);
     assert.equal(fs.existsSync(path.join(root, ".nexus-security.json")), false);
   } finally { (agent as any).bridge.shutdown(); }
+});
+
+test("a task's first record says that it runs without the sandbox", t => {
+  const root = fixture(t);
+  const agent = new AutonomousAgent(buildConfig({ workspace: root }, { dangerousBypass: true }));
+  t.after(() => agent.shutdown());
+  const app = agent.getStateManager().loadTaskState(agent.getTaskId());
+  assert.deepEqual([app.sandbox_mode, app.approvals_bypassed], ["dangerously_bypassed", true]);
+});
+
+test("a bypassed session's history stays with it when another session is opened", t => {
+  const root = fixture(t);
+  const app = new ApplicationCore(buildConfig({ workspace: root }));
+  t.after(() => app.shutdown());
+  const agent = app.getAgent();
+  const open = (sandbox_mode?: "dangerously_bypassed") => agent.restoreConversation({ messages: [{ role: "user", content: "hello" }], sandbox_mode }, () => ({ messages: [], unreadableLines: 0, uncommittedLines: 0, missingCompactions: [] }));
+  const recorded = () => [agent.bypassMarker(app.getTaskState()).sandbox_mode, agent.checkpointDurableState().sandbox_mode, agent.checkpointDurableState().sandbox_mode];
+  open("dangerously_bypassed");
+  assert.deepEqual(recorded(), Array(3).fill("dangerously_bypassed"));
+  open();
+  assert.deepEqual(recorded(), Array(3).fill(undefined));
+  open("dangerously_bypassed");
+  agent.resetConversation();
+  assert.deepEqual(recorded(), Array(3).fill(undefined));
 });

@@ -1661,7 +1661,7 @@ export class SidecarServer {
         updatedAt: now,
         workspace: config.workspace,
         model: config.model,
-        ...(durableState.sandbox_mode === "dangerously_bypassed" || config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
+        ...agent.bypassMarker(durableState),
         endpoint: persistableEndpoint(config.endpoint),
         messages,
         settledTurns: agent.getSettledTurns(),

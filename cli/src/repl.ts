@@ -373,7 +373,7 @@ export class InteractiveRepl {
       updatedAt: new Date().toISOString(),
       workspace: this.config.workspace,
       model: this.config.model,
-      ...(durableState.sandbox_mode === "dangerously_bypassed" || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
+      ...this.agent.bypassMarker(durableState),
       endpoint: persistableEndpoint(this.config.endpoint),
       settledTurns: this.agent.getSettledTurns(),
       messages,

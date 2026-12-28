@@ -592,10 +592,11 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
   // GV-1: `sandbox.required` refuses an explicit `none`. The platform engine above is already set, so the policy
   // does not rewrite an unset sandbox to `auto`.
   const sandboxAsked = typeof sandbox === "string" ? (sandbox.trim().toLowerCase() === "none" ? "none" : sandbox) : sandbox ? "auto" : undefined;
-  if (expanded.options.sandboxNetwork && (sandboxAsked === "none" || readOnly)) {
+  const sandboxIsWritable = sandboxAsked !== "none" && !readOnly && approvalMode !== "read-only";
+  if (expanded.options.sandboxNetwork && !sandboxIsWritable) {
     throw new Error("--sandbox-network requires an enabled writable sandbox and cannot be used with --sandbox none or read-only mode.");
   }
-  if (networkEnv && (sandboxAsked === "none" || readOnly)) {
+  if (networkEnv && !sandboxIsWritable) {
     warnOnce("NEXUS_SANDBOX_NETWORK is ignored when the sandbox is disabled or read-only.");
   }
   const sandboxOrigin = expanded.profile ? `--sandbox ${String(options.sandbox)}` : `--sandbox ${String(sandbox)}`;

@@ -8,5 +8,6 @@ import * as path from "node:path";
 
 const home = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-test-home-"));
 process.env.HOME = home;
+process.env.USERPROFILE = home; // what Node reads on Windows
 for (const name of ["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME"]) delete process.env[name];
 process.once("exit", () => fs.rmSync(home, { recursive: true, force: true }));
