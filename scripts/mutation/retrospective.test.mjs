@@ -17,7 +17,7 @@ test("retrospective command uses complete pinned gate evidence and rejects diagn
       results: rows.map(r => ({ id: r.id, critical: true, classification: r.status === "future" ? "BLOCKED" :
         r.id === "D01" ? "SURVIVED" : "KILLED", ...(r.status === "future" ? { future: true } : {}) })) };
     const run = { runId: "run-1", taskId: "task", taskVersion: "1", taskTitle: "fixture", taskObjective: "test",
-      verdict: "PASSED_WITH_EVIDENCE", verdictReasons: [], evidenceReferences: [], providerMetadata: { repositoryRevision: commit },
+      verdict: "PASSED_WITH_EVIDENCE", verdictReasons: [], evidenceReferences: [], providerMetadata: { repositoryRevision: commit, dirtyWorktree: false },
       secondaryMetrics: {}, qualityChecks: {}, collaborationMetrics: {}, recoveryMetrics: {}, unexpectedlyExpensive: false };
     const reportFile = path.join(temp, "report.json"), runsFile = path.join(temp, "runs.json");
     fs.writeFileSync(reportFile, JSON.stringify(report)); fs.writeFileSync(runsFile, JSON.stringify([run]));
@@ -26,6 +26,9 @@ test("retrospective command uses complete pinned gate evidence and rejects diagn
     const result = invoke();
     assert.equal(result.status, 0, result.stderr);
     assert.ok(JSON.parse(result.stdout)[0].triggerReasons.includes("critical_mutation_survived"));
+    fs.writeFileSync(runsFile, JSON.stringify([{ ...run, providerMetadata: { repositoryRevision: commit } }]));
+    assert.equal(invoke().status, 2);
+    fs.writeFileSync(runsFile, JSON.stringify([run]));
     fs.writeFileSync(reportFile, JSON.stringify({ ...report, diagnostic: "D01" }));
     assert.equal(invoke().status, 2);
   } finally { fs.rmSync(temp, { recursive: true, force: true }); }

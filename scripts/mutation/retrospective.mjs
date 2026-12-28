@@ -33,7 +33,7 @@ try {
   const runs = readJson(runsPath, 16_777_216);
   if (!evidence || !Array.isArray(runs) || !runs.length || runs.length > 1000 ||
       runs.some(run => !run || run.providerMetadata?.repositoryRevision !== evidence.commit ||
-        run.providerMetadata?.dirtyWorktree === true)) throw Error("Incomplete or mismatched qualification evidence");
+        run.providerMetadata?.dirtyWorktree !== false)) throw Error("Incomplete or mismatched qualification evidence");
   const retros = runs.map(run => generateControlledRetrospective(run, { mutationEvidence: evidence }))
     .filter(Boolean);
   console.log(JSON.stringify(retros, null, 2));
