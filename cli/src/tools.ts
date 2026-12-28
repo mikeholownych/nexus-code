@@ -1543,7 +1543,9 @@ export class RustCoreBridge {
     } catch (error) {
       if (!(error instanceof SyntaxError)) throw error;
     }
-    if (ended !== "") {
+    if (channel.retiring) {
+      this.sandboxNotes.push("The repository's Git settings changed, and the old sandbox did not answer when it was asked for its background services. It was stopped, and any services started in it ended with it. Start them again if they are still needed.");
+    } else if (ended !== "") {
       this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${ended ?? "the old one did not say which"}. Start them again if they are still needed.`);
     }
     // A worker that did not answer in time is shutting down already, and no other starts before it has exited.
@@ -1566,7 +1568,16 @@ export class RustCoreBridge {
         }
         channel.replacing = this.replaceWorker(channel).finally(() => { channel.replacing = undefined; });
       }
-      if (channel.replacing) await channel.replacing;
+      if (channel.replacing) {
+        // A cancelled turn stops waiting. The replacement goes on, because other requests can be waiting for it too.
+        let release = () => {};
+        const cancelled = new Promise<void>((resolve) => { release = resolve; });
+        signal?.addEventListener("abort", release, { once: true });
+        try { await Promise.race([channel.replacing, cancelled]); } finally { signal?.removeEventListener("abort", release); }
+        if (signal?.aborted) {
+          return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+        }
+      }
     }
     if (channel.retiring) {
       return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
