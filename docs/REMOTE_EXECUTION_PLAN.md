@@ -79,6 +79,13 @@ regression coverage, except where the implementation column names new tests.
 
 ## EC-1 agreement
 
+The [consumer conformance plan](EC1_CONSUMER_CONFORMANCE.md) records the
+offline fixture harness, compatibility matrix and cancellation ordering
+requirements. Its synthetic tests do not establish shared conformance.
+The [release-head report](NXE_RELEASE_QUALIFICATION_7473BC61.md) records
+exact evidence and remaining governance and interoperability blockers.
+
+
 The companion design describes EW-01 enrollment and read-only diagnostics.
 It does not establish a runner API. EW-02 through EW-08 remain separate work.
 No wire schema or fixture digest has been agreed for this client.
