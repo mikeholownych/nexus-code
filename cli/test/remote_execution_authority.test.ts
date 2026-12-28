@@ -46,6 +46,20 @@ test("canonical authority rejects denied, stale and changed policy without execu
   approvalCurrent = false;
   assert.equal(await reuse(request, binding, discovery), false);
   assert.equal(prompts, 2);
+  // An operator answers after the dispatch that asked was cancelled. A later dispatch asks again.
+  let asked = 0, dismissed = false;
+  const dispatch = new AbortController();
+  const late = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy, approvalCurrent: () => true,
+    onConfirm: async (_tool, _args, signal) => {
+      if (++asked > 1) return true;
+      signal!.addEventListener("abort", () => { dismissed = true; });
+      dispatch.abort();
+      return true;
+    } });
+  assert.equal(await late(request, binding, discovery, dispatch.signal), false);
+  assert.equal(dismissed, true, "the prompt learns that its dispatch has ended");
+  assert.equal(await late(request, binding, discovery, new AbortController().signal), true);
+  assert.equal(asked, 2);
   const effective = agent.getEffectiveTools.bind(agent);
   const revoked = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy,
     onConfirm: async () => { agent.getEffectiveTools = () => []; return true; } });

@@ -11,18 +11,11 @@ export const publicFeedbackArgs = Object.freeze([
   "--pointed-at", "public peer references", "--numbers", "not measured",
 ]);
 
-const privateMarkers = [
-  /(?:^|[\s"'`=(:,<>])(?:~|\/(?!\/)|[A-Za-z]:[\\/]|\\\\)[^\s"'`]/m, // File paths, but not the "//" of a URL.
-  /\/(?:home|Users|root|srv|mnt|tmp|var|private)\//,
-  /\b\d{1,3}(?:\.\d{1,3}){3}\b/, /\S@\S/, /\b(?:gh[a-z]_|github_pat_|sk-)/, /(?:token|secret|password|api[_-]?key)\s*[=:]/i,
-  /\b(?!github\.com\b)[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}\b/i, // Host names.
-];
-
 export function assertPublicFeedbackPreview(output) {
   const [report, ...commands] = output.split("# Ready-to-run");
-  // XERJ generates the command section, so its exact text is not fixed here. Refuse any private marker in it.
-  if (privateMarkers.some(marker => marker.test(commands.join("\n"))))
-    throw new Error("Feedback preview has private data in its ready-to-run section");
+  // XERJ generates these commands and their format is not fixed, so private data in them cannot be ruled out.
+  if (commands.join("").trim())
+    throw new Error("Feedback preview has generated commands that this check cannot verify. Read them yourself before you use them");
   const lines = report.split(/\r?\n/).filter(Boolean);
   const allowed = [
     /^> Written by an AI agent and sent automatically by that agent after using xerj\.$/,

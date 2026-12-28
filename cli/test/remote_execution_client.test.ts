@@ -300,6 +300,23 @@ test("cancellation and the deadline release a caller whose authority never answe
   }
 });
 
+test("a deadline that expires just before submission is a denial, not an unknown effect", async () => {
+  const s = setup();
+  const binding = bindRemoteRequest(s.options.request);
+  let reserved = false, checks = 0, cancels = 0;
+  // After the last authority answer the clock is read for discovery and approval, then for the submission time limit.
+  let left = Infinity;
+  const result = await dispatchRemoteRequest({ ...s.options, approval: { ...s.options.approval, expiresAtMs: 5000 },
+    now: () => left-- > 0 ? 1500 : 5000,
+    transport: { ...s.options.transport, async cancel() { cancels++; } },
+    reserveInvocation: () => { reserved = true; return true; },
+    authorize: async () => { checks++; if (reserved) left = 2; return true; } });
+  assert.equal(checks, 4);
+  assert.equal(result.action, "denied_before_submit");
+  assert.equal(s.options.journal.read(binding)?.phase, "denied_before_submit");
+  assert.deepEqual([s.submits(), cancels], [0, 0]);
+});
+
 test("a failed durable tool budget reservation prevents submission", async () => {
   const s = setup();
   let reservations = 0;

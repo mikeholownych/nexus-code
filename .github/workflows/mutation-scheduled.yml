@@ -26,6 +26,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y bubblewrap
           npm ci --prefix cli
+      - name: Use a throwaway home
+        run: |
+          home=$(mktemp -d "$RUNNER_TEMP/home.XXXXXX")
+          printf '%s\n' "HOME=$home" "XDG_CONFIG_HOME=$home/.config" "XDG_CACHE_HOME=$home/.cache" >> "$GITHUB_ENV"
       - name: Qualify the mutation harness
         run: node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
       - name: Require critical mutations to be detected

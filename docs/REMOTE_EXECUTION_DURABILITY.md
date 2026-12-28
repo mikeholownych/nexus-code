@@ -57,7 +57,7 @@ or establish exactly-once external effects. No production route is installed.
 | NXER-04 | Internal policy digest resolves effective resources, network, artifacts, output and deadline. Canonical authority rechecks candidate, role, tools and sandbox. Provider enforcement and EC-1 encoding remain blocked. |
 | NXER-05 | Remediated for the offline boundary. Pre-submit denial is distinct from submission-possible. Lost replies reconcile without replay. Cancellation remains uncertain; repeat delivery requires an explicitly idempotent transport. |
 | NXER-06 | Prior automated XERJ report reportedly included a local path. The incident-specific outbound payload and recipient cannot be independently established from repository evidence. Offline synthetic probes show explicit report fields can echo private values. Use generic allowlisted fields, disable autofill and inspect dry-run output. Native XERJ must enforce redaction at its submission boundary. Do not reproduce the path. |
-| NXER-07 | Resolved by explicit owner scope change on 2026-12-27. Include NXE in v1.4.2, retain the existing draft target and leave merging and release unauthorized. |
+| NXER-07 | Resolved by explicit owner scope change on 2026-12-27. Include NXE in v1.4.2, retain the existing draft target. Later that day the owner approved merging this PR into `release/v1.4.2` once its required checks pass and every review point is settled. Tagging and publishing stay with the owner. |
 
 ## EC-1 compatibility
 
@@ -145,8 +145,8 @@ fields can be echoed. Native XERJ needs validation at the submission boundary
 for generated fields and external fallback. Nexus now provides
 `node scripts/preview-xerj-feedback.mjs` for a fixed public-field preview in
 a throwaway home. It validates the preview against fixed public fields and rejects unexpected
-lines. XERJ generates the commands after `# Ready-to-run`; that section is
-checked for private markers and not compared with fixed text. Synthetic tests cover paths, hostnames, email, IP and token markers.
+lines. XERJ generates the commands after `# Ready-to-run` in no fixed format, so a preview that has any is
+refused: read them yourself before you use them. Synthetic tests cover paths, hostnames, email, IP and token markers.
 The script cannot validate a separately generated outbound payload and offers
 no submission mode. Native XERJ must enforce validation before transmission.
 A generic

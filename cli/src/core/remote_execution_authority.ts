@@ -48,7 +48,8 @@ export function createRemoteAuthority(options: {
 }) {
   let confirmed: { hash: string; requiredHuman: boolean } | undefined;
   return async (request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>,
-    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">): Promise<boolean> => {
+    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">,
+    dispatchSignal?: AbortSignal): Promise<boolean> => {
     try {
       const { agent, actor } = options;
       const policy = structuredClone(options.currentPolicy());
@@ -86,7 +87,9 @@ export function createRemoteAuthority(options: {
       const onConfirm: ConfirmHandler | undefined = options.onConfirm && (async (tool, args, signal, decisionOptions) => {
         const requiredHuman = Boolean(decisionOptions?.requireOperatorDecision);
         if (confirmed?.hash === binding.requestHash && (!requiredHuman || confirmed.requiredHuman) && options.approvalCurrent?.(binding)) return true;
-        const approved = await options.onConfirm!(tool, args, signal, decisionOptions);
+        const approved = await options.onConfirm!(tool, args, dispatchSignal ?? signal, decisionOptions);
+        // An answer to a dispatch that has ended approves nothing, also not a later one for the same request.
+        if (dispatchSignal?.aborted) return false;
         confirmed = approved ? { hash: binding.requestHash, requiredHuman } : undefined;
         return approved;
       });

@@ -70,7 +70,7 @@ regression coverage, except where the implementation column names new tests.
 | NXE-01 | Source slice implemented | `remote_execution_discovery.ts` checks freshness, identity, profile, resources and guarantees. Operator configuration, authenticated discovery and server reservation BLOCKED on contract and transport. |
 | NXE-02 | Source slice implemented | `remote_execution_client.ts` accepts explicit authority and journal adapters, binds and rechecks requests, and never falls back. Canonical dispatch integration and effective policy enforcement NOT ESTABLISHED. |
 | NXE-03 | Metadata slice implemented | `remote_candidate_plan.ts` binds a scoped delta and refuses unsafe paths. Secure transfer, base verification, concurrent-edit checks and controlled application BLOCKED. |
-| NXE-04 | Client slice implemented | Lost replies reconcile by operation identity. Cancellation requests bounded cleanup and returns unknown effects. Durable store adapter, real restart, lease fencing and cleanup proof NOT ESTABLISHED. |
+| NXE-04 | Client and local store implemented | Lost replies reconcile by operation identity. Cancellation requests bounded cleanup and returns unknown effects. `RemoteExecutionStore` keeps intent, claim and observations in the operation store, and a separate recovery process reconciles without submitting again. Provider lease fencing and worker cleanup proof BLOCKED. |
 | NXE-05 | BLOCKED | Task-scoped browser sessions, actual artifacts, effect reconciliation and revocation require EC-1 and qualified browser isolation. Native desktop is optional. |
 | NXE-06 | BLOCKED | Authenticated receipts, independent identities and protected verifier artifacts require provider support and integration with existing verification. |
 | NXE-07 | NOT ESTABLISHED | Add version-negotiated SDK/status/doctor fields after routing is wired. Track bounded environment recovery, retries, intervention and verified completion without exporting prompts or code. |
@@ -181,16 +181,17 @@ artifact transfer, sandbox or installed product.
 | Source compilation and focused tests | Record exact results in the PR for the tested commit. |
 | Authority and policy enforcement | Source guard tests only. Canonical integration and remote enforcement BLOCKED. |
 | Candidate transfer and artifacts | Metadata tests only. Transfer and concurrency qualification BLOCKED. |
-| Durable restart and cancellation | Fake response-loss and cancellation tests only. Real store and worker cleanup BLOCKED. |
+| Durable restart and cancellation | Local durable restart VERIFIED with separate processes and a fake transport ([record](REMOTE_EXECUTION_DURABILITY.md#evidence-gates)). Provider fencing and worker cleanup BLOCKED. |
 | Receipts and independent verification | BLOCKED pending authenticated format and separate qualified verifier. |
 | Browser and SDK compatibility | NOT ESTABLISHED. No new public surface. |
 | Shared EC-1 fixtures and live lab | BLOCKED pending pinned contract, server and owner-approved lab scope. |
 | Paired task quality and installed acceptance | BLOCKED pending explicit inference authorization and installed evidence. |
 
-The smallest next slice is a failing integration test connecting the intent
-journal to the existing operation store and proving restart never resubmits
-an uncertain effect. Follow it with canonical authority dispatch integration
-and a pinned EC-1 fixture adapter. Live testing requires separate approval.
+The intent journal is connected to the operation store, and a test with separate
+processes proves that a restart never resubmits an uncertain effect. The next
+slices are canonical authority dispatch integration and a pinned EC-1 fixture
+adapter. Production qualification remains BLOCKED. Live testing requires
+separate approval.
 
 ### Independent source review
 

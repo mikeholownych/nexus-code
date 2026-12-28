@@ -57,7 +57,9 @@ export interface RemoteDispatchOptions {
   resumeUnclaimedIntent?: boolean;
   /** Must invoke the canonical authority and approval policy for this exact request. */
   authorize: (request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>,
-    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">) => Promise<boolean>;
+    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">,
+    /** Aborted when the dispatch no longer waits for this answer. */
+    signal: AbortSignal) => Promise<boolean>;
 }
 
 export type RemoteDispatchResult =
@@ -137,7 +139,7 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
     } catch { return false; }
   };
   // Authority can wait for an operator. Cancellation and the request deadline release the caller.
-  const authorize = () => boundedCall(() => options.authorize(request, binding, requirements),
+  const authorize = () => boundedCall(signal => options.authorize(request, binding, requirements, signal),
     request.deadlineMs - options.now(), options.signal);
   if (options.signal?.aborted || !currentApproval()) return denied("authority");
   let initiallyAuthorized = false;
@@ -209,10 +211,17 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
     catch { return { action: "stop_unknown", binding }; }
   }
   let status: unknown;
+  let submitStarted = false;
   try {
-    status = await boundedCall(signal => transport.submit(request, binding, signal, policy),
-      request.deadlineMs - options.now(), options.signal);
+    status = await boundedCall(signal => {
+      submitStarted = true;
+      return transport.submit(request, binding, signal, policy);
+    }, request.deadlineMs - options.now(), options.signal);
   } catch (error) {
+    if (!submitStarted) {
+      try { await journal.denyBeforeSubmit(binding, owner); return { action: "denied_before_submit", binding }; }
+      catch { return { action: "stop_unknown", binding }; }
+    }
     if (error instanceof CallInterrupted) {
       // An aborted transport does not prove that the remote process stopped.
       let sendCancel = false;

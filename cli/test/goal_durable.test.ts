@@ -19,6 +19,7 @@ import { SessionManager } from "../src/session.js";
 import { formatSafeSidecarEvent } from "../src/sidecar.js";
 import { TeamOrchestrator } from "../src/team.js";
 import { createLedger } from "../src/core/objective.js";
+import { captureGoalProgressBaseline, createGoalProgressState } from "../src/core/goal_progress.js";
 import { projectGoalProgress } from "../src/goal_projection.js";
 import type { HarnessConfig } from "../src/types.js";
 
@@ -96,6 +97,29 @@ test("GOAL3 migrates legacy journals into the operation document with a backup a
     assert.equal(store.loadGoalJournal(f.id)?.revision, transition.record.revision);
     assert.throws(() => store.saveGoalJournal(f.id, old), /revision/);
     assert.ok(fs.readdirSync(store.manager.getBaseDir()).some(n => n.includes(".pre-migration-v26")));
+  } finally { f.cleanup(); }
+});
+
+test("GOAL3 savers hold the state guard from load to publication, so another process cannot save between them", () => {
+  const f = fixture();
+  try {
+    const store = new OperationStore(f.linked, path.join(f.root, "tasks"));
+    store.save(new TeamOrchestrator(f.config, { id: f.id, independentReview: true }).plan("full", "Fix fixture"), f.ledger, f.record);
+    const guardModule = new URL("../src/core/state_store_guard.ts", import.meta.url).href;
+    const probe = () => execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e",
+      `import { tryStateStoreGuard } from ${JSON.stringify(guardModule)}; console.log(tryStateStoreGuard(process.argv[1], () => true).acquired)`,
+      store.manager.getBaseDir()], { encoding: "utf8", timeout: 30_000 }).trim();
+    assert.equal(probe(), "true", "the guard is free between saves");
+    const seen: string[] = [];
+    const load = store.manager.loadTaskState.bind(store.manager), save = store.manager.saveTaskState.bind(store.manager);
+    store.manager.loadTaskState = (...args) => { seen.push(`load ${probe()}`); return load(...args); };
+    store.manager.saveTaskState = (...args) => { seen.push(`save ${probe()}`); return save(...args); };
+    const progress = createGoalProgressState(f.id, f.record.contract, captureGoalProgressBaseline(f.linked, f.record.contract, captureGoalSnapshot(f.linked, f.record.contract)), new Date().toISOString());
+    for (const saver of [() => store.saveGoalJournal(f.id, f.record), () => store.saveGoalProgress(f.id, progress), () => store.saveGoalSeal(f.id, f.record, f.ledger)]) {
+      seen.length = 0;
+      saver();
+      assert.deepEqual(seen, ["load false", "save false"], String(saver));
+    }
   } finally { f.cleanup(); }
 });
 

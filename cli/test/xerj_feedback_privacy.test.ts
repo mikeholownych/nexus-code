@@ -13,10 +13,10 @@ test("public feedback rejects synthetic private data and accepts fixed public fi
   for (const privateValue of ["/home/example/private", "C:\\Users\\example", "192.168.1.1",
     "example@example.invalid", "ghp_SYNTHETIC", "token=synthetic", "alice.internal.example", "/srv/private/file"]) {
     assert.throws(() => assertPublicFeedbackPreview(report + privateValue));
-    assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\n${privateValue}`), /ready-to-run/);
-    assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --text "${privateValue}"`), /ready-to-run/);
   }
-  assert.doesNotThrow(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --url https://github.com/example/project --text "not measured"`));
+  assert.doesNotThrow(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\n`));
+  for (const generated of ["example --text \"not measured\"", "private/notes", "https://github.com/example/private"])
+    assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\n${generated}`), /cannot verify/);
   assert.throws(() => assertPublicFeedbackPreview("unrecognized output"));
   assert.ok(publicFeedbackArgs.includes("--no-autofill"));
 });
