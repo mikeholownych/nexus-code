@@ -46,7 +46,7 @@ test("NXE-C21", async () => {
   assert.deepEqual(calls, ["first", "close"], "NXE-C21");
 });
 
-function cleanupResult(close: () => void, response: unknown = true) {
+function cleanupResult(close: () => void, response: unknown = true, open?: () => unknown) {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
   const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
   const files = new Map([
@@ -63,7 +63,9 @@ function cleanupResult(close: () => void, response: unknown = true) {
       kind: path === "schema.json" ? "schema" : path.split(".")[0] })) });
   return checkConsumerBundle({ manifestBytes, files, pin: { repository, revision, sha256: hash(manifestBytes) } }, {
     encodeCanonical: () => Buffer.from("{}"),
-    openScenario: () => ({ invoke: () => response, snapshot: () => ({ state: true, effects: [] }), close }),
+    openScenario: () => (open ? open() : { invoke: () => response, snapshot: () => ({ state: true, effects: [] }), close }) as {
+      invoke: () => unknown; snapshot: () => { state: unknown; effects: unknown }; close: () => void;
+    },
   });
 }
 
@@ -197,4 +199,11 @@ test("NXE-C40", () => {
   const result = cleanupResult(() => {}, Promise.resolve(true));
   assert.equal(result.status, "BLOCKED", "NXE-C40");
   assert.equal(result.reason, "async_response_unsupported");
+});
+
+test("NXE-C41", async () => {
+  const result = cleanupResult(() => {}, true, () => Promise.reject(Error("open failed")));
+  assert.equal(result.status, "BLOCKED", "NXE-C41");
+  assert.equal(result.reason, "async_response_unsupported");
+  await new Promise(resolve => setImmediate(resolve));
 });

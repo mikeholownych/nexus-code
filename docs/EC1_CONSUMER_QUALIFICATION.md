@@ -168,6 +168,8 @@ The historical C22–C24 controls remain required.
 
 The final remediation also covers asynchronous cleanup precedence, original
 schema-reference targets and synchronous response rejection with C38–C40.
+C41 rejects an asynchronous session opening through the synchronous checker
+and observes its rejection. Use the asynchronous checker for asynchronous adapters.
 An XERJ lexical search of the OpenCode corpus located JSON pointer traversal.
 The independently inspected MIT revision
 `9c6b33783c7c2e5ed6ba04dd929b3e7360588070`,

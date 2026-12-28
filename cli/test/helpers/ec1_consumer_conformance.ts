@@ -226,6 +226,7 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
     const scenarios = prepareConsumerBundle(bundle, adapters);
     for (const s of scenarios as RecordValue[]) {
       const session = adapters.openScenario(s.id as string, structuredClone(s.initialState), structuredClone(s.fault));
+      requireSynchronous(session);
       let failure: unknown;
       let failed = false;
       try {

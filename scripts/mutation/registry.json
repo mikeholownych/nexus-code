@@ -939,5 +939,18 @@
     "name": "NXE-C40",
     "marker": "NXE-C40",
     "description": "Treat an asynchronous response as a synchronous observation"
+  },
+  {
+    "id": "C41",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "requireSynchronous(session);",
+    "after": "void session;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C41",
+    "marker": "NXE-C41",
+    "description": "Use an asynchronous opening as a synchronous session"
   }
 ]
