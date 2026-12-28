@@ -40,6 +40,8 @@ registry with an isolated read-only source mount and no network.
 | Reject asynchronous schemas and inherited required properties | C16, C17 |
 | Reject ambiguous decimal tokens and invalid Unicode | C18, C19 |
 | Bind proposal inventory and stop after timeout | C20, C21 |
+| Reject asynchronous cleanup in the synchronous checker | C22 |
+| Reject unsupported nested schema dialects and referenced literals | C23, C24 |
 
 Existing D01–D12 cover durable intent, ownership, synchronization, state
 progression, conflicting evidence and unknown effects. A01–A09 and A11 cover
@@ -80,6 +82,11 @@ running operation from having effects.
 | Installed dependency bytes were not bound to evidence | Snapshot and hash installed dependencies, bind lockfile digest, reject escaping links. Clean CI installation uses the lockfile. Local tree digest alone does not prove package provenance. |
 | Inventory cannot prove upstream tree completeness by itself | Record the independently inspected source tree and scope. Do not treat the proposal inventory as an accepted pin. |
 | Synthetic scenario labels can pass without testing their named invariant | Retained as synthetic harness tests only. Shared behavioral qualification remains BLOCKED. |
+| Synchronous cleanup can return a rejected promise | Block asynchronous cleanup and observe its rejection. C22 exercises the complete bundle. |
+| Nested schema resources can declare an unsupported dialect | Check schema positions and resolved references while preserving literal data. C23 and C24 cover both paths. |
+
+Repository names and public evidence links in provenance records identify the
+actual sources. Invented identities remain required for fixtures and examples.
 
 ## Dependency and reference provenance
 
@@ -101,6 +108,16 @@ The native XERJ submission boundary remains unqualified. A sanitized
 no-autofill preview was reviewed. GitHub-only submission failed for missing
 Git identity and the sanitized endpoint fallback returned HTTP 405. No
 private paths or source content were submitted.
+
+For the nested dialect correction, the XERJ lexical query did not locate a
+useful traversal implementation. The installed Ajv dependency led to
+`epoberezkin/json-schema-traverse` revision
+`6b45983cd76270042cc79527da5c8972f13599ec`, MIT, `index.js:37-83`.
+Its separation of schema positions from literal values informed the change.
+Its older keyword list does not cover Draft 2020-12, so the implementation
+uses the applicable schema positions and resolves references independently.
+No code was copied. A sanitized GitHub-only field report could not be sent
+from the isolated HOME because GitHub authentication was unavailable.
 
 ## Gates
 
@@ -124,7 +141,7 @@ committed source snapshot. It must not be run with isolation disabled.
 
 ```sh
 cd cli
-node --import tsx --test test/ec1_*.test.ts test/remote_execution_{store,authority,client,runner,binding,discovery}.test.ts test/remote_candidate_plan.test.ts
+node scripts/run_tests.mjs test/ec1_*.test.ts test/remote_execution_{store,authority,client,runner,binding,discovery}.test.ts test/remote_candidate_plan.test.ts
 cd ..
 npm --prefix cli run build
 npm audit --prefix cli --audit-level=low

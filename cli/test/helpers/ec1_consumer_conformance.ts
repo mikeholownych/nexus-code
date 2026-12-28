@@ -32,6 +32,7 @@ type Adapters = {
 };
 
 class Unsupported extends Error {}
+class AsyncCleanupUnsupported extends Unsupported {}
 const hash = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
 const record = (v: unknown): v is RecordValue =>
   v !== null && typeof v === "object" && !Array.isArray(v);
@@ -202,6 +203,7 @@ function prepareConsumerBundle(bundle: Bundle, adapters: Pick<Adapters, "encodeC
 }
 
 function bundleFailure(error: unknown): Result {
+    if (error instanceof AsyncCleanupUnsupported) return { status: "BLOCKED", reason: "async_cleanup_unsupported" };
     return error instanceof Unsupported
       ? { status: "BLOCKED", reason: "Unsupported schema or incomplete conformance coverage" }
       : { status: "FAILED", reason: "Invalid bundle or conformance mismatch" };
@@ -222,7 +224,13 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
         const observed = session.snapshot();
         demand(isDeepStrictEqual(observed.state, s.finalState) && isDeepStrictEqual(observed.effects, s.effects));
       } finally {
-        session.close();
+        const cleanup: unknown = session.close();
+        if (cleanup !== null && (typeof cleanup === "object" || typeof cleanup === "function") &&
+            typeof (cleanup as { then?: unknown }).then === "function") {
+          // Observe a rejection even though this synchronous API cannot await it.
+          void Promise.resolve(cleanup).catch(error => bundleFailure(error));
+          throw new AsyncCleanupUnsupported();
+        }
       }
     }
     return { status: "PASSED" };

@@ -51,7 +51,9 @@ make sbom
 node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
 node scripts/mutation/run.mjs
 cd cli
-node --import tsx --test --test-name-pattern='V132-02: mid-stream SIGKILL' test/v132_02_acceptance_closure.test.ts
+( TEST_HOME=$(mktemp -d); trap 'rm -rf "$TEST_HOME"' EXIT
+  export HOME="$TEST_HOME" XDG_CONFIG_HOME="$TEST_HOME/config" XDG_CACHE_HOME="$TEST_HOME/cache"
+  node --import tsx --test --test-name-pattern='V132-02: mid-stream SIGKILL' test/v132_02_acceptance_closure.test.ts )
 ```
 
 All commands above exited 0. The audit reported zero vulnerabilities and the
@@ -64,13 +66,14 @@ Focused execution, authority, candidate, goal, verification, mutation invariant
 and regression suites passed 237 tests on Node 22.24.0 and 240 on Node 24.11.1,
 with no failures, cancellations or skips. The command used
 `node --import tsx --test --test-concurrency=1` from `cli/` with the files
-listed below. Test-runner event counts can differ by Node version.
+listed below. The reproduction command uses the isolated serial test runner.
+Test-runner event counts can differ by Node version.
 
 ```sh
-node --import tsx --test --test-concurrency=1 \
+(cd cli && node scripts/run_tests.mjs \
   test/remote_execution_{client,store,authority,binding,discovery,runner}.test.ts \
   test/remote_candidate_plan.test.ts test/nxe_mutation_{invariants,retrospective}.test.ts \
-  test/{authority,approval_policy,candidate_git_paths,delegation_preflight,quality_gate,quality_reviewer_runtime,goal_durable,operation_reconcile_effect,operation_semantic_conflict,git_mutation_guard,ec1_consumer_conformance}.test.ts
+  test/{authority,approval_policy,candidate_git_paths,delegation_preflight,quality_gate,quality_reviewer_runtime,goal_durable,operation_reconcile_effect,operation_semantic_conflict,git_mutation_guard,ec1_consumer_conformance}.test.ts)
 ```
 
 The conformance test file changed during the broader run. Its final version

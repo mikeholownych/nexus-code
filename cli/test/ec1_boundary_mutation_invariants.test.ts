@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { compileConsumerSchemas } from "./helpers/ec1_schema_dialect.js";
-import { parseFixtureJson } from "./helpers/ec1_consumer_conformance.js";
+import { checkConsumerBundle, parseFixtureJson, REQUIRED_SCENARIOS } from "./helpers/ec1_consumer_conformance.js";
 import { verifyProposalInventory } from "./helpers/ec1_proposal_inventory.js";
 import { runObservedScenario } from "./helpers/ec1_observed_scenario.js";
 import { expectError } from "./helpers/expected_errors.js";
@@ -44,4 +44,39 @@ test("NXE-C21", async () => {
   resolve(1);
   await new Promise(r => setImmediate(r));
   assert.deepEqual(calls, ["first", "close"], "NXE-C21");
+});
+
+test("NXE-C22", () => {
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
+  const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
+  const files = new Map([
+    ["schema.json", encode({ type: "string" })],
+    ["cases.json", encode([{ id: "yes", schema: "schema.json", value: "ok", valid: true },
+      { id: "no", schema: "schema.json", value: 1, valid: false }])],
+    ["vectors.json", encode([{ id: "empty", value: {}, utf8Hex: "7b7d", sha256: hash(Buffer.from("{}")) }])],
+    ["scenarios.json", encode(REQUIRED_SCENARIOS.map(id => ({ id, initialState: null, fault: null,
+      steps: [{ operation: "inspect", input: null, expected: true }], finalState: true, effects: [] })))],
+  ]);
+  const repository = "github.com/example/worker", revision = "a".repeat(40);
+  const manifestBytes = encode({ format: "nexus.ec1-consumer-fixtures.v1", repository, revision,
+    files: [...files].map(([path, data]) => ({ path, sha256: hash(data),
+      kind: path === "schema.json" ? "schema" : path.split(".")[0] })) });
+  const cleanup = Promise.reject(new Error("cleanup rejected"));
+  void cleanup.catch(error => assert.match(String(error), /cleanup rejected/));
+  const result = checkConsumerBundle({ manifestBytes, files, pin: { repository, revision, sha256: hash(manifestBytes) } }, {
+    encodeCanonical: () => Buffer.from("{}"),
+    openScenario: () => ({ invoke: () => true, snapshot: () => ({ state: true, effects: [] }), close: () => cleanup }),
+  });
+  assert.equal(result.status, "BLOCKED", "NXE-C22");
+});
+
+test("NXE-C23", () => {
+  const schema = { $defs: { inner: { $id: "inner", $schema: "https://example.invalid/schema", type: "string" } },
+    $ref: "#/$defs/inner" };
+  assert.equal(rejected(() => compileConsumerSchemas(new Map([["schema.json", schema]])), /Unsupported schema dialect/), true, "NXE-C23");
+});
+
+test("NXE-C24", () => {
+  const schema = { default: { $schema: "https://example.invalid/schema", type: "string" }, $ref: "#/default" };
+  assert.equal(rejected(() => compileConsumerSchemas(new Map([["schema.json", schema]])), /Unsupported schema dialect/), true, "NXE-C24");
 });

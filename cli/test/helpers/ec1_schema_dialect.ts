@@ -6,6 +6,30 @@ import type { AnySchema, ValidateFunction } from "ajv";
 const DIALECT = "https://json-schema.org/draft/2020-12/schema";
 const addFormats = createRequire(import.meta.url)("ajv-formats") as FormatsPlugin;
 
+// Walk schema positions only. Literal JSON in const, enum, default and examples
+// is data, even when it contains keys that resemble schema keywords.
+function checkDialect(schema: unknown, base: string, resolve: (base: string, ref: string) => string,
+  references: Set<string>): void {
+  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return;
+  const node = schema as Record<string, unknown>;
+  if (Object.hasOwn(node, "$schema") && node.$schema !== DIALECT) throw new Error("Unsupported schema dialect");
+  if (typeof node.$id === "string") base = resolve(base, node.$id);
+  for (const key of ["$ref", "$dynamicRef"]) {
+    if (typeof node[key] === "string") references.add(resolve(base, node[key]));
+  }
+  for (const key of ["$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies"]) {
+    const map = node[key];
+    if (map !== null && typeof map === "object" && !Array.isArray(map))
+      for (const child of Object.values(map)) checkDialect(child, base, resolve, references);
+  }
+  for (const key of ["allOf", "anyOf", "oneOf", "prefixItems"]) {
+    const list = node[key];
+    if (Array.isArray(list)) for (const child of list) checkDialect(child, base, resolve, references);
+  }
+  for (const key of ["additionalProperties", "unevaluatedProperties", "propertyNames", "items", "contains",
+    "unevaluatedItems", "not", "if", "then", "else", "contentSchema"]) checkDialect(node[key], base, resolve, references);
+}
+
 // Compile only the supplied, bounded inventory. No loadSchema callback or
 // asynchronous compilation is installed, so unresolved references fail closed.
 export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): Map<string, ValidateFunction> {
@@ -15,6 +39,8 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
     allowUnionTypes: true, allErrors: false, validateFormats: true, ownProperties: true,
   });
   addFormats(ajv, { mode: "full" });
+  const references = new Set<string>();
+  const resolve = (base: string, ref: string) => ajv.opts.uriResolver.resolve(base, ref);
   let nodes = 0;
   const visit = (value: unknown, depth: number): void => {
     if (++nodes > 100_000 || depth > 64) throw new Error("Schema inventory exceeds bounds");
@@ -25,11 +51,21 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
   };
   for (const [name, schema] of schemas) {
     if (!/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*(?:\.[a-zA-Z0-9_-]+)*\.json$/.test(name)) throw new Error("Invalid schema name");
-    if (schema !== null && typeof schema === "object" && "$schema" in schema && schema.$schema !== DIALECT)
-      throw new Error("Unsupported schema dialect");
     if (Buffer.byteLength(JSON.stringify(schema)) > 1_048_576) throw new Error("Schema exceeds bounds");
     visit(schema, 0);
+    checkDialect(schema, name, resolve, references);
     ajv.addSchema(schema as AnySchema, name);
+  }
+  // A reference can make an otherwise literal value a schema. Inspect the
+  // resolved target as a schema too, including references into const/default.
+  const checked = new Set<string>();
+  for (const ref of references) {
+    if (checked.has(ref)) continue;
+    if (checked.size >= 4096) throw new Error("Schema references exceed bounds");
+    checked.add(ref);
+    const target = ajv.getSchema(ref);
+    if (!target) throw new Error("Unresolved schema reference");
+    checkDialect(target.schema, ref, resolve, references);
   }
   const result = new Map<string, ValidateFunction>();
   for (const name of schemas.keys()) {

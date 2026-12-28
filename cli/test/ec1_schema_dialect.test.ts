@@ -27,7 +27,7 @@ test("EC1 schema dialect rejects unknown keywords, dialects and external referen
   for (const [schema, expected] of [
     [{ $schema: "https://example.invalid/schema", type: "string" }, /Unsupported schema dialect/],
     [{ type: "string", securityUnknown: true }, /unknown keyword.*securityUnknown/],
-    [{ $ref: "https://example.invalid/remote" }, /can't resolve reference/],
+    [{ $ref: "https://example.invalid/remote" }, /Unresolved schema reference/],
     [{ type: "string", format: "unknown-security-format" }, /unknown format/],
     [{ $async: true, type: "string" }, /Unresolved or asynchronous schema/],
   ] as const) assert.throws(() => compileConsumerSchemas(new Map([["request.json", schema]])), expected);
@@ -45,4 +45,16 @@ test("EC1 schema required properties must be own JSON properties", () => {
   }]])).get("object.json")!;
   assert.equal(validate({}), false);
   assert.equal(validate(JSON.parse('{"constructor":1,"toString":2}')), true);
+});
+
+test("EC1 schema dialect checks schema positions and preserves literal data", () => {
+  const literal = { $id: "literal", $schema: "https://example.invalid/schema" };
+  const validate = compileConsumerSchemas(new Map([["literal.json", {
+    type: "object", properties: { value: { const: literal, default: literal } },
+  }]])).get("literal.json")!;
+  assert.equal(validate({ value: literal }), true);
+  assert.equal(validate({ value: {} }), false);
+  assert.throws(() => compileConsumerSchemas(new Map([["ref.json", {
+    default: { $schema: "https://example.invalid/schema", type: "string" }, $ref: "#/default",
+  }]])), /Unsupported schema dialect/);
 });

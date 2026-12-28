@@ -692,5 +692,44 @@
     "name": "NXE-C21",
     "marker": "NXE-C21",
     "description": "Continue adapter work after timeout"
+  },
+  {
+    "id": "C22",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "typeof (cleanup as { then?: unknown }).then === \"function\"",
+    "after": "typeof (cleanup as { then?: unknown }).then === \"undefined\"",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C22",
+    "marker": "NXE-C22",
+    "description": "Accept asynchronous cleanup in synchronous checker"
+  },
+  {
+    "id": "C23",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "if (Object.hasOwn(node, \"$schema\") && node.$schema !== DIALECT) throw new Error(\"Unsupported schema dialect\");",
+    "after": "if (Object.hasOwn(node, \"$schema\") && false) throw new Error(\"Unsupported schema dialect\");",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C23",
+    "marker": "NXE-C23",
+    "description": "Accept unsupported nested schema dialects"
+  },
+  {
+    "id": "C24",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "checkDialect(target.schema, ref, resolve, references);",
+    "after": "void target;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C24",
+    "marker": "NXE-C24",
+    "description": "Skip dialect validation of resolved reference targets"
   }
 ]
