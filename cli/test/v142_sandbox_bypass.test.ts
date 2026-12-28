@@ -278,6 +278,13 @@ for (const [layout, spoil] of [
     fs.writeFileSync(path.join(dir, "private.inc"), "[include]\n\tpath = private.inc\n\tpath = missing.inc\n[includeIf \"onbranch:main\"]\n\tpath = link.inc\n");
     fs.appendFileSync(path.join(dir, "config"), "[include]\n\tpath = private.inc\n");
   }],
+  ...(["link/../private.inc", "nested.inc"] as const).map((included) => [`an included file reached through a link's parent (${included})`, (dir: string) => {
+    fs.mkdirSync(path.join(dir, "objects", "inner"));
+    fs.symlinkSync("objects/inner", path.join(dir, "link"));
+    fs.writeFileSync(path.join(dir, "objects", "private.inc"), "[test]\n\tprivate = fixture-secret\n");
+    fs.writeFileSync(path.join(dir, "nested.inc"), "[include]\n\tpath = link/../private.inc\n");
+    fs.appendFileSync(path.join(dir, "config"), `[include]\n\tpath = ${included}\n`);
+  }] as const),
   ["a linked per-worktree configuration", (dir: string) => fs.symlinkSync("config", path.join(dir, "config.worktree"))],
 ] as const) {
   test(`a linked worktree's Git directory is hidden whole for ${layout}`, { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {

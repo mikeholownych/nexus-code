@@ -530,7 +530,13 @@ test("settings the host changes in a linked worktree's repository stay hidden fr
     git(repo, "config", "include.path", "other.inc");
     assert.equal((await command(`test -e '${common}/objects'`)).exit_code, 0);
     fs.writeFileSync(path.join(common, "other.inc"), "[include]\n\tpath = objects/nested.inc\n");
-    assert.notEqual((await command(`test -e '${common}/objects'`)).exit_code, 0);
+    assert.equal((await command(`test -e '${common}/objects'`)).exit_code, 1);
+    // The configuration itself, written in place, names another format.
+    fs.writeFileSync(path.join(common, "other.inc"), "");
+    const format = `grep -c 'repositoryformatversion = 1' '${common}/config'`;
+    assert.equal((await command(format)).stdout, "0\n");
+    fs.appendFileSync(path.join(common, "config"), "[core]\n\trepositoryformatversion = 1\n");
+    assert.equal((await command(format)).stdout, "1\n");
   } finally {
     await bridge.shutdown();
   }

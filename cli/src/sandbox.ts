@@ -1,5 +1,6 @@
 import { MAX_POINTER_BYTES, parseGitfilePointer, readSmallFile } from "./core/checkout_trust.js";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
@@ -515,9 +516,12 @@ export function sandboxGitIdentity(workspace: string, options: GitSettingsLockOp
     const hidden = hiddenLinkedGitEntries(linked);
     const git = trustedSystemTool("git");
     const config = path.join(linked.common, "config");
-    const shown = hidden !== undefined && git !== undefined && !includesGitState(git, linked.common, config);
+    const settings = readSmallFile(config, MAX_LINKED_CONFIG_BYTES);
+    const shown = settings !== undefined && hidden !== undefined && git !== undefined && !includesGitState(git, linked.common, config);
+    // The sandbox holds what these settings said when it started, so a change in place counts too.
+    const said = settings === undefined ? undefined : createHash("sha256").update(settings).digest("hex");
     const covered = [config, ...(hidden ? [...hidden.files, ...hidden.directories] : [])];
-    return JSON.stringify([own, shown, covered.map((file) => {
+    return JSON.stringify([own, shown, said, covered.map((file) => {
       const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
       return [file, stat ? `${stat.dev}:${stat.ino}` : "missing"];
     })]);
@@ -553,9 +557,12 @@ function includesGitState(git: string, common: string, config: string): boolean 
       if ((error as { status?: number }).status !== 1) return true; // 1: it includes nothing
     }
     for (const entry of listed.split("\0").filter(Boolean)) {
-      const target = path.resolve(path.dirname(file), entry.slice(entry.indexOf("\n") + 1));
-      const exists = fs.existsSync(target);
-      for (const place of exists ? [target, fs.realpathSync(target)] : [target]) {
+      const value = entry.slice(entry.indexOf("\n") + 1);
+      // Not normalized: `link/..` is the parent of where the link leads. Only the native call keeps it so.
+      const named = path.isAbsolute(value) ? value : `${path.dirname(file)}${path.sep}${value}`;
+      const exists = fs.existsSync(named);
+      const target = exists ? path.join(fs.realpathSync.native(path.dirname(named)), path.basename(named)) : path.resolve(named);
+      for (const place of exists ? [target, fs.realpathSync.native(named)] : [target]) {
         const [top, inner = ""] = path.relative(common, place).split(path.sep);
         if (top === "info" ? GIT_INFO.test(inner) : GIT_STATE.test(top)) return true;
       }
