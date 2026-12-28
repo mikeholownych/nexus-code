@@ -46,20 +46,26 @@ test("canonical authority rejects denied, stale and changed policy without execu
   approvalCurrent = false;
   assert.equal(await reuse(request, binding, discovery), false);
   assert.equal(prompts, 2);
-  // An operator answers after the dispatch that asked was cancelled. A later dispatch asks again.
-  let asked = 0, dismissed = false;
-  const dispatch = new AbortController();
-  const late = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy, approvalCurrent: () => true,
-    onConfirm: async (_tool, _args, signal) => {
-      if (++asked > 1) return true;
-      signal!.addEventListener("abort", () => { dismissed = true; });
-      dispatch.abort();
-      return true;
+  const controller = new AbortController();
+  let settle!: (answer: boolean) => void, started!: () => void, latePrompts = 0, seenSignal: AbortSignal | undefined;
+  const promptStarted = new Promise<void>(resolve => { started = resolve; });
+  const cancellable = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy,
+    approvalCurrent: () => true, onConfirm: async (_tool, _args, signal) => {
+      latePrompts++;
+      if (latePrompts > 1) return true;
+      seenSignal = signal;
+      const pending = new Promise<boolean>(resolve => { settle = resolve; });
+      started();
+      return pending;
     } });
-  assert.equal(await late(request, binding, discovery, dispatch.signal), false);
-  assert.equal(dismissed, true, "the prompt learns that its dispatch has ended");
-  assert.equal(await late(request, binding, discovery, new AbortController().signal), true);
-  assert.equal(asked, 2);
+  const pending = cancellable(request, binding, discovery, controller.signal);
+  await promptStarted;
+  controller.abort();
+  settle(true);
+  assert.equal(await pending, false, "a late answer cannot authorize a cancelled request");
+  assert.equal(seenSignal, controller.signal);
+  assert.equal(await cancellable(request, binding, discovery), true);
+  assert.equal(latePrompts, 2, "late approval must not enter the approval cache");
   const effective = agent.getEffectiveTools.bind(agent);
   const revoked = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy,
     onConfirm: async () => { agent.getEffectiveTools = () => []; return true; } });

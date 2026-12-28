@@ -49,8 +49,9 @@ export function createRemoteAuthority(options: {
   let confirmed: { hash: string; requiredHuman: boolean } | undefined;
   return async (request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>,
     discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">,
-    dispatchSignal?: AbortSignal): Promise<boolean> => {
+    signal?: AbortSignal): Promise<boolean> => {
     try {
+      if (signal?.aborted) return false;
       const { agent, actor } = options;
       const policy = structuredClone(options.currentPolicy());
       const policyHash = remotePolicyDigest(policy);
@@ -84,12 +85,14 @@ export function createRemoteAuthority(options: {
         executionDomain: actor === "subagent" ? "subagent" : "agent_orchestration" };
       const engine = agent.getAuthorityEngine();
       if (!(await engine.admit(invocation, context)).admitted || !(await engine.confine(invocation, context)).confined) return false;
-      const onConfirm: ConfirmHandler | undefined = options.onConfirm && (async (tool, args, signal, decisionOptions) => {
+      if (signal?.aborted) return false;
+      const onConfirm: ConfirmHandler | undefined = options.onConfirm && (async (tool, args, _localSignal, decisionOptions) => {
+        if (signal?.aborted) throw new Error("Remote authorization cancelled");
         const requiredHuman = Boolean(decisionOptions?.requireOperatorDecision);
         if (confirmed?.hash === binding.requestHash && (!requiredHuman || confirmed.requiredHuman) && options.approvalCurrent?.(binding)) return true;
-        const approved = await options.onConfirm!(tool, args, dispatchSignal ?? signal, decisionOptions);
-        // An answer to a dispatch that has ended approves nothing, also not a later one for the same request.
-        if (dispatchSignal?.aborted) return false;
+        const approved = await options.onConfirm!(tool, args, signal, decisionOptions);
+        // Throw before confirmToolCall can publish approval or denial side effects.
+        if (signal?.aborted) throw new Error("Remote authorization cancelled");
         confirmed = approved ? { hash: binding.requestHash, requiredHuman } : undefined;
         return approved;
       });
@@ -97,11 +100,11 @@ export function createRemoteAuthority(options: {
         toolName: request.tool, args: admitted.args, dispatch: 0, skillAttr: () => ({}), recordReceipt: (r: unknown) => r });
       if ("receipt" in decision) return false;
       const confirmation = await confirmToolCall.call(agent, "ask" in decision ? decision.ask : decision.run);
-      if ("receipt" in confirmation) return false;
+      if (signal?.aborted || "receipt" in confirmation) return false;
       // Confirmation can await an operator. Check current policy, candidate and active skill again.
       const admittedNow = await engine.admit(invocation, { ...context, readOnly: agent.isReadOnly() });
       const confinedNow = await engine.confine(invocation, { ...context, readOnly: agent.isReadOnly() });
-      return admittedNow.admitted && confinedNow.confined && matches() && candidateMatches() &&
+      return !signal?.aborted && admittedNow.admitted && confinedNow.confined && matches() && candidateMatches() &&
         !liveSkillIntegrity(agent).blocked && !agent.getConfig().dryRun && (!confirmed || !options.approvalCurrent || options.approvalCurrent(binding));
     } catch { return false; }
   };

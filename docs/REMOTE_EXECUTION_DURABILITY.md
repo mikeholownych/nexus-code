@@ -145,8 +145,8 @@ fields can be echoed. Native XERJ needs validation at the submission boundary
 for generated fields and external fallback. Nexus now provides
 `node scripts/preview-xerj-feedback.mjs` for a fixed public-field preview in
 a throwaway home. It validates the preview against fixed public fields and rejects unexpected
-lines. XERJ generates the commands after `# Ready-to-run` in no fixed format, so a preview that has any is
-refused: read them yourself before you use them. Synthetic tests cover paths, hostnames, email, IP and token markers.
+lines. The commands that XERJ generates after `# Ready-to-run` must equal the fixed public template in that
+script; anything else is refused. Synthetic tests cover paths, hostnames, email, IP and token markers.
 The script cannot validate a separately generated outbound payload and offers
 no submission mode. Native XERJ must enforce validation before transmission.
 A generic
@@ -333,3 +333,21 @@ provides process and session cancellation context. The search hit
 inspection. No code was copied. The harness independently uses structured
 test outcomes and rejects unrelated failures. No document text was sent for
 reranking. The field report used fixed public fields with autofill disabled.
+
+## Review after release reconciliation
+
+Independent read-only review of the release merge identified three additional
+issues. Their dispositions follow.
+
+| Finding | Disposition and evidence |
+|---|---|
+| Late operator approval | Remediated. The bounded authorization signal reaches the confirmation handler. An answer after cancellation cannot enter the approval cache or reach confirmation side effects. The canonical authority test exercises a late answer. |
+| Goal publication racing remote intent | Remediated. Goal journal, progress and seal publication hold the same state-store guard across read and write. A separate-process test pauses publication after the read and attempts a remote intent under the guard. |
+| Private repository in preview instructions | Remediated. The preview accepts only the fixed public command template and rejects additional or altered instructions, including GitHub repository URLs. Native XERJ submission enforcement remains unresolved. |
+
+The initial regression run against the merge reproduced all three findings.
+The competing-claim worker also encountered a state-store busy refusal under
+load. The test worker now retries only the lock-acquisition refusal and still
+requires exactly one successful claim. The A01 mutation anchor was updated to
+preserve the cancellation guard while removing final admission. The full
+mutation gate must qualify that anchor on the exact committed head.

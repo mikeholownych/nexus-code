@@ -10,6 +10,72 @@ import { OperationStore } from "../src/core/operation_runner_persistence.js";
 import { RemoteExecutionStore } from "../src/core/remote_execution_store.js";
 import { bindRemoteRequest } from "../src/core/remote_execution_binding.js";
 import { UnsupportedOperationSchemaError, migrateOperationState } from "../src/core/operation_schema.js";
+import { admitVerifiedGoal } from "../src/goal_runtime.js";
+import { createGoalRecord, reduceGoalEvent } from "../src/goal_reducer.js";
+import { createLedger } from "../src/core/objective.js";
+import { makeRepo } from "./helpers/fixtures.js";
+
+test("goal publication cannot erase a concurrent remote intent", async t => {
+  const { spawn } = await import("node:child_process");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nxe-goal-race-"));
+  const workspace = makeRepo();
+  const tasks = path.join(root, "tasks");
+  const id = "goal-12345678-1234-1234-1234-123456789abc";
+  const ledger = createLedger("Fix fixture");
+  const admission = admitVerifiedGoal({ goalId: id, sessionId: "session-fixture", objective: "Fix fixture",
+    workspace, ledger, verify: ["npm test"], bounds: { checkTimeoutMs: 60000 }, maxAllowedTokens: 100000 });
+  assert.ok(admission.ok);
+  const record = createGoalRecord(admission.contract, { driverGeneration: 1 });
+  const store = new OperationStore(workspace, tasks, root);
+  store.save(newOperation(id, "Fix fixture", [{ id: "unit", prompt: "test" }],
+    [{ id: "local", provider: "https://example.invalid", endpoint: "https://example.invalid/v1", model: "test", capabilities: ["tools"], rank: 0 }], 1000), ledger, record);
+  const binding = bindRemoteRequest({ operationId: "remote-1", attemptId: "attempt-1", leaseEpoch: 1,
+    backendId: "backend", endpointId: "endpoint", workerId: "worker", workspaceId: "workspace",
+    candidateId: "c".repeat(64), policyDigest: remotePolicyDigest(testRemotePolicy("workspace")),
+    profileDigest: "b".repeat(64), tool: "run_command", args: { command: "echo test" }, deadlineMs: 5000 });
+  const child = spawn(process.execPath, ["--import", "tsx", new URL("./helpers/goal_remote_write_worker.ts", import.meta.url).pathname,
+    workspace, tasks, root, id, JSON.stringify(binding)], { stdio: "ignore" });
+  let finished = false;
+  const exit = new Promise<number | null>(resolve => {
+    child.once("exit", code => { finished = true; resolve(code); });
+    child.once("error", () => { finished = true; resolve(null); });
+  });
+  t.after(async () => {
+    if (!finished) child.kill("SIGTERM");
+    await exit;
+    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(workspace, { recursive: true, force: true });
+  });
+  const wait = async (name: string) => {
+    const deadline = Date.now() + 120_000;
+    while (!fs.existsSync(path.join(root, name)) && !finished && Date.now() < deadline)
+      await new Promise(resolve => setTimeout(resolve, 10));
+    assert.ok(fs.existsSync(path.join(root, name)), `worker barrier ${name}`);
+  };
+  await wait("ready");
+  const load = store.manager.loadTaskState.bind(store.manager);
+  let armed = true;
+  store.manager.loadTaskState = (...args: Parameters<typeof load>) => {
+    const state = load(...args);
+    if (armed) {
+      armed = false;
+      fs.writeFileSync(path.join(root, "go"), "");
+      const deadline = Date.now() + 120_000;
+      const pause = new Int32Array(new SharedArrayBuffer(4));
+      while (!fs.existsSync(path.join(root, "decision")) && !fs.existsSync(path.join(root, "failed")) && Date.now() < deadline)
+        Atomics.wait(pause, 0, 0, 10);
+      assert.ok(fs.existsSync(path.join(root, "decision")), "worker must attempt the guarded write");
+    }
+    return state;
+  };
+  const transition = reduceGoalEvent(record, { type: "start_planning", driverGeneration: record.driverGeneration });
+  assert.equal(transition.accepted, true);
+  try { store.saveGoalJournal(id, transition.record); }
+  finally { store.manager.loadTaskState = load; fs.writeFileSync(path.join(root, "continue"), ""); }
+  assert.equal(await exit, 0);
+  assert.equal(new RemoteExecutionStore(store, id).read(binding)?.phase, "intent",
+    "goal publication must preserve the concurrently published intent");
+});
 
 import type { ChildProcess } from "node:child_process";
 import { createRequire, syncBuiltinESMExports } from "node:module";

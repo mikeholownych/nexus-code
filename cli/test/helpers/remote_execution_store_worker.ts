@@ -6,6 +6,7 @@ import * as path from "node:path";
 import { testRemotePolicy } from "./remote_policy_fixture.js";
 import { dispatchRemoteRequest } from "../../src/core/remote_execution_client.js";
 import type { RemoteRequest } from "../../src/core/remote_execution_binding.js";
+import { StateStoreBusyError } from "../../src/core/state_store_guard.js";
 
 const [workspace, state, home, raw, owner, rawRequest] = process.argv.slice(2);
 const binding = JSON.parse(raw) as RemoteBinding;
@@ -62,7 +63,8 @@ process.on("message", async message => {
         process.send?.({ claimed }); break;
       }
       catch (error) {
-        if (!(error instanceof OperationLockedError) || attempt >= 5000) throw error;
+        if (!(error instanceof OperationLockedError) && !(error instanceof StateStoreBusyError)) throw error;
+        if (attempt >= 5000) throw error;
         await new Promise<void>(resolve => setImmediate(resolve));
       }
     }

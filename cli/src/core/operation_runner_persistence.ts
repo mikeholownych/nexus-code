@@ -312,7 +312,8 @@ export class OperationStore {
   saveGoalJournal(id: string, journal: GoalRecord): GoalRecord {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal journal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
-    // A remote transition may be saved between this load and save by another process.
+    // The operation lock does not cover remote journal writers. Hold the
+    // publication guard from the read through the write as ordinary saves do.
     return this.remoteTransaction(() => {
       const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
       this.migrateGoalDocument(state);
@@ -341,7 +342,6 @@ export class OperationStore {
   saveGoalProgress(id: string, progress: GoalProgressState): GoalProgressState {
     const validated = validateGoalProgressState(progress);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal progress for '${id}': ${validated.reason}`);
-    // A remote transition may be saved between this load and save by another process.
     return this.remoteTransaction(() => {
       const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
       this.migrateGoalDocument(state);
@@ -356,7 +356,6 @@ export class OperationStore {
   saveGoalSeal(id: string, journal: GoalRecord, objective: NonNullable<DurableTaskState["objective"]>): GoalRecord {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal seal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
-    // A remote transition may be saved between this load and save by another process.
     return this.remoteTransaction(() => {
       const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
       state.objective = objective;
