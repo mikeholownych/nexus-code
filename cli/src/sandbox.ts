@@ -457,13 +457,17 @@ const GIT_EXTENSIONS: ReadonlySet<string> = new Set([
  * be writable, a worktree's own part included: host Git trusts what lies outside the worktree, so a command could leave
  * a repository there whose settings name a program. Settings can hold credentials, so in place of the configuration Git
  * gets one with the repository's format only; per-worktree configuration and other checkouts' submodules are hidden.
- * Undefined, and the directory as visible as it would be otherwise, for a layout this cannot be done for.
+ * When that cannot be done, the whole Git directory is hidden. Undefined when the workspace is not a linked worktree.
  */
-function linkedGitMounts(workspace: string): { common: string; mounts: string[]; directory: string } | undefined {
+function linkedGitMounts(workspace: string): { common: string; mounts: string[]; directory?: string } | undefined {
   const linked = linkedWorktreeMetadata(workspace);
-  const git = linked && trustedSystemTool("git");
+  if (!linked) return undefined;
+  return readableLinkedGitMounts(linked) ?? { common: linked.common, mounts: ["--tmpfs", linked.common] };
+}
+
+function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: string }): { common: string; mounts: string[]; directory: string } | undefined {
+  const git = trustedSystemTool("git");
   if (!git) return undefined;
-  const { common, gitDir } = linked;
   let directory: string | undefined;
   try {
     const config = path.join(common, "config");
@@ -478,12 +482,13 @@ function linkedGitMounts(workspace: string): { common: string; mounts: string[];
       const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
       const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
+      const plain = /^[\w.-]{1,100}$/.test(value);
       // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
-      if (extension !== undefined && !GIT_EXTENSIONS.has(extension.toLowerCase())) {
+      if (extension !== undefined && !(plain && GIT_EXTENSIONS.has(extension.toLowerCase()))) {
         extensions.push("\tunknown-to-nexus = true");
         continue;
       }
-      if (!/^[\w.-]{1,100}$/.test(value)) return undefined;
+      if (!plain) return undefined;
       if (extension) extensions.push(`\t${extension} = ${value}`);
       else version = value;
     }
@@ -570,6 +575,8 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
     "(version 1)",
     "(deny default)",
     "(allow process*)",
+    // Without this a sandboxed worker can neither end its commands nor see which of its services still run.
+    "(allow signal (target same-sandbox))",
     "(allow sysctl-read)",
     "(deny file-write*)",
   ];
@@ -1666,7 +1673,7 @@ export function wrapSandboxedCommand(
     if (!options.readOnlyHost && options.customBwrapArgs && options.customBwrapArgs.length > 0) {
       if (networkAllowed && options.customBwrapArgs.includes("--share-net")) {
         if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
-        if (linked) fs.rmSync(linked.directory, { recursive: true, force: true });
+        if (linked?.directory) fs.rmSync(linked.directory, { recursive: true, force: true });
         const reason = "Custom Bubblewrap network namespace arguments are incompatible with proxy-only network access.";
         return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "denied", category: "network", reason } };
       }
@@ -1686,7 +1693,7 @@ export function wrapSandboxedCommand(
       const detail = String(error instanceof Error ? error.message : error).replace(/[\r\n\x00-\x1f\x7f]/g, " ").slice(0, 240);
       const reason = `Bubblewrap seccomp filter setup failed; no command was run: ${detail}`;
       if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
-      if (linked) fs.rmSync(linked.directory, { recursive: true, force: true });
+      if (linked?.directory) fs.rmSync(linked.directory, { recursive: true, force: true });
       return { command: cmd, sandboxed: false, engine: "none", warning: reason, denial: { kind: "unavailable", category: "engine", reason } };
     }
     bwrapArgs.push("--seccomp", String(seccompFd));
@@ -1713,7 +1720,7 @@ export function wrapSandboxedCommand(
     const cleanup = () => {
       try { seccomp.close(); } finally {
         if (networkProxyDirectory) fs.rmSync(networkProxyDirectory, { recursive: true, force: true });
-        if (linked) fs.rmSync(linked.directory, { recursive: true, force: true });
+        if (linked?.directory) fs.rmSync(linked.directory, { recursive: true, force: true });
       }
     };
     const hostProxyEnvironment: Record<string, string> = {};

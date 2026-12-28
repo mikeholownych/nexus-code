@@ -163,6 +163,13 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   assert.match(result.stdout, /worktreeconfig = true/i);
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-secret|privatekey/i);
 
+  // The value of an extension Git defines is hidden too when it is not a plain word.
+  git(repo, "config", "extensions.partialClone", "https://user:fixture-secret@example.invalid/repo");
+  const remote = run(`cat ${config}`);
+  assert.equal(remote.status, 0, remote.stderr);
+  assert.doesNotMatch(remote.stdout, /fixture-secret|partialclone/i);
+  assert.match(remote.stdout, /unknown-to-nexus/);
+
   // In a later format Git refuses the repository, in the sandbox as on the host, and the value stays hidden.
   git(repo, "config", "core.repositoryFormatVersion", "1");
   const refused = run(`cat ${config}; git status`);
@@ -171,6 +178,33 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   assert.match(refused.stdout, /repositoryformatversion = 1/);
   assert.doesNotMatch(refused.stdout + refused.stderr, /fixture-secret|privatekey/i);
 });
+
+for (const [layout, spoil] of [
+  ["a configuration over the size limit", (dir: string) => fs.appendFileSync(path.join(dir, "config"), `# ${"x".repeat(64 * 1024)}\n`)],
+  ["a configuration Git cannot read", (dir: string) => fs.appendFileSync(path.join(dir, "config"), "[broken\n")],
+  ["a linked per-worktree configuration", (dir: string) => fs.symlinkSync("config", path.join(dir, "config.worktree"))],
+] as const) {
+  test(`a linked worktree's Git directory is hidden whole for ${layout}`, { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {
+    const root = fixture(t, "/var/tmp"); // the sandbox shows this part of the host, and not the temporary directory
+    const [repo, linked] = [path.join(root, "repo"), path.join(root, "linked")];
+    fs.mkdirSync(repo);
+    git(repo, "init", "-q", "-b", "main");
+    git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init", "--allow-empty");
+    git(repo, "worktree", "add", "-qb", "topic", linked);
+    git(repo, "config", "test.private", "fixture-secret");
+    spoil(path.join(repo, ".git"));
+    const launch = wrapSandboxedCommand(`ls -A ${quoteForShell(path.join(repo, ".git"))}; cat ${quoteForShell(path.join(repo, ".git", "config"))}; echo kept > file`, linked, { mode: "bwrap", network: false });
+    t.after(() => launch.cleanup?.());
+    assert.ok(launch.sandboxed, launch.warning);
+    const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
+      env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
+    });
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /No such file/);
+    assert.equal(fs.readFileSync(path.join(linked, "file"), "utf8"), "kept\n", "other commands work");
+  });
+}
 
 test("bypass receipt MAC binds both posture fields and preserves legacy receipts", () => {
   const key = Buffer.alloc(32, 7);

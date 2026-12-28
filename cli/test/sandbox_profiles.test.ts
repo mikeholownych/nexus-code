@@ -163,6 +163,7 @@ test("Seatbelt builds a bounded platform invocation and defaults to no network",
   assert.equal(argv[0], "/usr/bin/sandbox-exec");
   assert.equal(argv[1], "-p");
   assert.match(argv[2], /\(deny file-write\*\)/);
+  assert.deepEqual(argv[2].match(/.*signal.*/g), ["(allow signal (target same-sandbox))"], "a worker can end its own commands and nothing else");
   assert.doesNotMatch(argv[2], /\(allow file-read\*\)/, "read access is granted only to explicit roots");
   assert.match(argv[2], /\(allow file-read\* \(literal "\/"\)\)/, "macOS process startup may inspect only the root directory vnode");
   assert.doesNotMatch(argv[2], /\(allow file-read\* \(subpath "\/"\)\)/, "root metadata permission must not grant recursive host reads");

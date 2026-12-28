@@ -436,8 +436,12 @@ test("the next command says which services ended with the old sandbox", { skip: 
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
   const command = async (line: string, more: Record<string, unknown> = {}) => JSON.parse((await bridge.executeTool("run_command", { command: line, ...more })).output || "{}");
+  // The duration names this test's process in the host's process list.
+  const service = `sleep 60.${process.pid}`;
+  const running = () => execFileSync("ps", ["-A", "-o", "args="], { encoding: "utf8" }).split("\n").some((line) => line.trim() === service);
   try {
-    assert.equal((await command("sleep 60", { background: true, service_name: "web" })).exit_code, 0);
+    assert.equal((await command(service, { background: true, service_name: "web" })).exit_code, 0);
+    assert.equal(running(), true);
     assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
     // One that already exited is not reported, and a cancelled turn leaves services running.
     await command("exit 7", { background: true, service_name: "gone" });
@@ -448,6 +452,8 @@ test("the next command says which services ended with the old sandbox", { skip: 
     // Whichever of the two finishes first has the note, and only that one.
     const notes = [next.sandbox_note, beside.sandbox_note].filter(Boolean);
     assert.equal(notes.length, 1);
+    for (let i = 0; i < 50 && running(); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(running(), false, "the service has ended, as the note says");
     assert.match(notes[0], /ended with it: web\. Start them again/);
     assert.doesNotMatch(notes[0], /read-only in the sandbox/, "a successful command can quote a refusal");
     assert.equal((await command("true")).sandbox_note, undefined, "told once");
