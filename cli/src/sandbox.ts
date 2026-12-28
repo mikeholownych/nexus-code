@@ -711,6 +711,10 @@ function buildSeatbeltCommand(cmd: string, absWorkspace: string, options: Pick<S
       allow.push(`(allow file-read* (subpath ${quoteProfilePath(directory)}))`);
     }
   }
+  // A linked worktree's repository can lie in a directory granted above, such as /usr/local or a toolchain. Its settings
+  // can hold credentials, so its Git directory stays unreadable there too. The worktree itself may lie inside it.
+  const linked = options.readOnlyHost ? undefined : linkedWorktreeMetadata(absWorkspace);
+  if (linked) allow.push(`(deny file-read-data (require-all (subpath ${quoteProfilePath(linked.common)}) (require-not (subpath ${quoteProfilePath(absWorkspace)}))))`);
   // Cargo's toolchain root is admitted, but these credential files remain hidden after that child grant.
   for (const file of HOME_MASKED_FILES) for (const home of homes) {
     allow.push(`(deny file-read* (subpath ${quoteProfilePath(path.join(home, file))}))`);

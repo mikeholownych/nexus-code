@@ -187,6 +187,25 @@ test("Seatbelt does not grant access to shared host temporary directories", () =
   }
 });
 
+test("Seatbelt denies a linked worktree's Git directory after every grant that could hold it", () => {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "nexus-seatbelt-linked-")));
+  try {
+    const [repo, linked] = [path.join(root, "repo"), path.join(root, "linked")];
+    const git = (...args: string[]) => execFileSync("git", ["-C", repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { stdio: "ignore" });
+    fs.mkdirSync(repo);
+    git("init", "-q");
+    git("commit", "-qm", "init", "--allow-empty");
+    git("worktree", "add", "-q", linked);
+    const rules = seatbeltCommand("true", linked, { network: false })[2].split("\n");
+    const deny = rules.indexOf(`(deny file-read-data (require-all (subpath "${path.join(repo, ".git")}") (require-not (subpath "${linked}"))))`);
+    assert.ok(deny > rules.indexOf('(allow file-read* (subpath "/usr/local"))'));
+    assert.equal(rules.slice(deny).some((rule) => rule.startsWith("(allow file-read")), false, "the last matching rule decides");
+    assert.doesNotMatch(seatbeltCommand("true", repo, { network: false })[2], /file-read-data/, "a main checkout reads its own settings");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("Bubblewrap availability never executes a PATH-supplied binary", () => {
   const previousPath = process.env.PATH;
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-bwrap-path-probe-"));

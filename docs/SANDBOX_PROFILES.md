@@ -105,7 +105,7 @@ Under Bubblewrap, a command in a linked worktree (`git worktree add`) can read i
 
 Git settings can hold credentials, so the command sees a configuration with the repository's format only. Per-worktree configuration, and the submodules of the main and other checkouts, are hidden. When the layout does not allow this (the configuration is not a plain file or is larger than 64 KiB, for example), the whole Git directory is hidden: Git does not work there, other commands do. A repository extension that Nexus does not know, or whose value has other characters than letters, digits, `.`, `_` and `-`, appears as `unknown-to-nexus` without its value; Git refuses such a repository in format version 1. If the worktree's own pointer files are not in the form Git writes, Nexus does not treat it as a linked worktree, and `:workspace` and `:network` then show its Git directory as they show the rest of the host.
 
-On macOS a linked worktree's Git directory is not added to the sandbox.
+On macOS a command in a linked worktree cannot read its repository's Git directory, also when the repository is in a directory that commands can read, such as `/usr/local`. Git does not work there.
 
 ## Git settings and hooks
 

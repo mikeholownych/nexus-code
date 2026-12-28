@@ -480,6 +480,24 @@ test("a linked worktree's command on macOS cannot read its repository's Git dire
   assert.equal(git(linked, "diff", "--cached", "--name-only"), "");
 });
 
+test("a linked worktree's command on macOS cannot read its repository's Git directory in a readable toolchain", { skip: process.platform === "darwin" ? SKIP : "macOS only" }, () => {
+  const { base, repo: outside } = repository();
+  const toolchain = path.join(process.env.HOME!, ".cargo");
+  const repo = path.join(toolchain, "repo");
+  fs.mkdirSync(toolchain);
+  fs.renameSync(outside, repo);
+  git(repo, "config", "test.private", "fixture-secret");
+  const config = path.join(repo, ".git", "config");
+  assert.equal(run(`cat '${path.join(repo, "file")}'`, fs.mkdtempSync(path.join(base, "other-"))).stdout, "base\n", "precondition: the toolchain is readable");
+  // The second worktree lies in the Git directory, and stays usable.
+  for (const [branch, linked] of [["beside", path.join(base, "linked")], ["inside", path.join(repo, ".git", "checkouts", "linked")]]) {
+    git(repo, "worktree", "add", "-qb", branch, linked);
+    const read = run(`cat '${config}'; echo kept > kept; cat kept file`, linked);
+    assert.equal(read.stdout, "kept\nbase\n", `${branch}: ${read.stderr}`);
+    assert.match(read.stderr, /Operation not permitted/);
+  }
+});
+
 test("a command cancelled while the old sandbox lists its services leaves the note to the next one", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
