@@ -15,7 +15,11 @@ import { createGoalRecord, reduceGoalEvent } from "../src/goal_reducer.js";
 import { createLedger } from "../src/core/objective.js";
 import { makeRepo } from "./helpers/fixtures.js";
 
-test("goal publication cannot erase a concurrent remote intent", async t => {
+for (const [write, kept] of [
+  ["intent", { phase: "intent", owner: undefined, cancelRequested: false }],
+  ["claim", { phase: "submission_possible", owner: "worker-owner", cancelRequested: false }],
+  ["cancel", { phase: "intent", owner: undefined, cancelRequested: true }],
+] as const) test(`goal publication cannot erase a concurrent remote ${write}`, async t => {
   const { spawn } = await import("node:child_process");
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "nxe-goal-race-"));
   const workspace = makeRepo();
@@ -33,8 +37,9 @@ test("goal publication cannot erase a concurrent remote intent", async t => {
     backendId: "backend", endpointId: "endpoint", workerId: "worker", workspaceId: "workspace",
     candidateId: "c".repeat(64), policyDigest: remotePolicyDigest(testRemotePolicy("workspace")),
     profileDigest: "b".repeat(64), tool: "run_command", args: { command: "echo test" }, deadlineMs: 5000 });
+  if (write !== "intent") assert.equal(new RemoteExecutionStore(store, id).intent(binding), "created");
   const child = spawn(process.execPath, ["--import", "tsx", new URL("./helpers/goal_remote_write_worker.ts", import.meta.url).pathname,
-    workspace, tasks, root, id, JSON.stringify(binding)], { stdio: "ignore" });
+    workspace, tasks, root, id, JSON.stringify(binding), write], { stdio: "ignore" });
   let finished = false;
   const exit = new Promise<number | null>(resolve => {
     child.once("exit", code => { finished = true; resolve(code); });
@@ -73,8 +78,9 @@ test("goal publication cannot erase a concurrent remote intent", async t => {
   try { store.saveGoalJournal(id, transition.record); }
   finally { store.manager.loadTaskState = load; fs.writeFileSync(path.join(root, "continue"), ""); }
   assert.equal(await exit, 0);
-  assert.equal(new RemoteExecutionStore(store, id).read(binding)?.phase, "intent",
-    "goal publication must preserve the concurrently published intent");
+  const row = new RemoteExecutionStore(store, id).read(binding);
+  assert.deepEqual({ phase: row?.phase, owner: row?.owner, cancelRequested: row?.cancelRequested }, kept,
+    `goal publication must preserve the concurrent ${write}`);
 });
 
 import type { ChildProcess } from "node:child_process";
