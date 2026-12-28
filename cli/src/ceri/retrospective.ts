@@ -31,12 +31,17 @@ export interface MutationRetrospectiveEvidence {
 }
 
 /** Convert a bounded gate artifact for advisory retrospective use. */
-export function mutationEvidenceFromReport(report: unknown, expectedRegistrySha256: string): MutationRetrospectiveEvidence | undefined {
-  if (!report || typeof report !== "object" || !/^[a-f0-9]{64}$/.test(expectedRegistrySha256)) return undefined;
+export function mutationEvidenceFromReport(report: unknown, expected: {
+  sha256: string; requiredIds: readonly string[]; futureIds: readonly string[];
+}): MutationRetrospectiveEvidence | undefined {
+  if (!report || typeof report !== "object" || !/^[a-f0-9]{64}$/.test(expected.sha256)) return undefined;
   const r = report as Record<string, unknown>;
   if (r.schema !== 1 || typeof r.commit !== "string" || !/^[a-f0-9]{40}$/.test(r.commit) ||
-      r.registrySha256 !== expectedRegistrySha256 || !Array.isArray(r.results) ||
-      !r.results.length || r.results.length > 1000) return undefined;
+      r.registrySha256 !== expected.sha256 || r.diagnostic !== null || typeof r.passed !== "boolean" ||
+      !Array.isArray(r.results) || !r.results.length || r.results.length > 1000) return undefined;
+  const required = new Set(expected.requiredIds), future = new Set(expected.futureIds);
+  if (!required.size || required.size !== expected.requiredIds.length || future.size !== expected.futureIds.length ||
+      [...future].some(id => required.has(id))) return undefined;
   const kinds = ["KILLED", "SURVIVED", "INVALID", "ERROR", "EQUIVALENT", "BLOCKED"];
   const ids = new Set<string>();
   const results: MutationRetrospectiveEvidence["results"] = [];
@@ -44,11 +49,14 @@ export function mutationEvidenceFromReport(report: unknown, expectedRegistrySha2
     if (!item || typeof item !== "object" || typeof item.id !== "string" ||
         !/^[A-Z][A-Z0-9_-]{1,63}$/.test(item.id) || ids.has(item.id) ||
         item.critical !== true || !kinds.includes(item.classification) ||
-        (item.future !== undefined && (item.future !== true || item.classification !== "BLOCKED"))) return undefined;
+        (future.has(item.id) ? item.future !== true || item.classification !== "BLOCKED" :
+          !required.has(item.id) || item.future !== undefined)) return undefined;
     ids.add(item.id);
-    if (!item.future) results.push({ id: item.id, critical: true, classification: item.classification });
+    if (required.has(item.id)) results.push({ id: item.id, critical: true, classification: item.classification });
   }
-  return results.length ? { commit: r.commit, registrySha256: expectedRegistrySha256, results } : undefined;
+  if (ids.size !== required.size + future.size || results.length !== required.size ||
+      r.passed !== results.every(item => item.classification === "KILLED")) return undefined;
+  return { commit: r.commit, registrySha256: expected.sha256, results };
 }
 
 /** Mutation reports inform proposals only and never confer acceptance authority. */

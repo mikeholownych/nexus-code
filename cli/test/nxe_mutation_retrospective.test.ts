@@ -35,12 +35,20 @@ test("unbound mutation evidence cannot establish qualification", () => {
 
 test("commit-bound gate reports can be reviewed by the existing retrospective", async () => {
   const { mutationEvidenceFromReport } = await import("../src/ceri/retrospective.js");
-  const report = { schema: 1, commit: "a".repeat(40), registrySha256: "b".repeat(64),
+  const report = { schema: 1, passed: false, diagnostic: null, commit: "a".repeat(40), registrySha256: "b".repeat(64),
     results: [{ id: "D01", critical: true, classification: "SURVIVED" },
       { id: "E03", critical: true, classification: "BLOCKED", future: true }] };
-  assert.equal(mutationEvidenceFromReport(report, "c".repeat(64)), undefined);
-  const evidence = mutationEvidenceFromReport(report, "b".repeat(64));
+  assert.equal(mutationEvidenceFromReport(report, { sha256: "c".repeat(64), requiredIds: ["D01"], futureIds: ["E03"] }), undefined);
+  const evidence = mutationEvidenceFromReport(report, { sha256: "b".repeat(64), requiredIds: ["D01"], futureIds: ["E03"] });
   assert.ok(evidence);
   assert.equal(evidence.results.length, 1);
   assert.ok(generateControlledRetrospective(run, { mutationEvidence: evidence })?.triggerReasons.includes("critical_mutation_survived"));
+});
+
+test("diagnostic and incomplete reports cannot establish retrospective qualification", async () => {
+  const { mutationEvidenceFromReport } = await import("../src/ceri/retrospective.js");
+  const partial = { schema: 1, commit: "a".repeat(40), registrySha256: "b".repeat(64),
+    passed: false, diagnostic: "D01", results: [{ id: "D01", critical: true, classification: "KILLED" }] };
+  assert.equal(mutationEvidenceFromReport(partial, { sha256: "b".repeat(64), requiredIds: ["D01", "D02"], futureIds: [] }), undefined);
+  assert.equal(mutationEvidenceFromReport({ ...partial, diagnostic: null, passed: true }, { sha256: "b".repeat(64), requiredIds: ["D01", "D02"], futureIds: [] }), undefined);
 });
