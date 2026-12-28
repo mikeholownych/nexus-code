@@ -16,7 +16,7 @@ test("RFC 8785 candidate matches independent UTF-8 and digest vectors", () => {
 });
 test("canonical candidate rejects invalid Unicode and non-JSON data", () => {
   for (const value of ["\ud800", { ["\udfff"]: 1 }, Infinity, NaN, undefined, [undefined], new Date()])
-    assert.throws(() => canonicalCandidate(value));
+    assert.throws(() => canonicalCandidate(value), /Invalid JSON value|Invalid Unicode key/);
   for (const source of ['{"a":1,"a":2}', '"\\ud800"', '{"\\udfff":1}'])
-    assert.throws(() => parseFixtureJson(Buffer.from(source)));
+    assert.throws(() => parseFixtureJson(Buffer.from(source)), /Invalid or mismatched fixture bundle/);
 });

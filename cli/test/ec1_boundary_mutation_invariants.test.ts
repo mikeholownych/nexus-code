@@ -5,22 +5,23 @@ import { compileConsumerSchemas } from "./helpers/ec1_schema_dialect.js";
 import { parseFixtureJson } from "./helpers/ec1_consumer_conformance.js";
 import { verifyProposalInventory } from "./helpers/ec1_proposal_inventory.js";
 import { runObservedScenario } from "./helpers/ec1_observed_scenario.js";
+import { expectError } from "./helpers/expected_errors.js";
 
-function rejected(fn: () => unknown): boolean {
-  try { fn(); return false; } catch { return true; }
+function rejected(fn: () => unknown, expected: RegExp): boolean {
+  try { fn(); return false; } catch (error) { expectError(error, expected); return true; }
 }
 test("NXE-C16", () => {
-  assert.equal(rejected(() => compileConsumerSchemas(new Map([["a.json", { $async: true, type: "string" }]]))), true, "NXE-C16");
+  assert.equal(rejected(() => compileConsumerSchemas(new Map([["a.json", { $async: true, type: "string" }]])), /Unresolved or asynchronous schema/), true, "NXE-C16");
 });
 test("NXE-C17", () => {
   const validate = compileConsumerSchemas(new Map([["a.json", { type: "object", required: ["constructor"] }]])).get("a.json")!;
   assert.equal(validate({}), false, "NXE-C17");
 });
 test("NXE-C18", () => {
-  assert.equal(rejected(() => parseFixtureJson(Buffer.from("1.0000000000000001"))), true, "NXE-C18");
+  assert.equal(rejected(() => parseFixtureJson(Buffer.from("1.0000000000000001")), /Invalid or mismatched fixture bundle/), true, "NXE-C18");
 });
 test("NXE-C19", () => {
-  assert.equal(rejected(() => parseFixtureJson(Buffer.from('"\\ud800"'))), true, "NXE-C19");
+  assert.equal(rejected(() => parseFixtureJson(Buffer.from('"\\ud800"')), /Invalid or mismatched fixture bundle/), true, "NXE-C19");
 });
 test("NXE-C20", () => {
   const hash = (alg: string, b: string) => createHash(alg).update(b).digest("hex");

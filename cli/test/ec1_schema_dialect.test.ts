@@ -24,13 +24,13 @@ test("EC1 schema dialect validates composition, references, unions and bounds", 
 });
 
 test("EC1 schema dialect rejects unknown keywords, dialects and external references", () => {
-  for (const schema of [
-    { $schema: "https://example.invalid/schema", type: "string" },
-    { type: "string", securityUnknown: true },
-    { $ref: "https://example.invalid/remote" },
-    { type: "string", format: "unknown-security-format" },
-    { $async: true, type: "string" },
-  ]) assert.throws(() => compileConsumerSchemas(new Map([["request.json", schema]])));
+  for (const [schema, expected] of [
+    [{ $schema: "https://example.invalid/schema", type: "string" }, /Unsupported schema dialect/],
+    [{ type: "string", securityUnknown: true }, /unknown keyword.*securityUnknown/],
+    [{ $ref: "https://example.invalid/remote" }, /can't resolve reference/],
+    [{ type: "string", format: "unknown-security-format" }, /unknown format/],
+    [{ $async: true, type: "string" }, /Unresolved or asynchronous schema/],
+  ] as const) assert.throws(() => compileConsumerSchemas(new Map([["request.json", schema]])), expected);
 });
 
 test("EC1 schema format validation rejects malformed values", () => {

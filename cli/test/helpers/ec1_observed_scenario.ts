@@ -43,12 +43,16 @@ export async function runObservedScenario(
   const ensureActive = () => { if (controller.signal.aborted) throw new Timeout(); };
   let session: ObservedSession | undefined;
   let result: Result;
-  const opening = Promise.resolve().then(() => open(scenario.id, structuredClone(scenario.initialState),
-    structuredClone(scenario.fault), controller.signal));
-  // An adapter that opens after a timeout still receives a cleanup request.
-  void opening.then(late => {
-    if (controller.signal.aborted && !session) void Promise.resolve().then(() => late.close()).catch(() => {});
-  }, () => {});
+  const opening = Promise.resolve().then(async () => {
+    const opened = await open(scenario.id, structuredClone(scenario.initialState),
+      structuredClone(scenario.fault), controller.signal);
+    // A late opening is still closed. Its rejection is observed by bounded's race.
+    if (controller.signal.aborted) {
+      await opened.close();
+      throw new Timeout();
+    }
+    return opened;
+  });
   try {
     session = await bounded(opening, timeoutMs, controller);
     const observe = async () => {
@@ -67,12 +71,12 @@ export async function runObservedScenario(
     result = { status: "PASSED" };
   } catch (error) {
     result = error instanceof Mismatch ? { status: "FAILED", reason: "observation_mismatch" }
-      : { status: "BLOCKED", reason: error instanceof Timeout ? "adapter_timeout" : "adapter_error" };
+      : { status: "BLOCKED", reason: error instanceof Timeout ? "adapter_timeout_cleanup_unconfirmed" : "adapter_error" };
   }
   controller.abort();
   if (session) {
     try { await bounded(Promise.resolve().then(() => session!.close()), timeoutMs); }
-    catch { result = { status: "BLOCKED", reason: "cleanup_unconfirmed" }; }
+    catch (error) { result = { status: "BLOCKED", reason: error instanceof Timeout ? "cleanup_timeout" : "cleanup_failed" }; }
   }
   return result;
 }
