@@ -63,13 +63,21 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
     let second: unknown; try { second = f.journal.claim(f.binding, "b"); } catch { second = "threw"; }
     check(id, [first, second, f.journal.read(f.binding)?.owner], [true, false, "a"]); },
   D05(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
-    const stale = f.store.load("parent"); f.journal.observe(f.binding, { ...f.binding, state: "running" });
-    check(id, throws(() => f.store.save(stale)), true); },
+    const stale = f.store.load("parent").nxeRemoteExecutions!;
+    f.journal.observe(f.binding, { ...f.binding, state: "running" });
+    const save = f.store.save.bind(f.store);
+    f.store.save = op => { op.nxeRemoteExecutions = structuredClone(stale); save(op); };
+    try { throws(() => f.journal.observe(f.binding, { ...f.binding, state: "completed" })); }
+    finally { f.store.save = save; }
+    check(id, f.journal.read(f.binding)?.phase, "running"); },
   D06(t, id) { const f = fixture(t); f.journal.intent(f.binding);
-    const native = createRequire(import.meta.url)("node:fs") as typeof fs; const original = native.fsyncSync; let files = 0;
-    native.fsyncSync = fd => { if (native.fstatSync(fd).isFile()) files++; return original(fd); }; syncBuiltinESMExports();
+    const native = createRequire(import.meta.url)("node:fs") as typeof fs; const original = native.fsyncSync;
+    const synced: string[] = [];
+    native.fsyncSync = fd => { const st = native.fstatSync(fd); if (st.isFile()) synced.push(st.dev + ":" + st.ino); return original(fd); };
+    syncBuiltinESMExports();
     try { f.journal.claim(f.binding, "a"); } finally { native.fsyncSync = original; syncBuiltinESMExports(); }
-    check(id, files > 0, true); },
+    const st = fs.statSync(f.store.manager.getStateFilePath("parent"));
+    check(id, synced.includes(st.dev + ":" + st.ino), true); },
   D07(t, id) { const f = fixture(t); f.journal.intent(f.binding);
     const native = createRequire(import.meta.url)("node:fs") as typeof fs; const original = native.fsyncSync;
     native.fsyncSync = fd => { if (native.fstatSync(fd).isDirectory()) throw Error("directory"); return original(fd); }; syncBuiltinESMExports();
@@ -103,7 +111,7 @@ const scenarios: Record<string, (t: T, id: string) => unknown | Promise<unknown>
   async A08(t, id) { const f = fixture(t); const r = await dispatchRemoteRequest(f.options);
     check(id, [r.action, f.reserves()], ["poll", 1]); },
   async A09(t, id) { const f = fixture(t); let checks = 0;
-    const r = await dispatchRemoteRequest({ ...f.options, authorize: async () => ++checks < 3 });
+    const r = await dispatchRemoteRequest({ ...f.options, authorize: async () => ++checks < 4 });
     check(id, [r.action, f.submits()], ["denied_before_submit", 0]); },
   R01(t, id) { const f = fixture(t); f.journal.intent(f.binding); f.journal.claim(f.binding, "a");
     f.journal.requestCancel(f.binding); check(id, [f.journal.read(f.binding)?.phase, f.journal.read(f.binding)?.reconciliationRequired], ["submission_possible", true]); },

@@ -67,9 +67,9 @@
   {
     "id": "D06",
     "critical": true,
-    "file": "cli/src/core/remote_execution_store.ts",
-    "before": "withDurableSync(() => this.store.save(op));",
-    "after": "this.store.save(op);",
+    "file": "cli/src/core/durable_file.ts",
+    "before": "writeFully(fd, bytes, \"Could not write the complete private file before rename.\");\n    if (sync) fs.fsyncSync(fd);",
+    "after": "writeFully(fd, bytes, \"Could not write the complete private file before rename.\");",
     "test": "cli/test/nxe_mutation_invariants.test.ts",
     "cwd": "cli",
     "ts": true,

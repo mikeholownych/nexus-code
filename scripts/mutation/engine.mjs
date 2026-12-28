@@ -51,7 +51,7 @@ function execute(snapshot, spec, options) {
     "--symlink", "usr/bin", "/bin", "--proc", "/proc", "--dev", "/dev",
     "--tmpfs", "/tmp", "--dir", "/tmp/home", "--dir", "/home", "--dir", "/runtime",
     "--ro-bind", process.execPath, "/runtime/node", "--dir", "/harness",
-    "--ro-bind", reporter, "/harness/reporter.mjs", "--ro-bind", snapshot, "/workspace",
+    "--ro-bind", options.reporter ?? reporter, "/harness/reporter.mjs", "--ro-bind", snapshot, "/workspace",
     "--clearenv", "--setenv", "HOME", "/tmp/home", "--setenv", "XDG_CONFIG_HOME", "/tmp/home/config",
     "--setenv", "XDG_CACHE_HOME", "/tmp/home/cache", "--setenv", "PATH", "/runtime:/usr/bin:/bin",
     "--setenv", "GIT_CONFIG_NOSYSTEM", "1", "--setenv", "GIT_CONFIG_GLOBAL", "/dev/null",

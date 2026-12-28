@@ -20,7 +20,29 @@ export type RetrospectiveTriggerReason =
   | "failed_with_evidence"
   | "partial_or_blocked"
   | "inconclusive_or_unavailable"
-  | "unexpectedly_expensive";
+  | "unexpectedly_expensive"
+  | "critical_mutation_survived"
+  | "mutation_qualification_incomplete";
+
+export interface MutationRetrospectiveEvidence {
+  commit: string;
+  registrySha256: string;
+  results: Array<{ id: string; critical: boolean; classification: "KILLED" | "SURVIVED" | "INVALID" | "ERROR" | "EQUIVALENT" | "BLOCKED" }>;
+}
+
+/** Mutation reports inform proposals only and never confer acceptance authority. */
+function boundMutationEvidence(run: EngineeringOutcomeRunRecord, value: MutationRetrospectiveEvidence | undefined) {
+  if (!value) return undefined;
+  const kinds = ["KILLED", "SURVIVED", "INVALID", "ERROR", "EQUIVALENT", "BLOCKED"];
+  if (!/^[a-f0-9]{40}$/.test(value.commit) || value.commit !== run.providerMetadata.repositoryRevision ||
+      !/^[a-f0-9]{64}$/.test(value.registrySha256) || !Array.isArray(value.results) ||
+      !value.results.length || value.results.length > 1000 ||
+      new Set(value.results.map(r => r.id)).size !== value.results.length ||
+      value.results.some(r => !/^[A-Z][A-Z0-9_-]{1,63}$/.test(r.id) ||
+        typeof r.critical !== "boolean" || !kinds.includes(r.classification))) return null;
+  return value.results.filter(r => r.critical && r.classification !== "KILLED")
+    .map(({ id, classification }) => ({ id, classification }));
+}
 
 export interface RetrospectiveActionItem {
   id: string;
@@ -81,12 +103,16 @@ export interface RetrospectiveResolutionCheck {
   reasons: string[];
 }
 
-export function shouldGenerateRetrospective(run: EngineeringOutcomeRunRecord): RetrospectiveTriggerReason[] {
+export function shouldGenerateRetrospective(run: EngineeringOutcomeRunRecord, mutationEvidence?: MutationRetrospectiveEvidence): RetrospectiveTriggerReason[] {
   const triggers: RetrospectiveTriggerReason[] = [];
   if (run.verdict === "FAILED_WITH_EVIDENCE") triggers.push("failed_with_evidence");
   if (run.verdict === "PARTIAL_OR_BLOCKED") triggers.push("partial_or_blocked");
   if (run.verdict === "INCONCLUSIVE_OR_EVIDENCE_UNAVAILABLE") triggers.push("inconclusive_or_unavailable");
   if (run.unexpectedlyExpensive) triggers.push("unexpectedly_expensive");
+  const findings = boundMutationEvidence(run, mutationEvidence);
+  if (findings === null) triggers.push("mutation_qualification_incomplete");
+  if (findings?.some(f => f.classification === "SURVIVED")) triggers.push("critical_mutation_survived");
+  if (findings?.some(f => f.classification !== "SURVIVED")) triggers.push("mutation_qualification_incomplete");
   return triggers;
 }
 
@@ -253,9 +279,10 @@ export function generateControlledRetrospective(
   options?: {
     authorAgent?: string;
     affectedRelease?: string;
+    mutationEvidence?: MutationRetrospectiveEvidence;
   },
 ): ControlledRetrospectiveRecord | null {
-  const triggerReasons = shouldGenerateRetrospective(run);
+  const triggerReasons = shouldGenerateRetrospective(run, options?.mutationEvidence);
   if (triggerReasons.length === 0) {
     return null;
   }
@@ -265,6 +292,7 @@ export function generateControlledRetrospective(
   const classified = classifyCausesFromRun(run);
   const refs = run.evidenceReferences.length > 0 ? [...run.evidenceReferences] : [`run:${run.runId}`];
   const sourceIntegrityHash = run.integrityHash ?? computePayloadHash(run);
+  const mutationFindings = boundMutationEvidence(run, options?.mutationEvidence) ?? [];
 
   const priority: "P0" | "P1" | "P2" =
     run.qualityChecks.securityDefectsDetected || run.qualityChecks.accidentalOverwritesDetected
@@ -285,6 +313,8 @@ export function generateControlledRetrospective(
     proposedDiff: "PROPOSAL ONLY — no automatic code, prompt, threshold, or policy mutation applied.",
     testRecommendations: [
       `Add/retain deterministic regression for '${run.taskId}' covering: ${classified.failurePoint}`,
+      ...mutationFindings.map(f => `Review critical mutation ${f.id} (${f.classification}) and add a behavioural regression or repair qualification.`),
+      ...(triggerReasons.includes("mutation_qualification_incomplete") ? ["Reproduce mutation qualification against the exact source and registry digest."] : []),
     ],
   });
 

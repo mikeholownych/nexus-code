@@ -65,13 +65,15 @@ try {
   const archive = execFileSync("git", ["archive", "--format=tar", commit, "--", ...inputs],
     { cwd: root, maxBuffer: 128 * 1024 * 1024 });
   execFileSync("tar", ["-xf", "-", "-C", temp], { input: archive });
+  const reporter = path.join(temp, "reporter.mjs");
+  fs.writeFileSync(reporter, git("show", commit + ":scripts/mutation/reporter.mjs"));
   const dependencies = path.join(root, "cli/node_modules");
   if (!fs.statSync(dependencies).isDirectory()) throw Error("Install CLI dependencies first");
   const results = [];
   for (const row of rows) {
     if (row.status === "future") { results.push({ id: row.id, classification: "BLOCKED", future: true }); continue; }
     if (diagnostic && row.id !== diagnostic) continue;
-    const result = await runMutation(temp, row, { files, dependencies, signal: controller.signal });
+    const result = await runMutation(temp, row, { files, dependencies, reporter, signal: controller.signal });
     results.push(result);
     if (controller.signal.aborted) break;
   }
