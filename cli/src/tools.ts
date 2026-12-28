@@ -1,8 +1,7 @@
-import { gitSettingsIdentity } from "./core/git_settings_lock.js";
 import { randomUUID } from "node:crypto";
 import { realpathAllowingMissing } from "./core/socket_files.js";
 import { isPathWithin } from "./path_within.js";
-import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
@@ -840,7 +839,7 @@ interface WorkerChannel {
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
-  /** The Git settings the running sandboxed worker holds read-only (gitSettingsIdentity). */
+  /** The Git settings the running sandboxed worker holds read-only (sandboxGitIdentity). */
   gitSettings?: string;
   /** The worker is being replaced because the Git settings changed; every request that needs the new one waits for it. */
   replacing?: Promise<void>;
@@ -1173,7 +1172,7 @@ export class RustCoreBridge {
       return channel.process;
     }
 
-    const gitSettings = this.workerSandboxMode() === "off" ? undefined : gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
+    const gitSettings = this.workerSandboxMode() === "off" ? undefined : sandboxGitIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
     const launch = this.workerLaunch(["rpc"], this.roleOf(channel));
     if ("refused" in launch) {
       // Containment was requested and cannot be provided: do not start the worker outside the box. The caller reports it.
@@ -1567,7 +1566,7 @@ export class RustCoreBridge {
     // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
     if (!WORKER_CONTROL_METHODS.has(toolName)) {
       if (!channel.replacing && !channel.retiring && channel.process && channel.gitSettings !== undefined &&
-          channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
+          channel.gitSettings !== sandboxGitIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
         if (channel.pending.size > 0) {
           return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
         }

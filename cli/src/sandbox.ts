@@ -9,7 +9,7 @@ import { sandboxNetworkFlagSet, sandboxNetworkProfileValue, setSandboxNetworkFla
 import type { HarnessConfig } from "./types.js";
 import type { SandboxProfileName } from "./sandbox_profile.js";
 import { recordBubblewrapProbeError, sandboxHelp, sandboxRefusalText } from "./sandbox_guidance.js";
-import { gitSettingsLock } from "./core/git_settings_lock.js";
+import { gitSettingsIdentity, gitSettingsLock, type GitSettingsLockOptions } from "./core/git_settings_lock.js";
 import { createSeccompFilterFd, type SeccompArchitecture } from "./seccomp.js";
 import { fileURLToPath } from "node:url";
 
@@ -471,10 +471,61 @@ const GIT_EXTENSIONS: ReadonlyMap<string, ExtensionValue> = new Map([
 ]);
 
 /**
+ * What Git itself keeps in a Git directory and does not count as settings: its state, which changes all the time, and the
+ * history. Anything else there can be a file that the configuration includes, or another tool's, and is hidden.
+ */
+const GIT_STATE = /^(?:[A-Z]+(?:_[A-Z]+)*|(?:index|HEAD|packed-refs|shallow)(?:\.lock)?|sharedindex\..+|gc\.(?:pid|log)(?:\.lock)?|commondir|gitdir|locked|description|objects|refs|reftable|logs|info|worktrees|rebase-merge|rebase-apply|sequencer)$/;
+const GIT_INFO = /^(?:exclude|attributes|sparse-checkout|grafts|refs)(?:\.lock)?$/;
+const MAX_HIDDEN_GIT_ENTRIES = 500;
+
+/** The entries of a linked worktree's Git directory that a command must not see, or undefined when they cannot be told. */
+function hiddenLinkedGitEntries({ common, gitDir }: { common: string; gitDir: string }): { files: string[]; directories: string[] } | undefined {
+  const files: string[] = [];
+  const directories: string[] = [];
+  const config = path.join(common, "config");
+  const registered = fs.readdirSync(path.join(common, "worktrees")).map((name) => path.join(common, "worktrees", name));
+  for (const dir of [common, ...registered]) {
+    for (const [place, known] of [[dir, GIT_STATE], [path.join(dir, "info"), GIT_INFO]] as const) {
+      if (place !== dir && !fs.lstatSync(place, { throwIfNoEntry: false })?.isDirectory()) continue;
+      for (const entry of fs.readdirSync(place, { withFileTypes: true })) {
+        const file = path.join(place, entry.name);
+        // This worktree's own submodules are part of the workspace.
+        if (known.test(entry.name) || file === config || file === path.join(gitDir, "modules")) continue;
+        if (entry.isDirectory()) directories.push(file);
+        else if (!entry.isSymbolicLink()) files.push(file);
+        // What another link leads to is hidden or shown where it lies.
+        else if (entry.name === "config.worktree" || entry.name === "modules") return undefined;
+      }
+    }
+  }
+  return files.length + directories.length > MAX_HIDDEN_GIT_ENTRIES ? undefined : { files, directories };
+}
+
+/**
+ * Names what a sandbox for `workspace` was built from (gitSettingsIdentity). Under Bubblewrap a linked worktree's
+ * repository belongs to it: when Git on the host replaces a hidden file, a running sandbox no longer hides it.
+ */
+export function sandboxGitIdentity(workspace: string, options: GitSettingsLockOptions = {}): string {
+  const own = gitSettingsIdentity(workspace, options);
+  const linked = process.platform === "linux" ? linkedWorktreeMetadata(workspace) : undefined;
+  if (!linked) return own;
+  try {
+    const hidden = hiddenLinkedGitEntries(linked);
+    const covered = [path.join(linked.common, "config"), ...(hidden ? [...hidden.files, ...hidden.directories] : [])];
+    return JSON.stringify([own, hidden !== undefined, covered.map((file) => {
+      const stat = fs.lstatSync(file, { bigint: true, throwIfNoEntry: false });
+      return [file, stat ? `${stat.dev}:${stat.ino}` : "missing"];
+    })]);
+  } catch (error) {
+    return JSON.stringify([own, (error as NodeJS.ErrnoException).code ?? "unreadable"]); // the sandbox then hides the whole directory
+  }
+}
+
+/**
  * Bubblewrap mounts that let Git read a linked worktree: its repository's Git directory, read-only. Nothing in there may
  * be writable, a worktree's own part included: host Git trusts what lies outside the worktree, so a command could leave
  * a repository there whose settings name a program. Settings can hold credentials, so in place of the configuration Git
- * gets one with the repository's format only; per-worktree configuration and other checkouts' submodules are hidden.
+ * gets one with the repository's format only; what is not Git's own state, and other checkouts' submodules, are hidden.
  * When that cannot be done, the whole Git directory is hidden. Undefined when the workspace is not a linked worktree.
  */
 function linkedGitMounts(workspace: string): { common: string; mounts: string[]; directory?: string } | undefined {
@@ -498,6 +549,11 @@ function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: s
     let version = "0";
     for (const entry of listed.split("\0")) {
       const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
+      // Included files are hidden by their place. One that lies among Git's state is not, so nothing is shown then.
+      if (/^include(?:if\.[^]*)?\.path$/i.test(key)) {
+        const [top, inner = ""] = path.relative(common, path.resolve(common, value)).split(path.sep);
+        if (top === "info" ? GIT_INFO.test(inner) : GIT_STATE.test(top)) return undefined;
+      }
       const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
       // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
@@ -508,17 +564,8 @@ function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: s
       else return undefined;
     }
     lines.push(`\trepositoryformatversion = ${version}`);
-    const hiddenFiles: string[] = [];
-    const hiddenDirectories: string[] = [];
-    const others = fs.readdirSync(path.join(common, "worktrees")).map((name) => path.join(common, "worktrees", name));
-    for (const dir of [common, ...others]) {
-      const own = fs.lstatSync(path.join(dir, "config.worktree"), { throwIfNoEntry: false });
-      if (own?.isFile()) hiddenFiles.push(path.join(dir, "config.worktree"));
-      else if (own) return undefined;
-      const modules = dir === gitDir ? undefined : fs.lstatSync(path.join(dir, "modules"), { throwIfNoEntry: false });
-      if (modules?.isDirectory()) hiddenDirectories.push(path.join(dir, "modules"));
-      else if (modules) return undefined;
-    }
+    const hidden = hiddenLinkedGitEntries({ common, gitDir });
+    if (!hidden) return undefined;
     directory = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-git-config-"));
     const projected = path.join(directory, "config");
     fs.writeFileSync(projected, `${[...lines, ...extensions].join("\n")}\n`, { mode: 0o600, flag: "wx" });
@@ -526,8 +573,8 @@ function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: s
       common, directory,
       mounts: [
         "--ro-bind", common, common, "--ro-bind", projected, config,
-        ...hiddenFiles.flatMap((file) => ["--ro-bind", "/dev/null", file]),
-        ...hiddenDirectories.flatMap((dir) => ["--tmpfs", dir]),
+        ...hidden.files.flatMap((file) => ["--ro-bind", "/dev/null", file]),
+        ...hidden.directories.flatMap((dir) => ["--tmpfs", dir]),
       ],
     };
   } catch {

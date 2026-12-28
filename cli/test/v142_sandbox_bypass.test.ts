@@ -98,6 +98,13 @@ for (const parent of ["/tmp", "/var/tmp"]) for (const format of ["sha1", "sha256
     fs.writeFileSync(path.join(registry, "sibling", "config.worktree"), "[test]\n\tprivate = fixture-secret\n");
     fs.mkdirSync(path.join(repo, ".git", "modules", "dep"), { recursive: true });
     fs.writeFileSync(path.join(repo, ".git", "modules", "dep", "config"), "[test]\n\tprivate = fixture-secret\n");
+    // Files the configuration includes, and what other tools and the operator left there.
+    git(repo, "config", "include.path", "private.inc");
+    fs.writeFileSync(path.join(repo, ".git", "private.inc"), "[include]\n\tpath = info/nested.inc\n[test]\n\tprivate = fixture-secret\n");
+    fs.writeFileSync(path.join(repo, ".git", "info", "nested.inc"), "[test]\n\tprivate = fixture-secret\n");
+    fs.writeFileSync(path.join(registry, "linked", "config.backup"), "[test]\n\tprivate = fixture-secret\n");
+    fs.mkdirSync(path.join(repo, ".git", "other-tool"));
+    fs.writeFileSync(path.join(repo, ".git", "other-tool", "auth"), "fixture-secret\n");
     // Directories Nexus hides stay hidden when they lie in the Git directory the sandbox now shows.
     const hideDirectories = [path.join(repo, ".git", "private-state")];
     fs.mkdirSync(hideDirectories[0]);
@@ -253,6 +260,10 @@ for (const parent of ["/tmp", "/var/tmp"]) {
 for (const [layout, spoil] of [
   ["a configuration over the size limit", (dir: string) => fs.appendFileSync(path.join(dir, "config"), `# ${"x".repeat(64 * 1024)}\n`)],
   ["a configuration Git cannot read", (dir: string) => fs.appendFileSync(path.join(dir, "config"), "[broken\n")],
+  ["an included file among Git's own state", (dir: string) => {
+    fs.writeFileSync(path.join(dir, "objects", "private.inc"), "[test]\n\tprivate = fixture-secret\n");
+    fs.appendFileSync(path.join(dir, "config"), "[includeIf \"onbranch:main\"]\n\tpath = objects/private.inc\n");
+  }],
   ["a linked per-worktree configuration", (dir: string) => fs.symlinkSync("config", path.join(dir, "config.worktree"))],
 ] as const) {
   test(`a linked worktree's Git directory is hidden whole for ${layout}`, { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {

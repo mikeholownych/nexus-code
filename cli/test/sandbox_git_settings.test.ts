@@ -498,6 +498,37 @@ test("a linked worktree's command on macOS cannot read its repository's Git dire
   }
 });
 
+test("settings the host changes in a linked worktree's repository stay hidden from the next command", { skip: process.platform !== "linux" ? "Bubblewrap only" : SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { base, repo } = repository();
+  const linked = path.join(base, "linked");
+  git(repo, "worktree", "add", "-qb", "topic", linked);
+  const bridge = new RustCoreBridge(linked, "bash", undefined, false, false, ENGINE);
+  const common = path.join(repo, ".git");
+  const command = async (line: string) => JSON.parse((await bridge.executeTool("run_command", { command: line })).output || "{}");
+  const search = `git status --short; ! grep -rl fixture-secret '${common}'`;
+  try {
+    assert.equal((await command("git status")).exit_code, 0);
+    // Git replaces the file, which would take the sandbox's cover off it.
+    git(repo, "config", "test.private", "fixture-secret");
+    assert.deepEqual([(await command(search)).exit_code, (await command(`grep -c repositoryformatversion '${common}/config'`)).stdout], [0, "1\n"]);
+    fs.writeFileSync(path.join(common, "private.inc"), "[test]\n\tprivate = fixture-secret\n");
+    assert.equal((await command(search)).exit_code, 0);
+    // What Git does all the time does not start the sandbox again.
+    await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" });
+    fs.writeFileSync(path.join(linked, "new"), "new\n");
+    git(linked, "add", "new");
+    git(linked, "commit", "-qm", "new");
+    git(repo, "add", "-A");
+    git(repo, "pack-refs", "--all");
+    const after = await command("git log -1 --format=%s");
+    assert.equal(after.stdout, "new\n");
+    assert.equal(after.sandbox_note, undefined);
+    assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 test("a command cancelled while the old sandbox lists its services leaves the note to the next one", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
