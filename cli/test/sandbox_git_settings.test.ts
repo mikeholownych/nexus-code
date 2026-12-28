@@ -418,6 +418,20 @@ test("a refused settings change says why, and an ordinary commit carries no note
   }
 });
 
+test("a new files worker says nothing about background services", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  try {
+    assert.equal((await bridge.executeTool("read_file", { path: "file" })).success, true);
+    git(repo, "config", "user.name", "Operator");
+    assert.equal((await bridge.executeTool("read_file", { path: "file" })).success, true);
+    const next = JSON.parse((await bridge.executeTool("run_command", { command: "true" })).output);
+    assert.equal(next.sandbox_note, undefined);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 test("the next command says which services ended with the old sandbox", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);

@@ -474,21 +474,19 @@ function linkedGitMounts(workspace: string): { common: string; mounts: string[];
     const lines = ["[core]", "\tbare = false"];
     const extensions = ["[extensions]"];
     let version = "0";
-    let unknownExtension = false;
     for (const entry of listed.split("\0")) {
       const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
-      const extension = /^extensions\.([a-z0-9-]+)$/i.exec(key)?.[1];
+      const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
+      // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
       if (extension !== undefined && !GIT_EXTENSIONS.has(extension.toLowerCase())) {
-        unknownExtension = true;
+        extensions.push("\tunknown-to-nexus = true");
         continue;
       }
       if (!/^[\w.-]{1,100}$/.test(value)) return undefined;
       if (extension) extensions.push(`\t${extension} = ${value}`);
       else version = value;
     }
-    // Git ignores an unknown extension in format 0 and depends on it in a later one, which cannot be shown faithfully.
-    if (unknownExtension && version !== "0") return undefined;
     lines.push(`\trepositoryformatversion = ${version}`);
     const hiddenFiles: string[] = [];
     const hiddenDirectories: string[] = [];

@@ -164,6 +164,57 @@ test("an unanswered RPC retires its worker and does not leave pending calls behi
   }
 });
 
+test("changed Git settings do not start a second worker beside one that is shutting down", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  // Retired before the next request, and while it is asked for its services.
+  for (const when of ["before", "during"]) {
+    const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+    const channel = (bridge as any).channels.primary;
+    try {
+      await bridge.ensureHandshake(channel);
+      const worker = channel.process;
+      const retire = () => (bridge as any).retireRpcWorker(channel, worker, "timed out");
+      channel.gitSettings = "settings that changed since";
+      if (when === "before") retire();
+      const request = (bridge as any).executeViaRpc("run_command", { command: "true" });
+      if (when === "during") {
+        while (channel.pending.size === 0) await new Promise((resolve) => setImmediate(resolve));
+        retire();
+      }
+      const refused = await request;
+      assert.equal(refused.success, false);
+      assert.match(refused.error, /not started.*shutting down/);
+      assert.equal(channel.process, worker, when);
+    } finally {
+      await bridge.shutdown();
+    }
+  }
+});
+
+test("a request that arrives while the worker is replaced waits, even when the settings are as before again", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const slow = path.join(root, "slow-worker");
+  fs.writeFileSync(slow, `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  const result = method === "hello" ? { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false }
+    : method === "list_services" ? [] : "ok";
+  setTimeout(() => console.log(JSON.stringify({ id, result })), { hello: 0, list_services: 200 }[method] ?? 600);
+});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", slow, false, false, false);
+  const channel = (bridge as any).channels.primary;
+  try {
+    await bridge.ensureHandshake(channel);
+    const settings = channel.gitSettings;
+    channel.gitSettings = "settings that changed since";
+    const first = (bridge as any).executeViaRpc("run_command", { command: "true" });
+    channel.gitSettings = settings;
+    const second = (bridge as any).executeViaRpc("run_command", { command: "true" });
+    for (const result of await Promise.all([first, second])) assert.equal(result.success, true, result.error);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
 test("a retiring worker only runs cleanup callbacks owned by its own launch", { skip: process.platform === "win32", timeout: 10_000 }, async () => {
   const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
   const cleaned: string[] = [];

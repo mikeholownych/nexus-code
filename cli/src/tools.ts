@@ -1533,6 +1533,7 @@ export class RustCoreBridge {
 
   /** Ends a worker whose sandbox holds outdated Git settings, and notes for the next command which services end with it. */
   private async replaceWorker(channel: WorkerChannel): Promise<void> {
+    if (this.roleOf(channel) === "files") return this.cleanupChannel(channel); // it runs no services
     const worker = channel.process;
     const listed = await this.executeViaRpc("list_services", {}, { ignoreTurnSignal: true, channel });
     let ended: string | undefined;
@@ -1545,7 +1546,8 @@ export class RustCoreBridge {
     if (ended !== "") {
       this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${ended ?? "the old one did not say which"}. Start them again if they are still needed.`);
     }
-    if (channel.process === worker) this.cleanupChannel(channel);
+    // A worker that did not answer in time is shutting down already, and no other starts before it has exited.
+    if (channel.process === worker && !channel.retiring) this.cleanupChannel(channel);
   }
 
   private async executeViaRpc(toolName: string, args: Record<string, any>, options: { ignoreTurnSignal?: boolean; channel?: WorkerChannel } = {}): Promise<ExecutionResult | null> {
@@ -1556,13 +1558,15 @@ export class RustCoreBridge {
     }
     // Changed settings (the operator's `git config`, or a repository the last command created) need a new sandbox to be
     // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
-    if (channel.process && channel.gitSettings !== undefined && !WORKER_CONTROL_METHODS.has(toolName) &&
-        channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
-      if (!channel.replacing && channel.pending.size > 0) {
-        return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+    if (!WORKER_CONTROL_METHODS.has(toolName)) {
+      if (!channel.replacing && !channel.retiring && channel.process && channel.gitSettings !== undefined &&
+          channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
+        if (channel.pending.size > 0) {
+          return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+        }
+        channel.replacing = this.replaceWorker(channel).finally(() => { channel.replacing = undefined; });
       }
-      channel.replacing ??= this.replaceWorker(channel).finally(() => { channel.replacing = undefined; });
-      await channel.replacing;
+      if (channel.replacing) await channel.replacing;
     }
     if (channel.retiring) {
       return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };

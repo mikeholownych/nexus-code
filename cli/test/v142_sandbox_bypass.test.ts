@@ -148,21 +148,28 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   git(repo, "worktree", "add", "-qb", "topic", linked);
   git(repo, "config", "extensions.privateKey", "fixture-secret");
   git(repo, "config", "extensions.worktreeConfig", "true");
-  const launch = wrapSandboxedCommand("git status --porcelain && cat " + quoteForShell(path.join(repo, ".git", "config")), linked, { mode: "bwrap", network: false });
-  t.after(() => launch.cleanup?.());
-  assert.ok(launch.sandboxed, launch.warning);
-  const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
-    env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
-  });
+  git(repo, "config", "extensions.nested.privateKey", "fixture-secret");
+  const run = (command: string) => {
+    const launch = wrapSandboxedCommand(command, linked, { mode: "bwrap", network: false });
+    t.after(() => launch.cleanup?.());
+    assert.ok(launch.sandboxed, launch.warning);
+    return spawnSync(launch.argv![0], launch.argv!.slice(1), {
+      env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
+    });
+  };
+  const config = quoteForShell(path.join(repo, ".git", "config"));
+  const result = run(`git status --porcelain && cat ${config}`);
   assert.equal(result.status, 0, result.stderr);
   assert.match(result.stdout, /worktreeconfig = true/i);
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-secret|privatekey/i);
 
-  // In a later format Git depends on it, so there is no faithful replacement and the directory is not mounted.
+  // In a later format Git refuses the repository, in the sandbox as on the host, and the value stays hidden.
   git(repo, "config", "core.repositoryFormatVersion", "1");
-  const refused = wrapSandboxedCommand("true", linked, { mode: "bwrap", network: false });
-  t.after(() => refused.cleanup?.());
-  assert.equal(refused.argv!.some((arg) => arg.includes("nexus-git-config-")), false);
+  const refused = run(`cat ${config}; git status`);
+  assert.notEqual(refused.status, 0);
+  assert.match(refused.stderr, /unknown repository extension/);
+  assert.match(refused.stdout, /repositoryformatversion = 1/);
+  assert.doesNotMatch(refused.stdout + refused.stderr, /fixture-secret|privatekey/i);
 });
 
 test("bypass receipt MAC binds both posture fields and preserves legacy receipts", () => {
