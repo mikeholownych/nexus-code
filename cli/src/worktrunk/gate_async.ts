@@ -30,6 +30,11 @@ function loaderArgs(): string[] {
   return out;
 }
 
+/** Resolves once no probe is running or waiting to run. A probe's failure belongs to the caller that asked for it. */
+export async function gateProbesSettled(): Promise<void> {
+  while (inFlight.size || queued.size) await Promise.allSettled([...inFlight.values(), ...queued.values()]);
+}
+
 /**
  * `inspectGate` in a child process. Reading the verification state runs Git several times, and on a large or dirty
  * checkout that is seconds of synchronous work, which must not stall a sidecar that is streaming a turn. Requests for
