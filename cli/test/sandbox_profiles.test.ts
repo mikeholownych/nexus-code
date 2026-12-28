@@ -1613,7 +1613,7 @@ test("rejected bypass configuration clears prior network permission", () => {
   try {
     buildConfigWithPolicy({ endpoint: "http://127.0.0.1:1/v1", model: "fixture", sandbox: ":network" }, mergePolicies());
     assert.equal(sandboxNetworkEnabled(), true);
-    assert.throws(() => buildConfigWithPolicy({ readOnly: true }, mergePolicies(), { dangerousBypass: true }));
+    assert.throws(() => buildConfigWithPolicy({ readOnly: true }, mergePolicies(), { dangerousBypass: true }), /^Error: Dangerous bypass cannot be combined with read-only/);
     assert.equal(sandboxNetworkEnabled(), false);
   } finally { setSandboxNetworkProfile(undefined); setSandboxNetworkFlag(false); }
 });

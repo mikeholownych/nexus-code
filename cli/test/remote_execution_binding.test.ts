@@ -27,8 +27,8 @@ test("approval expires and cannot be reused for changed requests", () => {
   assert.equal(matchesRemoteApproval(bound, approval, 2999), true);
   assert.equal(matchesRemoteApproval(bound, approval, 3000), false);
   assert.equal(matchesRemoteApproval(bindRemoteRequest({ ...request(), candidateId: "other" }), approval, 2000), false);
-  assert.throws(() => bindRemoteRequest({ ...request(), leaseEpoch: 0 }));
-  assert.throws(() => bindRemoteRequest({ ...request(), policyDigest: "bad" }));
+  assert.throws(() => bindRemoteRequest({ ...request(), leaseEpoch: 0 }), { message: "Invalid remote request binding" });
+  assert.throws(() => bindRemoteRequest({ ...request(), policyDigest: "bad" }), { message: "Invalid remote request binding" });
 });
 
 test("recovery never resubmits uncertain effects or trusts mismatched status", () => {
