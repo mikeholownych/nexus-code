@@ -903,7 +903,7 @@ function withSandboxNote(result: ExecutionResult, notes: string[]): ExecutionRes
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
     const told = notes.splice(0);
     // A command can quote such a message (a log, a search result), so it counts only when the command failed.
-    if (parsed.exit_code !== 0 && [parsed.stderr, parsed.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
+    if (parsed.exit_code !== 0 && [parsed.stderr, parsed.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name, and .git/commondir stays as Nexus made it. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
     if (told.length === 0) return result;
     parsed.sandbox_note = told.join(" ");
     return { ...result, output: JSON.stringify(parsed) };

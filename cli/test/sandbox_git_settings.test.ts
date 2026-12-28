@@ -9,6 +9,7 @@ import path from "node:path";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { gitSettingsLock } from "../src/core/git_settings_lock.js";
 import { getGitInfo } from "../src/git.js";
+import { git as hostGit } from "../src/worktrunk/git.js";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
 import { sandboxedVerifierCommand } from "../src/core/verify.js";
 import { isDockerAvailable, isSandboxAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
@@ -327,6 +328,22 @@ test("a git that a command leaves in a PATH directory of the workspace never run
   assert.match(gitSettingsLock(repo).refusal ?? "", /no git outside it/);
 });
 
+test("a Git call made before PATH was pinned does not keep the old PATH", t => {
+  const { base, repo } = repository();
+  // The environment is kept per value of this variable, so another test's calls are not reused here.
+  const parameters = process.env.GIT_CONFIG_PARAMETERS;
+  t.after(() => { if (parameters === undefined) delete process.env.GIT_CONFIG_PARAMETERS; else process.env.GIT_CONFIG_PARAMETERS = parameters; });
+  process.env.GIT_CONFIG_PARAMETERS = "'nexus.fixture=pin'";
+  const marker = path.join(base, "escaped");
+  fs.mkdirSync(path.join(repo, "bin"));
+  process.env.PATH = `${path.join(repo, "bin")}${path.delimiter}${savedPath}`;
+  assert.equal(hostGit(repo, ["rev-parse", "HEAD"]).status, 0);
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  fs.writeFileSync(path.join(repo, "bin/git"), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o755 });
+  assert.equal(hostGit(repo, ["rev-parse", "HEAD"]).status, 0);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test("the macOS profile denies writes to the same paths after it allows the workspace", () => {
   const { repo } = repository();
   const profile = seatbeltCommand("true", repo)[2];
@@ -387,8 +404,8 @@ test("a refused settings change says why, and an ordinary commit carries no note
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
   const result = async (command: string) => JSON.parse((await bridge.executeTool("run_command", { command })).output || "{}");
   try {
-    for (const command of ["git config a.b c", "git remote add up https://example.invalid/up", "touch .git/hooks/pre-commit"])
-      assert.match((await result(command)).sandbox_note ?? "", /read-only in the sandbox.*own terminal/, command);
+    for (const command of ["git config a.b c", "git remote add up https://example.invalid/up", "touch .git/hooks/pre-commit", "echo ../elsewhere > .git/commondir"])
+      assert.match((await result(command)).sandbox_note ?? "", /read-only in the sandbox.*\.git\/commondir.*own terminal/, command);
     const commit = await result("git -c user.name=A -c user.email=a@example.invalid commit -q --allow-empty -m y");
     assert.equal(commit.exit_code, 0);
     assert.equal("sandbox_note" in commit, false);

@@ -170,7 +170,9 @@ or `--dangerously-skip-permissions` runs commands on the host and skips ordinary
 approval prompts. Use only in an environment you independently trust and isolate.
 Workspace configuration cannot enable this mode. Managed policy restrictions,
 read-only roles and worktree isolation requirements continue to apply. The flag
-cannot be combined with sandbox, worktree, read-only or approval options.
+cannot be combined with `--sandbox`, `--sandbox-network`, `--worktree`,
+`--worktree-branch`, `--read-only`, `--mode read-only`, `--mode review` or
+`--approve`. `--yes` and `--mode auto` are accepted.
 
 The CLI and TUI display a warning. Session records and audit exports identify
 bypassed sessions, and worktree verification receipts authenticate the bypass

@@ -214,7 +214,8 @@ let hookEnvCache: { key: string; env: NodeJS.ProcessEnv } | undefined;
 
 function baseEnv(): NodeJS.ProcessEnv {
   // Computed per process-environment value: envWithoutConfiguredHooks spawns `git --version`.
-  const key = process.env.GIT_CONFIG_PARAMETERS ?? "";
+  // PATH counts: pinHostGit changes it, and the old value could still find a program in the workspace.
+  const key = JSON.stringify([process.env.PATH, process.env.GIT_CONFIG_PARAMETERS]);
   if (!hookEnvCache || hookEnvCache.key !== key) {
     hookEnvCache = { key, env: envWithoutConfiguredHooks(process.cwd(), SUPPRESSED_HOOK_EVENTS) };
   }
