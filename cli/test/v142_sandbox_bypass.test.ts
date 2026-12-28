@@ -168,21 +168,38 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   git(repo, "config", "extensions.noop", "fixture-secret");
   const remote = run(`cat ${config}`);
   assert.equal(remote.status, 0, remote.stderr);
-  assert.doesNotMatch(remote.stdout, /fixture-secret|partialclone/i);
+  assert.doesNotMatch(remote.stdout, /fixture-secret/i);
+  assert.match(remote.stdout, /partialclone = hidden-by-nexus\n/i);
   assert.match(remote.stdout, /unknown-to-nexus/);
 
+  // A remote's name can be anything, and no ref needs to show it. Git works without it.
+  git(repo, "config", "extensions.partialClone", "fixture-secret");
+  git(repo, "config", "--unset", "extensions.noop");
+  const named = run(`git status --porcelain && git log --oneline && cat ${config}`);
+  assert.equal(named.status, 0, named.stderr);
+  assert.doesNotMatch(named.stdout + named.stderr, /fixture-secret/i);
+
   // Every spelling of a yes or no that Git accepts is passed on as true or false.
-  git(repo, "config", "--unset", "extensions.partialClone");
   git(repo, "config", "--unset", "extensions.privateKey");
   git(repo, "config", "--unset", "extensions.nested.privateKey");
   git(repo, "config", "core.repositoryFormatVersion", "1");
   git(repo, "config", "extensions.noop", "");
-  for (const [value, shown] of [["-1", "true"], ["1000", "true"], ["1k", "true"], ["ON", "true"], ["", "false"], ["+0", "false"], ["000", "false"]]) {
+  for (const [value, shown] of [["-1", "true"], ["1000", "true"], ["1k", "true"], ["ON", "true"], ["", "false"], ["+0", "false"], ["000", "false"],
+    ["1000000000", "true"], ["2147483647", "true"], ["0000000000", "false"], ["0x10", "true"], ["0X0", "false"], ["010", "true"], ["1g", "true"], ["-0k", "false"]]) {
     git(repo, "config", "extensions.worktreeConfig", value);
     assert.equal(git(repo, "config", "--type=bool", "extensions.worktreeConfig"), shown, `Git's reading of '${value}'`);
     const accepted = run(`git status --porcelain && cat ${config}`);
     assert.equal(accepted.status, 0, `'${value}': ${accepted.stderr}`);
     assert.match(accepted.stdout, new RegExp(`worktreeconfig = ${shown}\n`, "i"));
+  }
+  // What Git does not accept is not shown as a yes or no.
+  for (const value of ["2147483648", "2g", "08", "1.5", "1kb"]) {
+    git(repo, "config", "extensions.worktreeConfig", "true");
+    fs.appendFileSync(path.join(repo, ".git", "config"), `[extensions]\n\tnoop = ${value}\n`);
+    assert.throws(() => git(repo, "config", "--type=bool", "extensions.noop"), `Git's reading of '${value}'`);
+    const refusedValue = run(`cat ${config}`);
+    assert.match(refusedValue.stdout, /unknown-to-nexus/, value);
+    git(repo, "config", "--unset-all", "extensions.noop");
   }
   git(repo, "config", "extensions.privateKey", "fixture-secret");
 

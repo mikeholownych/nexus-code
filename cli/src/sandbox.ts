@@ -452,17 +452,20 @@ type ExtensionValue = (value: string) => string | undefined;
 const gitBoolean: ExtensionValue = (value) => {
   if (/^(?:true|yes|on)$/i.test(value)) return "true";
   if (/^(?:false|no|off|)$/i.test(value)) return "false";
-  const digits = /^[+-]?(\d{1,9})[kmg]?$/i.exec(value)?.[1];
-  return digits && String(Number(digits) !== 0);
+  // Git reads a C integer: hexadecimal after 0x, octal after 0, up to 2^31 - 1 with its unit.
+  const [, digits, unit] = /^\s*[+-]?(0x[\da-f]+|0[0-7]*|[1-9]\d*)([kmg]?)$/i.exec(value) ?? [];
+  if (digits === undefined) return undefined;
+  const number = /^0[0-7]/.test(digits) ? parseInt(digits, 8) : Number(digits);
+  return number * 1024 ** " kmg".indexOf(unit.toLowerCase() || " ") < 2 ** 31 ? String(number !== 0) : undefined;
 };
 const oneOf = (allowed: RegExp): ExtensionValue => (value) => (allowed.test(value) ? value : undefined);
 const gitObjectFormat = oneOf(/^sha(?:1|256)$/);
 /**
  * The repository extensions Git defines, with the values each can have. Another name or value could hold anything, so it
- * is not shown to a command. `partialclone` names a remote, as the refs that a command can read do.
+ * is not shown to a command. `partialclone` names a remote; Git needs to know that there is one, and not its name.
  */
 const GIT_EXTENSIONS: ReadonlyMap<string, ExtensionValue> = new Map([
-  ["noop", gitBoolean], ["noop-v1", gitBoolean], ["partialclone", oneOf(/^[\w.-]{1,100}$/)], ["preciousobjects", gitBoolean],
+  ["noop", gitBoolean], ["noop-v1", gitBoolean], ["partialclone", () => "hidden-by-nexus"], ["preciousobjects", gitBoolean],
   ["worktreeconfig", gitBoolean], ["objectformat", gitObjectFormat], ["compatobjectformat", gitObjectFormat],
   ["refstorage", oneOf(/^(?:files|reftable)$/)], ["relativeworktrees", gitBoolean], ["submodulepathconfig", gitBoolean],
 ]);
