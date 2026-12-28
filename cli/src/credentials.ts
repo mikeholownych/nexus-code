@@ -585,11 +585,14 @@ function ownCredential(providerId: string): StoredCredential | undefined {
   return key ? { type: "api", key, savedAt: now() } : undefined;
 }
 
-/** Whether `credential` is still the one held. A keychain record has no key in it, but each save gives it a new time. */
+/** Whether `credential` is still the one held. Throws when a keychain does not give the key to compare. */
 function holdsCredential(providerId: string, credential: Extract<StoredCredential, { type: "api" }>): boolean {
   const record = readStore().providers[providerId];
   if (!record) return configEnvKey(providerId) === credential.key;
-  return record.savedAt === credential.savedAt && (!("key" in record) || record.key === credential.key);
+  if (record.savedAt !== credential.savedAt) return false;
+  const held = hydrateRecord(record, providerId)?.credential;
+  if (!held) throw new Error("The saved key cannot be read, so it was left as it is.");
+  return held.type === "api" && held.key === credential.key;
 }
 
 /** Removes Nexus's own credential; connections owned by other clients or the environment are untouched. */

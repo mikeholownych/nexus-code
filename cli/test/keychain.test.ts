@@ -35,6 +35,7 @@ import {
   localEndpointCredential,
   localEndpointCredentials,
   removeCredential,
+  replaceCredential,
   resolveCredential,
   saveCredential,
   saveLocalEndpointCredential,
@@ -453,6 +454,29 @@ describe("S-4 backend detection and opt-out", () => {
     assert.throws(() => storeApiKey("OPENAI_API_KEY", "sk-new-keychain", options), /old plaintext fallback/i);
     assert.equal(mac.entries.size, 0, "the keychain write must be rolled back when the fallback cannot be removed");
     assert.equal(readConfigEnvSecret("OPENAI_API_KEY", home), "sk-old-plaintext");
+  });
+
+  test("putting a key back leaves a key that another process saved in the same millisecond", () => {
+    const home = makeTempHome();
+    CLEANUPS.push(home);
+    const mac = createFakeMacKeyring();
+    setKeychainEnvironmentForTests({ platform: "darwin", env: {}, home, hasExecutable: (exe) => exe === "/usr/bin/security", runner: mac.runner });
+    const key = (value: string) => ({ type: "api" as const, key: value, savedAt: "2026-12-28T00:00:00.000Z" });
+    const stored = () => [...mac.entries.values()];
+    replaceCredential("openai", key("first"))();
+    assert.deepEqual(stored(), []);
+    saveCredential("openai", key("first"));
+    replaceCredential("openai", key("second"))();
+    assert.deepEqual(stored(), ["first"]);
+    const undo = replaceCredential("openai", key("second"));
+    saveCredential("openai", key("from another process"));
+    undo();
+    assert.deepEqual(stored(), ["from another process"]);
+
+    const unread = replaceCredential("openai", key("third"));
+    mac.setFailure("get", { status: 1, stdout: "", stderr: "keychain locked" });
+    assert.throws(unread, /cannot be read, so it was left as it is/);
+    assert.deepEqual(stored(), ["third"]);
   });
 
   test("derives deterministic home-scoped account identifiers", () => {
