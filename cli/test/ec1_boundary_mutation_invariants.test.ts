@@ -90,9 +90,10 @@ test("NXE-C26", async () => {
 });
 
 test("NXE-C27", () => {
-  assert.doesNotThrow(() => compileConsumerSchemas(new Map([["tree.json", {
+  const collision = rejected(() => compileConsumerSchemas(new Map([["tree.json", {
     $id: "schemas/tree.json", type: "object", properties: { child: { $ref: "#" } },
-  }], ["other.json", { $id: "schemas/schemas/tree.json", type: "string" }]])), "NXE-C27");
+  }], ["other.json", { $id: "schemas/schemas/tree.json", type: "string" }]])), /Ambiguous schema resource identifier/);
+  assert.equal(collision, false, "NXE-C27");
 });
 
 test("NXE-C28", () => {
