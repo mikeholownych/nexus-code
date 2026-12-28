@@ -50,7 +50,8 @@ import { redactForPersistence } from "./persistence_protection.js";
 import type { ResourceConditionRecord, ResourceDescriptor, ResourceRegistry, WorkRequirements } from "./resources.js";
 import type { InferenceFailure } from "./turn.js";
 import { REVISION_MARKER } from "./scheduler.js";
-import { CURRENT_OPERATION_SCHEMA_VERSION, validateOperationPolicy, validateResourceSlots } from "./operation_schema.js";
+import { CURRENT_OPERATION_SCHEMA_VERSION, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION, validateOperationPolicy, validateResourceSlots } from "./operation_schema.js";
+import type { RemoteExecutionRecord } from "./remote_execution_store.js";
 import type { BoundaryRules } from "./boundary_rules.js";
 export { ConvergenceScheduler, DecisionRejected, isRequired } from "./scheduler.js";
 export {
@@ -701,7 +702,9 @@ export interface DurableGoalPayload {
 
 export interface DurableOperationState {
   /** Operation document version; see `operation_schema.ts`. Independent of the task-store envelope version. */
-  schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION;
+  schemaVersion: typeof CURRENT_OPERATION_SCHEMA_VERSION | typeof REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION;
+  /** Present only on operations that use the fenced remote execution journal. */
+  nxeRemoteExecutions?: RemoteExecutionRecord[];
   id: string;
   objective: string;
   goalPayload?: DurableGoalPayload;

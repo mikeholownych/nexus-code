@@ -80,6 +80,13 @@ Do not use production credentials or inference services for tests. Local fixture
 
 Current platforms: Linux `supported`; WSL `supported` through the Linux client; macOS `best-effort` (officially planned); Windows `planned`.
 
+## Critical mutation testing
+
+Safety-critical changes require the targeted mutation gate and independently
+reviewed behavioral assertions. Follow
+[Critical mutation testing](docs/CRITICAL_MUTATION_TESTING.md) for prerequisites,
+evidence and blocked cases. Add registry entries for new enforcement paths.
+
 ## Review
 
 Only the maintainer merges. Passing required checks is necessary, not sufficient.

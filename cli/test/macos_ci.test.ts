@@ -32,7 +32,7 @@ test("macOS arm64 CI runs the locked Rust suite and CLI unit tier as a required 
   assert.doesNotMatch(macos, /continue-on-error|^ {4}if:/m);
 
   const aggregate = jobSection("test-matrix");
-  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
+  assert.match(aggregate, /^ {4}needs: \[test-gates, test-shard, diff-coverage, critical-mutation, macos-arm64, macos-arm64-retry-1, macos-arm64-retry-2\]$/m);
   assert.match(aggregate, /MACOS_RESULT: \$\{\{ needs\.macos-arm64\.result \}\}/);
 });
 
@@ -53,13 +53,16 @@ test("a macOS retry runs only for a job no runner took, and test-matrix accepts 
   const script = jobSection("test-matrix").split("        run: |\n")[1].replace(/^ {10}/gm, "");
   const results = ["success", "failure", "cancelled", "skipped", "abandoned", ""];
   const accepted: string[] = [];
+  const gate = (macos: Record<string, string>, mutation = "success") => spawnSync("bash", ["-e", "-c", script], {
+    env: { PATH: process.env.PATH, GATES_RESULT: "success", SHARDS_RESULT: "success", COVERAGE_RESULT: "success", MUTATION_RESULT: mutation, ...macos },
+  }).status;
   for (const first of results) for (const second of results) for (const third of results) {
-    const run = spawnSync("bash", ["-e", "-c", script], {
-      env: { PATH: process.env.PATH, GATES_RESULT: "success", SHARDS_RESULT: "success", COVERAGE_RESULT: "success", MACOS_RESULT: first, MACOS_RETRY_1_RESULT: second, MACOS_RETRY_2_RESULT: third },
-    });
-    if (run.status === 0) accepted.push([first, second, third].join("/"));
+    if (gate({ MACOS_RESULT: first, MACOS_RETRY_1_RESULT: second, MACOS_RETRY_2_RESULT: third }) === 0) accepted.push([first, second, third].join("/"));
   }
   assert.deepEqual(accepted, ["success/skipped/skipped", "abandoned/success/skipped", "abandoned/abandoned/success"]);
+  for (const mutation of results.slice(1)) {
+    assert.notEqual(gate({ MACOS_RESULT: "success", MACOS_RETRY_1_RESULT: "skipped", MACOS_RETRY_2_RESULT: "skipped" }, mutation), 0, `mutation gate '${mutation}'`);
+  }
 });
 test("macOS CI reuses only compiled dependencies, which only a push run can write", () => {
   const macos = jobSection("macos-arm64");

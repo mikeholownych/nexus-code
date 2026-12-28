@@ -10,6 +10,13 @@ Before feature work is declared complete, preflight every non-code dependency th
 
 Run source checks continuously on the release branch. As soon as a workflow-built RC exists, start artifact-bound checks in parallel where independent; serialize shared resources such as the local inference gateway. Archive the initial failure and every retry. Label setup failures `INVALID SETUP` with the cause and retain them separately from product verdicts; only a complete, correctly configured rerun can establish a pass. A release is ready only when each applicable row is `PASS` or has a requirement-specific owner-approved disposition recorded in the acceptance procedure and readiness evidence.
 
+## Critical mutation acceptance
+
+Require a successful exact-head critical mutation artifact and independent
+review of the harness and designated invariants. Surviving, invalid, blocked or
+unexecuted required mutations fail acceptance. Record future controls and
+their owners separately. See [Critical mutation testing](CRITICAL_MUTATION_TESTING.md).
+
 ## After the stable tag
 
 The release workflow does not touch the README, the CHANGELOG or `docs/releases/LATEST`. Once the stable tag is published, make a manual follow-up commit (a normal PR) that:
