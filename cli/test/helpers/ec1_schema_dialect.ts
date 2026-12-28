@@ -35,8 +35,10 @@ function checkDialect(schema: unknown, base: string, resolve: (base: string, ref
   }
   for (const key of ["$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies"]) {
     const map = node[key];
-    if (map !== null && typeof map === "object" && !Array.isArray(map))
+    if (map !== null && typeof map === "object" && !Array.isArray(map)) {
+      if (Object.hasOwn(map, "__proto__")) throw new Error("Unsupported schema map key");
       for (const child of Object.values(map)) checkDialect(child, base, resolve, references, dynamicAnchors, resources, visited, bases);
+    }
   }
   for (const key of ["allOf", "anyOf", "oneOf", "prefixItems"]) {
     const list = node[key];

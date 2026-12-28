@@ -965,5 +965,31 @@
     "name": "NXE-C42",
     "marker": "NXE-C42",
     "description": "Leave a late asynchronous session unclosed"
+  },
+  {
+    "id": "C43",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "requireSynchronous(actual);",
+    "after": "void actual;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C43",
+    "marker": "NXE-C43",
+    "description": "Accept asynchronous canonical encoding"
+  },
+  {
+    "id": "C44",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "if (Object.hasOwn(map, \"__proto__\")) throw new Error(\"Unsupported schema map key\");",
+    "after": "void map;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C44",
+    "marker": "NXE-C44",
+    "description": "Allow schema map keys silently ignored by Ajv"
   }
 ]

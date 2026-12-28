@@ -46,7 +46,7 @@ test("NXE-C21", async () => {
   assert.deepEqual(calls, ["first", "close"], "NXE-C21");
 });
 
-function cleanupResult(close: () => void, response: unknown = true, open?: () => unknown) {
+function cleanupResult(close: () => void, response: unknown = true, open?: () => unknown, encoder?: () => unknown) {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
   const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
   const files = new Map([
@@ -62,7 +62,7 @@ function cleanupResult(close: () => void, response: unknown = true, open?: () =>
     files: [...files].map(([path, data]) => ({ path, sha256: hash(data),
       kind: path === "schema.json" ? "schema" : path.split(".")[0] })) });
   return checkConsumerBundle({ manifestBytes, files, pin: { repository, revision, sha256: hash(manifestBytes) } }, {
-    encodeCanonical: () => Buffer.from("{}"),
+    encodeCanonical: (encoder ?? (() => Buffer.from("{}"))) as () => Uint8Array,
     openScenario: () => (open ? open() : { invoke: () => response, snapshot: () => ({ state: true, effects: [] }), close }) as {
       invoke: () => unknown; snapshot: () => { state: unknown; effects: unknown }; close: () => void;
     },
@@ -220,4 +220,22 @@ test("NXE-C42", async () => {
   assert.equal(result.status, "BLOCKED");
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(closes, 1, "NXE-C42");
+});
+
+test("NXE-C43", () => {
+  const result = cleanupResult(() => {}, true, undefined, () => Promise.resolve(Buffer.from("{}")));
+  assert.equal(result.status, "BLOCKED", "NXE-C43");
+  assert.equal(result.reason, "async_response_unsupported");
+});
+
+test("EC1 observes a rejected asynchronous canonical encoder", async () => {
+  const result = cleanupResult(() => {}, true, undefined, () => Promise.reject(Error("encoding failed")));
+  assert.equal(result.status, "BLOCKED");
+  await new Promise(resolve => setImmediate(resolve));
+});
+
+test("NXE-C44", () => {
+  assert.equal(rejected(() => compileConsumerSchemas(new Map([["object.json", {
+    type: "object", properties: { ["__proto__"]: { type: "string" } },
+  }]])), /Unsupported schema map key/), true, "NXE-C44");
 });

@@ -210,6 +210,7 @@ function prepareConsumerBundle(bundle: Bundle, adapters: Pick<Adapters, "encodeC
         !adapters.encodeCanonical) throw new Unsupported();
     for (const v of vectors as RecordValue[]) {
       const actual = adapters.encodeCanonical(v.value);
+      requireSynchronous(actual);
       demand(actual instanceof Uint8Array && Buffer.from(actual).toString("hex") === v.utf8Hex);
     }
     return scenarios as RecordValue[];

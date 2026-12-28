@@ -47,6 +47,16 @@ test("EC1 schema required properties must be own JSON properties", () => {
   assert.equal(validate(JSON.parse('{"constructor":1,"toString":2}')), true);
 });
 
+test("EC1 blocks schema maps containing prototype keys ignored by the validator", () => {
+  for (const keyword of ["properties", "patternProperties", "dependentSchemas", "dependencies"]) {
+    const schema = { type: "object", [keyword]: { ["__proto__"]: { type: "string" } } };
+    assert.throws(() => compileConsumerSchemas(new Map([["object.json", schema]])), /Unsupported schema map key/);
+  }
+  const value = JSON.parse('{"__proto__":42}');
+  const validate = compileConsumerSchemas(new Map([["literal.json", { const: value }]])).get("literal.json")!;
+  assert.equal(validate(value), true);
+});
+
 test("EC1 schema dialect checks schema positions and preserves literal data", () => {
   const literal = { $id: "literal", $schema: "https://example.invalid/schema" };
   const validate = compileConsumerSchemas(new Map([["literal.json", {
