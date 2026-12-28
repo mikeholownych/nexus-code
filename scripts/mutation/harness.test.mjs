@@ -3,6 +3,9 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { execFileSync, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
+import { pathToFileURL } from "node:url";
 import { runMutation, classify, applyMutation } from "./engine.mjs";
 
 const expected = { name: "invariant", marker: "CHECK-1" };
@@ -102,4 +105,36 @@ test("equivalence requires a reviewed disposition bound to the exact mutation", 
   assert.equal(reviewEquivalent(survived, { mutationDigest: "b".repeat(64), review: "review-1", rationale: "same behavior" }).classification, "SURVIVED");
   assert.equal(reviewEquivalent(survived, { mutationDigest: "a".repeat(64), review: "review-1", rationale: "same behavior" }).classification, "EQUIVALENT");
   assert.equal(reviewEquivalent({ ...survived, classification: "ERROR" }, { mutationDigest: "a".repeat(64), review: "review-1", rationale: "same behavior" }).classification, "ERROR");
+});
+
+test("a failed snapshot cleanup publishes no report", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-mutation-runner-"));
+  try {
+    const put = (name, text) => { const file = path.join(root, name); fs.mkdirSync(path.dirname(file), { recursive: true }); fs.writeFileSync(file, text); };
+    // The rows are the real ones, with a stub in place of the slow mutation runs.
+    const registry = fs.readFileSync(new URL("./registry.json", import.meta.url));
+    put("scripts/mutation/run.mjs", fs.readFileSync(new URL("./run.mjs", import.meta.url)));
+    put("scripts/mutation/registry.json", registry);
+    put("scripts/mutation/registry.sha256", createHash("sha256").update(registry).digest("hex") + "\n");
+    put("scripts/mutation/reporter.mjs", "");
+    put("scripts/mutation/engine.mjs", 'export const runMutation = async (_, row) => ({ id: row.id, classification: "KILLED" });\n');
+    for (const name of ["src/a.ts", "test/helpers/a.ts", "test/nxe_mutation_invariants.test.ts", "package.json", "tsconfig.json"]) put("cli/" + name, "\n");
+    const git = (...args) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", ...args], { cwd: root });
+    git("init", "-q"); git("add", "."); git("commit", "-qm", "fixture");
+    fs.mkdirSync(path.join(root, "cli/node_modules"));
+    const temporary = path.join(root, "temporary");
+    fs.mkdirSync(temporary);
+    const broken = path.join(root, "broken-cleanup.mjs");
+    fs.writeFileSync(broken, 'import fs from "node:fs";\nfs.rmSync = () => { throw new Error("cleanup refused"); };\n');
+    const run = (...options) => spawnSync(process.execPath, [...options, path.join(root, "scripts/mutation/run.mjs")],
+      { encoding: "utf8", env: { ...process.env, TMPDIR: temporary, TMP: temporary, TEMP: temporary } });
+    const good = run();
+    assert.equal(good.status, 0, good.stderr);
+    assert.equal(JSON.parse(good.stdout).passed, true);
+    assert.deepEqual(fs.readdirSync(temporary), []);
+    const failed = run("--import", pathToFileURL(broken).href);
+    assert.equal(failed.status, 1);
+    assert.equal(failed.stdout, "");
+    assert.match(failed.stderr, /cleanup refused/);
+  } finally { fs.rmSync(root, { recursive: true, force: true }); }
 });

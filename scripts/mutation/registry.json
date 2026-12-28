@@ -263,7 +263,7 @@
     "id": "A09",
     "critical": true,
     "file": "cli/src/core/remote_execution_client.ts",
-    "before": "finalAuthority = await options.authorize(request, binding, requirements);",
+    "before": "finalAuthority = await authorize();",
     "after": "finalAuthority = true;",
     "test": "cli/test/nxe_mutation_invariants.test.ts",
     "cwd": "cli",

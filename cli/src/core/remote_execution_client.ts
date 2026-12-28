@@ -72,30 +72,30 @@ function freezeJson<T>(value: T): T {
   return value;
 }
 
-class TransportInterrupted extends Error {}
+class CallInterrupted extends Error {}
 
-/** Bound even transports that fail to settle after their signal is aborted. */
-async function boundedTransport<T>(
+/** Bound even calls that fail to settle after their signal is aborted. */
+async function boundedCall<T>(
   call: (signal: AbortSignal) => Promise<T>, timeoutMs: number, parent?: AbortSignal,
 ): Promise<T> {
-  if (parent?.aborted || timeoutMs <= 0) throw new TransportInterrupted();
+  if (parent?.aborted || timeoutMs <= 0) throw new CallInterrupted();
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let interrupt: (() => void) | undefined;
   const interrupted = new Promise<never>((_, reject) => {
     interrupt = () => {
       controller.abort();
-      reject(new TransportInterrupted());
+      reject(new CallInterrupted());
     };
     timer = setTimeout(interrupt, Math.min(timeoutMs, 86_400_000));
     parent?.addEventListener("abort", interrupt, { once: true });
   });
   try {
     const result = await Promise.race([call(controller.signal), interrupted]);
-    if (controller.signal.aborted) throw new TransportInterrupted();
+    if (controller.signal.aborted) throw new CallInterrupted();
     return result;
   } catch (error) {
-    if (controller.signal.aborted) throw new TransportInterrupted();
+    if (controller.signal.aborted) throw new CallInterrupted();
     throw error;
   }
   finally {
@@ -136,13 +136,16 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
         now < request.deadlineMs && matchesRemoteApproval(binding, options.approval, now);
     } catch { return false; }
   };
+  // Authority can wait for an operator. Cancellation and the request deadline release the caller.
+  const authorize = () => boundedCall(() => options.authorize(request, binding, requirements),
+    request.deadlineMs - options.now(), options.signal);
   if (options.signal?.aborted || !currentApproval()) return denied("authority");
   let initiallyAuthorized = false;
-  try { initiallyAuthorized = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+  try { initiallyAuthorized = await authorize(); } catch { /* Fail closed. */ }
   if (!initiallyAuthorized) return denied("authority");
 
   let observation: unknown;
-  try { observation = await boundedTransport(signal => transport.discover(signal), Math.min(10_000, request.deadlineMs - options.now()), options.signal); } catch { return denied("discovery_unavailable"); }
+  try { observation = await boundedCall(signal => transport.discover(signal), Math.min(10_000, request.deadlineMs - options.now()), options.signal); } catch { return denied("discovery_unavailable"); }
   const assess = () => assessExecutionDiscovery(observation, {
     ...requirements, capability, profileDigest: request.profileDigest, authenticatedEndpoint: transport.authenticatedEndpoint, nowMs: options.now(),
   });
@@ -161,18 +164,22 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
 
   // Authority, expiry and discovery can change while the intent is written.
   let authorized = false;
-  try { authorized = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+  try { authorized = await authorize(); } catch { /* Fail closed. */ }
   const fresh = assess();
   if (!authorized || options.signal?.aborted || !currentApproval() || !fresh.eligible || fresh.workerId !== request.workerId ||
       transport.backendId !== request.backendId || transport.authenticatedEndpoint !== request.endpointId) {
     return denied("authority_changed_before_submission");
   }
   const owner = randomUUID();
-  if (!(await journal.claim(binding, owner))) return { action: "pending_dispatch", binding };
+  if (!(await journal.claim(binding, owner))) {
+    const current = journal.read(binding);
+    const cancelled = current?.phase === "intent" && current.cancelRequested;
+    return { action: cancelled ? "denied_before_submit" : "pending_dispatch", binding };
+  }
   // A persisted claim means a crash can leave submission uncertain. Only this
   // caller can prove it has not yet invoked the transport.
   let stillAuthorized = false;
-  try { stillAuthorized = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+  try { stillAuthorized = await authorize(); } catch { /* Fail closed. */ }
   const owned = journal.read(binding);
   const finalDiscovery = assess();
   if (!stillAuthorized || options.signal?.aborted || !currentApproval() || !finalDiscovery.eligible ||
@@ -189,7 +196,7 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
   try { journal.read(binding); } catch { return { action: "stop_unknown", binding }; }
   let finalAuthority = false;
   if (reserved) {
-    try { finalAuthority = await options.authorize(request, binding, requirements); } catch { /* Fail closed. */ }
+    try { finalAuthority = await authorize(); } catch { /* Fail closed. */ }
   }
   let finalOwner: RemoteExecutionRecord | undefined;
   try { finalOwner = journal.read(binding); } catch { return { action: "stop_unknown", binding }; }
@@ -203,16 +210,16 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
   }
   let status: unknown;
   try {
-    status = await boundedTransport(signal => transport.submit(request, binding, signal, policy),
+    status = await boundedCall(signal => transport.submit(request, binding, signal, policy),
       request.deadlineMs - options.now(), options.signal);
   } catch (error) {
-    if (error instanceof TransportInterrupted) {
+    if (error instanceof CallInterrupted) {
       // An aborted transport does not prove that the remote process stopped.
       let sendCancel = false;
       try { sendCancel = await journal.requestCancel(binding); } catch { /* Preserve uncertainty. */ }
       if (sendCancel && transport.cancel && transport.backendId === binding.backendId &&
           transport.authenticatedEndpoint === binding.endpointId) {
-        try { await boundedTransport(signal => transport.cancel!(binding, signal), 5_000); }
+        try { await boundedCall(signal => transport.cancel!(binding, signal), 5_000); }
         catch { /* Cleanup remains unconfirmed. */ }
       }
       return recordRemoteObservation(binding, journal, undefined);
@@ -254,7 +261,7 @@ export async function cancelRemoteExecution(
       (row.phase === "submission_possible" || row.phase === "accepted" || row.phase === "running");
     if ((send || mayRetry) && transport.cancel &&
         transport.backendId === binding.backendId && transport.authenticatedEndpoint === binding.endpointId) {
-      try { await boundedTransport(signal => transport.cancel!(binding, signal), 5_000); }
+      try { await boundedCall(signal => transport.cancel!(binding, signal), 5_000); }
       catch { /* A cancellation request cannot establish cleanup. */ }
     }
     return await reconcileRemoteExecution(binding, transport, journal);
@@ -278,6 +285,6 @@ export async function reconcileRemoteExecution(
       return { action: rowAction(row), binding };
   } catch { return { action: "stop_unknown", binding }; }
   let status: unknown;
-  try { status = await boundedTransport(signal => transport.status(binding.operationId, signal), 5_000); } catch { /* Unknown effects. */ }
+  try { status = await boundedCall(signal => transport.status(binding.operationId, signal), 5_000); } catch { /* Unknown effects. */ }
   return recordRemoteObservation(binding, journal, status);
 }

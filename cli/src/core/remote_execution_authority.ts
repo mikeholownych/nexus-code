@@ -4,7 +4,7 @@ import type { ToolCall } from "../types.js";
 import type { ConfirmHandler } from "./agent_support.js";
 import { computeCandidateIdentitySync } from "./candidate.js";
 import { argsFingerprint } from "./operation_identity.js";
-import { admitToolCall, confirmToolCall, decideToolCall } from "./tool_pipeline.js";
+import { admitToolCall, confirmToolCall, decideToolCall, liveSkillIntegrity } from "./tool_pipeline.js";
 import { bindRemoteRequest, type RemoteBinding, type RemoteRequest } from "./remote_execution_binding.js";
 import type { DiscoveryRequirements } from "./remote_execution_discovery.js";
 import { withDurableSync } from "./durable_file.js";
@@ -95,11 +95,11 @@ export function createRemoteAuthority(options: {
       if ("receipt" in decision) return false;
       const confirmation = await confirmToolCall.call(agent, "ask" in decision ? decision.ask : decision.run);
       if ("receipt" in confirmation) return false;
-      // Confirmation can await an operator. Check current policy and candidate again.
+      // Confirmation can await an operator. Check current policy, candidate and active skill again.
       const admittedNow = await engine.admit(invocation, { ...context, readOnly: agent.isReadOnly() });
       const confinedNow = await engine.confine(invocation, { ...context, readOnly: agent.isReadOnly() });
       return admittedNow.admitted && confinedNow.confined && matches() && candidateMatches() &&
-        !agent.getConfig().dryRun && (!confirmed || !options.approvalCurrent || options.approvalCurrent(binding));
+        !liveSkillIntegrity(agent).blocked && !agent.getConfig().dryRun && (!confirmed || !options.approvalCurrent || options.approvalCurrent(binding));
     } catch { return false; }
   };
 }

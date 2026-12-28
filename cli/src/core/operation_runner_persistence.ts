@@ -206,8 +206,6 @@ export class OperationStore {
     this.remoteTransaction(() => {
       const current = this.load(op.id);
       if (current.nxeRemoteExecutions) {
-        if (op.status === "COMPLETE" && current.nxeRemoteExecutions.length)
-          throw new Error("Remote execution requires independently verified completion");
         op.schemaVersion = 28;
         op.nxeRemoteExecutions = structuredClone(current.nxeRemoteExecutions);
       }
@@ -224,6 +222,9 @@ export class OperationStore {
     const remoteTransition = isRemoteExecutionTransition(op);
     this.preflightFutureVersion(op.id);
     validateOperationState(op);
+    // This holds for every writer: an ordinary resume can open a record that has remote executions.
+    if (op.status === "COMPLETE" && op.nxeRemoteExecutions?.length)
+      throw new Error("Remote execution requires independently verified completion");
     op = migrateLegacyAccountIdentities(op, createOperationAccountIdentity(this.accountIdentityHome));
     const existing = this.manager.hasTaskState(op.id) ? this.manager.loadTaskState(op.id) : undefined;
     let journal = existing ? readGoalJournalField(existing) : null;

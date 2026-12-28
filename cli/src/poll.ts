@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { ensurePrivateDir } from "./core/durable_file.js";
 import { acquireFileGuard, releaseFileGuard } from "./core/file_guard.js";
-import { REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION } from "./core/operation_schema.js";
+import { assertRecognizedRemoteSchema, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION } from "./core/operation_schema.js";
 import { realRecoveryClock, type RecoveryClock } from "./core/provider_recovery.js";
 import { assertPrivateDir, integer, oneOf, readPrivateJson, runnerRoot, strictObject, text, timestamp, writePrivateJson } from "./core/runner_store.js";
 import { defaultTaskStateDir } from "./core/state.js";
@@ -272,6 +272,7 @@ export function readOperationPollTarget(
     const operation = document.operation as Record<string, unknown> | undefined;
     if (!operation || typeof operation !== "object" || Array.isArray(operation) || operation.id !== operationId) return undefined;
     if (operation.schemaVersion !== undefined) integer("Operation record version", operation.schemaVersion, 1, REMOTE_EXECUTION_OPERATION_SCHEMA_VERSION);
+    assertRecognizedRemoteSchema(operation);
     return parseObservation({ recordedStatus: operation.status, ...(operation.updatedAt ? { operationUpdatedAt: operation.updatedAt } : {}) });
   } catch {
     return undefined;

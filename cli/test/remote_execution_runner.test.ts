@@ -37,6 +37,22 @@ test("the operation driver preserves journal transitions while its driver lock i
   assert.equal(store.load("parent").nxeRemoteExecutions?.[0]?.cancelRequested, true);
 });
 
+test("an ordinary resume cannot complete an operation that has remote executions", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "nxe-runner-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const store = new OperationStore(root, path.join(root, "tasks"), root);
+  for (const remote of [false, true]) {
+    const id = remote ? "remote-parent" : "local-parent";
+    store.save(newOperation(id, "offline fixture", [{ id: "unit", prompt: "fixture" }], [resource], 1000));
+    if (remote) new RemoteExecutionStore(store, id).intent(binding);
+    const resumed = driveOperation(store.load(id), { store, entry: "existing", workspace: root,
+      executor: { async run() { return { kind: "completed", summary: "local unit finished", outcome: "fixture" }; } } });
+    if (remote) await assert.rejects(resumed, /requires independently verified completion/);
+    else assert.equal((await resumed).status, "COMPLETE");
+    assert.equal(store.load(id).status === "COMPLETE", !remote);
+  }
+});
+
 test("a cross-process cancellation between the final read and submit requires provider fencing", async t => {
   const { spawn } = await import("node:child_process");
   const { dispatchRemoteRequest } = await import("../src/core/remote_execution_client.js");

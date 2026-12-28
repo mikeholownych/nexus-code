@@ -80,6 +80,9 @@ try {
   const passed = !diagnostic && !controller.signal.aborted &&
     results.filter(r => !r.future).length === required.length &&
     results.every(r => r.future || r.classification === "KILLED");
+  // A report must not say that qualification passed when the snapshot could not be removed.
+  fs.rmSync(temp, { recursive: true, force: true });
+  temp = undefined;
   console.log(JSON.stringify({ schema: 1, commit, registrySha256: digest, node: process.version,
     platform: process.platform, diagnostic: diagnostic ?? null, passed, results }, null, 2));
   process.exitCode = passed ? 0 : 1;

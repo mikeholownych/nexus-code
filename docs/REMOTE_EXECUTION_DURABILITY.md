@@ -145,7 +145,8 @@ fields can be echoed. Native XERJ needs validation at the submission boundary
 for generated fields and external fallback. Nexus now provides
 `node scripts/preview-xerj-feedback.mjs` for a fixed public-field preview in
 a throwaway home. It validates the preview against fixed public fields and rejects unexpected
-lines. Synthetic tests cover paths, hostnames, email, IP and token markers.
+lines. XERJ generates the commands after `# Ready-to-run`; that section is
+checked for private markers and not compared with fixed text. Synthetic tests cover paths, hostnames, email, IP and token markers.
 The script cannot validate a separately generated outbound payload and offers
 no submission mode. Native XERJ must enforce validation before transmission.
 A generic

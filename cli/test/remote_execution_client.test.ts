@@ -259,6 +259,47 @@ test("a competing dispatcher cannot reconcile a persisted intent before submissi
   assert.equal(s.submits(), 1);
 });
 
+test("a cancellation during the second authority check is reported as denied, not as another dispatcher", async () => {
+  const s = setup();
+  const binding = bindRemoteRequest(s.options.request);
+  let checks = 0;
+  const result = await dispatchRemoteRequest({ ...s.options, authorize: async () => {
+    if (++checks === 2) s.options.journal.requestCancel(binding);
+    return true;
+  } });
+  assert.equal(result.action, "denied_before_submit");
+  assert.equal(s.submits(), 0);
+});
+
+test("cancellation and the deadline release a caller whose authority never answers", async () => {
+  for (const [check, action, phase] of [[1, "denied", undefined], [2, "denied", "intent"],
+    [3, "denied_before_submit", "denied_before_submit"], [4, "denied_before_submit", "denied_before_submit"]] as const) {
+    for (const release of ["cancel", "deadline"] as const) {
+      const s = setup();
+      const binding = bindRemoteRequest(s.options.request);
+      const controller = new AbortController();
+      let checks = 0;
+      // The request deadline is 5000, so the pending check has 40 ms left.
+      const now = () => release === "deadline" && checks === check - 1 && armed ? 4960 : 1500;
+      let armed = check === 1;
+      const approval = { ...s.options.approval, expiresAtMs: 5000 };
+      const result = await dispatchRemoteRequest({ ...s.options, approval, now, signal: controller.signal,
+        journal: { ...s.options.journal, async intent(b) { const r = await s.options.journal.intent(b); if (check === 2) armed = true; return r; },
+          claim(b, owner) { const r = s.options.journal.claim(b, owner); if (check === 3) armed = true; return r; } },
+        reserveInvocation: () => { if (check === 4) armed = true; return true; },
+        authorize: async () => {
+          if (++checks !== check) return true;
+          if (release === "cancel") setImmediate(() => controller.abort());
+          return new Promise<boolean>(() => {});
+        } });
+      assert.equal(result.action, action, `${release} at check ${check}`);
+      assert.equal(s.options.journal.read(binding)?.phase, phase);
+      assert.equal(checks, check);
+      assert.equal(s.submits(), 0);
+    }
+  }
+});
+
 test("a failed durable tool budget reservation prevents submission", async () => {
   const s = setup();
   let reservations = 0;

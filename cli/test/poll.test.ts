@@ -167,6 +167,19 @@ test("a pending local or global state restore makes the target observation unkno
   assert.deepEqual(readOperationPollTarget(f.root, target, tasks), { recordedStatus: "COMPLETE" });
 });
 
+test("a schema 28 record without its remote marker has no known status", (t) => {
+  const f = fixture(t);
+  const tasks = path.join(f.root, "tasks");
+  fs.mkdirSync(tasks, { mode: 0o700 });
+  const write = (extra: object) => writePrivateJson(path.join(tasks, "op-fixture.json"), {
+    taskId: "op-fixture", workspace: f.root, operation: { id: "op-fixture", status: "COMPLETE", schemaVersion: 28, ...extra },
+  });
+  write({});
+  assert.equal(readOperationPollTarget(f.root, target, tasks), undefined);
+  write({ nxeRemoteExecutions: [] });
+  assert.deepEqual(readOperationPollTarget(f.root, target, tasks), { recordedStatus: "COMPLETE" });
+});
+
 test("a replacement workspace path cannot be polled or resume an older monitor", async (t) => {
   const f = fixture(t);
   const workspace = path.join(f.root, "workspace");

@@ -2,6 +2,7 @@ import "./helpers/leak_guard.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import * as fs from "node:fs";
+import * as os from "node:os";
 import * as path from "node:path";
 import { AutonomousAgent } from "../src/agent.js";
 import { makeRepo } from "./helpers/fixtures.js";
@@ -51,6 +52,23 @@ test("canonical authority rejects denied, stale and changed policy without execu
   try { assert.equal(await revoked(request, binding, discovery), false); }
   finally { agent.getEffectiveTools = effective; }
   assert.equal(await authorize(request, binding, { ...discovery, resources: { ...policy.resources, cpu: 2 } }), false);
+  const skillRoot = fs.mkdtempSync(path.join(os.tmpdir(), "nxe-skill-"));
+  t.after(() => fs.rmSync(skillRoot, { recursive: true, force: true }));
+  const skill = path.join(skillRoot, "SKILL.md");
+  fs.writeFileSync(skill, "Reviewed instructions");
+  const integrity = process.env.NEXUS_SKILL_INTEGRITY;
+  process.env.NEXUS_SKILL_INTEGRITY = "live";
+  try {
+    agent.skillActivations.activate({ skillName: "fixture", sourcePath: skill, sourceClass: "user",
+      content: "Reviewed instructions", taskId: "task" });
+    assert.equal(await authorize(request, binding, discovery), true);
+    const drifted = createRemoteAuthority({ agent, actor: "agent", currentPolicy: () => policy,
+      onConfirm: async () => { fs.writeFileSync(skill, "Changed instructions"); return true; } });
+    assert.equal(await drifted(request, binding, discovery), false, "the skill changed while the operator decided");
+  } finally {
+    agent.skillActivations.deactivate();
+    if (integrity === undefined) delete process.env.NEXUS_SKILL_INTEGRITY; else process.env.NEXUS_SKILL_INTEGRITY = integrity;
+  }
   policy.networkOrigins.push("https://example.invalid");
   assert.equal(await authorize(request, binding, discovery), false);
   policy.networkOrigins.pop();

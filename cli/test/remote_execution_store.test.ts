@@ -180,7 +180,8 @@ test("competing processes claim once and a killed owner cannot be replayed", asy
   const results = [waitMessage(a), waitMessage(b)];
   a.send("claim"); b.send("claim");
   const messages = (await Promise.all(results)).map(m => m as { claimed: boolean });
-  assert.equal(messages.filter(m => m.claimed).length, 1);
+  // Exactly one refusal: a worker error is not one.
+  assert.deepEqual(messages.map(m => m.claimed).sort(), [false, true], JSON.stringify(messages));
   const winner = messages[0].claimed ? a : b;
   const exited = once(winner, "exit", { signal: AbortSignal.timeout(30_000) });
   winner.kill("SIGKILL");
