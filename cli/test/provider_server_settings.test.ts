@@ -550,11 +550,15 @@ async function discoveringSidecar(t: TestContext, over: Partial<HarnessConfig> =
 }
 
 test("sidecar: one discovery runs at a time, can be cancelled, and gives the session the whole manifest", async (t) => {
-  const { home, origin, app, events, send, connect, asked, result } = await discoveringSidecar(t, { authorizedDisclosureOrigins: ["http://127.0.0.1:9"] });
+  const { home, origin, app, events, send, seen, connect, asked, result } = await discoveringSidecar(t, { authorizedDisclosureOrigins: ["http://127.0.0.1:9"] });
   await connect("first");
   await asked("first");
   await connect("refused");
   assert.match((await result("refused")).message, /Another search for a server is not finished/);
+  // The cancel below would miss the search if another request could take over its id.
+  await send({ type: "provider.connect", id: "first", provider: "no-such-provider", method: "api-key", key: "synthetic-test-key" });
+  assert.match((await seen((event) => event.type === "error" && event.id === "first")).message, /id first is not finished/);
+  assert.equal(events.some((event) => event.type === "provider.result" && event.id === "first"), false);
   await send({ type: "provider.cancel", id: "first" });
   assert.equal((await result("first")).success, false);
   assert.equal(fs.existsSync(configFile(home, "config.json")), false);

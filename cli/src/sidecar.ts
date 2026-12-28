@@ -629,6 +629,10 @@ export class SidecarServer {
   private async providerConnect(id: string, provider: string, method: string, key?: string, endpoint?: string): Promise<void> {
     const result = (success: boolean, message: string) =>
       this.emit({ type: "provider.result", id, provider: provider, success, message: message });
+    if (this.endpointSetups.has(id)) { // a cancel names a setup by its id; no result here, which would seem to end the first one
+      this.emit({ type: "error", id, code: "BAD_REQUEST", message: `A connection request with id ${id} is not finished. Use another id.` });
+      return;
+    }
     if (method === "auto-discover" && this.discoverySetup) {
       result(false, "Another search for a server is not finished. Answer its question, wait until the current turn ends, or cancel it.");
       return;
