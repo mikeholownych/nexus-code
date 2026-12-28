@@ -354,8 +354,14 @@ jobs:
         run: |
           home=$(mktemp -d "$RUNNER_TEMP/home.XXXXXX")
           printf '%s\n' "HOME=$home" "XDG_CONFIG_HOME=$home/.config" "XDG_CACHE_HOME=$home/.cache" >> "$GITHUB_ENV"
+      - name: Qualify canonical encoding against an independent implementation
+        run: |
+          python3 -m venv "$RUNNER_TEMP/ec1-jcs"
+          "$RUNNER_TEMP/ec1-jcs/bin/pip" install --require-hashes --only-binary=:all: -r cli/test/ec1-jcs-requirements.txt
+          "$RUNNER_TEMP/ec1-jcs/bin/python" cli/test/helpers/ec1_jcs_reference.py cli/test/ec1_jcs_vectors.json
+          (cd cli && node --import tsx --test test/ec1_jcs_vectors.test.ts)
       - name: Qualify the mutation harness
-        run: node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
+        run: node --test scripts/mutation/harness.test.mjs scripts/mutation/dependencies.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
       - name: Require critical mutations to be detected
         run: node scripts/mutation/run.mjs > "$RUNNER_TEMP/critical-mutation.json"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
