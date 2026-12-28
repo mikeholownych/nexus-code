@@ -143,7 +143,15 @@ test("EC1 consumer cannot dispatch after the durable tool budget is exhausted", 
   assert.equal(f.budgetCount(), 1);
   const request = { ...f.options.request, operationId: "remote-2", attemptId: "attempt-2" };
   const approval = { ...f.options.approval, requestHash: bindRemoteRequest(request).requestHash };
-  assert.equal((await dispatchRemoteRequest({ ...f.options, request, approval })).action, "denied_before_submit");
+  const reservations: boolean[] = [];
+  const reserveInvocation = () => {
+    const reserved = f.options.reserveInvocation();
+    reservations.push(reserved);
+    return reserved;
+  };
+  assert.equal((await dispatchRemoteRequest({ ...f.options, request, approval, reserveInvocation })).action, "denied_before_submit");
+  assert.deepEqual(reservations, [false], "the budget must refuse the second reservation");
+  assert.equal(f.reopen().read(bindRemoteRequest(request))?.phase, "denied_before_submit");
   assert.equal(f.submissions(), 1);
   assert.equal(f.budgetCount(), 1);
 });
