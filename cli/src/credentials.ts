@@ -552,6 +552,46 @@ export function saveCredential(providerId: string, credential: StoredCredential)
   withCredentialStoreGuard(() => saveCredentialUnlocked(providerId, credential));
 }
 
+/**
+ * Saves an API key like saveCredential. Returns a function that puts back what Nexus held for the provider before, unless
+ * another process has saved or removed the credential since.
+ */
+export function replaceCredential(providerId: string, credential: Extract<StoredCredential, { type: "api" }>): () => void {
+  let earlier: StoredCredential | undefined;
+  withCredentialStoreGuard(() => {
+    earlier = ownCredential(providerId);
+    saveCredentialUnlocked(providerId, credential);
+  });
+  return () => withCredentialStoreGuard(() => {
+    if (!holdsCredential(providerId, credential)) return;
+    const envVar = providerDefinition(providerId)?.credentialEnv;
+    if (earlier) saveCredentialUnlocked(providerId, earlier);
+    // The key went to config.env because there is no keychain, so a removal must not ask the keychain to confirm it.
+    else if (envVar && !readStore().providers[providerId]) removeConfigEnvSecret(envVar, credentialStorageHome());
+    else removeCredentialUnlocked(providerId);
+  });
+}
+
+function configEnvKey(providerId: string): string | undefined {
+  const envVar = providerDefinition(providerId)?.credentialEnv;
+  return envVar ? readConfigEnvSecret(envVar, credentialStorageHome()) : undefined;
+}
+
+/** What Nexus itself holds for the provider: its store, or config.env where no keychain is available. */
+function ownCredential(providerId: string): StoredCredential | undefined {
+  const record = readStore().providers[providerId];
+  if (record) return hydrateRecord(record, providerId)?.credential;
+  const key = configEnvKey(providerId);
+  return key ? { type: "api", key, savedAt: now() } : undefined;
+}
+
+/** Whether `credential` is still the one held. A keychain record has no key in it, but each save gives it a new time. */
+function holdsCredential(providerId: string, credential: Extract<StoredCredential, { type: "api" }>): boolean {
+  const record = readStore().providers[providerId];
+  if (!record) return configEnvKey(providerId) === credential.key;
+  return record.savedAt === credential.savedAt && (!("key" in record) || record.key === credential.key);
+}
+
 /** Removes Nexus's own credential; connections owned by other clients or the environment are untouched. */
 export function removeCredential(providerId: string): boolean {
   return withCredentialStoreGuard(() => removeCredentialUnlocked(providerId));

@@ -11,7 +11,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { setCredentialAuthority } from "../src/client.js";
 import { buildConfig, loadEnvironment } from "../src/config.js";
-import { credentialsPath, resolveCredential } from "../src/credentials.js";
+import { ApplicationCore } from "../src/core/app.js";
+import { credentialsPath, replaceCredential, resolveCredential, saveCredential } from "../src/credentials.js";
 import { setKeychainEnvironmentForTests } from "../src/keychain.js";
 import { fetchProviderManifestWithTofu, parseNexusProviderManifest, WELL_KNOWN_MANIFEST_PATH } from "../src/provider/discovery.js";
 import { completeEndpointManifestHandshake, refreshSavedProviderManifestAtStart, refreshSavedProviderManifestInBackground, type ProviderUseRequest } from "../src/provider/handshake.js";
@@ -161,8 +162,31 @@ test("a setup that cannot be saved whole leaves the earlier one as it was", asyn
   // The definition and the key are written, then the settings cannot be.
   const noSettings = await connect(second, auth, () => fs.writeFileSync(file("config.json"), "{ damaged"));
   assert.equal(noSettings.status, "not_saved");
+  assert.doesNotMatch(noSettings.status === "not_saved" ? noSettings.message : "", /could not be restored/);
   assert.equal(text("providers.json"), providers);
   assert.equal(resolveCredential("homelab-ai-gateway"), undefined, "the new key is gone too");
+  assert.doesNotMatch(text("config.env") ?? "", /second-server-key/);
+});
+
+test("a key is put back only while the one that replaced it is still there", (t) => {
+  operatorHome(t);
+  const key = (value: string, second: number) => ({ type: "api" as const, key: value, savedAt: new Date(second * 1000).toISOString() });
+  // Without a keychain, a provider's key is in config.env and a local endpoint's key in the credential store.
+  for (const [id, envVar] of [["openai", "OPENAI_API_KEY"], ["nexus-local-endpoint:test", undefined]] as const) {
+    const held = () => {
+      const credential = resolveCredential(id, envVar)?.credential;
+      return credential?.type === "api" ? credential.key : undefined;
+    };
+    replaceCredential(id, key("first", 1))();
+    assert.equal(held(), undefined, id);
+    saveCredential(id, key("first", 1));
+    replaceCredential(id, key("second", 2))();
+    assert.equal(held(), "first", id);
+    const undo = replaceCredential(id, key("second", 2));
+    saveCredential(id, key("from another process", 3));
+    undo();
+    assert.equal(held(), "from another process", id);
+  }
 });
 
 test("a refresh at startup that fails is told, with the reason", async (t) => {

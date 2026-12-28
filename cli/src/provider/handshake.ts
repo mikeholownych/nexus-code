@@ -15,7 +15,7 @@ import {
   saveDiscoveredProviderSettings,
   type OperatorProviderSettings,
 } from "../config.js";
-import { removeCredential, resolveCredential, saveCredential } from "../credentials.js";
+import { replaceCredential, resolveCredential } from "../credentials.js";
 import { redactDiagnosticForOutput } from "../core/persistence_protection.js";
 import { originOf, providerSource } from "../providers.js";
 import type { HarnessConfig } from "../types.js";
@@ -363,18 +363,12 @@ export async function completeEndpointManifestHandshake(
     // The definition comes first: credentials.ts reads its credentialEnv for the 0600 file that stands in for a keyring.
     undo.unshift(saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir));
     if (enteredKey) {
-      const before = resolveCredential(manifest.providerId);
-      const earlier = before?.kind === "nexus" ? before.credential : undefined;
-      saveCredential(manifest.providerId, {
+      undo.unshift(replaceCredential(manifest.providerId, {
         type: "api",
         key: enteredKey,
         label: manifest.displayName,
         savedAt: new Date().toISOString(),
-      });
-      undo.unshift(() => {
-        if (earlier) saveCredential(manifest.providerId, earlier);
-        else removeCredential(manifest.providerId);
-      });
+      }));
     }
     saveDiscoveredProviderSettings(saved, homeDir);
   } catch (err) {
