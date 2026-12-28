@@ -208,6 +208,39 @@ test("putting a key back says when config.env cannot be read", (t) => {
   assert.equal(fs.existsSync(file), false, "a file that is gone holds no key to put back");
 });
 
+test("a key is not replaced while the earlier one cannot be read", (t) => {
+  const home = operatorHome(t);
+  const key = (value: string, second: number) => ({ type: "api" as const, key: value, savedAt: new Date(second * 1000).toISOString() });
+  const file = path.join(home, ".config/nexus/config.env");
+  saveCredential("openai", key("first", 1));
+  fs.chmodSync(file, 0o644);
+  assert.throws(() => replaceCredential("openai", key("second", 2)), /earlier key cannot be read, so it was not replaced: .*permissions/);
+  assert.match(fs.readFileSync(file, "utf8"), /first/);
+  fs.rmSync(file);
+
+  let secret: string | undefined;
+  let failures = 0;
+  setKeychainEnvironmentForTests({ platform: "linux", env: { DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/1000/bus" }, home, hasExecutable: () => true, runner: ({ args, stdin }) => {
+    if (args[0] === "store") secret = stdin;
+    if (args[0] === "clear") secret = undefined;
+    if (args[0] !== "lookup") return { status: 0, stdout: "", stderr: "" };
+    if (failures > 0) { failures--; return { status: 1, stdout: "", stderr: "The collection is locked." }; }
+    return { status: secret === undefined ? 1 : 0, stdout: secret ?? "", stderr: "" };
+  } });
+  saveCredential("openai", key("first", 1));
+  assert.equal(secret, "first");
+  failures = 1; // the keychain answers again right after
+  assert.throws(() => replaceCredential("openai", key("second", 2)), /earlier key cannot be read from the keychain, so it was not replaced/);
+  assert.equal(secret, "first");
+  replaceCredential("openai", key("second", 2))();
+  assert.equal(secret, "first");
+  secret = undefined; // removed with another program: there is nothing to put back
+  const undo = replaceCredential("openai", key("second", 2));
+  assert.equal(secret, "second");
+  undo();
+  assert.equal(secret, undefined);
+});
+
 test("a refresh at startup that fails is told, with the reason", async (t) => {
   const home = operatorHome(t);
   let served: Record<string, unknown> | undefined = raw();
