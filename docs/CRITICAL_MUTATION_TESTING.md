@@ -13,7 +13,7 @@ On Linux with Node 22 or 24, bubblewrap, Git, tar and installed CLI dependencies
 commit the source under test and run
 
 ```sh
-HOME=$(mktemp -d) node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs
+HOME=$(mktemp -d) node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
 HOME=$(mktemp -d) node scripts/mutation/run.mjs
 ```
 
@@ -54,3 +54,15 @@ Record survivors, invalid cases, weak assertions, repeated defects and
 unsupported completion claims in the existing retrospective. Propose tests
 and mutations for review. Automation must never remove tests, weaken policy or
 lower thresholds. Coverage supplements this evidence.
+
+To propose regression work from a complete gate artifact and matching
+engineering outcome records, run from the CLI directory
+
+```sh
+HOME=$(mktemp -d) node --import tsx ../scripts/mutation/retrospective.mjs gate.json outcome-runs.json
+```
+
+The command reads the pinned registry, rejects incomplete or mismatched
+artifacts, and writes review-only retrospective JSON to standard output.
+Keep outcome records and output local unless separately approved for sharing.
+No test, policy or acceptance threshold is changed.
