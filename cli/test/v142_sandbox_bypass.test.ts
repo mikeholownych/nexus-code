@@ -171,8 +171,22 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   assert.doesNotMatch(remote.stdout, /fixture-secret|partialclone/i);
   assert.match(remote.stdout, /unknown-to-nexus/);
 
-  // In a later format Git refuses the repository, in the sandbox as on the host, and the value stays hidden.
+  // Every spelling of a yes or no that Git accepts is passed on as true or false.
+  git(repo, "config", "--unset", "extensions.partialClone");
+  git(repo, "config", "--unset", "extensions.privateKey");
+  git(repo, "config", "--unset", "extensions.nested.privateKey");
   git(repo, "config", "core.repositoryFormatVersion", "1");
+  git(repo, "config", "extensions.noop", "");
+  for (const [value, shown] of [["-1", "true"], ["1000", "true"], ["1k", "true"], ["ON", "true"], ["", "false"], ["+0", "false"], ["000", "false"]]) {
+    git(repo, "config", "extensions.worktreeConfig", value);
+    assert.equal(git(repo, "config", "--type=bool", "extensions.worktreeConfig"), shown, `Git's reading of '${value}'`);
+    const accepted = run(`git status --porcelain && cat ${config}`);
+    assert.equal(accepted.status, 0, `'${value}': ${accepted.stderr}`);
+    assert.match(accepted.stdout, new RegExp(`worktreeconfig = ${shown}\n`, "i"));
+  }
+  git(repo, "config", "extensions.privateKey", "fixture-secret");
+
+  // In a later format Git refuses the repository, in the sandbox as on the host, and the value stays hidden.
   const refused = run(`cat ${config}; git status`);
   assert.notEqual(refused.status, 0);
   assert.match(refused.stderr, /unknown repository extension/);

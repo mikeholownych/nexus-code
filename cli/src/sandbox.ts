@@ -447,16 +447,24 @@ export function linkedWorktreeMetadata(workspace: string): { common: string; git
 
 const MAX_LINKED_CONFIG_BYTES = 64 * 1024;
 
-const GIT_BOOLEAN = /^(?:true|false|yes|no|on|off|\d{1,3})$/i;
-const GIT_OBJECT_FORMAT = /^sha(?:1|256)$/;
+/** The value for the configuration that a command sees, or undefined when Git does not give the extension such a value. */
+type ExtensionValue = (value: string) => string | undefined;
+const gitBoolean: ExtensionValue = (value) => {
+  if (/^(?:true|yes|on)$/i.test(value)) return "true";
+  if (/^(?:false|no|off|)$/i.test(value)) return "false";
+  const digits = /^[+-]?(\d{1,9})[kmg]?$/i.exec(value)?.[1];
+  return digits && String(Number(digits) !== 0);
+};
+const oneOf = (allowed: RegExp): ExtensionValue => (value) => (allowed.test(value) ? value : undefined);
+const gitObjectFormat = oneOf(/^sha(?:1|256)$/);
 /**
  * The repository extensions Git defines, with the values each can have. Another name or value could hold anything, so it
  * is not shown to a command. `partialclone` names a remote, as the refs that a command can read do.
  */
-const GIT_EXTENSIONS: ReadonlyMap<string, RegExp> = new Map([
-  ["noop", GIT_BOOLEAN], ["noop-v1", GIT_BOOLEAN], ["partialclone", /^[\w.-]{1,100}$/], ["preciousobjects", GIT_BOOLEAN],
-  ["worktreeconfig", GIT_BOOLEAN], ["objectformat", GIT_OBJECT_FORMAT], ["compatobjectformat", GIT_OBJECT_FORMAT],
-  ["refstorage", /^(?:files|reftable)$/], ["relativeworktrees", GIT_BOOLEAN], ["submodulepathconfig", GIT_BOOLEAN],
+const GIT_EXTENSIONS: ReadonlyMap<string, ExtensionValue> = new Map([
+  ["noop", gitBoolean], ["noop-v1", gitBoolean], ["partialclone", oneOf(/^[\w.-]{1,100}$/)], ["preciousobjects", gitBoolean],
+  ["worktreeconfig", gitBoolean], ["objectformat", gitObjectFormat], ["compatobjectformat", gitObjectFormat],
+  ["refstorage", oneOf(/^(?:files|reftable)$/)], ["relativeworktrees", gitBoolean], ["submodulepathconfig", gitBoolean],
 ]);
 
 /**
@@ -490,12 +498,10 @@ function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: s
       const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
       // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
-      if (extension !== undefined && !GIT_EXTENSIONS.get(extension.toLowerCase())?.test(value)) {
-        extensions.push("\tunknown-to-nexus = true");
-        continue;
-      }
-      if (extension) extensions.push(`\t${extension} = ${value}`);
-      else if (/^\d{1,3}$/.test(value)) version = value;
+      if (extension !== undefined) {
+        const shown = GIT_EXTENSIONS.get(extension.toLowerCase())?.(value);
+        extensions.push(shown === undefined ? "\tunknown-to-nexus = true" : `\t${extension} = ${shown}`);
+      } else if (/^\d{1,3}$/.test(value)) version = value;
       else return undefined;
     }
     lines.push(`\trepositoryformatversion = ${version}`);
