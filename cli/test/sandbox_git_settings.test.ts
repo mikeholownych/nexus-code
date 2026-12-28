@@ -2,7 +2,8 @@ import "./helpers/leak_guard.js";
 import "./helpers/throwaway_home.js";
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawnSync, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -192,7 +193,7 @@ test("settings that cannot be held read-only refuse the command and say what to 
   fs.rmSync(path.join(repo, ".git/hooks"), { recursive: true });
   fs.symlinkSync("../hooks", path.join(repo, ".git/hooks"));
   assert.match(gitSettingsLock(repo).refusal ?? "", /set core\.hooksPath to that directory instead/);
-  fs.rmSync(path.join(repo, ".git/hooks"));
+  fs.unlinkSync(path.join(repo, ".git/hooks"));
   git(repo, "config", "include.path", "../missing.gitconfig");
   assert.match(gitSettingsLock(repo).refusal ?? "", /missing\.gitconfig, which does not exist/);
   git(repo, "config", "include.path", "/outside/the/workspace");
@@ -257,7 +258,7 @@ test("links a command could repoint refuse the lock", () => {
     fs.mkdirSync(path.dirname(link), { recursive: true });
     fs.symlinkSync(path.join(base, "elsewhere"), link);
     assert.match(gitSettingsLock(repo).refusal ?? "", /is a link/, name);
-    fs.rmSync(link);
+    fs.unlinkSync(link);
   }
 });
 
@@ -566,24 +567,158 @@ test("a command cancelled while the old sandbox lists its services leaves the no
   }
 });
 
-test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+// Keep hosted diagnostics to fixed event names and numeric or boolean fields.
+// Command text, paths, RPC payloads and error messages must never be recorded.
+const lifecycleEvents = new Set([
+  "test-start", "spawn", "exit", "close", "process-error", "tree", "probe-error", "request",
+  "cleanup-start", "cleanup-end", "stdout", "marker", "signal",
+  "result", "shutdown",
+]);
+const lifecycleFields = new Set([
+  "pid", "ppid", "pgid", "id", "pending", "code", "signal",
+  "success", "unknown", "cancelled", "delivered", "bytes", "kind",
+]);
+
+function makeSandboxLifecycleTrace() {
+  const start = performance.now();
+  const events: Array<Record<string, string | number | boolean>> = [];
+  let dropped = 0;
+  return {
+    add(event: string, fields: Record<string, unknown> = {}) {
+      if (!lifecycleEvents.has(event)) return;
+      // Preserve the beginning and the most recent events, including cleanup.
+      if (events.length === 64) { events.splice(48, 1); dropped++; }
+      const entry: Record<string, string | number | boolean> = { event, elapsedMs: Math.round(performance.now() - start) };
+      for (const [key, value] of Object.entries(fields)) {
+        if (lifecycleFields.has(key) && (typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value)))) entry[key] = value;
+      }
+      events.push(entry);
+    },
+    entries: () => events.map((event) => ({ ...event })),
+    dropped: () => dropped,
+  };
+}
+
+type SandboxLifecycleTrace = ReturnType<typeof makeSandboxLifecycleTrace>;
+
+const processProbe = promisify(execFile);
+
+// Sample only descendants of this test's worker. Probes never block the
+// event loop or delay signal delivery. A racing exit can make a sample absent.
+async function traceWorkerTree(trace: SandboxLifecycleTrace, root: number | undefined) {
+  if (!root) return;
+  const queue = [{ pid: root, depth: 0 }];
+  const seen = new Set<number>();
+  while (queue.length && seen.size < 8) {
+    const { pid, depth } = queue.shift()!;
+    if (seen.has(pid)) continue;
+    seen.add(pid);
+    try {
+      const { stdout } = await processProbe("ps", ["-o", "pid=,ppid=,pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 250 });
+      const row = stdout.trim().split(/\s+/).map(Number);
+      if (row.length === 3 && row.every(Number.isFinite)) trace.add("tree", { pid: row[0], ppid: row[1], pgid: row[2] });
+      if (depth < 2) {
+        let children = "";
+        try {
+          children = (await processProbe("pgrep", ["-P", String(pid)], { encoding: "utf8", timeout: 250 })).stdout;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException & { code?: number | string }).code !== 1) trace.add("probe-error", { pid });
+        }
+        for (const child of children.trim().split(/\s+/).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0).slice(0, 8)) {
+          queue.push({ pid: child, depth: depth + 1 });
+        }
+      }
+    } catch {
+      trace.add("probe-error", { pid });
+    }
+  }
+}
+
+function observeSandboxWorker(bridge: RustCoreBridge, trace: SandboxLifecycleTrace) {
+  const target = bridge as any;
+  const seen = new WeakSet<ChildProcess>();
+  const probes: Promise<void>[] = [];
+  const sample = (pid: number | undefined) => { probes.push(traceWorkerTree(trace, pid)); };
+  trace.add("test-start", { pid: process.pid, ppid: process.ppid });
+  const pending = target.channels.primary.pending as Map<number, { toolName: string }>;
+  const set = pending.set;
+  pending.set = function (id, request) {
+    const result = set.call(this, id, request);
+    const kind = request.toolName === "run_command" ? 1 : request.toolName === "hello" ? 2 : request.toolName === "list_services" ? 3 : 0;
+    trace.add("request", { id, kind, pending: this.size });
+    return result;
+  };
+  const ensure = target.ensureRpcDaemon;
+  target.ensureRpcDaemon = function (...args: unknown[]) {
+    const child: ChildProcess | null = ensure.apply(this, args);
+    if (child && !seen.has(child)) {
+      seen.add(child);
+      const pid = child.pid;
+      trace.add("spawn", { pid });
+      sample(pid);
+      child.on("exit", (code, signal) => trace.add("exit", { pid, code, signal: signal ? os.constants.signals[signal] : 0 }));
+      child.on("close", (code, signal) => trace.add("close", { pid, code, signal: signal ? os.constants.signals[signal] : 0 }));
+      child.on("error", () => trace.add("process-error", { pid }));
+    }
+    return child;
+  };
+  const stdout = target.handleRpcStdout;
+  target.handleRpcStdout = function (channel: any, data: string) {
+    const before = [...channel.pending.keys()];
+    const result = stdout.call(this, channel, data);
+    for (const id of before) if (!channel.pending.has(id)) trace.add("stdout", { id, pid: channel.process?.pid, pending: channel.pending.size });
+    return result;
+  };
+  const cleanupChannel = target.cleanupChannel;
+  target.cleanupChannel = function (channel: any) {
+    trace.add("cleanup-start", { pid: channel.process?.pid, pending: channel.pending.size });
+    try { return cleanupChannel.call(this, channel); }
+    finally { trace.add("cleanup-end", { pid: channel.process?.pid, pending: channel.pending.size }); }
+  };
+  return { sample, finish: () => Promise.all(probes) };
+}
+
+test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async (t) => {
   const { repo } = repository();
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
   const marker = path.join(repo, "started");
+  const trace = makeSandboxLifecycleTrace();
+  const observer = observeSandboxWorker(bridge, trace);
   try {
     assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
     git(repo, "config", "user.name", "Operator");
     const running = bridge.executeTool("run_command", { command: "touch started; sleep 60" });
     for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((resolve) => setTimeout(resolve, 100));
     assert.equal(fs.existsSync(marker), true, "precondition: the command runs in the new sandbox");
-    (Reflect.get(bridge, "rpcProcess") as ChildProcess).kill("SIGKILL");
+    const worker = Reflect.get(bridge, "rpcProcess") as ChildProcess;
+    const channel = (bridge as any).channels.primary;
+    trace.add("marker", { pid: worker.pid, pending: channel.pending.size, id: [...channel.pending.keys()][0] });
+    observer.sample(worker.pid);
+    trace.add("signal", { pid: worker.pid, signal: os.constants.signals.SIGKILL, delivered: worker.kill("SIGKILL") });
     const lost = await running;
+    trace.add("result", { success: lost.success, unknown: lost.outcomeUnknown, cancelled: lost.cancelled, bytes: Buffer.byteLength(lost.output) });
     assert.equal(lost.success, false);
     assert.equal(lost.output, "", "precondition: there is no JSON result to carry the note");
     assert.match(lost.error ?? "", /ended with it: web\. Start them again/);
     const next = await bridge.executeTool("run_command", { command: "true" });
     assert.doesNotMatch(next.output + (next.error ?? ""), /Start them again/, "told once");
   } finally {
-    await bridge.shutdown();
+    let shutdownSucceeded = false;
+    try { await bridge.shutdown(); shutdownSucceeded = true; }
+    finally {
+      await observer.finish();
+      trace.add("shutdown", { success: shutdownSucceeded });
+      t.diagnostic("sandbox lifecycle " + JSON.stringify({ events: trace.entries(), dropped: trace.dropped() }));
+    }
   }
+});
+
+test("sandbox lifecycle diagnostics are bounded and exclude arbitrary text", () => {
+  const trace = makeSandboxLifecycleTrace();
+  for (let i = 0; i < 100; i++) trace.add("marker", { pid: i, secret: "fixture-private", error: "fixture-private" });
+  assert.equal(trace.entries().length, 64);
+  assert.equal(JSON.stringify(trace.entries()).includes("fixture-private"), false);
+  assert.equal(trace.entries()[0].pid, 0);
+  assert.equal(trace.entries().at(-1)?.pid, 99);
+  assert.equal(trace.dropped(), 36);
 });
