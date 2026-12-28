@@ -259,7 +259,9 @@ export async function completeEndpointManifestHandshake(
       timeoutMs: options.timeoutMs,
       fetchImpl: options.fetchImpl,
       onPromptTrust: options.callbacks?.onPromptTrust,
+      signal: options.signal,
     });
+    if (options.signal?.aborted) return CANCELLED;
     if (fetched.status === "not_found") return { status: "not_found" };
     if (fetched.status === "untrusted_tls") {
       return {
@@ -524,7 +526,7 @@ export async function refreshSavedProviderManifestInBackground(
     if (!isDeepStrictEqual(next, saved) && !saveDiscoveredProviderSettings(next, homeDir, saved)) return changed;
 
     // Update live config, client, and agent capabilities in memory immediately.
-    replaceServerSettings(config, serverSettingsOfSaved(next));
+    replaceServerSettings(config, { ...serverSettingsOfSaved(next), tlsPinnedFingerprint256: config.tlsPinnedFingerprint256 });
     target.client?.applyProviderManifest(manifest);
     target.agent?.applyProviderManifest?.(manifest);
 

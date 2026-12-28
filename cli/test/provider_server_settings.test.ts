@@ -182,6 +182,20 @@ test("a switch to another server drops the limits, timeouts, retries and pin of 
   assert.equal(agent.getRoleClient("memory")?.getModel(), "coder-7b");
 });
 
+test("a pin the operator set stays on its server through a model switch and a refresh", async (t) => {
+  const home = operatorHome(t);
+  const origin = await serve(t, (_req, res) => json(res, 200, raw({ profiles: { default: { model: "coder-32b", context_window: 131072 } } })));
+  // It is not in known_hosts.json, so nothing else would hold the certificate.
+  const pin = "ab".repeat(32);
+  const config = { ...(await connected(home, origin)), tlsPinnedFingerprint256: pin };
+  const agent = new AutonomousAgent(config);
+  t.after(() => agent.shutdown?.());
+  agent.setInferenceTarget({ provider: GATEWAY, endpoint: config.endpoint, model: "coder-7b" });
+  assert.equal(config.tlsPinnedFingerprint256, pin);
+  assert.equal((await refreshSavedProviderManifestInBackground(config, { homeDir: home, agent })).refreshed, true);
+  assert.equal(config.tlsPinnedFingerprint256, pin);
+});
+
 test("planner, coder and role clients take the gateway's settings only on the gateway", async (t) => {
   const home = operatorHome(t);
   const config = await connected(home, "http://127.0.0.1:9");
@@ -256,6 +270,15 @@ test("a refresh is dropped when the session or the saved provider changed while 
   assert.deepEqual(settings(), other);
   assert.equal(getSavedOperatorProviderSettings()?.active, GATEWAY);
 
+  // Away and back again: the manifest is about the server the session uses, whichever client asks it.
+  const returned = await refresh((config) => {
+    const { provider, endpoint } = config;
+    Object.assign(config, { provider: undefined, endpoint: other.endpoint });
+    Object.assign(config, { provider, endpoint });
+  });
+  assert.equal(returned.result.refreshed, true);
+  assert.equal(returned.config.manifestCapabilities?.contextWindow, 131072);
+
   const undisturbed = await refresh(() => {});
   assert.equal(undisturbed.result.refreshed, true);
   assert.equal(undisturbed.applied, 1);
@@ -324,6 +347,37 @@ test("an abort closes a pinned connection whose handshake has not ended", async 
   await assert.rejects(request, { name: "AbortError" });
   await closing;
   assert.deepEqual(errors.filter((error) => (error as NodeJS.ErrnoException).code !== "ECONNRESET"), []);
+});
+
+test("a cancelled setup ends the manifest request and leaves the trusted certificates alone", async (t) => {
+  const home = operatorHome(t);
+  const { key, cert, fingerprint256 } = certificate(t);
+  const requested = Promise.withResolvers<void>();
+  const closed = Promise.withResolvers<void>();
+  const port = await listen(t, https.createServer({ key, cert }, (req, res) => {
+    // It takes the request and never answers.
+    res.on("close", closed.resolve);
+    req.resume();
+    requested.resolve();
+  }));
+  const url = `https://127.0.0.1:${port}`;
+
+  const during = new AbortController();
+  const asked = await completeEndpointManifestHandshake(url, {
+    homeDir: home, env: {}, signal: during.signal, callbacks: { onPromptTrust: async () => { during.abort(); return true; } },
+  });
+  assert.equal(asked.status, "declined");
+  assert.equal(lookupKnownHostPin(url, home), undefined, "a yes that comes after the cancel trusts nothing");
+
+  saveKnownHostPin(url, fingerprint256, "Mine", home);
+  const before = fs.readFileSync(knownHostsPath(home), "utf8");
+  const abort = new AbortController();
+  const pending = completeEndpointManifestHandshake(url, { homeDir: home, env: {}, timeoutMs: 60_000, signal: abort.signal });
+  await requested.promise;
+  abort.abort();
+  assert.equal((await pending).status, "declined");
+  await closed.promise;
+  assert.equal(fs.readFileSync(knownHostsPath(home), "utf8"), before);
 });
 
 test("an endpoint whose certificate cannot be saved as trusted is not connected", async (t) => {

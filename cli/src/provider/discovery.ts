@@ -1191,6 +1191,8 @@ async function fetchManifestWithTofu(
     };
   }
 
+  options.signal?.throwIfAborted();
+
   // Re-check known_hosts.json in case another concurrent process pinned it.
   const latestPin = lookupKnownHostPin(targetUrl, options.homeDir);
   if (latestPin && latestPin.fingerprint256 !== probed.fingerprint256) {
@@ -1225,6 +1227,7 @@ async function fetchManifestWithTofu(
         prompt,
       };
     }
+    options.signal?.throwIfAborted();
     try {
       saveKnownHostPin(targetUrl, probed.fingerprint256, displayName, options.homeDir);
     } catch (err) {
@@ -1247,6 +1250,7 @@ async function fetchManifestWithTofu(
     );
     const outcome = await readManifestFromResponse(res, manifestUrl);
     if (outcome.status === "ok") {
+      options.signal?.throwIfAborted();
       // The manifest may give a better name than the certificate did.
       if (!options.displayName) saveKnownHostPin(targetUrl, probed.fingerprint256, outcome.manifest.displayName, options.homeDir);
       return { ...outcome, pinnedFingerprint256: probed.fingerprint256, newlyPinned: !latestPin };

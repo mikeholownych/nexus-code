@@ -3111,7 +3111,10 @@ export class AutonomousAgent {
     const previous = this.client;
     const hadRoleRoutes = Boolean(Object.keys(this.config.roleRoutes ?? {}).length);
     // Limits, timeouts and pins belong to a server: the target gets its own, or none.
-    const serverSettings = savedServerSettings(target.provider, target.endpoint) ?? serverSettingsFor(this.config, target.endpoint);
+    const current = serverSettingsFor(this.config, target.endpoint);
+    const saved = savedServerSettings(target.provider, target.endpoint);
+    // The saved settings hold no pin, so one that this session set for the server is kept.
+    const serverSettings = saved ? { ...saved, tlsPinnedFingerprint256: current.tlsPinnedFingerprint256 } : current;
     Object.assign(this.config, {
       provider: target.provider,
       endpoint: target.endpoint,
