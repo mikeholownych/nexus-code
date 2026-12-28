@@ -10,6 +10,7 @@ import { buildConfig } from "../src/config.js";
 import { AutonomousAgent } from "../src/agent.js";
 import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer } from "../src/sidecar.js";
+import { InteractiveRepl } from "../src/repl.js";
 import { compileSeccompFilter, seccompRulesForArchitecture } from "../src/seccomp.js";
 import { linkedWorktreeMetadata, isBwrapAvailable, wrapSandboxedCommand, quoteForShell } from "../src/sandbox.js";
 import { buildCommandEnvironment } from "../src/command_env.js";
@@ -305,4 +306,31 @@ test("a bypassed session's history stays with it when another session is opened"
   open("dangerously_bypassed");
   agent.resetConversation();
   assert.deepEqual(recorded(), Array(3).fill(undefined));
+});
+
+test("the REPL and the sidecar save each session with its own bypass history", t => {
+  const root = fixture(t);
+  t.mock.method(console, "log", () => {});
+  for (const surface of ["repl", "sidecar"] as const) {
+    const app = new ApplicationCore(buildConfig({ workspace: root }));
+    t.after(() => app.shutdown());
+    const manager = app.getSessionManager();
+    const messages = [{ role: "system" as const, content: "system" }, { role: "user" as const, content: "hello" }];
+    const [bypassed, plain] = [`${surface}-bypassed`, `${surface}-plain`];
+    manager.saveSession({ id: bypassed, workspace: root, model: "test", messages, sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
+    manager.saveSession({ id: plain, workspace: root, model: "test", messages });
+    const host: any = surface === "repl"
+      ? new InteractiveRepl(app, "review")
+      : new SidecarServer({ app, mode: "review", write: () => {}, historyFile: path.join(root, "history") });
+    const open = (id: string) => (surface === "repl" ? host.restoreSavedSession(manager.loadSession(id)) : host.resumeSession(id));
+    const save = () => (surface === "repl" ? host.saveCurrentSession("saved") : host.saveSession("saved"));
+    for (const [id, expected] of [[bypassed, "dangerously_bypassed"], [plain, undefined], [bypassed, "dangerously_bypassed"]] as const) {
+      open(id);
+      save();
+      assert.deepEqual([manager.loadSession(id)?.title, manager.loadSession(id)?.sandbox_mode], ["saved", expected], `${id} before a checkpoint`);
+      app.getAgent().checkpointDurableState();
+      save();
+      assert.equal(manager.loadSession(id)?.sandbox_mode, expected, `${id} after a checkpoint`);
+    }
+  }
 });
