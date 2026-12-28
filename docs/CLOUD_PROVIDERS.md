@@ -44,9 +44,10 @@ at most half a second: first a gateway that announces itself on the local networ
 llama.cpp on port 8080 and Ollama on port 11434 of this computer. A provider or endpoint set in the environment, for
 example with `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, turns both searches off. A saved provider, or `NEXUS_NO_AUTODETECT=1`,
 turns off only the one at the first start: `nexus connect` still looks, and asks before it changes the saved provider.
-The half second is for that search alone. Reading the description of a gateway that was found can take up to three seconds
-more, and when no gateway was set up, the first start also asks the usual local servers, LM Studio on port 1234 and vLLM
-on port 8000 among them, for a quarter of a second.
+The half second is for that search alone. Each request for the description of a gateway that was found may take three
+seconds more. A self-signed certificate means two such requests: Nexus reads the certificate, for at most a second and a
+half, and asks you about it in between. When no gateway was set up, the first start also asks the usual local servers, LM
+Studio on port 1234 and vLLM on port 8000 among them, for a quarter of a second.
 
 - **You are asked first.** Any device on a network can announce itself, so a server that was found is used only after a
   yes. The question names the server, its address and its model, and says so when the connection is not encrypted. At the first
