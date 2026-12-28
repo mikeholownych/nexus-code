@@ -2,7 +2,8 @@
 # Tools the test suite needs on a Linux CI job. A test that lacks one skips, so a missing tool fails here instead,
 # and NEXUS_LSP_REQUIRE turns an unusable language server into a test failure.
 # zsh, fish and python3-pytest come from the job's apt step. Everything else is pinned (as in lsp-real-servers.yml)
-# and installed under RUNNER_TEMP, so a persistent runner is left as it was.
+# and installed under RUNNER_TEMP, except the Rust component, which goes to the rustup home in use. Go and npm keep
+# their caches where they are configured to.
 set -euo pipefail
 
 prefix="${RUNNER_TEMP:?}/test-tools"
