@@ -576,7 +576,7 @@ const lifecycleEvents = new Set([
 ]);
 const lifecycleFields = new Set([
   "pid", "ppid", "pgid", "id", "pending", "code", "signal",
-  "success", "unknown", "cancelled", "delivered", "bytes", "kind",
+  "success", "unknown", "cancelled", "delivered", "bytes", "kind", "role",
 ]);
 
 function makeSandboxLifecycleTrace() {
@@ -603,6 +603,17 @@ type SandboxLifecycleTrace = ReturnType<typeof makeSandboxLifecycleTrace>;
 
 const processProbe = promisify(execFile);
 
+// Only these numeric categories enter diagnostics. Never publish executable paths.
+function sandboxProcessRole(command: string): number {
+  switch (path.basename(command.trim())) {
+    case "sandbox-exec": return 1;
+    case "sh": case "bash": return 2;
+    case "harness-core": return 3;
+    case "sleep": return 4;
+    default: return 0;
+  }
+}
+
 // Sample only descendants of this test's worker. Probes never block the
 // event loop or delay signal delivery. A racing exit can make a sample absent.
 async function traceWorkerTree(trace: SandboxLifecycleTrace, root: number | undefined) {
@@ -614,9 +625,9 @@ async function traceWorkerTree(trace: SandboxLifecycleTrace, root: number | unde
     if (seen.has(pid)) continue;
     seen.add(pid);
     try {
-      const { stdout } = await processProbe("ps", ["-o", "pid=,ppid=,pgid=", "-p", String(pid)], { encoding: "utf8", timeout: 250 });
-      const row = stdout.trim().split(/\s+/).map(Number);
-      if (row.length === 3 && row.every(Number.isFinite)) trace.add("tree", { pid: row[0], ppid: row[1], pgid: row[2] });
+      const { stdout } = await processProbe("ps", ["-o", "pid=,ppid=,pgid=,comm=", "-p", String(pid)], { encoding: "utf8", timeout: 250 });
+      const match = stdout.trim().match(/^(\d+)\s+(\d+)\s+(\d+)\s+(.+)$/);
+      if (match) trace.add("tree", { pid: Number(match[1]), ppid: Number(match[2]), pgid: Number(match[3]), role: sandboxProcessRole(match[4]) });
       if (depth < 2) {
         let children = "";
         try {
@@ -721,4 +732,12 @@ test("sandbox lifecycle diagnostics are bounded and exclude arbitrary text", () 
   assert.equal(trace.entries()[0].pid, 0);
   assert.equal(trace.entries().at(-1)?.pid, 99);
   assert.equal(trace.dropped(), 36);
+});
+
+test("sandbox process roles expose only known executable categories", () => {
+  assert.equal(sandboxProcessRole("/usr/bin/sandbox-exec"), 1);
+  assert.equal(sandboxProcessRole("/fixture/bin/sh"), 2);
+  assert.equal(sandboxProcessRole("/fixture/bin/harness-core"), 3);
+  assert.equal(sandboxProcessRole("/fixture/bin/sleep"), 4);
+  assert.equal(sandboxProcessRole("/private/fixture/unknown"), 0);
 });
