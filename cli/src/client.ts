@@ -1179,8 +1179,9 @@ export class LocalLlmClient {
   /**
    * Checks made before a content-bearing request leaves: model and credential present (provider connections), and the
    * shared cloud spending limits. Shows the disclosure notice the first time a cloud origin is used in this process.
+   * Without `payloadChars` the request is no inference (a token count): it has no receipt, so it reserves no spending.
    */
-  private preflight(url: string, requestId: string, payloadChars: number): void {
+  private preflight(url: string, requestId: string, payloadChars?: number): void {
     if (this.conn.providerId) {
       if (!this.model) {
         throw new InferenceError("configuration_error", "client", `Provider '${this.conn.providerId}' needs an explicit model: pass --model or set NEXUS_MODEL.`, { requestId, failoverEligible: false });
@@ -1197,7 +1198,7 @@ export class LocalLlmClient {
     }
     if (this.disclosureOf(url) !== "cloud") return;
     // Spending limits cover provider connections, whose requests are recorded; the legacy endpoint path has no receipts.
-    if (this.conn.providerId) {
+    if (this.conn.providerId && payloadChars !== undefined) {
       const scope = this.scope.getStore();
       // An accepted earlier send (an empty stream) stays committed beside this send's estimate.
       const earlier: EarlierSend | undefined = scope?.earlierUsage
@@ -2083,7 +2084,7 @@ export class LocalLlmClient {
     let body: any;
     try {
       await this.prepareCredential(ep, requestId);
-      this.preflight(ep, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
+      this.preflight(ep, requestId);
       body = this.outboundChatBody(ep, requestId, messages, tools).payload;
     } catch (err: any) {
       throw new TokenCountError("denied", boundedProviderText(String(err?.message ?? err)).slice(0, 200));

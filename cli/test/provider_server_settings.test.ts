@@ -24,6 +24,7 @@ import { connectLocalEndpoint } from "../src/provider_connect.js";
 import { providerDefinition } from "../src/providers.js";
 import { SidecarServer } from "../src/sidecar.js";
 import type { HarnessConfig } from "../src/types.js";
+import { UsageLedger } from "../src/usage.js";
 
 const GATEWAY = "homelab-ai-gateway";
 const SETTINGS = ["LOCAL_LLM_ENDPOINT", "LOCAL_LLM_MODEL", "NEXUS_BASE_URL", "OPENAI_BASE_URL", "NEXUS_PROVIDER", "NEXUS_MODEL", "NEXUS_LOCAL_ORIGINS", "NEXUS_HOMELAB_AI_GATEWAY_BASE_URL"];
@@ -316,6 +317,21 @@ test("a discovered gateway counts requests only when its manifest advertises it"
   assert.deepEqual(asked, ["/v1/tokenize"]);
   await assert.rejects(count(await connected(home, origin, { tokenize_endpoint: false })), { kind: "unsupported" });
   assert.equal(asked.length, 1);
+});
+
+test("counting tokens takes no place in the spending limit", async (t) => {
+  const home = operatorHome(t);
+  const origin = await serve(t, (req, res) => json(res, 200, req.url === "/v1/tokenize"
+    ? { prompt_tokens: 42, source: "exact" }
+    : { choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 1 } }));
+  UsageLedger.resetGlobal();
+  t.after(() => UsageLedger.resetGlobal());
+  UsageLedger.global().limits = { maxRequests: 1 };
+  const client = new LocalLlmClient(await connected(home, origin));
+  const messages = [{ role: "user" as const, content: "hello" }];
+  for (const id of ["count-1", "count-2"]) assert.equal((await client.countRequestTokens(messages, [], id)).promptTokens, 42);
+  assert.equal((await client.chatCompletion(messages, [])).content, "ok");
+  await assert.rejects(client.chatCompletion(messages, []), { kind: "policy_denied" });
 });
 
 test("another request body in the same turn has its own idempotency key, and a repeated body keeps its key", async (t) => {
