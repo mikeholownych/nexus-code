@@ -944,7 +944,7 @@
     "id": "C41",
     "critical": true,
     "file": "cli/test/helpers/ec1_consumer_conformance.ts",
-    "before": "requireSynchronous(session);",
+    "before": "requireSynchronous(session, closeUnexpectedSession);",
     "after": "void session;",
     "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
     "cwd": "cli",
@@ -952,5 +952,18 @@
     "name": "NXE-C41",
     "marker": "NXE-C41",
     "description": "Use an asynchronous opening as a synchronous session"
+  },
+  {
+    "id": "C42",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "return (opened as { close: () => unknown }).close();",
+    "after": "return undefined;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C42",
+    "marker": "NXE-C42",
+    "description": "Leave a late asynchronous session unclosed"
   }
 ]

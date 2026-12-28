@@ -34,12 +34,17 @@ type Adapters = {
 class Unsupported extends Error {}
 class AsyncCleanupUnsupported extends Unsupported {}
 class AsyncResponseUnsupported extends Unsupported {}
-function requireSynchronous(value: unknown): void {
+function requireSynchronous(value: unknown, onLateValue?: (value: unknown) => unknown): void {
   if (value !== null && (typeof value === "object" || typeof value === "function") &&
       typeof (value as { then?: unknown }).then === "function") {
-    void Promise.resolve(value).catch(error => bundleFailure(error));
+    void Promise.resolve(value).then(onLateValue).catch(error => bundleFailure(error));
     throw new AsyncResponseUnsupported();
   }
+}
+function closeUnexpectedSession(opened: unknown): unknown {
+  if (opened !== null && typeof opened === "object" && typeof (opened as { close?: unknown }).close === "function")
+    return (opened as { close: () => unknown }).close();
+  return undefined;
 }
 const hash = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
 const record = (v: unknown): v is RecordValue =>
@@ -226,7 +231,7 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
     const scenarios = prepareConsumerBundle(bundle, adapters);
     for (const s of scenarios as RecordValue[]) {
       const session = adapters.openScenario(s.id as string, structuredClone(s.initialState), structuredClone(s.fault));
-      requireSynchronous(session);
+      requireSynchronous(session, closeUnexpectedSession);
       let failure: unknown;
       let failed = false;
       try {

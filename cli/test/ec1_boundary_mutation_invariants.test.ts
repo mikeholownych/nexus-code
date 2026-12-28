@@ -201,9 +201,23 @@ test("NXE-C40", () => {
   assert.equal(result.reason, "async_response_unsupported");
 });
 
-test("NXE-C41", async () => {
-  const result = cleanupResult(() => {}, true, () => Promise.reject(Error("open failed")));
+test("NXE-C41", () => {
+  const result = cleanupResult(() => {}, true, () => Promise.resolve({}));
   assert.equal(result.status, "BLOCKED", "NXE-C41");
   assert.equal(result.reason, "async_response_unsupported");
+});
+
+test("EC1 observes a rejected asynchronous session opening", async () => {
+  const result = cleanupResult(() => {}, true, () => Promise.reject(Error("open failed")));
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.reason, "async_response_unsupported");
   await new Promise(resolve => setImmediate(resolve));
+});
+
+test("NXE-C42", async () => {
+  let closes = 0;
+  const result = cleanupResult(() => {}, true, () => Promise.resolve({ close: () => { closes++; } }));
+  assert.equal(result.status, "BLOCKED");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closes, 1, "NXE-C42");
 });
