@@ -432,6 +432,7 @@ export function goalManifestDigest(record: GoalRecord, intentId: string, ledger:
     c.repoId, c.worktreeRoot, c.branch, c.head, c.tree, c.materialHash, c.candidateId, c.scopeRevision,
     record.lastCheck?.evidenceDigests ?? [], record.review.state, record.review.verdictDigest,
     ...(record.lastCheck?.rules ? [record.lastCheck.rules] : []),
+    ...(record.lastCheck?.dangerousBypass ? ["dangerously_bypassed"] : []),
   ]));
 }
 
@@ -505,9 +506,10 @@ export function finalizeVerifiedGoal(
   workspace: string,
   runtime: GoalRuntime,
   now: () => number = Date.now,
+  dangerousBypass = false,
 ): { sealed: boolean; reason?: string } {
   try {
-    const result = withHunkGoalSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now));
+    const result = withHunkGoalSealGuard(workspace, () => finalizeVerifiedGoalUnderGuard(store, goalId, workspace, runtime, now, dangerousBypass));
     if (result.sealed) runtime.publish();
     return result;
   } catch (error) {
@@ -516,7 +518,7 @@ export function finalizeVerifiedGoal(
 }
 
 function finalizeVerifiedGoalUnderGuard(
-  store: OperationStore, goalId: string, workspace: string, runtime: GoalRuntime, now: () => number,
+  store: OperationStore, goalId: string, workspace: string, runtime: GoalRuntime, now: () => number, dangerousBypass: boolean,
 ): { sealed: boolean; reason?: string } {
   const record = runtime.record;
   if (record.status !== "ACTIVE" || !["EVALUATE", "SEAL"].includes(record.phase)) return { sealed: false, reason: `journal is ${record.status}/${record.phase}` };
@@ -547,7 +549,7 @@ function finalizeVerifiedGoalUnderGuard(
   // A crash can leave a saved intent without its receipt. The manifest and candidate were checked again above, so the
   // missing receipt is published under the same guard.
   const receiptDigest = (record.seal ? goalReceiptDigest(workspace, verifier, expected) : undefined)
-    ?? recordGoalReceiptUnderSealGuard(workspace, verifier, expected, operatorConfigHome(), rules, goalProofEvidence(record, manifestDigest));
+    ?? recordGoalReceiptUnderSealGuard(workspace, verifier, expected, operatorConfigHome(), rules, goalProofEvidence(record, manifestDigest), dangerousBypass || record.lastCheck?.dangerousBypass === true);
   if (!receiptDigest) return { sealed: false, reason: "GOAL_RECEIPT_UNAVAILABLE" };
   const committed = reduceGoalEvent(prepared.record, {
     type: "commit_seal",
@@ -896,6 +898,7 @@ class GoalWiringExecutor implements WorkUnitExecutor {
       ...(outcome === "PASSED" && rules.requiresProof ? {
         rules: ruleReceiptBinding(rules, ruleChecks.map((check) => ({ checkId: check.checkId, outputSha256: check.evidenceSha256 }))), ruleChecks,
       } : {}),
+      ...(this.options.config.dangerouslyBypassApprovalsAndSandbox ? { dangerousBypass: true as const } : {}),
     });
     this.runtime.recordActiveTime((this.options.now ?? Date.now)() - started);
     if (!recorded.accepted) return failedResult(unit.title, `GOAL1 journal refused check evidence: ${recorded.reason ?? "unknown"}`);

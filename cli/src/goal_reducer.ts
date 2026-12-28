@@ -194,6 +194,8 @@ export interface GoalCheckRecord {
   rules?: string;
   /** Each check a rule required, so the seal's proof can list it; `rules` signs the same identities, commands and digests. */
   ruleChecks?: GoalRuleCheck[];
+  /** The checks ran without the sandbox and approvals. The receipt says so, whatever a later launch is started with. */
+  dangerousBypass?: true;
 }
 
 export interface GoalRuleCheck { checkId: string; command: string; evidenceSha256: string }
@@ -297,7 +299,7 @@ export type GoalEvent =
   | { type: "reserve_inference"; driverGeneration: number; requestId: string; tokens: number }
   | { type: "reconcile_inference"; driverGeneration: number; requestId: string; usage: { kind: "reported" | "estimated"; tokens: number } | { kind: "unknown" } }
   | { type: "record_active_time"; driverGeneration: number; deltaMs: number }
-  | { type: "record_check_result"; driverGeneration: number; planDigest: string; candidateId: string; outcome: "PASSED" | "FAILED" | "INCOMPLETE"; evidenceDigests: readonly string[]; failureKind?: string | null; rules?: string; ruleChecks?: readonly GoalRuleCheck[] }
+  | { type: "record_check_result"; driverGeneration: number; planDigest: string; candidateId: string; outcome: "PASSED" | "FAILED" | "INCOMPLETE"; evidenceDigests: readonly string[]; failureKind?: string | null; rules?: string; ruleChecks?: readonly GoalRuleCheck[]; dangerousBypass?: true }
   | { type: "record_review"; driverGeneration: number; candidateId: string; verdict: "PASS" | "FAIL" | "INSUFFICIENT"; digest: string; decisionId?: string }
   | { type: "request_retry"; driverGeneration: number }
   | { type: "rebaseline"; driverGeneration: number }
@@ -890,13 +892,14 @@ export function validateGoalRecord(value: unknown): GoalRecordValidation {
   }
   const lastCheck = value["lastCheck"];
   if (lastCheck !== null) {
-    if (!plainObject(lastCheck) || Object.keys(lastCheck).some((k) => !["planDigest", "candidateId", "outcome", "evidenceDigests", "failureKind", "revision", "rules", "ruleChecks"].includes(k))) return bad("lastCheck", "lastCheck shape is invalid");
+    if (!plainObject(lastCheck) || Object.keys(lastCheck).some((k) => !["planDigest", "candidateId", "outcome", "evidenceDigests", "failureKind", "revision", "rules", "ruleChecks", "dangerousBypass"].includes(k))) return bad("lastCheck", "lastCheck shape is invalid");
     if (!isSha(lastCheck["planDigest"]) || !isId(lastCheck["candidateId"]) || !["PASSED", "FAILED", "INCOMPLETE", "NOT_RUN"].includes(lastCheck["outcome"] as string) || !isCount(lastCheck["revision"])) return bad("lastCheck", "lastCheck fields are invalid");
     if (!Array.isArray(lastCheck["evidenceDigests"]) || lastCheck["evidenceDigests"].length > MAX_EVIDENCE_DIGESTS || !lastCheck["evidenceDigests"].every(isSha)) return bad("lastCheck.evidenceDigests", "evidence digests are invalid");
     if (lastCheck["failureKind"] !== null && (typeof lastCheck["failureKind"] !== "string" || !lastCheck["failureKind"] || lastCheck["failureKind"].length > 64 || !isText(lastCheck["failureKind"]))) return bad("lastCheck.failureKind", "failure kind is invalid");
     if (lastCheck["planDigest"] !== contract.planDigest) return bad("lastCheck.planDigest", "last check plan digest disagrees with the contract");
     if (lastCheck["rules"] !== undefined && (lastCheck["outcome"] !== "PASSED" || !isRuleReceiptBinding(lastCheck["rules"]))) return bad("lastCheck.rules", "rules proof is invalid");
     if (lastCheck["ruleChecks"] !== undefined && (lastCheck["rules"] === undefined || !isRuleChecks(lastCheck["ruleChecks"]))) return bad("lastCheck.ruleChecks", "rule check evidence is invalid");
+    if (lastCheck["dangerousBypass"] !== undefined && lastCheck["dangerousBypass"] !== true) return bad("lastCheck.dangerousBypass", "bypass marker is invalid");
     if (lastCheck["outcome"] === "NOT_RUN") return bad("lastCheck.outcome", "NOT_RUN cannot be the last settled check result");
     if (lastCheck["outcome"] === "PASSED") {
       if ((lastCheck["evidenceDigests"] as string[]).length < 1 || lastCheck["failureKind"] !== null) return bad("lastCheck", "passing check needs evidence and no failure kind");
@@ -1081,7 +1084,8 @@ function validateEventShape(event: unknown): event is GoalEvent {
         && (event["outcome"] === "PASSED" || event["outcome"] === "FAILED" || event["outcome"] === "INCOMPLETE")
         && Array.isArray(event["evidenceDigests"]) && event["evidenceDigests"].length <= MAX_EVIDENCE_DIGESTS && event["evidenceDigests"].every(isSha)
         && (event["failureKind"] === undefined || event["failureKind"] === null || (typeof event["failureKind"] === "string" && event["failureKind"].trim().length > 0 && event["failureKind"].length <= 64 && isText(event["failureKind"])))
-        && Object.keys(event).every((k) => ["type", "driverGeneration", "planDigest", "candidateId", "outcome", "evidenceDigests", "failureKind", "rules", "ruleChecks"].includes(k))
+        && Object.keys(event).every((k) => ["type", "driverGeneration", "planDigest", "candidateId", "outcome", "evidenceDigests", "failureKind", "rules", "ruleChecks", "dangerousBypass"].includes(k))
+        && (event["dangerousBypass"] === undefined || event["dangerousBypass"] === true)
         && (event["rules"] === undefined || (event["outcome"] === "PASSED" && isRuleReceiptBinding(event["rules"])))
         && (event["ruleChecks"] === undefined || (event["rules"] !== undefined && isRuleChecks(event["ruleChecks"])));
     case "record_review":
@@ -1268,6 +1272,7 @@ export function reduceGoalEvent(record: GoalRecord, event: GoalEvent): GoalReduc
         revision: record.revision + 1,
         ...(event.rules ? { rules: event.rules } : {}),
         ...(event.ruleChecks ? { ruleChecks: event.ruleChecks.map((check) => ({ ...check })) } : {}),
+        ...(event.dangerousBypass ? { dangerousBypass: true as const } : {}),
       };
       next.review = event.outcome === "PASSED"
         ? { state: record.contract.review.independentRequired ? "PENDING" : "NOT_REQUIRED", candidateId: event.candidateId, verdictDigest: null, decisionId: null, revision: record.revision + 1 }

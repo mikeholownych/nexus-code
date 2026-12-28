@@ -20,6 +20,7 @@ import { verificationMaterialDigest } from "../src/core/operation_verification_m
 import { TeamOrchestrator } from "../src/team.js";
 import { setWorkspaceTrusted } from "../src/workspace_trust.js";
 import { createLedger } from "../src/core/objective.js";
+import { readRegistry, updateRegistry } from "../src/worktrunk/registry.js";
 import { authenticatedProof } from "../src/worktrunk/verification.js";
 import { admitVerifiedGoal, captureGoalSnapshot, currentGoalReceipt } from "../src/goal_runtime.js";
 import {
@@ -921,6 +922,31 @@ test("GOAL1 live wiring: a failed atomic seal write leaves requirements unpromot
     assert.equal(recovered.status, "COMPLETE", recovered.reason);
     assert.equal(recovered.journal?.seal?.intentId, persistedJournal?.seal?.intentId);
     assert.deepEqual(calls, priorCalls, "recovery authenticates the existing receipt without redispatch");
+  } finally {
+    f.store.saveGoalSeal = original;
+    f.cleanup();
+  }
+});
+
+test("GOAL1 live wiring: a receipt published after a restart still says that the checks ran without the sandbox", async () => {
+  const f = wiringFixture();
+  const { executor } = wiringExecutor(f.workspace);
+  const original = f.store.saveGoalSeal.bind(f.store);
+  const options = orchestratorOptions(f, executor, async () => commandResult(nodeReport(1), 0));
+  const commonDir = path.resolve(f.workspace, execFileSync("git", ["rev-parse", "--git-common-dir"], { cwd: f.workspace, encoding: "utf8" }).trim());
+  try {
+    f.store.saveGoalSeal = () => { throw new Error("simulated crash before the seal"); };
+    const first = await new GoalOrchestrator({ ...f.config, dangerouslyBypassApprovalsAndSandbox: true }, options).start("Checks run on the host", {
+      verify: ["npm test"], checkTimeoutMs: 120_000, checkTimeoutExplicit: true,
+    });
+    assert.equal(first.journal?.phase, "SEAL");
+    assert.equal(first.journal?.lastCheck?.dangerousBypass, true);
+    updateRegistry(commonDir, (registry) => { registry.verifications = []; }); // the crash came before the receipt
+    f.store.saveGoalSeal = original;
+    const recovered = await new GoalOrchestrator(f.config, options).resume(first.id);
+    assert.equal(recovered.status, "COMPLETE", recovered.reason);
+    const receipts = readRegistry(commonDir).registry.verifications ?? [];
+    assert.deepEqual(receipts.map((receipt) => [receipt.sandbox_mode, receipt.approvals_bypassed]), [["dangerously_bypassed", true]]);
   } finally {
     f.store.saveGoalSeal = original;
     f.cleanup();

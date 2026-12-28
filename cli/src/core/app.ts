@@ -288,6 +288,7 @@ export class ApplicationCore extends EventEmitter {
       updatedAt: new Date().toISOString(),
       workspace: this.config.workspace,
       model: this.config.model,
+      ...this.agent.bypassMarker(durableState),
       endpoint: persistableEndpoint(this.config.endpoint),
       status: lifecycleStatusForTurn(finalTurn),
       lastTurn: finalTurn,

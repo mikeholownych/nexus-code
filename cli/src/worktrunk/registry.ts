@@ -31,6 +31,8 @@ export interface VerificationRecord {
   tree: string;
   verifier: string;
   recordedAt: string;
+  sandbox_mode?: "dangerously_bypassed";
+  approvals_bypassed?: boolean;
   /** The Markdown rules inventory and passing rule checks this receipt covers (rules/check_plan.ts); absent when no rule required a check. */
   rules?: string;
   /** Digest of the composite proof (core/composite_proof.ts), stored beside the registry. Absent on receipts from before it existed. */
@@ -74,6 +76,11 @@ function parseRecords<T extends object>(value: unknown, keys: readonly string[],
     for (const key of Object.keys(record)) if (!allowed.has(key)) throw new Error(`unexpected ${name} field '${key}'`);
     for (const key of [...keys, ...optional]) {
       if (optional.includes(key) && record[key] === undefined) continue;
+      if (key === "approvals_bypassed") {
+        if (record[key] !== true) throw new Error("invalid approvals_bypassed");
+        continue;
+      }
+      if (key === "sandbox_mode" && record[key] !== "dangerously_bypassed") throw new Error("invalid sandbox_mode");
       const maxLen = key === "branch" ? MAX_BRANCH_LENGTH : MAX_FIELD_LENGTH;
       if (typeof record[key] !== "string" || !(record[key] as string) || (record[key] as string).length > maxLen) {
         throw new Error(`${name}.${key} must be a short non-empty string`);
@@ -114,7 +121,7 @@ function parseRegistry(text: string): Registry {
     }
     return entry as unknown as RegistryEntry;
   });
-  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac", "rules", "proof"]);
+  const verifications = parseRecords<VerificationRecord>(root.verifications, ["branch", "head", "tree", "verifier", "recordedAt"], "verifications", ["mac", "rules", "proof", "sandbox_mode", "approvals_bypassed"]);
   const waivers = parseRecords<WaiverRecord>(root.waivers, ["branch", "head", "reason", "recordedAt"], "waivers");
   return {
     version: 1, ...(root.previous !== undefined ? { previous: root.previous as string } : {}), worktrees,

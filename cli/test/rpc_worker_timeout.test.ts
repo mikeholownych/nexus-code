@@ -1,4 +1,5 @@
 import "./helpers/leak_guard.js";
+import "./helpers/throwaway_home.js";
 import { after, before, test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -161,6 +162,101 @@ test("an unanswered RPC retires its worker and does not leave pending calls behi
     assert.equal(fs.readFileSync(starts, "utf8").trim().split("\n").length, 2);
   } finally {
     bridge.shutdown();
+  }
+});
+
+test("changed Git settings do not start a second worker beside one that is shutting down", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  // Retired before the next request, and while it is asked for its services.
+  for (const when of ["before", "during"]) {
+    const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+    const channel = (bridge as any).channels.primary;
+    try {
+      await bridge.ensureHandshake(channel);
+      const worker = channel.process;
+      const retire = () => (bridge as any).retireRpcWorker(channel, worker, "timed out");
+      channel.gitSettings = "settings that changed since";
+      if (when === "before") retire();
+      const request = (bridge as any).executeViaRpc("run_command", { command: "true" });
+      if (when === "during") {
+        while (channel.pending.size === 0) await new Promise((resolve) => setImmediate(resolve));
+        retire();
+      }
+      const refused = await request;
+      assert.equal(refused.success, false);
+      assert.match(refused.error, /not started.*shutting down/);
+      assert.equal(channel.process, worker, when);
+    } finally {
+      await bridge.shutdown();
+    }
+  }
+});
+
+test("a request that arrives while the worker is replaced waits, even when the settings are as before again", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const slow = path.join(root, "slow-worker");
+  fs.writeFileSync(slow, `#!/usr/bin/env node
+require("node:readline").createInterface({ input: process.stdin }).on("line", line => {
+  const { id, method } = JSON.parse(line);
+  const result = method === "hello" ? { version: ${JSON.stringify(getBuildIdentity().version)}, protocol: ${CORE_PROTOCOL_VERSION}, files_only: false }
+    : method === "list_services" ? [] : "ok";
+  setTimeout(() => console.log(JSON.stringify({ id, result })), { hello: 0, list_services: 200 }[method] ?? 600);
+});
+`, { mode: 0o755 });
+  const bridge = new RustCoreBridge(workspace, "bash", slow, false, false, false);
+  const channel = (bridge as any).channels.primary;
+  try {
+    await bridge.ensureHandshake(channel);
+    const settings = channel.gitSettings;
+    channel.gitSettings = "settings that changed since";
+    const first = (bridge as any).executeViaRpc("run_command", { command: "true" });
+    channel.gitSettings = settings;
+    const second = (bridge as any).executeViaRpc("run_command", { command: "true" });
+    for (const result of await Promise.all([first, second])) assert.equal(result.success, true, result.error);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("a cancelled turn stops waiting for the replacement and leaves it to the other requests", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const channel = (bridge as any).channels.primary;
+  let finish!: () => void;
+  const replacing = new Promise<void>((resolve) => { finish = resolve; });
+  const launch = Reflect.get(bridge, "ensureRpcDaemon") as (...args: unknown[]) => unknown;
+  let launches = 0;
+  Object.defineProperty(bridge, "ensureRpcDaemon", { value: (...args: unknown[]) => { launches++; return launch.apply(bridge, args); } });
+  try {
+    channel.replacing = replacing;
+    const controller = new AbortController();
+    bridge.setTurnSignal(controller.signal);
+    const waiting = (bridge as any).executeViaRpc("run_command", { command: "true" });
+    controller.abort();
+    const result = await waiting;
+    assert.equal(result.cancelled, true);
+    assert.match(result.error, /not started: the turn was cancelled/);
+    assert.equal(launches, 0, "a cancelled request starts no worker");
+    assert.equal(channel.replacing, replacing, "the shared replacement goes on");
+  } finally {
+    finish();
+    await bridge.shutdown();
+  }
+});
+
+test("a worker that does not list its services in time is reported as such", { skip: process.platform === "win32", timeout: 15_000 }, async () => {
+  const bridge = new RustCoreBridge(workspace, "bash", fakeCore, false, false, false);
+  const channel = (bridge as any).channels.primary;
+  try {
+    await bridge.ensureHandshake(channel);
+    channel.gitSettings = "settings that changed since";
+    const request = (bridge as any).executeViaRpc("run_command", { command: "true" });
+    while (channel.pending.size === 0) await new Promise((resolve) => setImmediate(resolve));
+    (bridge as any).retireRpcWorker(channel, channel.process, "timed out");
+    await request;
+    const notes = Reflect.get(bridge, "sandboxNotes") as string[];
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /did not answer.*services started in it ended/);
+    assert.doesNotMatch(notes[0], /started again/);
+  } finally {
+    await bridge.shutdown();
   }
 });
 

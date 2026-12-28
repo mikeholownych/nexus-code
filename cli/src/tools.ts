@@ -1,8 +1,7 @@
-import { gitSettingsIdentity } from "./core/git_settings_lock.js";
 import { randomUUID } from "node:crypto";
 import { realpathAllowingMissing } from "./core/socket_files.js";
 import { isPathWithin } from "./path_within.js";
-import { sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
+import { sandboxGitIdentity, sandboxWorkerEngines, wrapSandboxedWorker, type SandboxedCommandResult, type SandboxCommandDependencies, type SandboxMode } from "./sandbox.js";
 import { hasChildMemoryContext } from "./core/child_memory.js";
 import { spawn, ChildProcess } from "node:child_process";
 import * as path from "node:path";
@@ -840,8 +839,10 @@ interface WorkerChannel {
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
-  /** The Git settings the running sandboxed worker holds read-only (gitSettingsIdentity). */
+  /** The Git settings the running sandboxed worker holds read-only (sandboxGitIdentity). */
   gitSettings?: string;
+  /** The worker is being replaced because the Git settings changed; every request that needs the new one waits for it. */
+  replacing?: Promise<void>;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
@@ -889,20 +890,30 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
   }
 }
 
-/** A command's result, with the reason added when the sandbox's Git settings lock refused a change: Git reports it as a busy device. */
-function withGitSettingsNote(result: ExecutionResult): ExecutionResult {
-  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
-  if (!refused.test(result.output || "")) return result;
+/**
+ * A command's result with what the sandbox has to say about it: `notes` (emptied once told), and the reason when its Git
+ * settings lock refused a change, which Git reports as a busy device. The notes belong to this command, so they are told
+ * with it whatever its outcome: one whose worker was lost or timed out has no JSON result to carry them.
+ */
+function withSandboxNote(result: ExecutionResult, notes: string[]): ExecutionResult {
+  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks|commondir)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
+  if (notes.length === 0 && !refused.test(result.output || "")) return result;
+  let command: Record<string, unknown> | undefined;
   try {
     const parsed = JSON.parse(result.output);
-    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
-    // Standard output can quote such a message (a log, a search result), so it counts only when the command failed.
-    if (!refused.test(String(parsed.stderr ?? "")) && (parsed.exit_code === 0 || !refused.test(String(parsed.stdout ?? "")))) return result;
-    parsed.sandbox_note = "Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.";
-    return { ...result, output: JSON.stringify(parsed) };
-  } catch {
-    return result; // not a command's JSON result
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) command = parsed;
+  } catch (error) {
+    if (!(error instanceof SyntaxError)) throw error;
   }
+  const told = notes.splice(0);
+  // A command can quote such a message (a log, a search result), so it counts only when the command failed.
+  if (command && command.exit_code !== 0 && [command.stderr, command.stdout].some((text) => refused.test(String(text ?? "")))) told.push("Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name, and .git/commondir stays as Nexus made it. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.");
+  if (told.length === 0) return result;
+  const note = told.join(" ");
+  const noted = command ? { ...result, output: JSON.stringify({ ...command, sandbox_note: note }) } : result;
+  // The model is shown the error of a failed call, and the output of any other.
+  if (!result.success) return { ...noted, error: `${result.error || "Unknown error"}\n${note}` };
+  return command ? noted : { ...result, output: `${note}\n${result.output}` };
 }
 
 /** Requests about processes the current worker started: a new worker could not answer them. */
@@ -1161,7 +1172,7 @@ export class RustCoreBridge {
       return channel.process;
     }
 
-    const gitSettings = this.workerSandboxMode() === "off" ? undefined : gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
+    const gitSettings = this.workerSandboxMode() === "off" ? undefined : sandboxGitIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
     const launch = this.workerLaunch(["rpc"], this.roleOf(channel));
     if ("refused" in launch) {
       // Containment was requested and cannot be provided: do not start the worker outside the box. The caller reports it.
@@ -1350,6 +1361,9 @@ export class RustCoreBridge {
     }
   }
 
+  /** What to tell the model with its next command result about the sandbox. */
+  private readonly sandboxNotes: string[] = [];
+
   private lsp?: import("./lsp.js").LspBridgeManager;
 
   /** One language-server manager per bridge, so diagnostics and open documents persist across tool calls. */
@@ -1521,23 +1535,56 @@ export class RustCoreBridge {
     return sweep.promise;
   }
 
+  /** Ends a worker whose sandbox holds outdated Git settings, and notes for the next command which services end with it. */
+  private async replaceWorker(channel: WorkerChannel): Promise<void> {
+    if (this.roleOf(channel) === "files") return this.cleanupChannel(channel); // it runs no services
+    const worker = channel.process;
+    const listed = await this.executeViaRpc("list_services", {}, { ignoreTurnSignal: true, channel });
+    let ended: string | undefined;
+    try {
+      const services: unknown = listed?.success ? JSON.parse(listed.output) : undefined;
+      if (Array.isArray(services)) ended = services.map((service) => String(service?.name)).join(", ");
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    if (channel.retiring) {
+      this.sandboxNotes.push("The repository's Git settings changed, and the old sandbox did not answer when it was asked for its background services. It was stopped, and any services started in it ended with it. Start them again if they are still needed.");
+    } else if (ended !== "") {
+      this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${ended ?? "the old one did not say which"}. Start them again if they are still needed.`);
+    }
+    // A worker that did not answer in time is shutting down already, and no other starts before it has exited.
+    if (channel.process === worker && !channel.retiring) this.cleanupChannel(channel);
+  }
+
   private async executeViaRpc(toolName: string, args: Record<string, any>, options: { ignoreTurnSignal?: boolean; channel?: WorkerChannel } = {}): Promise<ExecutionResult | null> {
     const channel = options.channel ?? this.channelFor(toolName);
     const signal = options.ignoreTurnSignal ? undefined : this.turnSignal;
     if (signal?.aborted) {
       return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
     }
-    if (channel.retiring) {
-      return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
-    }
     // Changed settings (the operator's `git config`, or a repository the last command created) need a new sandbox to be
     // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
-    if (channel.process && channel.gitSettings !== undefined && !WORKER_CONTROL_METHODS.has(toolName) &&
-        channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
-      if (channel.pending.size > 0) {
-        return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+    if (!WORKER_CONTROL_METHODS.has(toolName)) {
+      if (!channel.replacing && !channel.retiring && channel.process && channel.gitSettings !== undefined &&
+          channel.gitSettings !== sandboxGitIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
+        if (channel.pending.size > 0) {
+          return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+        }
+        channel.replacing = this.replaceWorker(channel).finally(() => { channel.replacing = undefined; });
       }
-      this.cleanupChannel(channel);
+      if (channel.replacing) {
+        // A cancelled turn stops waiting. The replacement goes on, because other requests can be waiting for it too.
+        let release = () => {};
+        const cancelled = new Promise<void>((resolve) => { release = resolve; });
+        signal?.addEventListener("abort", release, { once: true });
+        try { await Promise.race([channel.replacing, cancelled]); } finally { signal?.removeEventListener("abort", release); }
+        if (signal?.aborted) {
+          return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
+        }
+      }
+    }
+    if (channel.retiring) {
+      return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
     }
     const daemon = this.ensureRpcDaemon(channel);
     if (!daemon || !daemon.stdin || daemon.stdin.destroyed) {
@@ -2399,7 +2446,7 @@ export class RustCoreBridge {
       }
     }
 
-    const finalResult = applyNotice(commandSandboxed ? withGitSettingsNote(rawResult) : rawResult);
+    const finalResult = applyNotice(commandSandboxed ? withSandboxNote(rawResult, this.sandboxNotes) : rawResult);
 
     const requestedPath = typeof args.path === "string" ? args.path : "";
     const trimmedRequestPath = requestedPath.trim();

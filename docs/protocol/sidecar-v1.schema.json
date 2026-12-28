@@ -3010,6 +3010,9 @@
             "posture": {
               "type": "object",
               "properties": {
+                "approvals_bypassed": {
+                  "type": "boolean"
+                },
                 "mode": {
                   "enum": [
                     "auto",
@@ -3023,6 +3026,9 @@
                 },
                 "sandbox": {
                   "type": "string"
+                },
+                "sandbox_mode": {
+                  "const": "dangerously_bypassed"
                 },
                 "trusted": {
                   "type": "boolean"

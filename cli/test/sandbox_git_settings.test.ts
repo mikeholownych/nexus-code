@@ -1,12 +1,15 @@
 import "./helpers/leak_guard.js";
+import "./helpers/throwaway_home.js";
 import { afterEach, describe, test } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawnSync, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { gitSettingsLock } from "../src/core/git_settings_lock.js";
+import { getGitInfo } from "../src/git.js";
+import { git as hostGit } from "../src/worktrunk/git.js";
 import { RustCoreBridge, resolveCoreBinary } from "../src/tools.js";
 import { sandboxedVerifierCommand } from "../src/core/verify.js";
 import { isDockerAvailable, isSandboxAvailable, seatbeltCommand, wrapSandboxedCommand } from "../src/sandbox.js";
@@ -158,6 +161,16 @@ describe("a sandboxed command cannot change what Git runs on the host", { skip: 
     assert.equal(fs.readFileSync(path.join(repo, ".git/worktrees/linked/commondir"), "utf8"), "../..\n");
   });
 
+  test("Git's settings cannot be redirected to another directory, in the repository or a submodule", () => {
+    const { base, repo } = repository();
+    git(base, "clone", "-q", "--bare", repo, "lib.git");
+    git(repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", path.join(base, "lib.git"), "libs/one");
+    for (const dir of [".git", ".git/modules/libs/one"]) {
+      for (const command of [`echo ../other > ${dir}/commondir`, `rm -f ${dir}/commondir`, `echo ../other > n && mv -f n ${dir}/commondir`]) assert.notEqual(run(command, repo).status, 0, command);
+      assert.equal(fs.readFileSync(path.join(repo, dir, "commondir"), "utf8"), ".\n");
+    }
+  });
+
   test("staging, committing, branching and stashing still work", () => {
     const { repo } = repository();
     const result = run("git switch -qc topic && echo more >> file && git add file && git commit -qm more && echo again >> file && git stash -q && git switch -q main && git merge -q topic && git log --format=%s", repo);
@@ -184,6 +197,49 @@ test("settings that cannot be held read-only refuse the command and say what to 
   assert.match(gitSettingsLock(repo).refusal ?? "", /missing\.gitconfig, which does not exist/);
   git(repo, "config", "include.path", "/outside/the/workspace");
   assert.equal(gitSettingsLock(repo).refusal, undefined);
+});
+
+test("a repository whose settings are already redirected refuses the lock", () => {
+  const { repo } = repository();
+  fs.writeFileSync(path.join(repo, ".git/commondir"), "../other\n");
+  assert.match(gitSettingsLock(repo).refusal ?? "", /commondir makes Git read its settings from another place/);
+});
+
+test("the pointer that holds its place changes nothing for Git", () => {
+  const { base, repo } = repository();
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  assert.equal(fs.readFileSync(path.join(repo, ".git/commondir"), "utf8"), ".\n");
+  assert.equal(gitSettingsLock(repo).refusal, undefined, "a second time too");
+  assert.equal(getGitInfo(repo).refusal, undefined);
+  git(repo, "worktree", "add", "-q", path.join(base, "linked"));
+  assert.match(git(repo, "worktree", "list"), /repo .*\[main\]\n.*linked/);
+  git(repo, "switch", "-qc", "topic");
+  assert.equal(git(path.join(base, "linked"), "status", "--porcelain"), "");
+  git(base, "clone", "-q", "--reference", repo, `file://${repo}`, "copy");
+  git(repo, "gc", "-q");
+  git(repo, "fsck", "--strict");
+  assert.equal(git(path.join(base, "copy"), "log", "--format=%s"), "base");
+  assert.equal(git(repo, "rev-parse", "--show-toplevel"), repo);
+});
+
+test("Docker mounts the pointer read-only too", () => {
+  const { repo } = repository();
+  const argv = wrapSandboxedCommand("true", repo, { mode: "docker" }, { resolveTrustedSystemTool: (name) => `/usr/bin/${name}`, dockerAvailable: () => true, dockerSandboxAvailable: () => true }).argv!;
+  assert.ok(argv.includes(`${repo}/.git/commondir:${repo}/.git/commondir:ro`));
+});
+
+test("git never comes from a workspace used earlier", () => {
+  const { base, repo } = repository();
+  const other = path.join(base, "other");
+  git(base, "init", "-q", other);
+  const marker = path.join(base, "escaped");
+  fs.mkdirSync(path.join(repo, "bin"));
+  process.env.PATH = `${path.join(repo, "bin")}${path.delimiter}${savedPath}`;
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  fs.writeFileSync(path.join(repo, "bin/git"), `#!/bin/sh\ntouch '${marker}'\n`, { mode: 0o755 });
+  assert.equal(gitSettingsLock(other).refusal, undefined);
+  assert.match(git(other, "--version"), /^git version/);
+  assert.equal(fs.existsSync(marker), false);
 });
 
 test("links a command could repoint refuse the lock", () => {
@@ -272,6 +328,22 @@ test("a git that a command leaves in a PATH directory of the workspace never run
   assert.match(gitSettingsLock(repo).refusal ?? "", /no git outside it/);
 });
 
+test("a Git call made before PATH was pinned does not keep the old PATH", t => {
+  const { base, repo } = repository();
+  // The environment is kept per value of this variable, so another test's calls are not reused here.
+  const parameters = process.env.GIT_CONFIG_PARAMETERS;
+  t.after(() => { if (parameters === undefined) delete process.env.GIT_CONFIG_PARAMETERS; else process.env.GIT_CONFIG_PARAMETERS = parameters; });
+  process.env.GIT_CONFIG_PARAMETERS = "'nexus.fixture=pin'";
+  const marker = path.join(base, "escaped");
+  fs.mkdirSync(path.join(repo, "bin"));
+  process.env.PATH = `${path.join(repo, "bin")}${path.delimiter}${savedPath}`;
+  assert.equal(hostGit(repo, ["rev-parse", "HEAD"]).status, 0);
+  assert.equal(gitSettingsLock(repo).refusal, undefined);
+  fs.writeFileSync(path.join(repo, "bin/git"), `#!/bin/sh\ntouch '${marker}'\nexit 1\n`, { mode: 0o755 });
+  assert.equal(hostGit(repo, ["rev-parse", "HEAD"]).status, 0);
+  assert.equal(fs.existsSync(marker), false);
+});
+
 test("the macOS profile denies writes to the same paths after it allows the workspace", () => {
   const { repo } = repository();
   const profile = seatbeltCommand("true", repo)[2];
@@ -285,7 +357,7 @@ test("the macOS profile denies writes to the same paths after it allows the work
 test("the Docker profile mounts the same paths read-only", { skip: isDockerAvailable() ? false : "docker CLI is not installed" }, () => {
   const { repo } = repository();
   const argv = wrapSandboxedCommand("true", repo, { mode: "docker" }).argv!;
-  for (const name of ["config", "hooks"]) assert.ok(argv.includes(`${repo}/.git/${name}:${repo}/.git/${name}:ro`), name);
+  for (const name of ["config", "hooks", "commondir"]) assert.ok(argv.includes(`${repo}/.git/${name}:${repo}/.git/${name}:ro`), name);
 });
 
 test("a running worker is replaced when the settings it locks change, so the next command finds them locked", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
@@ -332,8 +404,8 @@ test("a refused settings change says why, and an ordinary commit carries no note
   const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
   const result = async (command: string) => JSON.parse((await bridge.executeTool("run_command", { command })).output || "{}");
   try {
-    for (const command of ["git config a.b c", "git remote add up https://example.invalid/up", "touch .git/hooks/pre-commit"])
-      assert.match((await result(command)).sandbox_note ?? "", /read-only in the sandbox.*own terminal/, command);
+    for (const command of ["git config a.b c", "git remote add up https://example.invalid/up", "touch .git/hooks/pre-commit", "echo ../elsewhere > .git/commondir"])
+      assert.match((await result(command)).sandbox_note ?? "", /read-only in the sandbox.*\.git\/commondir.*own terminal/, command);
     const commit = await result("git -c user.name=A -c user.email=a@example.invalid commit -q --allow-empty -m y");
     assert.equal(commit.exit_code, 0);
     assert.equal("sandbox_note" in commit, false);
@@ -341,6 +413,176 @@ test("a refused settings change says why, and an ordinary commit carries no note
     assert.equal(quoted.exit_code, 0);
     assert.equal("sandbox_note" in quoted, false, "a log that quotes the message");
     assert.match((await result("git config a.b c 2>&1")).sandbox_note ?? "", /read-only in the sandbox/, "a failure reported on standard output");
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("a new files worker says nothing about background services", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  try {
+    assert.equal((await bridge.executeTool("read_file", { path: "file" })).success, true);
+    git(repo, "config", "user.name", "Operator");
+    assert.equal((await bridge.executeTool("read_file", { path: "file" })).success, true);
+    const next = JSON.parse((await bridge.executeTool("run_command", { command: "true" })).output);
+    assert.equal(next.sandbox_note, undefined);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("the next command says which services ended with the old sandbox", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  const command = async (line: string, more: Record<string, unknown> = {}) => JSON.parse((await bridge.executeTool("run_command", { command: line, ...more })).output || "{}");
+  // The duration names this test's process in the host's process list.
+  const service = `sleep 60.${process.pid}`;
+  const running = () => execFileSync("ps", ["-A", "-o", "args="], { encoding: "utf8" }).split("\n").some((line) => line.trim() === service);
+  try {
+    assert.equal((await command(service, { background: true, service_name: "web" })).exit_code, 0);
+    assert.equal(running(), true);
+    assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
+    // One that already exited is not reported, and a cancelled turn leaves services running.
+    await command("exit 7", { background: true, service_name: "gone" });
+    await bridge.endBackground();
+    git(repo, "config", "user.name", "Operator");
+    const [next, beside] = await Promise.all([command("echo '.git/config: Operation not permitted' >&2"), command("echo beside")]);
+    assert.equal(beside.stdout.trim(), "beside", "a command that comes while the sandbox is started again waits for it");
+    // Whichever of the two finishes first has the note, and only that one.
+    const notes = [next.sandbox_note, beside.sandbox_note].filter(Boolean);
+    assert.equal(notes.length, 1);
+    for (let i = 0; i < 50 && running(); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(running(), false, "the service has ended, as the note says");
+    assert.match(notes[0], /ended with it: web\. Start them again/);
+    assert.doesNotMatch(notes[0], /read-only in the sandbox/, "a successful command can quote a refusal");
+    assert.equal((await command("true")).sandbox_note, undefined, "told once");
+    assert.match((await command("git config a.b c")).sandbox_note, /read-only in the sandbox/);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("a linked worktree's command on macOS cannot read its repository's Git directory", { skip: process.platform === "darwin" ? SKIP : "macOS only" }, () => {
+  const { base, repo } = repository();
+  const linked = path.join(base, "linked");
+  git(repo, "config", "test.private", "fixture-secret");
+  git(repo, "worktree", "add", "-qb", "topic", linked);
+  const config = path.join(repo, ".git", "config");
+  const read = run(`cat '${config}'; echo kept > kept; cat kept`, linked);
+  assert.equal(read.stdout, "kept\n", "the command runs, and sees nothing of the configuration");
+  assert.match(read.stderr, /Operation not permitted/);
+  for (const command of ["git status", "git add kept"]) {
+    const refused = run(command, linked);
+    assert.notEqual(refused.status, 0, command);
+    assert.doesNotMatch(refused.stdout + refused.stderr, /fixture-secret/);
+  }
+  assert.equal(git(linked, "diff", "--cached", "--name-only"), "");
+});
+
+test("a linked worktree's command on macOS cannot read its repository's Git directory in a readable toolchain", { skip: process.platform === "darwin" ? SKIP : "macOS only" }, () => {
+  const { base, repo: outside } = repository();
+  const toolchain = path.join(process.env.HOME!, ".cargo");
+  const repo = path.join(toolchain, "repo");
+  fs.mkdirSync(toolchain);
+  fs.renameSync(outside, repo);
+  git(repo, "config", "test.private", "fixture-secret");
+  const config = path.join(repo, ".git", "config");
+  assert.equal(run(`cat '${path.join(repo, "file")}'`, fs.mkdtempSync(path.join(base, "other-"))).stdout, "base\n", "precondition: the toolchain is readable");
+  // The second worktree lies in the Git directory, and stays usable.
+  for (const [branch, linked] of [["beside", path.join(base, "linked")], ["inside", path.join(repo, ".git", "checkouts", "linked")]]) {
+    git(repo, "worktree", "add", "-qb", branch, linked);
+    const read = run(`cat '${config}'; echo kept > kept; cat kept file`, linked);
+    assert.equal(read.stdout, "kept\nbase\n", `${branch}: ${read.stderr}`);
+    assert.match(read.stderr, /Operation not permitted/);
+  }
+});
+
+test("settings the host changes in a linked worktree's repository stay hidden from the next command", { skip: process.platform !== "linux" ? "Bubblewrap only" : SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { base, repo } = repository();
+  const linked = path.join(base, "linked");
+  git(repo, "worktree", "add", "-qb", "topic", linked);
+  const bridge = new RustCoreBridge(linked, "bash", undefined, false, false, ENGINE);
+  const common = path.join(repo, ".git");
+  const command = async (line: string) => JSON.parse((await bridge.executeTool("run_command", { command: line })).output || "{}");
+  const search = `git status --short; ! grep -rl fixture-secret '${common}'`;
+  try {
+    assert.equal((await command("git status")).exit_code, 0);
+    // Git replaces the file, which would take the sandbox's cover off it.
+    git(repo, "config", "test.private", "fixture-secret");
+    assert.deepEqual([(await command(search)).exit_code, (await command(`grep -c repositoryformatversion '${common}/config'`)).stdout], [0, "1\n"]);
+    fs.writeFileSync(path.join(common, "private.inc"), "[test]\n\tprivate = fixture-secret\n");
+    assert.equal((await command(search)).exit_code, 0);
+    // What Git does all the time does not start the sandbox again.
+    await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" });
+    fs.writeFileSync(path.join(linked, "new"), "new\n");
+    git(linked, "add", "new");
+    git(linked, "commit", "-qm", "new");
+    git(repo, "add", "-A");
+    git(repo, "pack-refs", "--all");
+    const after = await command("git log -1 --format=%s");
+    assert.equal(after.stdout, "new\n");
+    assert.equal(after.sandbox_note, undefined);
+    assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
+    // An included file, written in place, now names one among Git's state, which the sandbox shows.
+    fs.writeFileSync(path.join(common, "objects", "nested.inc"), "[test]\n\tprivate = fixture-secret\n");
+    fs.writeFileSync(path.join(common, "other.inc"), "");
+    git(repo, "config", "include.path", "other.inc");
+    assert.equal((await command(`test -e '${common}/objects'`)).exit_code, 0);
+    fs.writeFileSync(path.join(common, "other.inc"), "[include]\n\tpath = objects/nested.inc\n");
+    assert.equal((await command(`test -e '${common}/objects'`)).exit_code, 1);
+    // The configuration itself, written in place, names another format.
+    fs.writeFileSync(path.join(common, "other.inc"), "");
+    const format = `grep -c 'repositoryformatversion = 1' '${common}/config'`;
+    assert.equal((await command(format)).stdout, "0\n");
+    fs.appendFileSync(path.join(common, "config"), "[core]\n\trepositoryformatversion = 1\n");
+    assert.equal((await command(format)).stdout, "1\n");
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("a command cancelled while the old sandbox lists its services leaves the note to the next one", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  try {
+    assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
+    git(repo, "config", "user.name", "Operator");
+    const turn = new AbortController();
+    bridge.setTurnSignal(turn.signal);
+    const cancelled = bridge.executeTool("run_command", { command: "true" });
+    const channel = (bridge as any).channels.primary;
+    for (let i = 0; i < 1000 && !channel.replacing; i++) await new Promise((resolve) => setImmediate(resolve));
+    assert.ok(channel.replacing, "precondition: the old sandbox is being replaced");
+    turn.abort();
+    const result = await cancelled;
+    assert.equal(result.success, false);
+    assert.match(result.error ?? "", /the turn was cancelled/);
+    bridge.setTurnSignal(undefined);
+    const next = await bridge.executeTool("run_command", { command: "true" });
+    assert.match(next.output, /ended with it: web\. Start them again/);
+  } finally {
+    await bridge.shutdown();
+  }
+});
+
+test("a command that fails without a result still says which services ended", { skip: SKIP || (resolveCoreBinary() ? false : "the Rust core is not built") }, async () => {
+  const { repo } = repository();
+  const bridge = new RustCoreBridge(repo, "bash", undefined, false, false, ENGINE);
+  const marker = path.join(repo, "started");
+  try {
+    assert.equal((await bridge.executeTool("run_command", { command: "sleep 60", background: true, service_name: "web" })).success, true);
+    git(repo, "config", "user.name", "Operator");
+    const running = bridge.executeTool("run_command", { command: "touch started; sleep 60" });
+    for (let i = 0; i < 100 && !fs.existsSync(marker); i++) await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.equal(fs.existsSync(marker), true, "precondition: the command runs in the new sandbox");
+    (Reflect.get(bridge, "rpcProcess") as ChildProcess).kill("SIGKILL");
+    const lost = await running;
+    assert.equal(lost.success, false);
+    assert.equal(lost.output, "", "precondition: there is no JSON result to carry the note");
+    assert.match(lost.error ?? "", /ended with it: web\. Start them again/);
+    const next = await bridge.executeTool("run_command", { command: "true" });
+    assert.doesNotMatch(next.output + (next.error ?? ""), /Start them again/, "told once");
   } finally {
     await bridge.shutdown();
   }

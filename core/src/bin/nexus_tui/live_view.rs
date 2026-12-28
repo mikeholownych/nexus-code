@@ -3081,6 +3081,9 @@ fn format_posture_summary(state: &LiveState) -> String {
     let endpoint = s.endpoint_kind.as_deref().unwrap_or("local");
     let mut parts = vec![endpoint.to_string()];
     if let Some(p) = &s.posture {
+        if p.approvals_bypassed || p.sandbox_mode.as_deref() == Some("dangerously_bypassed") {
+            parts.push("DANGEROUS BYPASS".to_string());
+        }
         parts.push(if p.trusted { "trusted" } else { "untrusted" }.to_string());
         let sandbox = p.sandbox.split(" (").next().unwrap_or_default();
         let scope = match sandbox {
@@ -3169,6 +3172,14 @@ fn render_frontier_header(
         .filter(|(_, limit)| *limit > 0)
         .map(|(used, limit)| format!("{} / {}", compact_tokens(used), compact_tokens(limit)));
     let pill = "[Inspector ^B]";
+    let bypassed = s.posture.as_ref().is_some_and(|p| {
+        p.approvals_bypassed || p.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+    });
+    let badge = "DANGEROUS BYPASS";
+    // The warning matters more than the token count: where both do not fit, the count goes.
+    let tokens = tokens.filter(|t| {
+        !bypassed || usize::from(area.width) > badge.width() + t.width() + pill.width() + 6
+    });
     let right_text = match &tokens {
         Some(t) => format!("{t}  {pill}"),
         None => pill.to_string(),
@@ -3206,21 +3217,33 @@ fn render_frontier_header(
             left_label
         };
     let left_room = usize::from(cols[0].width.saturating_sub(3));
-    let left_fit = suffix(&left_label, left_room);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::raw("  "),
-            Span::styled(
-                left_fit,
-                Style::default().fg(if matches!(state.link, Link::Crashed { .. }) {
-                    theme::CALLOUT_ROSE
-                } else {
-                    theme::PROSE
-                }),
-            ),
-        ])),
-        cols[0],
-    );
+    let mut left_spans = vec![Span::raw("  ")];
+    let label_room = if bypassed {
+        left_spans.push(Span::styled(
+            badge,
+            Style::default()
+                .fg(theme::WARNING)
+                .add_modifier(Modifier::BOLD),
+        ));
+        let remaining = left_room.saturating_sub(badge.width() + 3);
+        if remaining > 0 {
+            left_spans.push(Span::raw(" · "));
+        }
+        remaining
+    } else {
+        left_room
+    };
+    if label_room > 0 {
+        left_spans.push(Span::styled(
+            suffix(&left_label, label_room),
+            Style::default().fg(if matches!(state.link, Link::Crashed { .. }) {
+                theme::CALLOUT_ROSE
+            } else {
+                theme::PROSE
+            }),
+        ));
+    }
+    frame.render_widget(Paragraph::new(Line::from(left_spans)), cols[0]);
 
     let pill_style = if inspector_visible {
         Style::default()
@@ -3384,8 +3407,9 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
         )),
         _ => {
             // (priority, spans, fuller wording used when room is left over): lower numbers are kept first.
+            // Only the warning that approvals and the sandbox are off has priority 0: nothing else may push it out.
             let mut segments: Vec<(u8, Vec<Span>, Option<Vec<Span>>)> = vec![(
-                0,
+                1,
                 vec![Span::styled(
                     format!("  {}", session.workspace_name),
                     Style::default()
@@ -3436,10 +3460,35 @@ fn render_status_legacy(frame: &mut Frame, area: Rect, state: &LiveState) {
                 } else {
                     "untrusted"
                 };
+                if posture.approvals_bypassed
+                    || posture.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+                {
+                    segments.push((
+                        0,
+                        vec![Span::styled(
+                            " · DANGEROUS BYPASS",
+                            Style::default().fg(theme::WARNING),
+                        )],
+                        None,
+                    ));
+                }
                 segments.push((
                     5,
                     vec![
-                        Span::styled(format!(" · sandbox: {}", posture.sandbox), muted),
+                        Span::styled(
+                            if posture.approvals_bypassed
+                                || posture.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+                            {
+                                String::new()
+                            } else {
+                                format!(" · sandbox: {}", posture.sandbox)
+                            },
+                            if posture.approvals_bypassed {
+                                Style::default().fg(theme::WARNING)
+                            } else {
+                                muted
+                            },
+                        ),
                         Span::styled(
                             posture
                                 .profile_to_show()
@@ -5401,6 +5450,8 @@ mod tests {
         state.session.context_limit = Some(100);
         state.session.endpoint_kind = Some("local".into());
         state.session.posture = Some(crate::protocol::PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "auto".into(),
             sandbox: ":workspace (bwrap, network off, operator)".into(),
             trusted: true,
@@ -5473,9 +5524,61 @@ mod tests {
     }
 
     #[test]
+    fn dangerous_bypass_is_visible_in_status() {
+        let mut state = ready();
+        state.session.posture = Some(crate::protocol::PostureInfo {
+            sandbox_mode: Some("dangerously_bypassed".into()),
+            approvals_bypassed: true,
+            mode: "auto".into(),
+            sandbox: "dangerously_bypassed".into(),
+            trusted: true,
+            profile: Some("unconfined".into()),
+        });
+        state.session.context_tokens = Some(35_842);
+        state.session.context_limit = Some(131_072);
+        for width in [100, 40] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_frontier_header(frame, frame.area(), &state, false, false);
+                })
+                .unwrap();
+            let shown = terminal.backend().to_string();
+            assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
+            assert!(shown.contains("[Inspector ^B]"), "{shown}");
+        }
+        // A terminal too low for the header has a status line, where the warning goes before the workspace's name.
+        state.session.workspace_name = "sample-workspace".into();
+        for width in [100, 40, 28] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 1)).unwrap();
+            terminal
+                .draw(|frame| render_status_legacy(frame, frame.area(), &state))
+                .unwrap();
+            let shown = terminal.backend().to_string();
+            assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
+        }
+        // An open window must not cover the warning.
+        state.overlay = Some(crate::live_state::Overlay::Help { scroll: 0 });
+        for (width, height) in [(40, 10), (40, 24), (100, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live_with_presentation(frame, &state, &mut LivePresentation::default());
+                })
+                .unwrap();
+            let shown = terminal.backend().to_string();
+            assert!(shown.contains("esc close help"), "{shown}");
+            assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
+        }
+        assert!(format_posture_summary(&state).contains("DANGEROUS BYPASS"));
+    }
+
+    #[test]
     fn framed_composer_reflows_at_the_inner_edge_and_keeps_safety_visible() {
         let mut state = ready();
         state.session.posture = Some(crate::protocol::PostureInfo {
+            sandbox_mode: None,
+            approvals_bypassed: false,
             mode: "review".into(),
             sandbox: "off".into(),
             trusted: false,
@@ -9657,6 +9760,14 @@ mod surface_tests {
             rows.iter().any(|r| r.contains("line 10 of 10")),
             "{rows:#?}"
         );
+    }
+
+    #[test]
+    fn help_modal_header_is_visible_at_narrow_width() {
+        let mut state = state(false);
+        state.overlay = Some(crate::live_state::Overlay::Help { scroll: 0 });
+        let (rows, _) = screen(&mut state, 40, 14);
+        assert!(rows.iter().any(|row| row.contains(" Help ")), "{rows:#?}");
     }
 
     #[test]

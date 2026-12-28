@@ -235,6 +235,17 @@ export function programSettingReason(gitDir: string): string | undefined {
   return undefined;
 }
 
+/**
+ * Why Git would not read the settings in `gitDir`, the directory of an ordinary repository or a submodule. Git writes
+ * `commondir` only for a linked worktree; elsewhere it replaces the configuration, unless it names the directory itself,
+ * as the one that holds its place for the sandbox does (git_settings_lock.ts).
+ */
+export function redirectReason(gitDir: string): string | undefined {
+  const file = path.join(gitDir, "commondir");
+  if (!fs.lstatSync(file, { throwIfNoEntry: false }) || readSmallFile(file, MAX_POINTER_BYTES) === ".\n") return undefined;
+  return `${file} redirects the repository's configuration`;
+}
+
 /** Whether each workspace (by its real path) had a repository before any sandboxed command of this process ran there. */
 const repositoryAtStart = new Map<string, boolean>();
 /** Record it now, before the first sandboxed command; later calls change nothing. */
@@ -250,8 +261,8 @@ export function rememberRepositoryPresence(workspace: string): void {
  */
 function plainRepositoryReason(root: string): string | undefined {
   const gitDir = path.join(root, ".git");
-  // Git writes `commondir` only in a linked worktree's directory; here it would replace the configuration.
-  if (fs.lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) return `${path.join(gitDir, "commondir")} redirects the repository's configuration`;
+  const redirect = redirectReason(gitDir);
+  if (redirect) return redirect;
   if (repositoryAtStart.get(root) === false) {
     const setting = programSettingReason(gitDir);
     if (setting) return `the repository was created during this session and ${setting}`;

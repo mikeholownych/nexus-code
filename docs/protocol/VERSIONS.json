@@ -168,5 +168,10 @@
     "protocol": 1,
     "schemaSha256": "c76297916bff14ad9b863dd460d2a8b8122fef21edd2271940daca538c33be33",
     "note": "Add the optional negotiated rules and memory counts on session.state (capabilities rules.summary and memory_v1) and the gate reasons hunk_feedback_open, rules_proof_missing, rules_stale and proof_invalid. Additive, so the version stays 1: a client treats a reason it does not know as not verified."
+  },
+  {
+    "protocol": 1,
+    "schemaSha256": "fc6cc02decf4cb70a9b338e2944e6f229b72df6990475b8308287bed30f05541",
+    "note": "Add the optional posture fields sandbox_mode and approvals_bypassed on session.state, set while a session runs with the dangerous bypass. Additive, so the version stays 1: a client that does not know them still shows the sandbox text."
   }
 ]

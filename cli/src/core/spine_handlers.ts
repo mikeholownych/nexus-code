@@ -704,6 +704,7 @@ export function setupSpineHandlersImpl(this: any): void {
       verified: isVerified,
       verifier: this.verificationEvidence?.command || this.config.authoritativeVerifierCommand?.trim() || "verifier",
       before: verificationStateBefore,
+      dangerousBypass: Boolean(this.config.dangerouslyBypassApprovalsAndSandbox),
       ...(ruleReceipt ? { rules: ruleReceipt } : {}),
       ...(verifierRun ? { proof: {
         goal: null, reviews: [],

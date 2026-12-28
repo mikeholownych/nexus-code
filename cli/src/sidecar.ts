@@ -1599,10 +1599,12 @@ export class SidecarServer {
       app: this.app,
       mode: () => this.app.getAgent().getApprovalMode(),
       setMode: (mode) => {
-        this.mode = mode as ApprovalMode;
-        this.app.getAgent().setApprovalMode(this.mode);
+        const agent = this.app.getAgent();
+        if (!agent.setApprovalMode(mode as ApprovalMode)) return false;
+        this.mode = agent.getApprovalMode();
         if (this.mode !== "auto") this.alwaysApprove = false;
         this.emitSessionState();
+        return true;
       },
       sessionId: () => this.sessionId,
       setSessionId: (sessionId) => {
@@ -1799,6 +1801,7 @@ export class SidecarServer {
         updatedAt: now,
         workspace: config.workspace,
         model: config.model,
+        ...agent.bypassMarker(durableState),
         endpoint: persistableEndpoint(config.endpoint),
         messages,
         settledTurns: agent.getSettledTurns(),
@@ -2218,9 +2221,10 @@ export class SidecarServer {
       ...(agent.getEffectiveRoleRoutes?.().length ? { role_routes: agent.getEffectiveRoleRoutes() } : {}),
       posture: {
         mode: facts.mode,
-        sandbox: sandboxPostureText(sandboxInput),
+        sandbox: config.dangerouslyBypassApprovalsAndSandbox ? "dangerously_bypassed" : sandboxPostureText(sandboxInput),
         trusted,
         profile: describeSandboxPosture(sandboxInput).profile,
+        ...(config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       },
     };
   }
@@ -2479,6 +2483,8 @@ export function createSidecarProgram(): Command {
     .option("--planner-endpoint <url>", "Inference endpoint for the planner model")
     .option("--coder-model <name>", "Model for code implementation")
     .option("--coder-endpoint <url>", "Inference endpoint for the coder model")
+    .option("--dangerously-bypass-approvals-and-sandbox", "DANGER: run without sandbox or approval prompts")
+    .option("--dangerously-skip-permissions", "Alias for --dangerously-bypass-approvals-and-sandbox")
     .option("--approve", "Require operator approval before edits and shell commands")
     .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
     .option("--mode <mode>", "Execution mode: auto, review, or read-only (default: review; folder trust does not change it)")
@@ -2531,7 +2537,9 @@ async function main(argv: string[]): Promise<void> {
   const options = program.opts();
   if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
-  const configured = buildConfig(options);
+  const dangerousBypass = options.dangerouslyBypassApprovalsAndSandbox === true || options.dangerouslySkipPermissions === true;
+  const configured = buildConfig(options, { dangerousBypass });
+  if (dangerousBypass) console.error("WARNING: DANGEROUS BYPASS active. Approvals and sandboxing are disabled.");
   const sandboxRefusal = sandboxStartupRefusal(configured.sandbox ?? "auto");
   if (sandboxRefusal) throw new Error(sandboxRefusal);
   const config = await autoDetectModel(configured, { resuming: Boolean(options.resume) });

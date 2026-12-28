@@ -99,6 +99,14 @@ See [MANAGED_POLICY.md](MANAGED_POLICY.md) for the keys and the refusal text.
 
 `nexus verify --sandbox` confines verification processes and accepts only `auto`, `bwrap`, `docker` or `none`. A profile there is a usage error (`--sandbox takes auto, bwrap, docker or none`). Verification keeps its own defaults and its own `--sandbox-network` rule (decision D-SB1-5).
 
+## Linked worktrees
+
+Under Bubblewrap, a command in a linked worktree (`git worktree add`) can read its repository's Git directory, so `git status`, `git log`, `git diff` and `git worktree list` work. The directory is read-only, the worktree's own part included: `git add` and `git commit` fail there. Run them in your own terminal, or let Nexus commit for you.
+
+Git settings can hold credentials, so the command sees a configuration with the repository's format only. Everything else in there that is not Git's own state or history is hidden: per-worktree configuration, files the configuration includes, hooks, other tools' files, and the submodules of the main and other checkouts. This covers what lies in the Git directory itself: a file elsewhere that the configuration includes, or that a symbolic link in the directory leads to, stays as readable as the profile makes the rest of the host. When the layout does not allow the hiding (the configuration is not a plain file, is larger than 64 KiB, or includes a file that lies among Git's own state, for example), the whole Git directory is hidden: Git does not work there, other commands do. A repository extension that Nexus does not know, or with a value that Git does not give it, appears as `unknown-to-nexus` without its value; Git refuses such a repository in format version 1. The remote that `extensions.partialClone` names appears as `hidden-by-nexus`. If the worktree's own pointer files are not in the form Git writes, Nexus does not treat it as a linked worktree, and `:workspace` and `:network` then show its Git directory as they show the rest of the host.
+
+On macOS a command in a linked worktree cannot read its repository's Git directory, also when the repository is in a directory that commands can read, such as `/usr/local`. Git does not work there.
+
 ## Git settings and hooks
 
 Git runs programs that its configuration and hooks name, and Nexus runs Git on your behalf outside the sandbox. So a sandboxed command cannot change them:
@@ -106,9 +114,9 @@ Git runs programs that its configuration and hooks name, and Nexus runs Git on y
 - `.git/config`, `.git/config.worktree`, `.git/hooks`, files the configuration includes from inside the workspace, and the same files of submodules and linked worktrees are read-only. Everything else in `.git` stays writable: commits, branches, merges and stashes work.
 - `git config`, `git remote add`, `git submodule add` and setting an upstream branch fail. The command's result carries a `sandbox_note` with the reason. Make the change in your own terminal; the next command sees it. For one command, `git -c name=value` works.
 - A repository that uses `extensions.worktreeConfig` also has `.git/worktrees` read-only, so `git worktree add` fails there.
-- A missing `.git/config` or `.git/hooks` is created empty, so that it can be held. A read-only session creates nothing and holds all of `.git`.
+- A missing `.git/config` or `.git/hooks` is created empty, so that it can be held. So is `.git/commondir`, a file with which Git can be sent to another directory's settings: Nexus creates it naming the repository itself, which changes nothing for Git. You can delete it; the next sandboxed command creates it again. A read-only session creates nothing and holds all of `.git`.
 - A command does not start when the lock cannot be made. The message names the cause: `.git/hooks`, `.git/modules` or `.git/worktrees` is or contains a symbolic link, the configuration includes a file inside the workspace that does not exist or that is reached through a link there, or `PATH` leads into the workspace and no `git` is installed elsewhere.
-- A command also does not start while another one is running in a workspace whose Git settings just changed. Run it again when the first has finished.
+- A command also does not start while another one is running in a workspace whose Git settings just changed. Run it again when the first has finished. Background services started before the change end with the old sandbox; the next command's `sandbox_note` names them.
 - Nexus's own Git calls refuse a repository whose configuration was redirected, a submodule whose own settings name a program or that has a `post-index-change` hook, and, for a repository made during the session, any hook, conditional include or setting that names a program. The settings Git LFS writes are accepted. The refusal names the file.
 
 Limits:
@@ -119,7 +127,7 @@ Limits:
 - A repository nested below the workspace's own, other than a submodule kept in `.git/modules`, is not locked: every later command can change its settings and hooks too. An earlier review does not cover those changes, so review again before each use of Git there.
 - A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
 - Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
-- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`; one that is not installed elsewhere fails instead. Other programs that Nexus or your own shell starts by name can still come from the workspace.
+- When `PATH` has a directory inside the workspace, or inside another one used since Nexus started (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`; one that is not installed elsewhere fails instead. Other programs that Nexus or your own shell starts by name can still come from the workspace.
 
 ## Residual holes
 
@@ -127,7 +135,7 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 
 **All profiles**
 
-- no seccomp filter under Bubblewrap: every system call the kernel offers an unprivileged process stays reachable
+- Bubblewrap uses namespaces and the Nexus seccomp filter, which blocks a fixed list of system calls; the rest stay reachable. macOS uses Seatbelt policy, which limits files, network and signals to other processes but gives commands no namespaces of their own
 - commands run as the operator's own user: the sandbox is a mount and network namespace, not a second account
 - MCP servers and plugins are not sandboxed
 
@@ -140,7 +148,7 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 
 **`:network` only**
 
-- unrestricted egress: no domain filter in the sandbox, so anything a command can read it can also send
+- Bubblewrap uses a host allowlist proxy; data can still be sent to allowed hosts. Docker and Seatbelt have no such proxy, so commands with the network on are refused there
 
 **`:read-only` only**
 
@@ -153,3 +161,23 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 ## Example
 
 [`examples/sandbox-profiles/`](../examples/sandbox-profiles/) prints the effective profile of each of the three profiles with `nexus doctor --json`; it needs no model.
+
+
+## Explicit dangerous bypass
+
+For an operator-controlled session, `--dangerously-bypass-approvals-and-sandbox`
+or `--dangerously-skip-permissions` runs commands on the host and skips ordinary
+approval prompts. Use only in an environment you independently trust and isolate.
+Workspace configuration cannot enable this mode. Managed policy restrictions,
+read-only roles and worktree isolation requirements continue to apply. The flag
+cannot be combined with `--sandbox`, `--sandbox-network`, `--worktree`,
+`--worktree-branch`, `--read-only`, `--mode read-only`, `--mode review` or
+`--approve`. `--yes` and `--mode auto` are accepted.
+
+The CLI and TUI display a warning. Session records and audit exports identify
+bypassed sessions, and worktree verification receipts authenticate the bypass
+fields with their HMAC. Resuming a session without the flag does not enable
+bypass and retains its recorded history.
+
+Dangerous bypass has no sandbox restrictions: commands run with the operator's
+host permissions.

@@ -336,15 +336,16 @@ async function compact({ host, args, signal }: SlashContext): Promise<SlashOutco
 function mode({ host, args }: SlashContext): SlashOutcome {
   const wanted = args.trim().toLowerCase();
   if (wanted === "auto" || wanted === "autonomous") {
-    host.setMode("auto");
+    const changed = host.setMode("auto");
     // GV-1: a mode managed policy disables was not entered; say so, with the policy source, instead of "Mode: auto".
     const refused = clampRuntimeApprovalMode(host.app.getAgent().getBridge().getSecurityManager().getEffectivePolicy(), host.mode(), "auto", "/mode auto").notice;
     if (refused) return reply("mode", refused, false);
+    if (changed === false) return reply("mode", `Mode change refused. Current mode: ${host.mode()}.`, false);
     if (host.mode() === "read-only") return reply("mode", "Mode: read-only. Auto mode will take effect after a safe workspace checkpoint.");
     return reply("mode", "Mode: auto. Edits and commands run without asking.");
   }
   if (wanted === "review" || wanted === "ask") {
-    host.setMode("review");
+    if (host.setMode("review") === false) return reply("mode", `Mode change refused. Current mode: ${host.mode()}.`, false);
     if (host.mode() === "read-only") return reply("mode", "Mode: read-only. Review mode will take effect after a safe workspace checkpoint.");
     return reply("mode", "Mode: review. Edits and commands wait for your approval.");
   }

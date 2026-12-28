@@ -390,7 +390,7 @@ export class GoalOrchestrator {
     const release = this.store.acquire(goalId);
     try {
       const expectsSeal = runtime.record.status === "ACTIVE" && ["EVALUATE", "SEAL"].includes(runtime.record.phase);
-      const outcome = finalizeVerifiedGoal(this.store, goalId, this.config.workspace, runtime, this.options.now ?? Date.now);
+      const outcome = finalizeVerifiedGoal(this.store, goalId, this.config.workspace, runtime, this.options.now ?? Date.now, Boolean(this.config.dangerouslyBypassApprovalsAndSandbox));
       return !outcome.sealed && expectsSeal ? `GOAL1 seal failed: ${outcome.reason ?? "unknown reason"}` : undefined;
     } catch (error) {
       // Leave the journal unsealed; the result projection reports BLOCKED and this diagnostic names why.

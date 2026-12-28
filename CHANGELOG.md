@@ -40,9 +40,16 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 
 ### Security: Git settings in the sandbox
 
-- Fixed: a sandboxed command could change the workspace's Git settings, and Nexus's own Git calls outside the sandbox could then run a program those settings named. Git settings and hooks are now read-only in the sandbox on Bubblewrap, Docker and Seatbelt, and Nexus refuses repositories and submodules planted with such settings. A repository that a command creates at the top of the workspace is held from the next command on; one nested below it, or one whose Git directory lies elsewhere in the workspace, is not, but Nexus checks it before its own Git calls read it. v1.4.1 is affected.
+- Fixed: a sandboxed command could change the workspace's Git settings, and Nexus's own Git calls outside the sandbox could then run a program those settings named. Git settings and hooks are now read-only in the sandbox on Bubblewrap, Docker and Seatbelt, and so is the file with which Git can be sent to another repository's settings (`.git/commondir`, created if it is missing). Nexus refuses repositories and submodules planted with such settings. A repository that a command creates at the top of the workspace is held from the next command on; one nested below it, or one whose Git directory lies elsewhere in the workspace, is not, but Nexus checks it before its own Git calls read it. v1.4.1 is affected.
 - Changed: `git config`, `git remote add` and `git submodule add` no longer work in a sandboxed command; commits, branches, merges and stashes do. The command's result says why in `sandbox_note`. See [Git settings and hooks](docs/SANDBOX_PROFILES.md#git-settings-and-hooks).
+- Fixed: on macOS a sandboxed session could not end its own commands and background services on cancellation, timeout or exit, and listed no services.
 - Fixed: on macOS every Git command in the sandbox failed, because Git stopped at your own Git configuration, which the sandbox hides. As on Linux, sandboxed commands now run without it.
+
+### Sandbox options
+
+- Added: `--dangerously-bypass-approvals-and-sandbox` (alias `--dangerously-skip-permissions`) runs commands on the host without a sandbox or approval prompts, for a machine you isolate yourself. Only the command line can switch it on; workspace configuration cannot, and managed policy still applies. The terminal shows a warning for the whole session, and session records, receipts and audit exports name it. See [Explicit dangerous bypass](docs/SANDBOX_PROFILES.md#explicit-dangerous-bypass).
+- Fixed: under Bubblewrap, read-only Git commands such as `git status` and `git log` now work in a linked worktree. `git add` and `git commit` still fail there. See [Linked worktrees](docs/SANDBOX_PROFILES.md#linked-worktrees).
+- Changed: `--sandbox-network` together with `--sandbox none` or read-only mode is now an error instead of being ignored. `NEXUS_SANDBOX_NETWORK` in the same case prints a warning.
 
 ### Stopping a quiet reply
 
