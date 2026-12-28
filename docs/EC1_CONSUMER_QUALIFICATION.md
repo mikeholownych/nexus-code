@@ -155,10 +155,13 @@ results are recorded in the draft PR.
 
 ## Current remediation and proposal audit
 
-[The d598 reconciliation](EC1_PROPOSAL_D598_RECONCILIATION.md) supersedes
-the historical 66fe proposal findings for the current provider revision.
+[The d598 reconciliation](EC1_PROPOSAL_D598_RECONCILIATION.md) records
+the earlier proposal. The separately reviewed
+[49df proposal](EC1_PROPOSAL_49DF_RECONCILIATION.md) supersedes it for
+current comparison.
 It does not establish joint agreement. C25–C28 cover cleanup failure
 precedence, rejection observation, relative resource identity and
 ambiguous identifiers. C29–C35 cover proposal digest, operation mapping,
 revision, intended negative validation, message identity, completeness and schema probes.
+C36–C37 cover the newer proposal's evidence and probe expectations.
 The historical C22–C24 controls remain required.

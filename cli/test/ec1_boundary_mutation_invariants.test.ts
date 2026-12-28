@@ -159,3 +159,16 @@ test("NXE-C35", async () => {
   assert.equal(expectedProposalProbes({ javascriptRegex: false, pythonRegex: true,
     responseContainerAcceptsEmpty: true, artifactContainerAcceptsEmpty: true, receiptRejectsMissingFields: false }), false, "NXE-C35");
 });
+
+test("NXE-C36", async () => {
+  const { completeProposalEvidence } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(completeProposalEvidence({ fixtures: 15, requests: 17, vectors: 5,
+    operations: ["a"], exercised: ["a"] }, "49df"), false, "NXE-C36");
+});
+
+test("NXE-C37", async () => {
+  const { expectedProposalProbes } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(expectedProposalProbes({ javascriptRegex: false, pythonRegex: true,
+    responseContainerAcceptsEmpty: true, artifactContainerAcceptsEmpty: true,
+    receiptRejectsMissingFields: true }, "49df"), false, "NXE-C37");
+});

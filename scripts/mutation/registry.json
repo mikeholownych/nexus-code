@@ -874,5 +874,31 @@
     "name": "NXE-C35",
     "marker": "NXE-C35",
     "description": "Ignore schema probe discrepancies"
+  },
+  {
+    "id": "C36",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_contract_proposal.ts",
+    "before": "if (review === \"49df\") return evidence.fixtures === 16 && evidence.requests === 17 &&",
+    "after": "if (review === \"49df\") return evidence.fixtures === 15 && evidence.requests === 17 &&",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C36",
+    "marker": "NXE-C36",
+    "description": "Accept the wrong inventory coverage for the newer proposal"
+  },
+  {
+    "id": "C37",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_contract_proposal.ts",
+    "before": "if (review === \"49df\") return !probes.javascriptRegex && !probes.pythonRegex &&",
+    "after": "if (review === \"49df\") return !probes.javascriptRegex && probes.pythonRegex &&",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C37",
+    "marker": "NXE-C37",
+    "description": "Accept the wrong regex probe result for the newer proposal"
   }
 ]

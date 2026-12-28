@@ -1,20 +1,23 @@
 // Read only immutable Git objects. Never execute code from the proposal.
-// Usage: node --import tsx test/ec1_proposal_d598_audit.ts <public Git clone>
+// Usage: node --import tsx test/ec1_proposal_d598_audit.ts <public Git clone> [d598|49df]
 import { execFileSync, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { createHash, createPublicKey, verify } from "node:crypto";
-import { PROPOSAL, requestSchemaFor, verifyContractProposal, expectedSchemaResult, matchingOperation, completeProposalEvidence, expectedProposalProbes, type ProposalManifest } from "./helpers/ec1_contract_proposal.js";
+import { PROPOSAL, PROPOSAL_49DF, requestSchemaFor, verifyContractProposal, expectedSchemaResult, matchingOperation, completeProposalEvidence, expectedProposalProbes, type ProposalManifest } from "./helpers/ec1_contract_proposal.js";
 import { parseFixtureJson } from "./helpers/ec1_consumer_conformance.js";
 import { canonicalCandidate } from "./helpers/ec1_jcs_candidate.js";
 import { compileConsumerSchemas } from "./helpers/ec1_schema_dialect.js";
 
 const root = process.argv[2];
 if (!root) throw Error("A public proposal clone is required");
+const review = process.argv[3] ?? "d598";
+if (review !== "d598" && review !== "49df") throw Error("Unknown proposal review");
+const proposal = review === "49df" ? PROPOSAL_49DF : PROPOSAL;
 const git = (...args: string[]) => execFileSync("git", ["-C", root, ...args], { maxBuffer: 16 * 1024 * 1024 });
 const origin = git("remote", "get-url", "origin").toString().trim().replace(/\.git$/, "");
-const revision = git("rev-parse", PROPOSAL.revision + "^{commit}").toString().trim();
+const revision = git("rev-parse", proposal.revision + "^{commit}").toString().trim();
 const repository = origin.replace(/^https:\/\//, "");
-if (repository !== PROPOSAL.repository || revision !== PROPOSAL.revision) throw Error("Source identity mismatch");
+if (repository !== proposal.repository || revision !== proposal.revision) throw Error("Source identity mismatch");
 const read = (path: string) => git("show", revision + ":" + path);
 const paths = git("ls-tree", "-r", "--name-only", revision).toString().split("\n").filter(Boolean);
 const scope = (p: string) => /^schemas\/ec1\/.*\.json$/.test(p) ||
@@ -26,7 +29,7 @@ const manifest = parseFixtureJson(read("tools/ec1/contract-manifest.json")) as P
 if (inventory.length !== manifest.files.length || inventory.some((p, i) => p !== manifest.files[i]?.path))
   throw Error("Source tree inventory mismatch");
 const files = new Map(inventory.map(p => [p, read(p)]));
-if (!verifyContractProposal(manifest, files, { repository, revision }, PROPOSAL)) throw Error("Proposal digest mismatch");
+if (!verifyContractProposal(manifest, files, { repository, revision }, proposal)) throw Error("Proposal digest mismatch");
 const json = (p: string) => parseFixtureJson(files.get(p)!);
 const schemas = new Map<string, unknown>(inventory.filter(p => /^schemas\/ec1\/[^/]+\.schema\.json$/.test(p))
   .map(p => [p.slice("schemas/ec1/".length), json(p)]));
@@ -100,9 +103,9 @@ const schemaProbes = {
   receiptRejectsMissingFields: !validators.get("response-receipt.json")!({}),
 };
 const complete = completeProposalEvidence({ fixtures: new Set(results.map(r => r.fixture)).size,
-  requests: results.length, vectors: vectors.length, operations, exercised: results.map(r => r.operation) });
-console.log(JSON.stringify({ source: { repository, revision }, proposedDigest: PROPOSAL.digest,
+  requests: results.length, vectors: vectors.length, operations, exercised: results.map(r => r.operation) }, review);
+console.log(JSON.stringify({ source: { repository, revision }, proposedDigest: proposal.digest,
   independentlyVerifiedDigest: manifest.digest, files: inventory.length, schemas: schemaCount,
   operations, results, vectors: { count: vectors.length, passed: vectorPass }, receiptVector: receiptPass, pythonVectors: pythonPass, schemaProbes,
   behaviouralConformance: "BLOCKED", accepted: false }, null, 2));
-if (!complete || !expectedProposalProbes(schemaProbes) || !vectorPass || !receiptPass || !pythonPass || results.some(r => !r.digest || !r.candidate || !r.schema || !r.envelope)) process.exitCode = 1;
+if (!complete || !expectedProposalProbes(schemaProbes, review) || !vectorPass || !receiptPass || !pythonPass || results.some(r => !r.digest || !r.candidate || !r.schema || !r.envelope)) process.exitCode = 1;

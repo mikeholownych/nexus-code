@@ -7,6 +7,12 @@ export const PROPOSAL = {
   revision: "d598a73e0972ea9f571e0625f3220318f86648ef",
   digest: "sha256:d18c91102b0da7526c9ab67d907e12a108cdd9a23532292c6f299bc6bad3f526",
 };
+export const PROPOSAL_49DF = {
+  repository: "github.com/mikeholownych/homelab-ai",
+  revision: "49dfec6ba4cdb94760020d1d9845c4c67ea3f884",
+  digest: "sha256:2d26fa4823eba15daba3852cde0f725f3a7d8ee9414e89872051405074e7aa0a",
+};
+export type ProposalReview = "d598" | "49df";
 export type ProposalManifest = { format: string; digest: string; files: Array<{ path: string; sha256: string }> };
 export function verifyContractProposal(manifest: ProposalManifest, files: ReadonlyMap<string, Uint8Array>,
   source: { repository: string; revision: string }, pin: typeof PROPOSAL): boolean {
@@ -59,7 +65,11 @@ export function matchingOperation(operation: string, request: Record<string, unk
 // Counts describe the immutable d598 proposal only. A different proposal requires review.
 export function completeProposalEvidence(evidence: {
   fixtures: number; requests: number; vectors: number; operations: string[]; exercised: string[];
-}): boolean {
+}, review: ProposalReview = "d598"): boolean {
+  if (review === "49df") return evidence.fixtures === 16 && evidence.requests === 17 && evidence.vectors === 5 &&
+    evidence.operations.length > 0 && new Set(evidence.operations).size === evidence.operations.length &&
+    evidence.operations.every(op => evidence.exercised.includes(op)) &&
+    evidence.exercised.every(op => evidence.operations.includes(op));
   return evidence.fixtures === 15 && evidence.requests === 16 && evidence.vectors === 5 &&
     evidence.operations.length > 0 && new Set(evidence.operations).size === evidence.operations.length &&
     evidence.operations.every(op => evidence.exercised.includes(op)) &&
@@ -70,7 +80,9 @@ export function completeProposalEvidence(evidence: {
 export function expectedProposalProbes(probes: {
   javascriptRegex: boolean; pythonRegex: boolean; responseContainerAcceptsEmpty: boolean;
   artifactContainerAcceptsEmpty: boolean; receiptRejectsMissingFields: boolean;
-}): boolean {
+}, review: ProposalReview = "d598"): boolean {
+  if (review === "49df") return !probes.javascriptRegex && !probes.pythonRegex && probes.responseContainerAcceptsEmpty &&
+    probes.artifactContainerAcceptsEmpty && probes.receiptRejectsMissingFields;
   return !probes.javascriptRegex && probes.pythonRegex && probes.responseContainerAcceptsEmpty &&
     probes.artifactContainerAcceptsEmpty && probes.receiptRejectsMissingFields;
 }

@@ -85,3 +85,14 @@ test("EC1 proposal audit verifies its observed schema probes", async () => {
   assert.equal(expectedProposalProbes({ ...probes, receiptRejectsMissingFields: false }), false);
   assert.equal(expectedProposalProbes({ ...probes, pythonRegex: false }), false);
 });
+
+test("EC1 newer proposal requires its own complete evidence and schema probes", async () => {
+  const { completeProposalEvidence, expectedProposalProbes } = await import("./helpers/ec1_contract_proposal.js");
+  const evidence = { fixtures: 16, requests: 17, vectors: 5, operations: ["a"], exercised: ["a"] };
+  const probes = { javascriptRegex: false, pythonRegex: false, responseContainerAcceptsEmpty: true,
+    artifactContainerAcceptsEmpty: true, receiptRejectsMissingFields: true };
+  assert.equal(completeProposalEvidence(evidence, "49df"), true);
+  assert.equal(completeProposalEvidence({ ...evidence, fixtures: 15 }, "49df"), false);
+  assert.equal(expectedProposalProbes(probes, "49df"), true);
+  assert.equal(expectedProposalProbes({ ...probes, pythonRegex: true }, "49df"), false);
+});
