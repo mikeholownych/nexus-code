@@ -1,0 +1,38 @@
+name: Scheduled critical mutation qualification
+on:
+  schedule:
+    - cron: "17 4 * * 1"
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  critical-mutation:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ matrix.node }}
+      - name: Install isolated mutation prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          npm ci --prefix cli
+      - name: Qualify the mutation harness
+        run: node --test scripts/mutation/harness.test.mjs scripts/mutation/workflow.test.mjs
+      - name: Require critical mutations to be detected
+        run: node scripts/mutation/run.mjs > "$RUNNER_TEMP/critical-mutation.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: scheduled-critical-mutation-node${{ matrix.node }}-${{ github.sha }}
+          path: ${{ runner.temp }}/critical-mutation.json
+          if-no-files-found: error
