@@ -385,6 +385,7 @@ jobs:
           echo "test-gates: $GATES_RESULT"
           echo "test-shard: $SHARDS_RESULT"
           echo "diff-coverage: $COVERAGE_RESULT"
+          echo "critical-mutation: $MUTATION_RESULT"
           echo "macos-arm64: $MACOS_RESULT, retry 1: $MACOS_RETRY_1_RESULT, retry 2: $MACOS_RETRY_2_RESULT"
           test "$GATES_RESULT" = success
           test "$SHARDS_RESULT" = success
