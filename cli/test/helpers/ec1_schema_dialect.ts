@@ -1,8 +1,10 @@
-import Ajv2020 from "ajv/dist/2020.js";
-import addFormats from "ajv-formats";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { createRequire } from "node:module";
+import type { FormatsPlugin } from "ajv-formats";
 import type { AnySchema, ValidateFunction } from "ajv";
 
 const DIALECT = "https://json-schema.org/draft/2020-12/schema";
+const addFormats = createRequire(import.meta.url)("ajv-formats") as FormatsPlugin;
 
 // Compile only the supplied, bounded inventory. No loadSchema callback or
 // asynchronous compilation is installed, so unresolved references fail closed.

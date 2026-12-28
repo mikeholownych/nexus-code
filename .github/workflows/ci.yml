@@ -360,6 +360,10 @@ jobs:
           "$RUNNER_TEMP/ec1-jcs/bin/pip" install --require-hashes --only-binary=:all: -r cli/test/ec1-jcs-requirements.txt
           "$RUNNER_TEMP/ec1-jcs/bin/python" cli/test/helpers/ec1_jcs_reference.py cli/test/ec1_jcs_vectors.json
           (cd cli && node --import tsx --test test/ec1_jcs_vectors.test.ts)
+      - name: Type-check EC-1 qualification tests
+        run: |
+          ./node_modules/.bin/tsc --ignoreConfig --noEmit --target ES2024 --module NodeNext --moduleResolution NodeNext --types node --strict --skipLibCheck test/ec1_*.test.ts test/ec1_proposal_audit.ts
+        working-directory: cli
       - name: Qualify the mutation harness
         run: node --test scripts/mutation/harness.test.mjs scripts/mutation/dependencies.test.mjs scripts/mutation/workflow.test.mjs scripts/mutation/retrospective.test.mjs
       - name: Require critical mutations to be detected

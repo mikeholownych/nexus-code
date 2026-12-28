@@ -1,4 +1,5 @@
-import canonicalize from "canonicalize";
+import { createRequire } from "node:module";
+const canonicalize = createRequire(import.meta.url)("canonicalize") as (value: unknown) => string | undefined;
 
 // RFC 8785 candidate for independent vector comparison. Not an EC-1 wire encoder.
 // Accept JSON data only. The package otherwise permits non-JSON JS values.
