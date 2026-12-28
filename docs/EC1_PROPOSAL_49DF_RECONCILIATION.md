@@ -17,8 +17,18 @@ excluded from the inventory and the source revision is bound separately.
 Fetch the exact revision into a public Git clone, then run from `cli/`
 
 ```sh
-node --import tsx test/ec1_proposal_d598_audit.ts <public-clone> 49df
-node --import tsx test/ec1_proposal_d598_audit.ts <public-clone> d598
+(
+  set -eu
+  : "${PUBLIC_CLONE:?Set PUBLIC_CLONE to the public provider clone}"
+  audit_home=$(mktemp -d)
+  trap 'rm -r -- "$audit_home"' EXIT
+  export HOME="$audit_home" XDG_CONFIG_HOME="$audit_home/config"
+  export XDG_CACHE_HOME="$audit_home/cache" XDG_DATA_HOME="$audit_home/data"
+  export NEXUS_HOME="$audit_home/nexus" NEXUS_STATE_DIR="$audit_home/state"
+  export CARGO_TARGET_DIR="$PWD/../.cargo-target"
+  node --import tsx test/ec1_proposal_d598_audit.ts "$PUBLIC_CLONE" 49df
+  node --import tsx test/ec1_proposal_d598_audit.ts "$PUBLIC_CLONE" d598
+)
 ```
 
 The audit reads Git objects without executing provider code. It checks nine
