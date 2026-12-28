@@ -22,6 +22,11 @@ reviews:
     - path: "{docs,examples}/**"
       instructions: |
         Check that commands and paths in the text exist in the repository, that links resolve, and that examples use a throwaway HOME and invented names. Flag support claims above the levels defined in CONTRIBUTING.md (Linux and WSL supported; macOS best-effort; Windows planned).
+    - path: "{scripts/mutation/**,.github/workflows/**,cli/test/nxe_mutation*.ts,docs/CRITICAL_MUTATION_TESTING.md}"
+      instructions: |
+        Require isolated execution, exact behavioral assertion attribution,
+        complete critical registry enforcement, fail-closed CI and independent
+        review of exact-head evidence. Flag skipped or weakened checks.
     - path: "**"
       instructions: |
         Flag: hand edits to generated files (cli/src/providers.generated.json, docs/protocol schemas and samples, version fields written by scripts/sync-version.mjs); credentials, tokens, internal host names, real personal paths or real repository names in code, fixtures, docs or test data; support claims raised above their evidence; behavior changes without a regression test or a stated reason.

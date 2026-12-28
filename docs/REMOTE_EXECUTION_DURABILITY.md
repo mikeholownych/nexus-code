@@ -109,8 +109,9 @@ returned. Directory sync errors stop dispatch even if publication already
 occurred. Filesystem and hardware guarantees still apply.
 
 The adapter must run outside driveOperation's non-reentrant operation lock.
-No production route, option or live transport is installed. Integration with
-the outer operation runner remains a prerequisite. Local parent operation
+The isolated runner opts into the journal internally and shares the publication
+guard without recursively acquiring its driver lock. No production route, option
+or live transport is installed. Local parent operation
 identity scopes the journal. Provider-side global idempotency and fencing
 remain mandatory. An owner that may have invoked transport is never replaced
 by another submitter. Concurrent candidate changes after the final check still
@@ -126,9 +127,9 @@ requires independent receipt qualification and cannot accept a goal.
 | Package | Status | Evidence and remaining work |
 | --- | --- | --- |
 | NXE-01 | PARTIALLY VERIFIED | Internal discovery, policy resolution and binding tests. No installed configuration or transport. |
-| NXE-02 | PARTIALLY VERIFIED | Canonical authority and approval exercised offline. No production routing or outer runner integration. |
+| NXE-02 | PARTIALLY VERIFIED | Canonical authority and approval exercised offline. The isolated runner seam has no production routing. |
 | NXE-03 | BLOCKED | Metadata planner exists. Authenticated transfer, confinement and conflict application remain unqualified. |
-| NXE-04 | VERIFIED | Local durable claim, monotonic evidence, cancellation and separate-process recovery tests. Provider fencing remains blocked. |
+| NXE-04 | PARTIALLY VERIFIED | Local durable claim, monotonic evidence, cancellation and separate-process recovery tests. Provider fencing remains blocked. |
 | NXE-05 | BLOCKED | No authenticated browser session or graphical transport. |
 | NXE-06 | BLOCKED | Terminal observations require receipt validation. Independent verifier isolation and authenticated receipts are unimplemented. |
 | NXE-07 | NOT ESTABLISHED | No user-facing remote option, diagnostics or telemetry qualification. |
@@ -159,7 +160,7 @@ no-autofill report was separately submitted in this session and returned HTTP
 | Version, errors and identity fields | NOT ESTABLISHED pending negotiated schemas and negative fixtures |
 | Lease, replay and status retention | BLOCKED pending provider behavioral conformance |
 | Cancel delivery and cleanup | NOT ESTABLISHED pending idempotency and termination semantics |
-| Authentication and scoped credentials | BLOCKED pending trust model and transport agreement |
+| Authentication and scoped credentials | BLOCKED pending trust model and implementation; mTLS is approved |
 | Receipts and artifacts | BLOCKED pending authenticated binding, integrity and access rules |
 | Verification isolation | BLOCKED pending independently qualified read-only profile |
 
@@ -274,3 +275,60 @@ changing sandbox policy. The following separate runs passed without skips.
 
 The hosted source run supplies the full-suite and cross-platform evidence.
 No local macOS execution or live inference was performed.
+
+## Approved architecture and cancellation ordering
+
+The owner approved bounded HTTPS JSON, mutual TLS, Ed25519 receipts,
+configurable 30-day event retention and renewable one-hour leases by default.
+These decisions remove the architecture-selection blocker. The contract,
+canonicalization, implementation and interoperability remain unqualified.
+
+NXER-09 remains BLOCKED for provider fencing. A separate process can persist
+cancellation after the last local read and before submission. The deterministic
+runner test demonstrates the race with and without a fake provider tombstone.
+Provider admission must atomically check a durable cancellation tombstone bound
+to the operation, attempt, endpoint and lease. Lost acknowledgements preserve
+uncertainty. Duplicate cancellation must be idempotent, stale cancellation must
+be rejected, and cancellation after completion must preserve terminal evidence.
+A restart must retain the tombstone or establish an equivalent fence.
+
+NXER-10 is PARTIALLY VERIFIED. The isolated runner test exercises the existing
+operation driver and journal under its driver lock. Production routing remains
+disabled. Candidate identity is a point-in-time Git check. Ignored files are
+excluded, and a candidate may change after the check. A qualified provider must
+execute an immutable scoped snapshot with explicitly bound inputs before any
+candidate-bound execution claim is made.
+
+## Permanent mutation qualification
+
+See [Critical mutation testing](CRITICAL_MUTATION_TESTING.md). The initial
+registry has 30 required cases and three future blocked controls. The first
+complete run on `922f4688194d33b560ef15aefe082256a73b1f2a` killed 27 and
+survived D05, D06 and A09. The stale publication test now exercises a fenced
+write, the file-sync mutation targets the actual durable writer and the final
+authority test reaches the last recheck. An equivalent wrapper removal was
+replaced with a defect in the actual file synchronization path. The final
+qualification result must be read from the exact-head CI artifact.
+
+NXER-12 preserves the earlier incomplete local full-suite run separately from
+hosted CI. The focused Node 22 and 24 runs reported 245 passing tests after
+targeted reruns at the earlier reviewed revision. Hosted run 52180032126 is
+separate evidence for its own head. Neither establishes a complete local
+full-suite pass for a later commit.
+
+NXER-13 remains unresolved upstream. A fixed-field, no-autofill preview was
+reviewed before the same explicit public fields were submitted. The HTTP
+fallback returned 200. No private values were supplied. Native submission
+validation is still needed before automated autofill can be considered safe.
+
+XERJ searches `mutation test subprocess exit assertion` with `opencode` and
+`test process timeout cancellation` with `goose` returned lexical passages
+without indexed revisions. Separately inspected OpenCode
+`f843ad66500c69e8238cb68542367836b12ab83a` (MIT)
+`packages/core/test/plugin/permission-assert.test.ts:15` separates permission
+outcomes. Goose `250d77def390b48065d22aa8841e1404361b69d8` (Apache-2.0)
+provides process and session cancellation context. The search hit
+`crates/goose/src/acp/provider.rs:2456` was unavailable for separate file
+inspection. No code was copied. The harness independently uses structured
+test outcomes and rejects unrelated failures. No document text was sent for
+reranking. The field report used fixed public fields with autofill disabled.

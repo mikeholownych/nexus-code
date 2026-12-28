@@ -89,19 +89,19 @@ validate those artifacts before adding a transport. The client and provider
 must pass the same positive and negative fixtures at exact commits and profile
 digests.
 
-Open decisions for the companion owner
+The owner approved HTTPS with bounded JSON, mutual TLS, Ed25519 receipt
+signatures, configurable event retention defaulting to 30 days, and renewable
+individual leases defaulting to one hour. These architectural decisions do
+not establish a wire contract or a qualified implementation.
 
-1. Which transport, identity issuer, trust roots and credential scopes are
-   supported? How are endpoint and worker identities authenticated?
-2. What exact fields and canonical encoding bind operation, attempt, tenant,
-   candidate, policy, profile, limits, expiry and lease epoch? Which signature
-   algorithm and key rotation rules are supported?
-3. How do atomic reservation, idempotency conflicts, fencing, status retention,
-   cancellation and unknown external effects behave across restart?
-4. How are authenticated artifact transfer, bounded events, cursors, truncation,
-   retention, revocation and independent verifier identities represented?
-5. Which profiles demonstrate read-only candidate and verifier protection,
-   network policy and process-tree cleanup under test?
+Open implementation decisions for the companion owner
+
+1. Specify identity issuance, trust roots, credential scopes and key rotation.
+2. Publish canonical encoding and identity, policy, limits and lease vectors.
+3. Demonstrate atomic admission, idempotency, fencing, durable cancellation
+   tombstones and status retention across provider restart.
+4. Define authenticated artifacts, bounded events, cursors, truncation and revocation.
+5. Qualify read-only verification, network policy and process-tree cleanup.
 
 Unknown required features and incompatible versions must fail closed. The
 internal discovery version and hashes in this slice are local design choices,
