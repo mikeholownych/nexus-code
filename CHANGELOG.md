@@ -22,6 +22,11 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 - Fixed: with a packaged Bubblewrap (seen with 0.9.0) and Docker running, the sandbox check failed on the `/var/run/docker.sock` mask and no session could start. The socket is now masked once, by its real path.
 - Changed: internal diagnostics (`[context_admission]`, `[token_count]`, `[context_memory]`, `[context_findings]`, `[provider_capabilities]`) no longer appear in the plain-text output of a piped or CI run. They stay in the `logs` of `--json` results, and `NEXUS_DEBUG=1` prints them.
 
+### Finding a model server
+
+- Added: `nexus connect` without a provider, and a first start with nothing configured, look for a gateway on the local network and for llama.cpp and Ollama on this computer. A server that was found is used only after a yes, and its self-signed certificate is pinned after you confirm the fingerprint. See [Cloud providers](docs/CLOUD_PROVIDERS.md#finding-a-server-on-your-network-nexus-connect).
+- Changed: `NEXUS_BASE_URL`, or else `OPENAI_BASE_URL`, now sets the endpoint when neither a provider nor `LOCAL_LLM_ENDPOINT` is set. If you have `OPENAI_BASE_URL` set for another program, Nexus uses that server too.
+
 ### Stored API keys
 
 - Fixed: with a locked keyring, an API key in `config.env` was silently not sent. When the keyring refuses to take the key, Nexus now uses the copy in `config.env` and says so. When the keyring cannot be read and may hold a newer key, Nexus still sends none and says why, on stderr and in the error for a rejected request that lacked that key.

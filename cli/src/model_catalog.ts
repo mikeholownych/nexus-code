@@ -11,6 +11,7 @@ import { applianceEndpointSelection, buildConfig, providerBaseUrl, providerKey }
 import { resolveCredential } from "./credentials.js";
 import { comparableEndpoint, scrubUrls } from "./core/endpoint_identity.js";
 import { allProviders, originOf, providerDefinition, type ConnectMethod } from "./providers.js";
+import { serverSettingsFor } from "./provider/server_settings.js";
 import { redactSecrets } from "./ui.js";
 import type { HarnessConfig } from "./types.js";
 
@@ -190,6 +191,7 @@ export function providerConfig(base: HarnessConfig, providerId: string, model = 
   const origin = originOf(endpoint)!;
   return {
     ...base,
+    ...serverSettingsFor(base, endpoint),
     provider: providerId,
     endpoint,
     model,

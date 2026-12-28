@@ -3,6 +3,7 @@
  * Pure functions: each returns the cleaned value or throws an Error naming the offending field.
  */
 import { classifyDestination } from "./core/egress.js";
+import { isTofuEligibleHost } from "./provider/known_hosts.js";
 
 /** Lowercase letters, digits and hyphens, starting with a letter: safe inside `NEXUS_<ID>_BASE_URL` once mapped. */
 const ID_GRAMMAR = /^[a-z][a-z0-9-]{0,31}$/;
@@ -51,6 +52,13 @@ export function validateBaseUrl(raw: unknown, field = "baseUrl", localOrigins: r
     }
   }
   return url.toString().replace(/\/+$/, "");
+}
+
+/** The origin that `allowHttp` lets a provider use without encryption: its own, and only on this computer or network. */
+export function acceptedHttpOrigins(baseUrl: string | undefined, allowHttp: boolean | undefined): string[] {
+  if (!allowHttp || !baseUrl || !URL.canParse(baseUrl)) return [];
+  const url = new URL(baseUrl);
+  return isTofuEligibleHost(url) ? [url.origin] : [];
 }
 
 /**

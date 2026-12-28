@@ -28,7 +28,8 @@ import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from
 import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
-import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
+import { operatorConfigHome, reloadRulesConfigForWorkspace, savedServerSettings } from "./config.js";
+import { replaceServerSettings, sameServer, serverSettingsFor, withFastModelRoutes } from "./provider/server_settings.js";
 import { advanceWorkingSet, invariantId, publishWorkingMemory, restoreWorkingSet, toWorkingState, type WorkingBlocker, type WorkingSet } from "./core/working_set.js";
 import { projectMemory, type FrozenMemoryPrefix, type MemoryProjection } from "./core/memory_admission.js";
 import { summarizeMemory, summarizeRules, type MemorySlotUse, type MemorySummaryCounts, type RulesSummaryCounts } from "./session_summaries.js";
@@ -79,7 +80,7 @@ import { ScopedRules, ruleTarget } from "./core/scoped_rules.js";
 import type { RuleBaseline, RuleCheckOutcome } from "./core/rule_checks.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
-import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
+import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount, type Advertisement } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
 import type { SessionApprovalSink } from "./core/denied_approvals.js";
 import { defaultSessionsDir } from "./session.js";
@@ -846,6 +847,7 @@ export class AutonomousAgent {
         apiKey: config.plannerApiKey || config.apiKey,
         credentialOrigin: config.plannerApiKey ? credentialOriginOf(config.plannerEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
         taskClass: config.plannerTaskClass ?? config.taskClass,
+        ...serverSettingsFor(config, config.plannerEndpoint || config.endpoint),
       };
       const coderConfig: HarnessConfig = {
         ...config,
@@ -854,6 +856,7 @@ export class AutonomousAgent {
         endpoint: config.coderEndpoint || config.endpoint,
         apiKey: config.coderApiKey || config.apiKey,
         credentialOrigin: config.coderApiKey ? credentialOriginOf(config.coderEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
+        ...serverSettingsFor(config, config.coderEndpoint || config.endpoint),
       };
       this.plannerClient = this.roleClients.get("planning") ?? (config.plannerModel ? new LocalLlmClient(plannerConfig, { role: "planner" }) : this.client);
       this.coderClient = this.roleClients.get("coding") ?? (config.coderModel ? new LocalLlmClient(coderConfig, { role: "coder" }) : this.client);
@@ -3107,6 +3110,11 @@ export class AutonomousAgent {
   }): void {
     const previous = this.client;
     const hadRoleRoutes = Boolean(Object.keys(this.config.roleRoutes ?? {}).length);
+    // Limits, timeouts and pins belong to a server: the target gets its own, or none.
+    const current = serverSettingsFor(this.config, target.endpoint);
+    const saved = savedServerSettings(target.provider, target.endpoint);
+    // The saved settings hold no pin, so one that this session set for the server is kept.
+    const serverSettings = saved ? { ...saved, tlsPinnedFingerprint256: current.tlsPinnedFingerprint256 } : current;
     Object.assign(this.config, {
       provider: target.provider,
       endpoint: target.endpoint,
@@ -3117,6 +3125,7 @@ export class AutonomousAgent {
       fallbackEndpoints: target.provider ? undefined : this.config.fallbackEndpoints,
       roleRoutes: undefined,
     });
+    replaceServerSettings(this.config, serverSettings);
     const next = new LocalLlmClient(this.config, { boundary: previous.getBoundary(), taskId: previous.getTaskId(), sessionId: previous.getSessionId() });
     this.client = next;
     this.roleClients.clear();
@@ -3124,6 +3133,20 @@ export class AutonomousAgent {
     this.plannerClient = next;
     this.coderClient = next;
     this.cognitiveRoutingEnabled = false;
+    this.bindFastModel();
+  }
+
+  /** Runs the roles that the operator left free on the gateway's fast model, or on the main one when it has none. */
+  private bindFastModel(): void {
+    const before = this.config.roleRoutes;
+    const routes = withFastModelRoutes(before, this.config, this.config.fastModel);
+    this.config.roleRoutes = Object.keys(routes).length ? routes : undefined;
+    for (const role of new Set([...Object.keys(before ?? {}), ...Object.keys(routes)]) as Set<ModelRoutingRole>) {
+      if (this.roleClients.has(role) && routes[role]?.revision === before?.[role]?.revision) continue;
+      const client = createRoleClient(this.config, role);
+      if (client) this.roleClients.set(role, client);
+      else this.roleClients.delete(role);
+    }
   }
 
   public setModel(newModel: string): void {
@@ -4828,6 +4851,43 @@ export class AutonomousAgent {
       this.capabilitiesKey = active.key;
       this.capabilitiesCheckedAt = active.checkedAt;
     }
+  }
+
+  /**
+   * Apply a refreshed `/.well-known/nexus-provider.json` manifest to the live client and
+   * cached provider capabilities (updating compaction `contextLimit`, `outputAllowance`, and durability timeouts).
+   */
+  public applyProviderManifest(
+    manifest: import("./core/provider_capabilities.js").ManifestCapabilitySource & {
+      durabilityHints?: import("./provider/discovery.js").NexusProviderDurabilityHints;
+    },
+  ): void {
+    this.config.fastModel = manifest.profiles.fast?.model;
+    this.bindFastModel();
+    let advertised: Advertisement | undefined;
+    for (const client of new Set([this.client, this.plannerClient, this.coderClient, ...this.roleClients.values()])) {
+      if (!sameServer(client.getActiveEndpoint?.() ?? this.config.endpoint, this.config.endpoint)) continue;
+      const limits = client.applyProviderManifest?.(manifest);
+      if (client === this.client) advertised = limits;
+    }
+    if (!advertised) return;
+    const limits = resolveLimits(
+      advertised,
+      this.config.contextLimit,
+      this.config.completionReserveTokens,
+      this.referenceLimits(),
+    );
+    this.capabilities = {
+      model: this.client.getModel(),
+      observedAt: new Date().toISOString(),
+      discovery: "supported",
+      advertised,
+      tokenCounting: advertised.tokenize ? "supported" : "unsupported",
+      ...limits,
+    };
+    this.capabilitiesKey = `${this.client.getActiveEndpoint?.() ?? ""}|${this.client.getModel()}`;
+    this.capabilitiesCheckedAt = Date.now();
+    this.client.setOutputAllowance?.(limits.outputAllowance);
   }
 
   /**
@@ -7592,7 +7652,7 @@ ${NEXUS_RUNTIME_IDENTITY}`;
         let admittedTools = this.admittedSubmissionTools();
         dispatchedMessages = admittedMessages;
         dispatchedTools = admittedTools;
-        assistantMessage = await new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
+        const runSubagentRecovery = () => new ProviderRecoveryController(policy, this.recoveryClock, currentStep, {
           everSucceeded: typeof activeClient.hasEverSucceeded === "function" ? activeClient.hasEverSucceeded() : true,
           endpoint: activeClient.endpoint,
         }).run(requestId, {
@@ -7625,6 +7685,9 @@ ${NEXUS_RUNTIME_IDENTITY}`;
           classify: (err) => (err instanceof InferenceError && err.kind !== "output_truncated" ? err.toFailure() : null),
           newRequestId: () => randomUUID(),
         }, signal);
+        assistantMessage = await (typeof activeClient.withTurnIdempotencyKey === "function"
+          ? activeClient.withTurnIdempotencyKey(runSubagentRecovery, undefined, { externalRetryOwner: true })
+          : runSubagentRecovery());
       } catch (err: any) {
         if (signal?.aborted) return { completed: false, summary: finalSummary, reason: "cancelled with the parent turn" };
         if (err instanceof InferenceError && err.kind === "output_truncated" && !previousReplyTruncated) {

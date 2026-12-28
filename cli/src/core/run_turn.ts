@@ -913,7 +913,7 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
       let dispatchedMessages = admittedMessages;
       let dispatchedTools = admittedTools;
       try {
-        assistantMessage = await recovery.run(requestId, {
+        const runTurnRecovery = () => recovery.run(requestId, {
           submit: (s) => this.submitGenAiRequest(activeClient, s.requestId, async () => {
             const refreshed = await this.refreshAdmittedRequestForRecovery(activeClient, currentStep, s.requestId, signal);
             admittedMessages = refreshed.messages;
@@ -974,6 +974,9 @@ async function runTurnBody(this: any, taskPrompt: string | any[], onConfirm: Con
             this.onProviderRecoveryState(record, turn, discarded);
           },
         }, signal);
+        assistantMessage = await (typeof activeClient.withTurnIdempotencyKey === "function"
+          ? activeClient.withTurnIdempotencyKey(runTurnRecovery, undefined, { externalRetryOwner: true })
+          : runTurnRecovery());
         if (streamedTokens) {
           process.stdout.write("\n\n");
         } else {

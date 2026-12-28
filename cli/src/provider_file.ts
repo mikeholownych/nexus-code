@@ -11,7 +11,7 @@
  */
 import fs from "node:fs";
 import type { AuthStyle, ProviderDefinition, WireProtocol } from "./providers.js";
-import { expandUrlTemplate, validateAuthHeaderName, validateBaseUrl, validateExtraHeaders, validateProviderId } from "./provider_safety.js";
+import { acceptedHttpOrigins, expandUrlTemplate, validateAuthHeaderName, validateBaseUrl, validateExtraHeaders, validateProviderId } from "./provider_safety.js";
 
 const PROTOCOLS: readonly WireProtocol[] = ["openai-chat", "openai-responses", "anthropic-messages", "gemini-generate-content", "bedrock-converse"];
 const AUTHS: readonly AuthStyle[] = ["bearer", "x-api-key", "header", "none", "sigv4", "gcp-adc"];
@@ -20,7 +20,7 @@ const ENV_NAME = /^[A-Z][A-Z0-9_]{0,63}$/;
 const QUERY_NAME = /^[A-Za-z0-9_.-]{1,64}$/;
 const QUERY_VALUE = /^[A-Za-z0-9_.:-]{1,64}$/;
 const KNOWN_FIELDS = new Set([
-  "label", "protocol", "baseUrl", "variables", "query", "headers", "auth", "authHeader", "credentialEnv", "streamOnly", "omitParams", "usage",
+  "label", "protocol", "baseUrl", "variables", "query", "headers", "auth", "authHeader", "credentialEnv", "streamOnly", "omitParams", "usage", "allowHttp",
 ]);
 
 const isObject = (v: unknown): v is Record<string, unknown> => Boolean(v) && typeof v === "object" && !Array.isArray(v);
@@ -48,7 +48,9 @@ function parseProvider(id: string, raw: unknown, localOrigins: readonly string[]
   }
   // Omitted: the operator supplies the URL (NEXUS_<ID>_BASE_URL or --base-url), as for the generic `compatible` provider.
   if (raw.baseUrl !== undefined && typeof raw.baseUrl !== "string") throw new Error(`${f}.baseUrl: must be a URL string`);
-  const baseUrl = raw.baseUrl === undefined ? undefined : validateBaseUrl(expandUrlTemplate(raw.baseUrl, variables, `${f}.baseUrl`), `${f}.baseUrl`, localOrigins);
+  if (raw.allowHttp !== undefined && typeof raw.allowHttp !== "boolean") throw new Error(`${f}.allowHttp: must be true or false`);
+  const expanded = raw.baseUrl === undefined ? undefined : expandUrlTemplate(raw.baseUrl, variables, `${f}.baseUrl`);
+  const baseUrl = expanded === undefined ? undefined : validateBaseUrl(expanded, `${f}.baseUrl`, [...localOrigins, ...acceptedHttpOrigins(expanded, raw.allowHttp)]);
 
   let authHeader: string | undefined;
   if (auth === "header") {
@@ -90,6 +92,7 @@ function parseProvider(id: string, raw: unknown, localOrigins: readonly string[]
     label,
     protocol,
     ...(baseUrl ? { baseUrl } : {}),
+    ...(raw.allowHttp ? { allowHttp: true } : {}),
     ...(credentialEnv ? { credentialEnv } : {}),
     auth,
     ...(authHeader ? { authHeader } : {}),
