@@ -16,6 +16,7 @@ import { createGoalRecord, reduceGoalEvent } from "../src/goal_reducer.js";
 import { driveOperation, OperationStore } from "../src/core/operation_runner.js";
 import { GoalOrchestrator, resolveSessionGoal, sessionGoalAttachment } from "../src/goal.js";
 import { SessionManager } from "../src/session.js";
+import { defaultTaskStateDir } from "../src/core/state.js";
 import { formatSafeSidecarEvent } from "../src/sidecar.js";
 import { TeamOrchestrator } from "../src/team.js";
 import { createLedger } from "../src/core/objective.js";
@@ -38,8 +39,23 @@ function fixture() {
     ledger, verify: ["npm test"], bounds: { checkTimeoutMs: 60000 }, maxAllowedTokens: 100000 });
   if (!admission.ok) throw new Error(JSON.stringify(admission.errors));
   const record = createGoalRecord(admission.contract, { driverGeneration: 1 });
-  return { root, main, linked, home, git, config, id, ledger, record, cleanup: () => fs.rmSync(root, { recursive: true, force: true }) };
+  const previousStateDir = process.env.NEXUS_STATE_DIR;
+  process.env.NEXUS_STATE_DIR = root;
+  const cleanup = () => {
+    if (previousStateDir === undefined) delete process.env.NEXUS_STATE_DIR;
+    else process.env.NEXUS_STATE_DIR = previousStateDir;
+    fs.rmSync(root, { recursive: true, force: true });
+  };
+  return { root, main, linked, home, git, config, id, ledger, record, cleanup };
 }
+
+test("GOAL3 fixture isolates default task and session stores", () => {
+  const f = fixture();
+  try {
+    assert.equal(defaultTaskStateDir(), path.join(f.root, "tasks"));
+    assert.equal(new SessionManager().getStateManager().getBaseDir(), path.join(f.root, "sessions"));
+  } finally { f.cleanup(); }
+});
 
 test("GOAL3 authenticates the exact linked worktree receipt and fails closed on drift, replacement and key loss", () => {
   const f = fixture();
