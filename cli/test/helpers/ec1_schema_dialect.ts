@@ -9,25 +9,26 @@ const addFormats = createRequire(import.meta.url)("ajv-formats") as FormatsPlugi
 // Walk schema positions only. Literal JSON in const, enum, default and examples
 // is data, even when it contains keys that resemble schema keywords.
 function checkDialect(schema: unknown, base: string, resolve: (base: string, ref: string) => string,
-  references: Set<string>): void {
+  references: Set<string>, dynamicAnchors: Set<string>): void {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return;
   const node = schema as Record<string, unknown>;
   if (Object.hasOwn(node, "$schema") && node.$schema !== DIALECT) throw new Error("Unsupported schema dialect");
   if (typeof node.$id === "string") base = resolve(base, node.$id);
+  if (typeof node.$dynamicAnchor === "string") dynamicAnchors.add(resolve(base, "#" + node.$dynamicAnchor));
   for (const key of ["$ref", "$dynamicRef"]) {
     if (typeof node[key] === "string") references.add(resolve(base, node[key]));
   }
   for (const key of ["$defs", "definitions", "properties", "patternProperties", "dependentSchemas", "dependencies"]) {
     const map = node[key];
     if (map !== null && typeof map === "object" && !Array.isArray(map))
-      for (const child of Object.values(map)) checkDialect(child, base, resolve, references);
+      for (const child of Object.values(map)) checkDialect(child, base, resolve, references, dynamicAnchors);
   }
   for (const key of ["allOf", "anyOf", "oneOf", "prefixItems"]) {
     const list = node[key];
-    if (Array.isArray(list)) for (const child of list) checkDialect(child, base, resolve, references);
+    if (Array.isArray(list)) for (const child of list) checkDialect(child, base, resolve, references, dynamicAnchors);
   }
   for (const key of ["additionalProperties", "unevaluatedProperties", "propertyNames", "items", "contains",
-    "unevaluatedItems", "not", "if", "then", "else", "contentSchema"]) checkDialect(node[key], base, resolve, references);
+    "unevaluatedItems", "not", "if", "then", "else", "contentSchema"]) checkDialect(node[key], base, resolve, references, dynamicAnchors);
 }
 
 // Compile only the supplied, bounded inventory. No loadSchema callback or
@@ -38,8 +39,11 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
     strict: true, strictTypes: false, strictRequired: false, strictTuples: false,
     allowUnionTypes: true, allErrors: false, validateFormats: true, ownProperties: true,
   });
+  // Ajv resolves anchors, but strict mode requires declaring this annotation.
+  ajv.addKeyword({ keyword: "$anchor", schemaType: "string" });
   addFormats(ajv, { mode: "full" });
   const references = new Set<string>();
+  const dynamicAnchors = new Set<string>();
   const resolve = (base: string, ref: string) => ajv.opts.uriResolver.resolve(base, ref);
   let nodes = 0;
   const visit = (value: unknown, depth: number): void => {
@@ -53,8 +57,15 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
     if (!/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*(?:\.[a-zA-Z0-9_-]+)*\.json$/.test(name)) throw new Error("Invalid schema name");
     if (Buffer.byteLength(JSON.stringify(schema)) > 1_048_576) throw new Error("Schema exceeds bounds");
     visit(schema, 0);
-    checkDialect(schema, name, resolve, references);
+    checkDialect(schema, name, resolve, references, dynamicAnchors);
     ajv.addSchema(schema as AnySchema, name);
+    if (schema !== null && typeof schema === "object" && !Array.isArray(schema)) {
+      const root = schema as Record<string, unknown>;
+      const base = typeof root.$id === "string" ? resolve(name, root.$id) : name;
+      const anchors = new Set([root.$anchor, root.$dynamicAnchor]);
+      // Root anchors are not independently registered by Ajv's schema traversal.
+      for (const anchor of anchors) if (typeof anchor === "string") ajv.addSchema(schema as AnySchema, resolve(base, "#" + anchor));
+    }
   }
   // A reference can make an otherwise literal value a schema. Inspect the
   // resolved target as a schema too, including references into const/default.
@@ -63,9 +74,12 @@ export function compileConsumerSchemas(schemas: ReadonlyMap<string, unknown>): M
     if (checked.has(ref)) continue;
     if (checked.size >= 4096) throw new Error("Schema references exceed bounds");
     checked.add(ref);
+    // Ajv resolves dynamic anchors during validation, including root anchors
+    // which getSchema cannot look up independently. Their schemas were walked above.
+    if (dynamicAnchors.has(ref)) continue;
     const target = ajv.getSchema(ref);
     if (!target) throw new Error("Unresolved schema reference");
-    checkDialect(target.schema, ref, resolve, references);
+    checkDialect(target.schema, ref, resolve, references, dynamicAnchors);
   }
   const result = new Map<string, ValidateFunction>();
   for (const name of schemas.keys()) {

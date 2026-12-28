@@ -58,3 +58,21 @@ test("EC1 schema dialect checks schema positions and preserves literal data", ()
     default: { $schema: "https://example.invalid/schema", type: "string" }, $ref: "#/default",
   }]])), /Unsupported schema dialect/);
 });
+
+test("EC1 schema dialect permits a recursive dynamic anchor", () => {
+  const validate = compileConsumerSchemas(new Map([["tree.json", {
+    $dynamicAnchor: "node", type: "object", properties: {
+      value: { type: "string" }, child: { $dynamicRef: "#node" },
+    },
+  }]])).get("tree.json")!;
+  assert.equal(validate({ value: "a", child: { value: "b" } }), true);
+  assert.equal(validate({ child: { value: 1 } }), false);
+});
+
+test("EC1 schema dialect permits a root static anchor", () => {
+  const validate = compileConsumerSchemas(new Map([["tree.json", {
+    $anchor: "node", type: "object", properties: { child: { $ref: "#node" } },
+  }]])).get("tree.json")!;
+  assert.equal(validate({ child: {} }), true);
+  assert.equal(validate({ child: 1 }), false);
+});
