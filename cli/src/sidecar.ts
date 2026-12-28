@@ -583,6 +583,8 @@ export class SidecarServer {
 
   /** Endpoint setups in progress, by request id: provider.cancel stops one, its open question included. */
   private endpointSetups = new Map<string, AbortController>();
+  /** Moves to another server that wait for the running turn to end, oldest first. */
+  private readonly pendingMoves = new Set<() => void>();
 
   private async modelsList(id: string): Promise<void> {
     // Only the newest list matters: the picker that asked for an older one is gone.
@@ -643,19 +645,15 @@ export class SidecarServer {
           },
         });
         if (discovered.status === "configured") {
-          this.adoptEndpoint({
-            provider: discovered.providerId,
-            endpoint: discovered.endpoint,
-            model: discovered.model,
-            apiKey: providerKey(discovered.providerId),
-          });
-          result(true, `${discovered.displayName} connected (${discovered.model}).`);
+          const { providerId, endpoint, model, displayName } = discovered;
+          const adopted = await this.adoptEndpoint(displayName, { provider: providerId, endpoint, model, apiKey: providerKey(providerId) }, signal);
+          result(adopted, adopted ? `${displayName} connected (${model}).` : notAdopted(displayName));
           return;
         }
         if (discovered.status === "configured_localhost") {
-          const model = discovered.local.model ?? "local-model";
-          this.adoptEndpoint({ endpoint: discovered.local.endpoint, model });
-          result(true, `${discovered.local.displayName} connected (${model}).`);
+          const { displayName, endpoint, model = "local-model" } = discovered.local;
+          const adopted = await this.adoptEndpoint(displayName, { endpoint, model }, signal);
+          result(adopted, adopted ? `${displayName} connected (${model}).` : notAdopted(displayName));
           return;
         }
         const msg =
@@ -714,8 +712,37 @@ export class SidecarServer {
     }
   }
 
-  /** Moves the session to an endpoint the operator just accepted: they allowed task content to go there. */
-  private adoptEndpoint(target: { provider?: string; endpoint: string; model: string; apiKey?: string }): void {
+  /**
+   * Moves the session to an endpoint the operator just accepted: they allowed task content to go there. A running turn
+   * keeps the server it started with, so the move waits for it. Returns false when the setup is cancelled before that.
+   */
+  private adoptEndpoint(name: string, target: EndpointTarget, signal: AbortSignal): Promise<boolean> {
+    if (signal.aborted) return Promise.resolve(false);
+    if (!this.activeTurn) {
+      this.moveToEndpoint(target);
+      return Promise.resolve(true);
+    }
+    this.emit({ type: "notice", text: `${name} is saved. This session moves to it when the current turn ends.` });
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => {
+        this.pendingMoves.delete(move);
+        resolve(false);
+      };
+      const move = () => {
+        signal.removeEventListener("abort", onAbort);
+        try {
+          this.moveToEndpoint(target);
+          resolve(true);
+        } catch (err) {
+          reject(err);
+        }
+      };
+      this.pendingMoves.add(move);
+      signal.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private moveToEndpoint(target: EndpointTarget): void {
     const origin = originOf(target.endpoint);
     this.app.getAgent().setInferenceTarget({
       ...target,
@@ -901,6 +928,9 @@ export class SidecarServer {
     void body(abort.signal)
       .catch((err) => this.emit({ type: "error", id, code: "INTERNAL", message: errorText(err) }))
       .finally(() => {
+        // Before anything else can start: the next turn, a queued one too, runs on the server that was chosen.
+        for (const move of [...this.pendingMoves]) move();
+        this.pendingMoves.clear();
         this.activeTurn = undefined;
         this.turnAbort = undefined;
         this.activeSpec = undefined;
@@ -1311,7 +1341,13 @@ export class SidecarServer {
     if (!requireOperatorDecision && this.alwaysApprove && tool !== DELIBERATE_APPROVAL) return Promise.resolve(true);
     const queued = this.approvalTail.then(() => this.openApproval(turnId, signal, tool, args, requireOperatorDecision, onApprovalContext));
     this.approvalTail = queued.catch(() => {});
-    return queued;
+    // A cancel also answers a question that still waits for another one. openApproval does not open it then.
+    return new Promise<boolean>((resolve, reject) => {
+      const onAbort = () => resolve(false);
+      if (signal.aborted) onAbort();
+      else signal.addEventListener("abort", onAbort, { once: true });
+      queued.then(resolve, reject).finally(() => signal.removeEventListener("abort", onAbort));
+    });
   }
 
   private openApproval(
@@ -2205,6 +2241,15 @@ export class SidecarServer {
 /** The state without the snapshots only a client that negotiated may be sent. */
 const plainState = (event: SidecarEvent): SidecarEvent =>
   event.type === "session.state" ? { ...event, goal: undefined, rules: undefined, memory: undefined } : event;
+
+interface EndpointTarget {
+  provider?: string;
+  endpoint: string;
+  model: string;
+  apiKey?: string;
+}
+
+const notAdopted = (name: string): string => `${name} is saved, but the setup was cancelled, so this session stays on its server.`;
 
 /** Commands that may run while a turn is in progress: read-only diagnosis and live diff inspection. */
 function busySafe(command: string, args: string): boolean {

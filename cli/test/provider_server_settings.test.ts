@@ -520,10 +520,11 @@ test("`nexus connect auto` names the setting that keeps it from looking for a se
   assert.match(errors.join("\n"), /LOCAL_LLM_ENDPOINT already selects the endpoint/);
 });
 
-test("sidecar: discovery waits its turn for approval, can be cancelled, and gives the session the whole manifest", async (t) => {
+/** A sidecar session whose discovery finds a gateway of its own on this computer. */
+async function discoveringSidecar(t: TestContext, over: Partial<HarnessConfig> = {}) {
   const home = operatorHome(t);
   const origin = await serve(t, (req, res) => (req.url === WELL_KNOWN_MANIFEST_PATH ? json(res, 200, raw()) : json(res, 200, { data: [] })));
-  const app = new ApplicationCore(base({ workspace: home, authorizedDisclosureOrigins: ["http://127.0.0.1:9"] }));
+  const app = new ApplicationCore(base({ workspace: home, ...over }));
   const events: any[] = [];
   const server = new SidecarServer({
     app, mode: "review", historyFile: path.join(home, "history"), write: (line) => events.push(JSON.parse(line)),
@@ -545,7 +546,11 @@ test("sidecar: discovery waits its turn for approval, can be cancelled, and give
   const connect = (id: string) => send({ type: "provider.connect", id, provider: "auto", method: "auto-discover" });
   const asked = (id: string) => seen((event) => event.type === "approval.request" && event.turn_id === `provider-use-${id}`);
   const result = (id: string) => seen((event) => event.type === "provider.result" && event.id === id);
+  return { home, origin, app, events, server, send, seen, connect, asked, result };
+}
 
+test("sidecar: discovery waits its turn for approval, can be cancelled, and gives the session the whole manifest", async (t) => {
+  const { home, origin, app, events, send, connect, asked, result } = await discoveringSidecar(t, { authorizedDisclosureOrigins: ["http://127.0.0.1:9"] });
   await connect("first");
   await asked("first");
   await connect("second");
@@ -566,4 +571,72 @@ test("sidecar: discovery waits its turn for approval, can be cancelled, and give
   assert.equal(agent.selectCognitiveClient(1, []).client.getDurabilityHints().supportsIdempotencyKey, true);
   assert.equal(agent.selectCognitiveClient(1, []).client.getOutputAllowance(), 8000);
   assert.equal(agent.getRoleClient("search")?.getModel(), "coder-7b");
+});
+
+test("sidecar: a cancelled question is answered at once, also while it waits for another one", async (t) => {
+  const { events, send, connect, asked, result } = await discoveringSidecar(t);
+  await connect("first");
+  const open = await asked("first");
+  await connect("second");
+  // The setup is at its question once the search is over: 300 ms, as in the test above.
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await send({ type: "provider.cancel", id: "second" });
+  assert.equal((await result("second")).success, false);
+  assert.equal(events.some((event) => event.type === "provider.result" && event.id === "first"), false, "the first question is still open");
+  await send({ type: "approve", id: open.id, always: false });
+  assert.equal((await result("first")).success, true);
+  assert.equal(events.filter((event) => event.type === "approval.request").length, 1, "the cancelled question was not opened");
+});
+
+test("sidecar: a running turn keeps its server, and the session moves to the accepted one when it ends", async (t) => {
+  const { origin, app, events, server, send, seen, connect, asked, result } = await discoveringSidecar(t);
+  const agent = app.getAgent();
+  const before = agent.getConfig().endpoint;
+  const turn = () => {
+    let end!: () => void;
+    // The turn itself is not under test: only that one is running.
+    (server as any).runJob("turn", undefined, () => new Promise<void>((resolve) => { end = resolve; }));
+    return end;
+  };
+  const accept = async (id: string) => {
+    await connect(id);
+    await send({ type: "approve", id: (await asked(id)).id, always: false });
+    await seen((event) => event.type === "notice" && /moves to it when the current turn ends/.test(event.text) && !told.has(event) && Boolean(told.add(event)));
+    assert.equal(agent.getConfig().endpoint, before);
+  };
+  const told = new Set<unknown>();
+
+  let end = turn();
+  await accept("cancelled");
+  await send({ type: "provider.cancel", id: "cancelled" });
+  assert.match((await result("cancelled")).message, /is saved, but the setup was cancelled/);
+  end();
+  await server.idle();
+  assert.equal(agent.getConfig().endpoint, before);
+
+  end = turn();
+  await accept("kept");
+  assert.equal(events.some((event) => event.type === "provider.result" && event.id === "kept"), false);
+  end();
+  assert.equal((await result("kept")).success, true);
+  assert.equal(agent.getConfig().endpoint, `${origin}/v1`);
+});
+
+test("sidecar: a manifest that is refreshed at startup is shown in the session state", async (t) => {
+  const home = operatorHome(t);
+  let fast = "coder-7b";
+  const origin = await serve(t, (req, res) => (req.url === WELL_KNOWN_MANIFEST_PATH
+    ? json(res, 200, raw({ profiles: { default: { model: "coder-32b" }, fast: { model: fast } } }))
+    : json(res, 200, { data: [] })));
+  const config = await connected(home, origin);
+  fast = "coder-3b";
+  const app = new ApplicationCore(config);
+  const events: any[] = [];
+  const server = new SidecarServer({ app, mode: "review", historyFile: path.join(home, "history"), write: (line) => events.push(JSON.parse(line)) });
+  t.after(() => app.shutdown());
+  server.start();
+  for (let i = 0; i < 400 && !events.some((event) => event.type === "session.state" && JSON.stringify(event).includes("coder-3b")); i += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  assert.ok(events.some((event) => event.type === "session.state" && JSON.stringify(event).includes("coder-3b")), events.map((event) => event.type).join());
 });
