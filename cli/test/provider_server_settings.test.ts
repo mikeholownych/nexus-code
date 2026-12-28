@@ -549,18 +549,17 @@ async function discoveringSidecar(t: TestContext, over: Partial<HarnessConfig> =
   return { home, origin, app, events, server, send, seen, connect, asked, result };
 }
 
-test("sidecar: discovery waits its turn for approval, can be cancelled, and gives the session the whole manifest", async (t) => {
+test("sidecar: one discovery runs at a time, can be cancelled, and gives the session the whole manifest", async (t) => {
   const { home, origin, app, events, send, connect, asked, result } = await discoveringSidecar(t, { authorizedDisclosureOrigins: ["http://127.0.0.1:9"] });
   await connect("first");
   await asked("first");
-  await connect("second");
-  // The second question waits for the first, and a cancel answers the one that is open.
-  await new Promise((resolve) => setTimeout(resolve, 300));
-  assert.equal(events.filter((event) => event.type === "approval.request").length, 1);
+  await connect("refused");
+  assert.match((await result("refused")).message, /Another search for a server is not finished/);
   await send({ type: "provider.cancel", id: "first" });
   assert.equal((await result("first")).success, false);
   assert.equal(fs.existsSync(configFile(home, "config.json")), false);
 
+  await connect("second");
   await send({ type: "approve", id: (await asked("second")).id, always: false });
   const done = await result("second");
   assert.equal(done.success, true, done.message);
@@ -574,17 +573,17 @@ test("sidecar: discovery waits its turn for approval, can be cancelled, and give
 });
 
 test("sidecar: a cancelled question is answered at once, also while it waits for another one", async (t) => {
-  const { events, send, connect, asked, result } = await discoveringSidecar(t);
-  await connect("first");
-  const open = await asked("first");
+  const { events, server, send, seen, connect, result } = await discoveringSidecar(t);
+  const first: Promise<boolean> = (server as any).requestApproval("turn", new AbortController().signal, "run_command", {}, true);
+  const open = await seen((event) => event.type === "approval.request" && event.turn_id === "turn");
   await connect("second");
-  // The setup is at its question once the search is over: 300 ms, as in the test above.
+  // The setup is at its question once the search is over.
   await new Promise((resolve) => setTimeout(resolve, 300));
   await send({ type: "provider.cancel", id: "second" });
   assert.equal((await result("second")).success, false);
-  assert.equal(events.some((event) => event.type === "provider.result" && event.id === "first"), false, "the first question is still open");
+  assert.equal(await Promise.race([first, "open"]), "open", "the first question is still open");
   await send({ type: "approve", id: open.id, always: false });
-  assert.equal((await result("first")).success, true);
+  assert.equal(await first, true);
   assert.equal(events.filter((event) => event.type === "approval.request").length, 1, "the cancelled question was not opened");
 });
 
@@ -616,10 +615,17 @@ test("sidecar: a running turn keeps its server, and the session moves to the acc
 
   end = turn();
   await accept("kept");
+  // While a move waits, another setup may not replace the settings that it was accepted with.
+  await connect("refused");
+  assert.match((await result("refused")).message, /Another search for a server is not finished/);
   assert.equal(events.some((event) => event.type === "provider.result" && event.id === "kept"), false);
+  let queuedOn: string | undefined;
+  t.mock.method(agent, "compactNow", async () => { queuedOn = agent.getConfig().endpoint; return { ok: true, message: "" }; });
+  await send({ type: "slash", id: "queued", command: "compact", args: "" });
   end();
   assert.equal((await result("kept")).success, true);
-  assert.equal(agent.getConfig().endpoint, `${origin}/v1`);
+  await server.idle();
+  assert.equal(queuedOn, `${origin}/v1`, "work that waited behind the turn runs on the new server");
 });
 
 test("sidecar: a manifest that is refreshed at startup is shown in the session state", async (t) => {

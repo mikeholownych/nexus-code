@@ -583,6 +583,8 @@ export class SidecarServer {
 
   /** Endpoint setups in progress, by request id: provider.cancel stops one, its open question included. */
   private endpointSetups = new Map<string, AbortController>();
+  /** The search for a server that is in progress. A second one could replace what the first saved before the session moves to it. */
+  private discoverySetup?: AbortController;
   /** Moves to another server that wait for the running turn to end, oldest first. */
   private readonly pendingMoves = new Set<() => void>();
 
@@ -627,7 +629,12 @@ export class SidecarServer {
   private async providerConnect(id: string, provider: string, method: string, key?: string, endpoint?: string): Promise<void> {
     const result = (success: boolean, message: string) =>
       this.emit({ type: "provider.result", id, provider: provider, success, message: message });
+    if (method === "auto-discover" && this.discoverySetup) {
+      result(false, "Another search for a server is not finished. Answer its question, wait until the current turn ends, or cancel it.");
+      return;
+    }
     const setup = new AbortController();
+    if (method === "auto-discover") this.discoverySetup = setup;
     this.endpointSetups.set(id, setup);
     const signal = AbortSignal.any([setup.signal, this.startupProbeAbort.signal]);
     try {
@@ -709,6 +716,7 @@ export class SidecarServer {
       result(false, String((err as Error).message ?? err));
     } finally {
       this.endpointSetups.delete(id);
+      if (this.discoverySetup === setup) this.discoverySetup = undefined;
     }
   }
 
