@@ -32,7 +32,9 @@ The owner moved Nexus Desktop (DSK01–18, WP00–15, T01–T08) out of v1.4.2 a
 | Unbounded execution | Merged: #1387, #1594 | Qualification |
 | Runtime hardening | Merged: #1591, #1609 | Qualification |
 | FIX01 | See [DEFECTS.csv](DEFECTS.csv) | Independent review and installed evidence |
-| REL01 | Not started | Owner decision after the rows above |
+| Git settings in the sandbox | Merged: #1677. A security fix, not in the original plan | Docker check in a running engine |
+| Added by the owner on 26 and 27 December | Merged: #1667 (Ubuntu installer), #1668 (trust lists), #1669 (stopping a quiet reply), #1671, #1676 (background gate checks), #1615 (sandbox options), #1666 (finding a model server), #1672 (offline remote-execution work and critical mutation checks), #1642 (Terminal-Bench harness), #1644, #1645 and #1678 (test checks) | Installed cases. Remote execution stays off; its gates are in the [plan](../REMOTE_EXECUTION_PLAN.md) |
+| REL01 | First candidate in preparation | Tag by the owner, then installed qualification |
 
 **[DONE - codex] [owner: codex] DR158 D320, D321** Follow DR157 and DR32. Scope `scripts/sync-version.mjs`, `cli/test/version_only_diff.test.ts`, `docs/v1.4.2/PLAN.md`. Component versions support build metadata. Release tags continue to exclude it per the upgrade tag contract. Implementation 87b0d1746, 9eb79afaf.
 
@@ -492,7 +494,7 @@ Both Node 22 and 24 passed 17/17 upgrade tests. CLI build exit 0. Reject unsafe 
 ## NXE durable execution scope
 
 The owner explicitly included NXE in v1.4.2 on 2026-12-27, superseding the
-separate-milestone decision. Draft PR #1672 remains unmerged. The persistent
+separate-milestone decision. PR #1672 is merged. The persistent
 [NXE durability record](../REMOTE_EXECUTION_DURABILITY.md) tracks NXER findings,
 NXE-01 through NXE-08, evidence and blocked acceptance cells. Offline local
 fencing does not establish provider conformance or release readiness.
