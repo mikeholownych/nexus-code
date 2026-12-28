@@ -271,6 +271,20 @@ test("a cancellation during the second authority check is reported as denied, no
   assert.equal(s.submits(), 0);
 });
 
+test("a claim refused because another dispatcher owns the operation waits for that dispatcher", async () => {
+  const s = setup();
+  const binding = bindRemoteRequest(s.options.request);
+  let checks = 0;
+  const result = await dispatchRemoteRequest({ ...s.options, authorize: async () => {
+    if (++checks === 2) assert.equal(await s.options.journal.claim(binding, "other-dispatcher"), true);
+    return true;
+  } });
+  assert.equal(result.action, "pending_dispatch");
+  const row = await s.options.journal.read(binding);
+  assert.deepEqual([row?.owner, row?.phase], ["other-dispatcher", "submission_possible"]);
+  assert.equal(s.submits(), 0);
+});
+
 test("cancellation and the deadline release a caller whose authority never answers", async () => {
   for (const [check, action, phase] of [[1, "denied", undefined], [2, "denied", "intent"],
     [3, "denied_before_submit", "denied_before_submit"], [4, "denied_before_submit", "denied_before_submit"]] as const) {
