@@ -9,6 +9,7 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import { execFileSync } from "node:child_process";
 import { verifyCheckout } from "./checkout_trust.js";
+import { nestedRepositoryReason } from "../worktrunk/git.js";
 import { CandidateMutationEvent, CandidateMutationHook } from "./spine.js";
 import { TOOLCHAIN_PREFIX, UNVERIFIED_UNTRUSTED, defaultVersionProbe, type VersionProbe } from "../material_deps.js";
 import { isPathWithin } from "../path_within.js";
@@ -482,7 +483,7 @@ function computeGitCandidateIdentity(
 ): CandidateIdentity {
   // The agent can write a linked worktree's `.git` pointer; a replaced one or a planted nested repository would have Git
   // read configuration the agent authored (`core.fsmonitor`). The identity of such a workspace is not computed.
-  const untrusted = verifyCheckout(workspacePath).reason;
+  const untrusted = verifyCheckout(workspacePath).reason ?? nestedRepositoryReason(workspacePath);
   if (untrusted) throw new Error(`Refusing to compute the candidate identity of ${workspacePath}: ${untrusted}`);
   const entryLimit = configuredEntryLimit(options);
   const byteLimit = configuredByteLimit(options);

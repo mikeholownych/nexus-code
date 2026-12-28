@@ -25,7 +25,7 @@ concurrency:
 # coverage (`diff-coverage`), and the macOS arm64 Rust plus CLI unit tier. cli/test/release_workflow_parity.test.ts pins this structure.
 # Runner placement. The Linux jobs run on self-hosted runners, selected by their full label set (a bare `self-hosted` would
 # match any of them). macos-arm64 runs on GitHub-hosted runners, because no self-hosted Mac is available. A pull request from a fork runs on a
-# GitHub-hosted runner instead, so a contributor's code never reaches a self-hosted host. This is a public repository, and
+# GitHub-hosted runner instead, so an unchanged workflow never sends a contributor's code to a self-hosted host (a pull request that edits this file can: review it before approving the run). This is a public repository, and
 # the first_time_contributors approval policy lets anyone with a merged change run workflows without approval. The Linux
 # jobs install packages with sudo, replace /usr/bin/node and mount a tmpfs, so they need a dedicated runner host that
 # tolerates that, and one runner at a time: two runners on one host would overwrite each other's Node version and mount.
