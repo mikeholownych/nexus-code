@@ -25,6 +25,7 @@ export function listCliTestFiles(root = cli) {
     path.resolve(root, "../eval/run_as_access.test.mjs"),
     path.resolve(root, "../eval/run_matrix.test.mjs"),
     path.resolve(root, "../eval/t4_fixtures.test.mjs"),
+    path.resolve(root, "../eval/terminal_bench.test.mjs"),
   ];
 }
 
