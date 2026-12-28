@@ -723,7 +723,7 @@
     "id": "C24",
     "critical": true,
     "file": "cli/test/helpers/ec1_schema_dialect.ts",
-    "before": "checkDialect(target.schema, ref, resolve, references, dynamicAnchors);",
+    "before": "checkDialect(target.schema, ref, resolve, references, dynamicAnchors, resources, visited);",
     "after": "void target;",
     "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
     "cwd": "cli",
@@ -731,5 +731,57 @@
     "name": "NXE-C24",
     "marker": "NXE-C24",
     "description": "Skip dialect validation of resolved reference targets"
+  },
+  {
+    "id": "C25",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "if (failed) return { ...bundleFailure(failure), ...(cleanupReason ? { cleanupReason } : {}) };",
+    "after": "if (failed && !cleanupReason) return { ...bundleFailure(failure), ...(cleanupReason ? { cleanupReason } : {}) };",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C25",
+    "marker": "NXE-C25",
+    "description": "Mask scenario failure with cleanup classification"
+  },
+  {
+    "id": "C26",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "void Promise.resolve(cleanup).catch(error => bundleFailure(error));",
+    "after": "void cleanup;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C26",
+    "marker": "NXE-C26",
+    "description": "Do not observe asynchronous cleanup rejection"
+  },
+  {
+    "id": "C27",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "if (visited.has(schema)) return;",
+    "after": "if (visited.has(schema) && !(\"$id\" in schema)) return;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C27",
+    "marker": "NXE-C27",
+    "description": "Resolve a visited relative resource identifier twice"
+  },
+  {
+    "id": "C28",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "resources.set(base, schema);",
+    "after": "void base;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C28",
+    "marker": "NXE-C28",
+    "description": "Omit resource identity registration"
   }
 ]

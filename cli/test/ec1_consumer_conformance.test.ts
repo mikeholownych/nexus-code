@@ -224,3 +224,18 @@ test("EC1 asynchronous bundle uses bounded observers and distinguishes adapter f
   assert.equal((await checkConsumerBundleAsync(f.make(), { ...f.adapters,
     openScenario: async () => { throw Error("adapter unavailable"); } })).status, "BLOCKED");
 });
+
+test("EC1 synchronous cleanup preserves the original mismatch", () => {
+  const f = fixture();
+  for (const close of [
+    () => {},
+    () => Promise.resolve(),
+    () => Promise.reject(Error("cleanup")),
+    () => { throw Error("cleanup"); },
+  ]) {
+    const adapter = { ...f.adapters, openScenario: () => ({
+      invoke: () => "wrong", snapshot: () => ({ state: null, effects: [] }), close,
+    }) };
+    assert.equal(checkConsumerBundle(f.make(), adapter).status, "FAILED");
+  }
+});

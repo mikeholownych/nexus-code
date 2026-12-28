@@ -46,7 +46,7 @@ test("NXE-C21", async () => {
   assert.deepEqual(calls, ["first", "close"], "NXE-C21");
 });
 
-test("NXE-C22", () => {
+function cleanupResult(close: () => void, response: unknown = true) {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value));
   const hash = (value: Uint8Array) => createHash("sha256").update(value).digest("hex");
   const files = new Map([
@@ -61,13 +61,45 @@ test("NXE-C22", () => {
   const manifestBytes = encode({ format: "nexus.ec1-consumer-fixtures.v1", repository, revision,
     files: [...files].map(([path, data]) => ({ path, sha256: hash(data),
       kind: path === "schema.json" ? "schema" : path.split(".")[0] })) });
-  const cleanup = Promise.reject(new Error("cleanup rejected"));
-  void cleanup.catch(error => assert.match(String(error), /cleanup rejected/));
-  const result = checkConsumerBundle({ manifestBytes, files, pin: { repository, revision, sha256: hash(manifestBytes) } }, {
+  return checkConsumerBundle({ manifestBytes, files, pin: { repository, revision, sha256: hash(manifestBytes) } }, {
     encodeCanonical: () => Buffer.from("{}"),
-    openScenario: () => ({ invoke: () => true, snapshot: () => ({ state: true, effects: [] }), close: () => cleanup }),
+    openScenario: () => ({ invoke: () => response, snapshot: () => ({ state: true, effects: [] }), close }),
   });
+}
+
+test("NXE-C22", () => {
+  const result = cleanupResult(() => Promise.resolve());
   assert.equal(result.status, "BLOCKED", "NXE-C22");
+});
+
+test("NXE-C25", () => {
+  const result = cleanupResult(() => Promise.resolve(), false);
+  assert.equal(result.status, "FAILED", "NXE-C25");
+  assert.equal(result.cleanupReason, "async_cleanup_unsupported");
+});
+
+test("NXE-C26", async () => {
+  let observed = 0;
+  const rejected = { then: (_resolve: unknown, reject: (error: Error) => void) => {
+    observed++; reject(Error("cleanup rejected"));
+  } };
+  const result = cleanupResult(() => rejected);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(observed, 1, "NXE-C26");
+});
+
+test("NXE-C27", () => {
+  assert.doesNotThrow(() => compileConsumerSchemas(new Map([["tree.json", {
+    $id: "schemas/tree.json", type: "object", properties: { child: { $ref: "#" } },
+  }], ["other.json", { $id: "schemas/schemas/tree.json", type: "string" }]])), "NXE-C27");
+});
+
+test("NXE-C28", () => {
+  assert.throws(() => compileConsumerSchemas(new Map([
+    ["one.json", { $id: "shared.json", type: "string" }],
+    ["two.json", { $id: "shared.json", type: "number" }],
+  ])), /Ambiguous schema resource identifier/, "NXE-C28");
 });
 
 test("NXE-C23", () => {

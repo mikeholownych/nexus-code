@@ -76,3 +76,41 @@ test("EC1 schema dialect permits a root static anchor", () => {
   assert.equal(validate({ child: {} }), true);
   assert.equal(validate({ child: 1 }), false);
 });
+
+test("EC1 resolves resource identifiers once across recursive and cross-document references", () => {
+  for (const id of ["schemas/tree.json", "https://example.invalid/schemas/tree.json", undefined]) {
+    const tree = { ...(id === undefined ? {} : { $id: id }), type: "object",
+      properties: { value: { type: "string" }, child: { $ref: "#" } } };
+    const validate = compileConsumerSchemas(new Map([["tree.json", tree]])).get("tree.json")!;
+    assert.equal(validate({ value: "a", child: { value: "b" } }), true);
+    assert.equal(validate({ child: { value: 1 } }), false);
+  }
+  const schemas = new Map<string, unknown>([
+    ["tree.json", { $id: "schemas/tree.json", type: "object", $defs: {
+      branch: { $id: "branch.json", type: "object", properties: { parent: { $ref: "tree.json" } } },
+    }, properties: { branch: { $ref: "branch.json" } } }],
+    ["request.json", { $ref: "schemas/tree.json" }],
+  ]);
+  const validate = compileConsumerSchemas(schemas).get("request.json")!;
+  assert.equal(validate({ branch: { parent: { branch: {} } } }), true);
+  assert.equal(validate({ branch: 1 }), false);
+});
+
+test("EC1 rejects ambiguous schema resource identifiers", () => {
+  assert.throws(() => compileConsumerSchemas(new Map([
+    ["one.json", { $id: "shared.json", type: "string" }],
+    ["two.json", { $id: "shared.json", type: "number" }],
+  ])), /Ambiguous schema resource identifier/);
+});
+
+test("EC1 resolves referenced literal schemas against the enclosing resource", () => {
+  const schemas = new Map<string, unknown>([
+    ["tree.json", { $id: "schemas/tree.json", $defs: {
+      nested: { $id: "sub/nested.json", default: { $ref: "other.json" } },
+    }, $ref: "#/$defs/nested/default" }],
+    ["other.json", { $id: "schemas/sub/other.json", type: "string" }],
+  ]);
+  const validate = compileConsumerSchemas(schemas).get("tree.json")!;
+  assert.equal(validate("ok"), true);
+  assert.equal(validate(1), false);
+});

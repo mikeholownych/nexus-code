@@ -16,7 +16,7 @@ export const REQUIRED_SCENARIOS = [
 ] as const;
 
 type RecordValue = Record<string, unknown>;
-type Result = { status: "PASSED" | "FAILED" | "BLOCKED"; reason?: string };
+type Result = { status: "PASSED" | "FAILED" | "BLOCKED"; reason?: string; cleanupReason?: string };
 type Bundle = {
   manifestBytes: Uint8Array;
   files: ReadonlyMap<string, Uint8Array>;
@@ -216,6 +216,8 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
     const scenarios = prepareConsumerBundle(bundle, adapters);
     for (const s of scenarios as RecordValue[]) {
       const session = adapters.openScenario(s.id as string, structuredClone(s.initialState), structuredClone(s.fault));
+      let failure: unknown;
+      let failed = false;
       try {
         for (const step of s.steps as RecordValue[]) {
           const response = session.invoke(step.operation as string, structuredClone(step.input));
@@ -223,15 +225,20 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
         }
         const observed = session.snapshot();
         demand(isDeepStrictEqual(observed.state, s.finalState) && isDeepStrictEqual(observed.effects, s.effects));
-      } finally {
+      } catch (error) { failed = true; failure = error; }
+      let cleanupReason: string | undefined;
+      try {
         const cleanup: unknown = session.close();
         if (cleanup !== null && (typeof cleanup === "object" || typeof cleanup === "function") &&
             typeof (cleanup as { then?: unknown }).then === "function") {
           // Observe a rejection even though this synchronous API cannot await it.
           void Promise.resolve(cleanup).catch(error => bundleFailure(error));
-          throw new AsyncCleanupUnsupported();
+          cleanupReason = "async_cleanup_unsupported";
         }
-      }
+      } catch (error) { cleanupReason = error instanceof Error ? "cleanup_failed" : "cleanup_non_error"; }
+      if (failed) return { ...bundleFailure(failure), ...(cleanupReason ? { cleanupReason } : {}) };
+      if (cleanupReason === "async_cleanup_unsupported") throw new AsyncCleanupUnsupported();
+      if (cleanupReason) return { status: "BLOCKED", reason: cleanupReason };
     }
     return { status: "PASSED" };
   } catch (error) { return bundleFailure(error); }

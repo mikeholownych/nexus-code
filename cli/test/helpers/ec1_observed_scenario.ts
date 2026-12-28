@@ -17,7 +17,7 @@ export type ObservedScenario = {
 export type OpenObservedSession = (
   id: string, initialState: unknown, fault: unknown, signal: AbortSignal
 ) => Awaitable<ObservedSession>;
-type Result = { status: "PASSED" | "FAILED" | "BLOCKED"; reason?: string };
+type Result = { status: "PASSED" | "FAILED" | "BLOCKED"; reason?: string; cleanupReason?: string };
 
 class Mismatch extends Error {}
 class Timeout extends Error {}
@@ -76,7 +76,10 @@ export async function runObservedScenario(
   controller.abort();
   if (session) {
     try { await bounded(Promise.resolve().then(() => session!.close()), timeoutMs); }
-    catch (error) { result = { status: "BLOCKED", reason: error instanceof Timeout ? "cleanup_timeout" : "cleanup_failed" }; }
+    catch (error) {
+      const cleanupReason = error instanceof Timeout ? "cleanup_timeout" : "cleanup_failed";
+      result = result.status === "FAILED" ? { ...result, cleanupReason } : { status: "BLOCKED", reason: cleanupReason };
+    }
   }
   return result;
 }

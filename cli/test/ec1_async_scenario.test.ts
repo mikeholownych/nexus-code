@@ -22,6 +22,9 @@ test("EC1 distinguishes mismatches from adapter and cleanup failures", async () 
   assert.equal(closes, 1);
   assert.equal((await runObservedScenario(scenario, async () => { throw Error("offline"); })).status, "BLOCKED");
   assert.equal((await runObservedScenario(scenario, async () => ({ ...session,
+    close: async () => { throw Error("cleanup"); } }))).status, "FAILED");
+  assert.equal((await runObservedScenario(scenario, async () => ({ ...session,
+    invoke: async () => 1, snapshot: async () => ({ state: { count: 1 }, effects: ["write"] }),
     close: async () => { throw Error("cleanup"); } }))).status, "BLOCKED");
 });
 test("EC1 bounds a hung adapter and still attempts cleanup", async () => {
@@ -49,4 +52,20 @@ test("EC1 does not continue invoking a closed session after timeout", async () =
   settle(1);
   await new Promise(resolve => setImmediate(resolve));
   assert.deepEqual(calls, ["first", "close"]);
+});
+
+test("EC1 preserves behavioural failure when cleanup also fails", async () => {
+  const bad = { ...scenario, steps: [{ operation: "inspect", input: null, expected: "wrong" }] };
+  for (const close of [
+    () => { throw Error("cleanup"); },
+    async () => { throw Error("cleanup"); },
+    () => new Promise<void>(() => {}),
+  ]) {
+    const result = await runObservedScenario(bad, async () => ({
+      invoke: () => "actual", snapshot: () => ({ state: null, effects: [] }), close,
+    }), 30);
+    assert.equal(result.status, "FAILED");
+    assert.equal(result.reason, "observation_mismatch");
+    assert.match((result as typeof result & { cleanupReason?: string }).cleanupReason ?? "", /^cleanup_/);
+  }
 });
