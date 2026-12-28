@@ -289,15 +289,25 @@ for (const [layout, spoil] of [
     git(repo, "worktree", "add", "-qb", "topic", linked);
     git(repo, "config", "test.private", "fixture-secret");
     spoil(path.join(repo, ".git"));
-    const launch = wrapSandboxedCommand(`ls -A ${quoteForShell(path.join(repo, ".git"))}; cat ${quoteForShell(path.join(repo, ".git", "config"))}; echo kept > file`, linked, { mode: "bwrap", network: false });
-    t.after(() => launch.cleanup?.());
-    assert.ok(launch.sandboxed, launch.warning);
-    const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
-      env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
-    });
-    assert.equal(result.status, 0, result.stderr);
-    assert.equal(result.stdout, "");
-    assert.match(result.stderr, /No such file/);
+    const look = `ls -A ${quoteForShell(path.join(repo, ".git"))}; cat ${quoteForShell(path.join(repo, ".git", "config"))}`;
+    const workspaceFd = fs.openSync(linked, "r");
+    t.after(() => fs.closeSync(workspaceFd));
+    for (const [command, options] of [
+      [`${look}; echo kept > file`, {}],
+      [`${look}; cat file`, { readOnlyHost: true, workspaceFd: 3 }],
+    ] as const) {
+      const launch = wrapSandboxedCommand(command, linked, { mode: "bwrap", network: false, ...options });
+      t.after(() => launch.cleanup?.());
+      assert.ok(launch.sandboxed, launch.warning);
+      const readOnly = "readOnlyHost" in options;
+      const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
+        env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000,
+        stdio: ["ignore", "pipe", "pipe", ...(readOnly ? [workspaceFd] : []), launch.seccompFd!],
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stdout, readOnly ? "kept\n" : "");
+      assert.match(result.stderr, /No such file/);
+    }
     assert.equal(fs.readFileSync(path.join(linked, "file"), "utf8"), "kept\n", "other commands work");
   });
 }
