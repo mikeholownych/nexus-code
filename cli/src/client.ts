@@ -1,7 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import * as os from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { parse as parseDotenv } from "dotenv";
 import { CONTENT_CALL_NOTE, isContentCallReply } from "./core/content_tool_call.js";
 import { acceptsToolChoice } from "./core/models_snapshot.js";
@@ -891,7 +891,7 @@ export class LocalLlmClient {
   /** The operator's own output limit; a manifest can lower it, not raise it. */
   private readonly operatorOutputTokens?: number;
   private readonly explicitTlsPins = new Map<string, string>();
-  private readonly idempotencyScope = new AsyncLocalStorage<{ key: string; externalRetryOwner: boolean }>();
+  private readonly idempotencyScope = new AsyncLocalStorage<{ key: string; bodies: Map<string, string>; externalRetryOwner: boolean }>();
 
   constructor(
     config: HarnessConfig,
@@ -1038,8 +1038,9 @@ export class LocalLlmClient {
   }
 
   /**
-   * Bind a single UUIDv4 `Idempotency-Key` across all inference attempts and transient retries
-   * belonging to one logical inference turn when `supportsIdempotencyKey === true`.
+   * Bind a UUIDv4 `Idempotency-Key` across all inference attempts and transient retries belonging to one logical
+   * inference turn when `supportsIdempotencyKey === true`. A request with another body in the same turn (a correction,
+   * an amended recovery request) gets its own key: a server may refuse a reused key, or repeat the earlier answer.
    */
   public withTurnIdempotencyKey<T>(
     run: () => Promise<T>,
@@ -1049,20 +1050,24 @@ export class LocalLlmClient {
     const current = this.idempotencyScope.getStore();
     if (current) {
       if (options?.externalRetryOwner && !current.externalRetryOwner) {
-        return this.idempotencyScope.run({ key: current.key, externalRetryOwner: true }, run);
+        return this.idempotencyScope.run({ ...current, externalRetryOwner: true }, run);
       }
       return run();
     }
     return this.idempotencyScope.run(
-      { key, externalRetryOwner: Boolean(options?.externalRetryOwner) },
+      { key, bodies: new Map(), externalRetryOwner: Boolean(options?.externalRetryOwner) },
       run,
     );
   }
 
-  private idempotencyHeaders(): Record<string, string> {
+  private idempotencyHeaders(body: string): Record<string, string> {
     if (this.durabilityHints.supportsIdempotencyKey !== true) return {};
     const store = this.idempotencyScope.getStore();
-    return store?.key ? { "Idempotency-Key": store.key } : {};
+    if (!store) return {};
+    const digest = createHash("sha256").update(body).digest("hex");
+    const key = store.bodies.get(digest) ?? (store.bodies.size === 0 ? store.key : randomUUID());
+    store.bodies.set(digest, key);
+    return { "Idempotency-Key": key };
   }
 
   private async withIdempotentTransientRetry<T>(
@@ -1886,8 +1891,24 @@ export class LocalLlmClient {
         }
         return { state: "unsupported", advertised, detail: "catalog lists no limits" };
       }
-      remember(entryKind);
-      return { state: "supported", advertised };
+      const manifest = this.manifestAdvertisement;
+      if (!manifest) {
+        remember(entryKind);
+        return { state: "supported", advertised };
+      }
+      // The catalog may know less than the gateway's own description; what it leaves out still holds.
+      remember(entryKind === "unknown" ? "gateway" : entryKind);
+      const contextLength = advertised.contextLength === undefined ? manifest.contextLength : advertised.contextLength;
+      const maxCompletionTokens = advertised.maxCompletionTokens ?? manifest.maxCompletionTokens;
+      return {
+        state: "supported",
+        advertised: {
+          ...advertised,
+          ...(contextLength !== undefined ? { contextLength } : {}),
+          ...(maxCompletionTokens !== undefined ? { maxCompletionTokens } : {}),
+          tokenize: advertised.tokenize || manifest.tokenize,
+        },
+      };
     } catch (err: any) {
       if (signal?.aborted) throw abortedError(randomUUID());
       return { state: "unavailable", detail: redactSecrets(String(err?.message ?? err)).slice(0, 160) };
@@ -2045,13 +2066,15 @@ export class LocalLlmClient {
    * `denied` (credential or disclosure), `aborted`.
    */
   async countRequestTokens(messages: ChatMessage[], tools: ToolDefinition[], requestId: string, signal?: AbortSignal): Promise<RequestCount> {
-    if (this.conn.providerId || this.conn.protocol !== "openai-chat") throw new TokenCountError("unsupported", "provider connections have no request-counting endpoint");
+    // Of the named providers, only a gateway whose own description says so has this endpoint.
+    const describedGateway = this.conn.providerId !== undefined && this.manifestAdvertisement?.tokenize === true;
+    if ((this.conn.providerId && !describedGateway) || this.conn.protocol !== "openai-chat") throw new TokenCountError("unsupported", "provider connections have no request-counting endpoint");
     const ep = this.endpoint;
     const denial = this.disclosureDenial(ep, requestId);
     if (denial) throw new TokenCountError("denied", denial.message);
     if (signal?.aborted) throw new TokenCountError("aborted", "cancelled");
     await this.reverifyExpiredKind(signal);
-    const kind = LocalLlmClient.serverKindCache.get(this.kindKey(ep));
+    const kind = describedGateway ? "gateway" : LocalLlmClient.serverKindCache.get(this.kindKey(ep));
     // An identity this client had, now unresolved: counting would try the wrong routes and report "unsupported", which
     // the agent latches for good. Say "unavailable" so the next step retries once discovery has recovered.
     if (kind === undefined && this.everDiscovered) throw new TokenCountError("unavailable", "server identity is being re-verified");
@@ -2336,7 +2359,7 @@ export class LocalLlmClient {
               ...this.authorization(url),
               ...this.providerHeaders(messages),
               "X-Request-ID": requestId,
-              ...this.idempotencyHeaders(),
+              ...this.idempotencyHeaders(wirePayload),
               ...this.routingHeaders(currentEp),
             },
             body: wirePayload,
@@ -2564,7 +2587,7 @@ export class LocalLlmClient {
               ...this.authorization(url),
               ...this.providerHeaders(messages),
               "X-Request-ID": requestId,
-              ...this.idempotencyHeaders(),
+              ...this.idempotencyHeaders(wirePayload),
               ...this.routingHeaders(currentEp),
             },
             body: wirePayload,
@@ -2810,7 +2833,7 @@ export class LocalLlmClient {
           ...this.authorization(url),
           ...this.providerHeaders(outbound.messages),
           "X-Request-ID": requestId,
-          ...this.idempotencyHeaders(),
+          ...this.idempotencyHeaders(payload),
         };
         if (wire.sign) {
           try {

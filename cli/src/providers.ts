@@ -154,14 +154,19 @@ function catalog(): readonly ProviderDefinition[] {
   return catalogProviders;
 }
 
-export function setOperatorProviders(defs: readonly ProviderDefinition[]): void {
+/** The operator's definitions by id. Refuses an id that is not theirs to define; check this before saving a file too. */
+export function operatorProviderRecord(defs: readonly ProviderDefinition[]): Record<string, ProviderDefinition> {
   const next: Record<string, ProviderDefinition> = {};
   for (const def of defs) {
     if (def.id === "session" || def.id === "appliance") throw new Error(`providers.${def.id}: reserved model picker id`);
     if (Object.prototype.hasOwnProperty.call(PROVIDERS, def.id)) throw new Error(`providers.${def.id}: a built-in provider id cannot be redefined`);
     next[def.id] = def;
   }
-  operatorProviders = Object.freeze(next);
+  return next;
+}
+
+export function setOperatorProviders(defs: readonly ProviderDefinition[]): void {
+  operatorProviders = Object.freeze(operatorProviderRecord(defs));
 }
 
 /** Where a provider definition comes from. */

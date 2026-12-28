@@ -41,8 +41,9 @@ truncation, error) against a local mock; none was exercised against the live ser
 
 `nexus connect` without a provider, and the first start of a session with nothing configured, look for a model server for
 at most half a second: first a gateway that announces itself on the local network (mDNS service `_nexus-llm._tcp`), then
-llama.cpp on port 8080 and Ollama on port 11434 of this computer. Nothing is looked for when a provider or endpoint is
-set, including by `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, or when `NEXUS_NO_AUTODETECT=1` is set at the first start.
+llama.cpp on port 8080 and Ollama on port 11434 of this computer. A provider or endpoint set in the environment, for
+example with `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, turns both searches off. A saved provider, or `NEXUS_NO_AUTODETECT=1`,
+turns off only the one at the first start: `nexus connect` still looks, and asks before it changes the saved provider.
 
 - **You are asked first.** Any device on a network can announce itself, so a server that was found is used only after a
   yes. The question names the server, its address and its model, and says so when the connection is not encrypted. At the first
@@ -50,8 +51,8 @@ set, including by `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, or when `NEXUS_NO_AUTOD
 - **Self-signed certificates.** For an address on the local network, Nexus shows the certificate's SHA-256 fingerprint and
   asks whether to trust it. The answer is kept in `~/.config/nexus/known_hosts.json` (mode 0600), and only that
   certificate is accepted from then on. Compare the fingerprint with the one on the server. If the server gets a new
-  certificate, Nexus refuses the connection until you remove its entry from that file. An expired certificate, or one of
-  a public address, is never offered for trust.
+  certificate, or the entry has no readable fingerprint, Nexus refuses the connection until you remove the entry from that
+  file. An expired certificate, or one of a public address, is never offered for trust.
 - **What the server decides.** A gateway describes itself in `/.well-known/nexus-provider.json`: name, models, limits and
   timeouts. Its address has to be on the server that sent it, and it cannot take the id of a provider in the tables above. The
   variable it names for its key has to start with `HOMELAB_` and end with `_API_KEY`.
@@ -59,7 +60,8 @@ set, including by `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, or when `NEXUS_NO_AUTOD
   another address does not get them, and neither does a session that moves to another provider. The fast model has its own
   limits, and serves the search, memory and shell summary roles unless you route them yourself.
 - **Changes.** At the start of a session Nexus reads the description again and takes over models, limits and timeouts. A
-  new id or address needs `nexus connect`, which asks before a saved address or key goes to another server.
+  new id or address needs `nexus connect`, which asks before a saved address or key goes to another server. When
+  the description cannot be read, Nexus says why and keeps the saved settings.
 
 The result is saved in `config.json` (`provider`) and `providers.json`; other settings in these files are kept.
 

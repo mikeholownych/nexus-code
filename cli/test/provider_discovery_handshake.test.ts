@@ -384,8 +384,8 @@ test("TOFU TLS leaf SHA-256 fingerprint pinning prompts when unpinned, persists 
 
   try {
     // Public internet domains must NEVER be eligible for TOFU pinning.
-    assert.equal(isTofuEligibleHost("https://api.openai.com/v1"), false);
-    assert.equal(isTofuEligibleHost("https://8.8.8.8:8443"), false);
+    assert.equal(isTofuEligibleHost("https://models.example.com/v1"), false);
+    assert.equal(isTofuEligibleHost("https://203.0.113.8:8443"), false);
     assert.equal(isTofuEligibleHost("https://homelab.local:8443"), true);
     assert.equal(isTofuEligibleHost("https://192.168.1.50:8443"), true);
     assert.equal(isTofuEligibleHost(httpsOrigin), true);

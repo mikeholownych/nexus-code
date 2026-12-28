@@ -15,7 +15,8 @@ import {
   saveDiscoveredProviderSettings,
   type OperatorProviderSettings,
 } from "../config.js";
-import { resolveCredential, saveCredential } from "../credentials.js";
+import { removeCredential, resolveCredential, saveCredential } from "../credentials.js";
+import { redactDiagnosticForOutput } from "../core/persistence_protection.js";
 import { originOf, providerSource } from "../providers.js";
 import type { HarnessConfig } from "../types.js";
 import { replaceServerSettings, serverSettingsOfSaved } from "./server_settings.js";
@@ -181,6 +182,8 @@ function savedOrigin(providerId: string, homeDir: string): string | undefined {
   const baseUrl = raw?.providers?.[providerId]?.baseUrl;
   return typeof baseUrl === "string" ? originOf(baseUrl) ?? baseUrl : undefined;
 }
+
+const describe = (err: unknown): string => err instanceof Error ? err.message : String(err);
 
 const CANCELLED = { status: "declined", message: "The setup was cancelled." } as const;
 
@@ -354,20 +357,33 @@ export async function completeEndpointManifestHandshake(
 
   if (options.signal?.aborted) return CANCELLED;
   const saved = manifestToOperatorSettings(manifest);
+  // Three files describe one server. When one of them cannot be written, the others go back to what they were.
+  const undo: Array<() => void> = [];
   try {
     // The definition comes first: credentials.ts reads its credentialEnv for the 0600 file that stands in for a keyring.
-    saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir);
+    undo.unshift(saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir));
     if (enteredKey) {
+      const before = resolveCredential(manifest.providerId);
+      const earlier = before?.kind === "nexus" ? before.credential : undefined;
       saveCredential(manifest.providerId, {
         type: "api",
         key: enteredKey,
         label: manifest.displayName,
         savedAt: new Date().toISOString(),
       });
+      undo.unshift(() => {
+        if (earlier) saveCredential(manifest.providerId, earlier);
+        else removeCredential(manifest.providerId);
+      });
     }
     saveDiscoveredProviderSettings(saved, homeDir);
   } catch (err) {
-    return { status: "not_saved", message: `${manifest.displayName} could not be saved: ${err instanceof Error ? err.message : String(err)}` };
+    const kept: string[] = [];
+    for (const step of undo) {
+      try { step(); } catch (undoErr) { kept.push(describe(undoErr)); }
+    }
+    const rest = kept.length ? ` The settings from before could not be restored either (${kept.join("; ")}). Run \`nexus connect\` again when this is fixed.` : "";
+    return { status: "not_saved", message: `${manifest.displayName} could not be saved: ${describe(err)}${rest}` };
   }
   return {
     status: "configured",
@@ -452,7 +468,7 @@ export async function runAutoDiscoveryHandshake(
     try {
       saveDiscoveredProviderSettings({ endpoint, ...(model ? { model } : {}) }, homeDir);
     } catch (err) {
-      return { status: "not_saved", message: `${displayName} could not be saved: ${err instanceof Error ? err.message : String(err)}` };
+      return { status: "not_saved", message: `${displayName} could not be saved: ${describe(err)}` };
     }
   }
 
@@ -506,7 +522,9 @@ export async function refreshSavedProviderManifestInBackground(
           ? outcome.error.message
           : outcome.status === "error"
             ? outcome.message
-            : outcome.status;
+            : outcome.status === "untrusted_tls"
+              ? "its certificate is not trusted. Run `nexus connect` to check it."
+              : "it does not describe itself any more.";
       return { refreshed: false, error: errMsg };
     }
 
@@ -538,4 +556,19 @@ export async function refreshSavedProviderManifestInBackground(
     }
     return { refreshed: false, error: err instanceof Error ? err.message : String(err) };
   }
+}
+
+/** The same refresh at the start of a session. A failure is told through `report`; the saved settings stay in use. */
+export async function refreshSavedProviderManifestAtStart(
+  config: HarnessConfig,
+  target: BackgroundRefreshTarget,
+  report: (text: string) => void,
+): Promise<void> {
+  let error: string | undefined;
+  try {
+    ({ error } = await refreshSavedProviderManifestInBackground(config, target));
+  } catch (err) {
+    error = describe(err);
+  }
+  if (error) report(`The settings of the saved model gateway were not refreshed, so the saved ones stay in use: ${redactDiagnosticForOutput(error)}`);
 }

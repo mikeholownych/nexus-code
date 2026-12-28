@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { config as loadDotenv, parse as parseDotenv } from "dotenv";
 import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority, shellCredentialSetting } from "./client.js";
 import { vertexOrigin } from "./protocols/gcp_adc.js";
-import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders, type ProviderDefinition } from "./providers.js";
+import { baseUrlSetting, operatorProviderRecord, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders, type ProviderDefinition } from "./providers.js";
 import { parseProvidersDocument, readProvidersFile } from "./provider_file.js";
 import { sameServer, serverSettingsOfSaved, withFastModelRoutes, type ServerSettings } from "./provider/server_settings.js";
 import { readApiKey } from "./keychain.js";
@@ -1082,23 +1082,41 @@ export interface DiscoveredProviderDefinition {
   allowHttp?: boolean;
 }
 
-/** Adds the provider to `~/.config/nexus/providers.json`, or replaces the entry of the same id. Other entries are kept. */
-export function saveDiscoveredProviderDefinition(def: DiscoveredProviderDefinition, homeDir: string = operatorConfigHome()): void {
+/**
+ * Adds the provider to `~/.config/nexus/providers.json`, or replaces the entry of the same id. Other entries are kept.
+ * Returns a function that puts the earlier entry back, unless another process has changed the entry since.
+ */
+export function saveDiscoveredProviderDefinition(def: DiscoveredProviderDefinition, homeDir: string = operatorConfigHome()): () => void {
   const file = path.join(path.resolve(homeDir), ".config", "nexus", "providers.json");
   const { id, ...entry } = def;
   const localOrigins = parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS);
-  let defs: ProviderDefinition[] = [];
-  updateOperatorJson(file, () => {
-    const raw: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
-    const doc = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
-    const providers = doc?.providers ?? {};
-    if (!doc || typeof providers !== "object" || Array.isArray(providers)) throw new Error("Nexus providers.json is not a provider file; it was left unchanged.");
-    const next = { ...doc, providers: { ...providers, [id]: entry } };
-    // The next start reads the whole file with these rules, so a file that they refuse is never written.
-    defs = parseProvidersDocument(next, localOrigins);
-    return next;
+  const change = (edit: (providers: Record<string, unknown>) => Record<string, unknown> | undefined): void => {
+    let defs: ProviderDefinition[] | undefined;
+    updateOperatorJson(file, () => {
+      const raw: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
+      const doc = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
+      const providers = doc?.providers ?? {};
+      if (!doc || typeof providers !== "object" || Array.isArray(providers)) throw new Error("Nexus providers.json is not a provider file; it was left unchanged.");
+      const edited = edit(providers as Record<string, unknown>);
+      if (!edited) return undefined;
+      const next = { ...doc, providers: edited };
+      // The next start reads the whole file with these rules, so a file that they refuse is never written.
+      defs = parseProvidersDocument(next, localOrigins);
+      operatorProviderRecord(defs);
+      return next;
+    });
+    if (defs && path.resolve(homeDir) === path.resolve(operatorConfigHome())) setOperatorProviders(defs);
+  };
+  let earlier: unknown;
+  change((providers) => {
+    earlier = Object.hasOwn(providers, id) ? providers[id] : undefined;
+    return { ...providers, [id]: entry };
   });
-  if (path.resolve(homeDir) === path.resolve(operatorConfigHome())) setOperatorProviders(defs);
+  return () => change((providers) => {
+    if (!isDeepStrictEqual(providers[id], entry)) return undefined;
+    const { [id]: _added, ...others } = providers;
+    return earlier === undefined ? others : { ...providers, [id]: earlier };
+  });
 }
 
 /**

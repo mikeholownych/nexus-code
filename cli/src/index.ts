@@ -42,7 +42,7 @@ import { UsageLedger } from "./usage.js";
 import { DOCTOR_EXIT, DOCTOR_SCHEMA_VERSION, doctorExitCode, renderDoctorJson, renderDoctorText, runDoctor, runRepairs } from "./doctor.js";
 import { promptWorkspaceTrust } from "./startup_trust.js";
 import { runFirstRunOnboarding } from "./first_run_onboarding.js";
-import { refreshSavedProviderManifestInBackground } from "./provider/handshake.js";
+import { refreshSavedProviderManifestAtStart } from "./provider/handshake.js";
 import { isolateEvalCommandHome, runVersionedEvalCommand } from "./eval_cli.js";
 import { redactDiagnosticForOutput } from "./core/persistence_protection.js";
 import { formatDiagnosticForOutput } from "./ui.js";
@@ -318,7 +318,7 @@ async function startRepl(options: any): Promise<void> {
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
   if (options.continue) resumeId = latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__";
-  void refreshSavedProviderManifestInBackground(config, { agent: app.getAgent() }).catch(() => {});
+  void refreshSavedProviderManifestAtStart(config, { agent: app.getAgent() }, (text) => console.error(pc.dim(text)));
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {

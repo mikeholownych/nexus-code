@@ -11,9 +11,10 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { setCredentialAuthority } from "../src/client.js";
 import { buildConfig, loadEnvironment } from "../src/config.js";
+import { credentialsPath, resolveCredential } from "../src/credentials.js";
 import { setKeychainEnvironmentForTests } from "../src/keychain.js";
 import { fetchProviderManifestWithTofu, parseNexusProviderManifest, WELL_KNOWN_MANIFEST_PATH } from "../src/provider/discovery.js";
-import { completeEndpointManifestHandshake, refreshSavedProviderManifestInBackground, type ProviderUseRequest } from "../src/provider/handshake.js";
+import { completeEndpointManifestHandshake, refreshSavedProviderManifestAtStart, refreshSavedProviderManifestInBackground, type ProviderUseRequest } from "../src/provider/handshake.js";
 import { knownHostsPath, lookupKnownHostPin, readKnownHosts, saveKnownHostPin } from "../src/provider/known_hosts.js";
 
 const run = promisify(execFile);
@@ -128,6 +129,65 @@ test("a manifest cannot take the id of a known provider or ask for another provi
   assert.equal(manifestAt(origin, { auth: { required: true, env_hint: "HOMELAB_LAB2_API_KEY" } }).auth.envHint, "HOMELAB_LAB2_API_KEY");
 });
 
+test("an id that Nexus keeps for itself is refused before providers.json changes", async (t) => {
+  const home = operatorHome(t);
+  const connect = (id: string) => completeEndpointManifestHandshake("http://127.0.0.1:8080", { homeDir: home, env: {}, prefetchedManifest: manifestAt("http://127.0.0.1:8080", { provider_id: id }) });
+  assert.equal((await connect("homelab-ai-gateway")).status, "configured");
+  const before = fs.readFileSync(configFile(home, "providers.json"), "utf8");
+  for (const id of ["session", "appliance"]) assert.equal((await connect(id)).status, "not_saved", id);
+  assert.equal(fs.readFileSync(configFile(home, "providers.json"), "utf8"), before);
+});
+
+test("a setup that cannot be saved whole leaves the earlier one as it was", async (t) => {
+  const home = operatorHome(t);
+  const auth = { auth: { required: true } };
+  const [first, second] = ["https://192.168.7.20:8443", "https://192.168.7.66:8443"];
+  const file = (name: string) => configFile(home, name);
+  const text = (name: string) => fs.existsSync(file(name)) ? fs.readFileSync(file(name), "utf8") : undefined;
+  const connect = (origin: string, over: Record<string, unknown>, whileAsked = () => {}) => completeEndpointManifestHandshake(origin, {
+    homeDir: home, env: {}, prefetchedManifest: manifestAt(origin, over),
+    callbacks: { onPromptUse: async () => true, onPromptApiKey: async () => { whileAsked(); return "second-server-key"; } },
+  });
+  assert.equal((await connect(first, {})).status, "configured");
+  const [providers, settings] = [text("providers.json"), text("config.json")];
+
+  // The definition is written, then the key cannot be.
+  const store = credentialsPath();
+  const noKey = await connect(second, auth, () => { fs.mkdirSync(path.dirname(store), { recursive: true }); fs.writeFileSync(store, "{ damaged"); });
+  assert.equal(noKey.status, "not_saved");
+  assert.deepEqual([text("providers.json"), text("config.json")], [providers, settings]);
+  fs.rmSync(store);
+
+  // The definition and the key are written, then the settings cannot be.
+  const noSettings = await connect(second, auth, () => fs.writeFileSync(file("config.json"), "{ damaged"));
+  assert.equal(noSettings.status, "not_saved");
+  assert.equal(text("providers.json"), providers);
+  assert.equal(resolveCredential("homelab-ai-gateway"), undefined, "the new key is gone too");
+});
+
+test("a refresh at startup that fails is told, with the reason", async (t) => {
+  const home = operatorHome(t);
+  let served: Record<string, unknown> | undefined = raw();
+  const origin = await serve(t, (_req, res) => {
+    res.writeHead(served ? 200 : 404, { "content-type": "application/json" });
+    res.end(JSON.stringify(served ?? {}));
+  });
+  await completeEndpointManifestHandshake(origin, { homeDir: home, env: {} });
+  loadEnvironment();
+  const config = buildConfig({ workspace: home, sandbox: "none" });
+  const told: string[] = [];
+  const refresh = () => refreshSavedProviderManifestAtStart(config, { homeDir: home }, (text) => told.push(text));
+  await refresh();
+  assert.deepEqual(told, []);
+  served = raw({ provider_id: "another-gateway" });
+  await refresh();
+  served = undefined;
+  await refresh();
+  assert.equal(told.length, 2);
+  assert.match(told[0], /saved ones stay in use: Homelab AI now gives another id or address\. Run `nexus connect`/);
+  assert.match(told[1], /saved ones stay in use: it does not describe itself any more/);
+});
+
 test("the refresh at startup takes limits over, but no other id, address or key name", async (t) => {
   const home = operatorHome(t);
   let served = raw();
@@ -188,6 +248,26 @@ test("a pin store that cannot be read is reported, not taken for an empty one", 
   assert.match(outcome.status === "error" ? outcome.message : "", /not valid JSON/);
   assert.throws(() => saveKnownHostPin("https://192.168.7.20:8443", "ab".repeat(32), undefined, home), /not valid JSON/);
   assert.equal(fs.readFileSync(knownHostsPath(home), "utf8"), "{ damaged");
+});
+
+test("a saved pin that cannot be read refuses its own host only, and stays when another is saved", async (t) => {
+  const home = operatorHome(t);
+  const store = knownHostsPath(home);
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  for (const entry of [{ fingerprint256: "not-a-fingerprint" }, null]) {
+    fs.writeFileSync(store, JSON.stringify({ version: 1, hosts: { "192.168.7.20:8443": entry } }));
+    let requests = 0;
+    const fetchImpl = async () => { requests += 1; return new Response("{}"); };
+    const outcome = await fetchProviderManifestWithTofu("https://192.168.7.20:8443", { homeDir: home, fetchImpl });
+    assert.match(outcome.status === "error" ? outcome.message : "", /192\.168\.7\.20:8443 in known_hosts\.json cannot be read/);
+    assert.equal(requests, 0, "no request falls back to the ordinary certificate check");
+    assert.throws(() => saveKnownHostPin("https://192.168.7.20:8443", "ab".repeat(32), undefined, home), /cannot be read/);
+
+    assert.equal(lookupKnownHostPin("https://192.168.7.21:8443", home), undefined);
+    saveKnownHostPin("https://192.168.7.21:8443", "ab".repeat(32), undefined, home);
+    assert.ok(lookupKnownHostPin("https://192.168.7.21:8443", home));
+    assert.throws(() => lookupKnownHostPin("https://192.168.7.20:8443", home), /cannot be read/);
+  }
 });
 
 test("pins saved by several processes at the same time are all kept", async (t) => {

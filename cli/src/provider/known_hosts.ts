@@ -250,12 +250,17 @@ export function formatTofuPrompt(displayName: string | undefined, hostPort: stri
 }
 
 export function readKnownHosts(homeDir?: string): KnownHostsFile {
+  return { version: 1, hosts: readPinStore(homeDir).hosts };
+}
+
+/** The pins, and apart from them the entries of a host whose fingerprint cannot be read: they stay a refusal, not a gap. */
+function readPinStore(homeDir?: string): { hosts: Record<string, KnownHostRecord>; unreadable: Map<string, Record<string, unknown>> } {
   const file = knownHostsPath(homeDir);
   let pathStat: fs.Stats;
   try {
     pathStat = fs.lstatSync(file);
   } catch (error: unknown) {
-    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { version: 1, hosts: {} };
+    if ((error as NodeJS.ErrnoException)?.code === "ENOENT") return { hosts: {}, unreadable: new Map() };
     throw new Error("Unable to inspect known_hosts.json.");
   }
   if (pathStat.isSymbolicLink() || !pathStat.isFile()) {
@@ -290,15 +295,19 @@ export function readKnownHosts(homeDir?: string): KnownHostsFile {
     throw new Error("Nexus known_hosts.json has an invalid schema.");
   }
   const hosts: Record<string, KnownHostRecord> = {};
+  const unreadable = new Map<string, Record<string, unknown>>();
   for (const [rawKey, entry] of Object.entries(root.hosts as Record<string, unknown>)) {
     const key = hostPortKey(rawKey);
-    if (!key || !entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const rec = entry as Record<string, unknown>;
+    if (!key) continue;
+    const rec = (entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {}) as Record<string, unknown>;
     const fp = normalizeFingerprint256(typeof rec.fingerprint256 === "string" ? rec.fingerprint256 : undefined);
     const pinnedAt = typeof rec.pinnedAt === "string" && !Number.isNaN(Date.parse(rec.pinnedAt))
       ? rec.pinnedAt
       : new Date(0).toISOString();
-    if (!fp) continue;
+    if (!fp) {
+      unreadable.set(key, { ...unreadable.get(key), [rawKey]: entry });
+      continue;
+    }
     hosts[key] = {
       fingerprint256: fp,
       ...(typeof rec.displayName === "string" && rec.displayName.trim()
@@ -307,13 +316,20 @@ export function readKnownHosts(homeDir?: string): KnownHostsFile {
       pinnedAt,
     };
   }
-  return { version: 1, hosts };
+  return { hosts, unreadable };
 }
 
 /** The pin of `<host>:<port>`, if there is one. Throws when the store cannot be read: a pin that is there must not be passed over. */
 export function lookupKnownHostPin(urlOrHostPort: string | URL, homeDir?: string): KnownHostRecord | undefined {
   const key = hostPortKey(urlOrHostPort);
-  return key ? readKnownHosts(homeDir).hosts[key] : undefined;
+  if (!key) return undefined;
+  const store = readPinStore(homeDir);
+  refuseUnreadablePin(store.unreadable, key);
+  return store.hosts[key];
+}
+
+function refuseUnreadablePin(unreadable: ReadonlyMap<string, unknown>, key: string): void {
+  if (unreadable.has(key)) throw new Error(`The certificate fingerprint saved for ${key} in known_hosts.json cannot be read, so Nexus does not connect to it. Correct or remove that entry.`);
 }
 
 /**
@@ -347,10 +363,11 @@ export function saveKnownHostPin(
     pinnedAt: new Date().toISOString(),
   };
   withStoreLock(file, () => {
-    const { hosts } = readKnownHosts(homeDir);
+    const { hosts, unreadable } = readPinStore(homeDir);
+    refuseUnreadablePin(unreadable, key);
     const pinned = hosts[key]?.fingerprint256;
     if (pinned && pinned !== fingerprint256) throw new TlsPinMismatchError(key, pinned, fingerprint256);
-    const next: KnownHostsFile = { version: 1, hosts: { ...hosts, [key]: record } };
+    const next = { version: 1, hosts: { ...Object.assign({}, ...unreadable.values()), ...hosts, [key]: record } };
     writePrivateFile(file, `${JSON.stringify(next, null, 2)}\n`, { durable: true });
   }, "known_hosts.json");
   return record;
@@ -677,16 +694,6 @@ export async function pinnedHttpsFetch(
           return;
         }
 
-        const responseHeaders = new Headers();
-        for (const [key, val] of Object.entries(res.headers)) {
-          if (val === undefined) continue;
-          if (Array.isArray(val)) {
-            for (const item of val) responseHeaders.append(key, item);
-          } else {
-            responseHeaders.set(key, val);
-          }
-        }
-
         const onStreamAbort = () => {
           const reason = signal?.reason instanceof Error
             ? signal.reason
@@ -706,15 +713,30 @@ export async function pinnedHttpsFetch(
         }
 
         const hasNoBody = method === "HEAD" || status === 204 || status === 205 || status === 304;
-        const webBody = hasNoBody ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>);
+        let response: Response;
+        try {
+          const responseHeaders = new Headers();
+          for (const [key, val] of Object.entries(res.headers)) {
+            if (val === undefined) continue;
+            if (Array.isArray(val)) {
+              for (const item of val) responseHeaders.append(key, item);
+            } else {
+              responseHeaders.set(key, val);
+            }
+          }
+          const head = { status, statusText: res.statusMessage ?? "", headers: responseHeaders };
+          // A status that a Response cannot hold (600 and above) is refused before the body is taken over.
+          new Response(null, head);
+          response = new Response(hasNoBody ? null : (Readable.toWeb(res) as ReadableStream<Uint8Array>), head);
+        } catch (err) {
+          settled = true;
+          res.destroy();
+          agent.destroy();
+          reject(wrapTransportFailure(err));
+          return;
+        }
         settled = true;
-        resolve(
-          new Response(webBody, {
-            status,
-            statusText: res.statusMessage ?? "",
-            headers: responseHeaders,
-          }),
-        );
+        resolve(response);
       },
     );
 

@@ -146,7 +146,7 @@ import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
 import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
 import { originOf } from "./providers.js";
-import { explicitOverrideMessage, refreshSavedProviderManifestInBackground, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import { explicitOverrideMessage, refreshSavedProviderManifestAtStart, runAutoDiscoveryHandshake } from "./provider/handshake.js";
 import type { DiscoveryWaterfallOptions, TofuPromptContext } from "./provider/discovery.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
@@ -326,9 +326,9 @@ export class SidecarServer {
         this.emit({ type: "notice", ...noProviderNotice(problem) });
       }
     }).catch(() => {});
-    void refreshSavedProviderManifestInBackground(this.app.getConfig(), {
-      agent: this.app.getAgent(),
-    }).catch(() => {});
+    void refreshSavedProviderManifestAtStart(this.app.getConfig(), { agent: this.app.getAgent() }, (text) => {
+      if (!this.shutdownPromise) this.emit({ type: "notice", text });
+    });
   }
 
   /** Resolves once no turn is running. */

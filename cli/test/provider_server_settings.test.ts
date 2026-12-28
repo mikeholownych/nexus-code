@@ -170,7 +170,7 @@ test("a switch to another server drops the limits, timeouts, retries and pin of 
   assert.equal(agent.selectCognitiveClient(1, []).client.getOutputAllowance(), 2000);
   assert.equal(agent.getRoleClient("search")?.getModel(), "coder-7b");
 
-  agent.setInferenceTarget({ provider: "openai", endpoint: "https://api.openai.com/v1", model: "gpt-5" });
+  agent.setInferenceTarget({ provider: "local", endpoint: "http://127.0.0.1:10/v1", model: "other-model" });
   assert.deepEqual(hints(), {});
   assert.equal(agent.selectCognitiveClient(1, []).client.getOutputAllowance(), 8192);
   assert.equal(agent.getRoleClient("search"), undefined);
@@ -284,6 +284,60 @@ test("a refresh is dropped when the session or the saved provider changed while 
   assert.equal(undisturbed.applied, 1);
   assert.equal(settings().contextWindow, 131072);
   assert.equal(undisturbed.config.fastModel, undefined, "the fast profile is gone from the manifest");
+});
+
+test("the manifest fills in what the model catalog leaves out", async (t) => {
+  const home = operatorHome(t);
+  let entry: Record<string, unknown> = { id: "coder-7b", context_length: 16384 };
+  const origin = await serve(t, (_req, res) => json(res, 200, { data: [entry] }));
+  const config = await connected(home, origin);
+  const client = new LocalLlmClient(config);
+  client.setModel("coder-7b");
+  const seen = async () => {
+    const { advertised } = await client.discoverAdvertisement();
+    return [advertised?.contextLength, advertised?.maxCompletionTokens, advertised?.tokenize];
+  };
+  assert.deepEqual(await seen(), [16384, 2000, true]);
+  entry = { id: "coder-7b", max_completion_tokens: 1000 };
+  assert.deepEqual(await seen(), [32768, 1000, true]);
+  entry = { id: "coder-7b", context_length: null };
+  assert.deepEqual(await seen(), [null, 2000, true], "a capacity the catalog calls unknown is not filled in");
+});
+
+test("a discovered gateway counts requests only when its manifest advertises it", async (t) => {
+  const home = operatorHome(t);
+  const asked: string[] = [];
+  const origin = await serve(t, (req, res) => {
+    asked.push(req.url ?? "");
+    json(res, 200, { prompt_tokens: 42, source: "exact" });
+  });
+  const count = (config: HarnessConfig) => new LocalLlmClient(config).countRequestTokens([{ role: "user", content: "hello" }], [], "req-count");
+  assert.equal((await count(await connected(home, origin))).promptTokens, 42);
+  assert.deepEqual(asked, ["/v1/tokenize"]);
+  await assert.rejects(count(await connected(home, origin, { tokenize_endpoint: false })), { kind: "unsupported" });
+  assert.equal(asked.length, 1);
+});
+
+test("another request body in the same turn has its own idempotency key, and a repeated body keeps its key", async (t) => {
+  const keys: Array<string | string[] | undefined> = [];
+  const origin = await serve(t, (req, res) => {
+    keys.push(req.headers["idempotency-key"]);
+    json(res, 200, { choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }] });
+  });
+  const client = new LocalLlmClient(base({ endpoint: `${origin}/v1`, durabilityHints: { supportsIdempotencyKey: true } }));
+  await client.withTurnIdempotencyKey(async () => {
+    for (const content of ["go", "go", "corrected", "corrected", "go"]) await client.chatCompletion([{ role: "user", content }], []);
+  });
+  assert.equal(keys.length, 5);
+  assert.ok(keys[0] && keys[2]);
+  assert.deepEqual(keys, [keys[0], keys[0], keys[2], keys[2], keys[0]]);
+  assert.notEqual(keys[0], keys[2]);
+});
+
+test("a pinned server's status that a response cannot hold fails the request", { timeout: 10_000 }, async (t) => {
+  const { key, cert, fingerprint256 } = certificate(t);
+  const port = await listen(t, https.createServer({ key, cert }, (_req, res) => { res.writeHead(600); res.end("no such status"); }));
+  await assert.rejects(pinnedHttpsFetch(`https://127.0.0.1:${port}/`, {}, fingerprint256), (err: Error) => err.message === "fetch failed" && err.cause instanceof RangeError);
 });
 
 test("a stream that already showed output is not sent again", async (t) => {
