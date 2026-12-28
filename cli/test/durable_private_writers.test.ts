@@ -1,4 +1,5 @@
 import "./helpers/leak_guard.js";
+import "./helpers/throwaway_home.js"; // the trust store of the run's shared home belongs to the other test files too
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -78,8 +79,6 @@ test("writePrivateFile retries short writes before atomically renaming the file"
 test("workspace trust writes are private, atomic and synced", () => {
   const workspace = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-trust-durable-"));
   const file = getTrustStorePath();
-  const previous = fs.existsSync(file) ? fs.readFileSync(file) : undefined;
-  const previousMode = previous ? fs.statSync(file).mode & 0o777 : undefined;
   try {
     const { fsyncs } = withFsyncCount(() => setWorkspaceTrusted(workspace, true));
     assert.equal(fs.statSync(file).mode & 0o777, 0o600);
@@ -88,12 +87,6 @@ test("workspace trust writes are private, atomic and synced", () => {
     assert.ok(JSON.parse(fs.readFileSync(file, "utf8")).trustedPaths.includes(fs.realpathSync(workspace)));
   } finally {
     fs.rmSync(workspace, { recursive: true, force: true });
-    if (previous) {
-      fs.writeFileSync(file, previous, { mode: previousMode });
-      fs.chmodSync(file, previousMode!);
-    } else {
-      fs.rmSync(file, { force: true });
-    }
   }
 });
 
