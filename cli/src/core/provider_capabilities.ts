@@ -110,7 +110,7 @@ export function serverKindOfAdvertisement(ad: Advertisement | undefined): Server
 export interface ManifestCapabilitySource {
   tokenizeEndpoint?: boolean;
   profiles: {
-    default: { model: string; contextWindow?: number; maxOutputTokens?: number };
+    default: { contextWindow?: number; maxOutputTokens?: number };
     fast?: { model: string; contextWindow?: number; maxOutputTokens?: number };
   };
 }

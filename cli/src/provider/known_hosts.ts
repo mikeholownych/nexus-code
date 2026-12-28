@@ -134,7 +134,8 @@ export function hostPortKey(urlOrHost: string | URL, explicitPort?: number): str
       return `${formattedHost}:${explicitPort}`;
     }
     const parsed = new URL(`https://${raw}`);
-    if (!parsed.port) return undefined;
+    // URL drops 443 as the default port of https, but here it was written out.
+    if (!parsed.port && !/^[^/?#]*:0*443(?:[/?#]|$)/.test(raw)) return undefined;
     return hostPortKey(parsed);
   } catch {
     return undefined;
@@ -315,7 +316,10 @@ export function lookupKnownHostPin(urlOrHostPort: string | URL, homeDir?: string
   return key ? readKnownHosts(homeDir).hosts[key] : undefined;
 }
 
-/** Atomically persist a SHA-256 leaf fingerprint pin for `<host>:<port>` in `known_hosts.json` (`0600`). */
+/**
+ * Atomically persist a SHA-256 leaf fingerprint pin for `<host>:<port>` in `known_hosts.json` (`0600`). A pin that is
+ * there with another fingerprint is kept, and TlsPinMismatchError thrown: only the operator removes one.
+ */
 export function saveKnownHostPin(
   urlOrHostPort: string | URL,
   fingerprintInput: string,
@@ -343,7 +347,10 @@ export function saveKnownHostPin(
     pinnedAt: new Date().toISOString(),
   };
   withStoreLock(file, () => {
-    const next: KnownHostsFile = { version: 1, hosts: { ...readKnownHosts(homeDir).hosts, [key]: record } };
+    const { hosts } = readKnownHosts(homeDir);
+    const pinned = hosts[key]?.fingerprint256;
+    if (pinned && pinned !== fingerprint256) throw new TlsPinMismatchError(key, pinned, fingerprint256);
+    const next: KnownHostsFile = { version: 1, hosts: { ...hosts, [key]: record } };
     writePrivateFile(file, `${JSON.stringify(next, null, 2)}\n`, { durable: true });
   }, "known_hosts.json");
   return record;
@@ -472,6 +479,8 @@ export class PinnedHostHttpsAgent extends https.Agent {
   private readonly expectedPort: number;
   private readonly expectedHostPort: string;
   private readonly expectedFingerprint256: string;
+  /** A socket whose handshake has not ended: the agent does not know it yet. */
+  private connecting?: tls.TLSSocket;
 
   constructor(host: string, port: number, fingerprint256: string, options?: https.AgentOptions) {
     super({ keepAlive: false, ...options });
@@ -485,6 +494,11 @@ export class PinnedHostHttpsAgent extends https.Agent {
     this.expectedPort = port;
     this.expectedHostPort = key;
     this.expectedFingerprint256 = normalizedFp;
+  }
+
+  override destroy(): void {
+    this.connecting?.destroy();
+    super.destroy();
   }
 
   override createConnection(
@@ -533,6 +547,7 @@ export class PinnedHostHttpsAgent extends https.Agent {
 
     let settled = false;
     const sock = tls.connect(tlsOpts);
+    this.connecting = sock;
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
@@ -552,6 +567,7 @@ export class PinnedHostHttpsAgent extends https.Agent {
         return;
       }
       settled = true;
+      this.connecting = undefined;
       callback(null, sock);
     });
 
@@ -707,6 +723,7 @@ export async function pinnedHttpsFetch(
         ? signal.reason
         : new DOMException("The operation was aborted.", "AbortError");
       req.destroy(reason);
+      agent.destroy();
       if (!settled) {
         settled = true;
         reject(reason);

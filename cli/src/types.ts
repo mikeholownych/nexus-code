@@ -224,6 +224,8 @@ export interface HarnessConfig {
     contextWindow?: number;
     maxOutputTokens?: number;
     tokenize?: boolean;
+    /** The fast model's own limits; what it does not give is as for the default model. */
+    fast?: { model: string; contextWindow?: number; maxOutputTokens?: number };
   };
 }
 
@@ -238,6 +240,8 @@ export interface ModelRoute {
   revision?: string;
   apiKey?: string;
   credentialOrigin?: string;
+  /** Set up for the gateway's fast model, not by the operator: it follows the gateway's manifest. */
+  fromManifest?: true;
 }
 
 export interface ExecutionResult {

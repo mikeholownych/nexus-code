@@ -28,7 +28,8 @@ import { parseModelResponse, isWriteOrExecTool, type ToolCallSyntaxCounts } from
 import { TerminalUI, redactSecrets, safeTerminal } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
 import { resolveTrustedProjectRules, RulesConfigurationError, RulesContextLimitError } from "./startup_trust.js";
-import { operatorConfigHome, reloadRulesConfigForWorkspace } from "./config.js";
+import { operatorConfigHome, reloadRulesConfigForWorkspace, savedServerSettings } from "./config.js";
+import { replaceServerSettings, sameServer, serverSettingsFor, withFastModelRoutes } from "./provider/server_settings.js";
 import { advanceWorkingSet, invariantId, publishWorkingMemory, restoreWorkingSet, toWorkingState, type WorkingBlocker, type WorkingSet } from "./core/working_set.js";
 import { projectMemory, type FrozenMemoryPrefix, type MemoryProjection } from "./core/memory_admission.js";
 import { summarizeMemory, summarizeRules, type MemorySlotUse, type MemorySummaryCounts, type RulesSummaryCounts } from "./session_summaries.js";
@@ -79,7 +80,7 @@ import { ScopedRules, ruleTarget } from "./core/scoped_rules.js";
 import type { RuleBaseline, RuleCheckOutcome } from "./core/rule_checks.js";
 import { buildInferenceContextManifest, isInferenceContextManifest, markInterruptedInferenceManifestsUnknown, revalidateInferenceContextRoutes, retainInferenceContextManifest, type ContextSourceItemInput, type InferenceContextManifest } from "./core/context_inventory.js";
 import { promptPrefixTraceAttributes } from "./core/stable_prompt_prefix.js";
-import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount } from "./core/provider_capabilities.js";
+import { advertisementChanged, describeCapabilities, resolveLimits, toolHeadroomPolicy, type AdmissionReport, type CountSource, type ProviderCapabilities, type RequestCount, type Advertisement } from "./core/provider_capabilities.js";
 import { SessionDiffTracker, type DiffReviewScope, type ReviewRequirementItem, type ReviewValidationSummary, type SessionDiffReviewSnapshot } from "./core/session_diff.js";
 import type { SessionApprovalSink } from "./core/denied_approvals.js";
 import { defaultSessionsDir } from "./session.js";
@@ -846,6 +847,7 @@ export class AutonomousAgent {
         apiKey: config.plannerApiKey || config.apiKey,
         credentialOrigin: config.plannerApiKey ? credentialOriginOf(config.plannerEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
         taskClass: config.plannerTaskClass ?? config.taskClass,
+        ...serverSettingsFor(config, config.plannerEndpoint || config.endpoint),
       };
       const coderConfig: HarnessConfig = {
         ...config,
@@ -854,6 +856,7 @@ export class AutonomousAgent {
         endpoint: config.coderEndpoint || config.endpoint,
         apiKey: config.coderApiKey || config.apiKey,
         credentialOrigin: config.coderApiKey ? credentialOriginOf(config.coderEndpoint || config.endpoint) : config.credentialOrigin ?? credentialOriginOf(config.endpoint),
+        ...serverSettingsFor(config, config.coderEndpoint || config.endpoint),
       };
       this.plannerClient = this.roleClients.get("planning") ?? (config.plannerModel ? new LocalLlmClient(plannerConfig, { role: "planner" }) : this.client);
       this.coderClient = this.roleClients.get("coding") ?? (config.coderModel ? new LocalLlmClient(coderConfig, { role: "coder" }) : this.client);
@@ -3107,6 +3110,8 @@ export class AutonomousAgent {
   }): void {
     const previous = this.client;
     const hadRoleRoutes = Boolean(Object.keys(this.config.roleRoutes ?? {}).length);
+    // Limits, timeouts and pins belong to a server: the target gets its own, or none.
+    const serverSettings = savedServerSettings(target.provider, target.endpoint) ?? serverSettingsFor(this.config, target.endpoint);
     Object.assign(this.config, {
       provider: target.provider,
       endpoint: target.endpoint,
@@ -3117,6 +3122,7 @@ export class AutonomousAgent {
       fallbackEndpoints: target.provider ? undefined : this.config.fallbackEndpoints,
       roleRoutes: undefined,
     });
+    replaceServerSettings(this.config, serverSettings);
     const next = new LocalLlmClient(this.config, { boundary: previous.getBoundary(), taskId: previous.getTaskId(), sessionId: previous.getSessionId() });
     this.client = next;
     this.roleClients.clear();
@@ -3124,6 +3130,20 @@ export class AutonomousAgent {
     this.plannerClient = next;
     this.coderClient = next;
     this.cognitiveRoutingEnabled = false;
+    this.bindFastModel();
+  }
+
+  /** Runs the roles that the operator left free on the gateway's fast model, or on the main one when it has none. */
+  private bindFastModel(): void {
+    const before = this.config.roleRoutes;
+    const routes = withFastModelRoutes(before, this.config, this.config.fastModel);
+    this.config.roleRoutes = Object.keys(routes).length ? routes : undefined;
+    for (const role of new Set([...Object.keys(before ?? {}), ...Object.keys(routes)]) as Set<ModelRoutingRole>) {
+      if (this.roleClients.has(role) && routes[role]?.revision === before?.[role]?.revision) continue;
+      const client = createRoleClient(this.config, role);
+      if (client) this.roleClients.set(role, client);
+      else this.roleClients.delete(role);
+    }
   }
 
   public setModel(newModel: string): void {
@@ -4839,7 +4859,14 @@ export class AutonomousAgent {
       durabilityHints?: import("./provider/discovery.js").NexusProviderDurabilityHints;
     },
   ): void {
-    const advertised = this.client.applyProviderManifest?.(manifest);
+    this.config.fastModel = manifest.profiles.fast?.model;
+    this.bindFastModel();
+    let advertised: Advertisement | undefined;
+    for (const client of new Set([this.client, this.plannerClient, this.coderClient, ...this.roleClients.values()])) {
+      if (!sameServer(client.getActiveEndpoint?.() ?? this.config.endpoint, this.config.endpoint)) continue;
+      const limits = client.applyProviderManifest?.(manifest);
+      if (client === this.client) advertised = limits;
+    }
     if (!advertised) return;
     const limits = resolveLimits(
       advertised,

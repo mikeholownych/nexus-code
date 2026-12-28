@@ -16,7 +16,7 @@ import { resolveCredential } from "./credentials.js";
 import { connectLocalEndpoint, connectWithKey, disconnect, startSignIn } from "./provider_connect.js";
 import { readSecret } from "./secret_prompt.js";
 import { formatDiagnosticForOutput } from "./ui.js";
-import { completeEndpointManifestHandshake, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import { completeEndpointManifestHandshake, runAutoDiscoveryHandshake, explicitOverrideMessage } from "./provider/handshake.js";
 import { DEFAULT_GATEWAY_PROVIDER_ID, type TofuPromptContext } from "./provider/discovery.js";
 
 /** One line naming each role's selected destination and its disclosure class. */
@@ -317,9 +317,14 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           process.exitCode = 0;
           return;
         }
-        if (handshake.status === "pin_mismatch" || handshake.status === "untrusted_tls" || handshake.status === "auth_missing" || handshake.status === "declined" || handshake.status === "error") {
+        if (handshake.status === "pin_mismatch" || handshake.status === "untrusted_tls" || handshake.status === "auth_missing" || handshake.status === "declined" || handshake.status === "not_saved" || handshake.status === "error") {
           const msg = "message" in handshake ? handshake.message : `TLS certificate at ${handshake.hostPort} was not trusted.`;
           console.error(pc.red(formatDiagnosticForOutput(msg)));
+          process.exitCode = 1;
+          return;
+        }
+        if (handshake.status === "explicit_override") {
+          console.error(pc.yellow(explicitOverrideMessage(handshake.source)));
           process.exitCode = 1;
           return;
         }
@@ -366,7 +371,7 @@ export function registerProviderCommands(program: Command, prompts?: ProviderCli
           process.exitCode = 0;
           return;
         }
-        if (manifestHandshake.status === "pin_mismatch" || manifestHandshake.status === "untrusted_tls" || manifestHandshake.status === "auth_missing" || manifestHandshake.status === "declined") {
+        if (manifestHandshake.status === "pin_mismatch" || manifestHandshake.status === "untrusted_tls" || manifestHandshake.status === "auth_missing" || manifestHandshake.status === "declined" || manifestHandshake.status === "not_saved") {
           const msg = "message" in manifestHandshake ? manifestHandshake.message : `TLS certificate at ${manifestHandshake.hostPort} was not trusted.`;
           console.error(pc.red(formatDiagnosticForOutput(msg)));
           process.exitCode = 1;

@@ -566,7 +566,7 @@ export async function runFirstRunOnboarding(
         output.write(`${handshake.message}\n`);
       } else if (handshake.status === "untrusted_tls") {
         output.write(`Skipped untrusted TLS endpoint ${handshake.hostPort}.\n`);
-      } else if (handshake.status === "declined" || handshake.status === "auth_missing" || handshake.status === "error") {
+      } else if (handshake.status === "declined" || handshake.status === "auth_missing" || handshake.status === "not_saved" || handshake.status === "error") {
         output.write(`${formatDiagnosticForOutput(handshake.message)}\n`);
       }
     } finally {

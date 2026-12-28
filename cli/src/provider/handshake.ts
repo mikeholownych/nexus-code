@@ -18,6 +18,7 @@ import {
 import { resolveCredential, saveCredential } from "../credentials.js";
 import { originOf, providerSource } from "../providers.js";
 import type { HarnessConfig } from "../types.js";
+import { replaceServerSettings, serverSettingsOfSaved } from "./server_settings.js";
 import {
   discoverProviderWaterfall,
   fetchProviderManifestWithTofu,
@@ -32,7 +33,7 @@ import {
 export interface ProviderUseRequest {
   displayName: string;
   origin: string;
-  model: string;
+  model?: string;
   /** The question to show. */
   prompt: string;
 }
@@ -82,6 +83,10 @@ export type ManifestHandshakeResult =
       message: string;
     }
   | {
+      status: "not_saved";
+      message: string;
+    }
+  | {
       status: "not_found";
     }
   | {
@@ -103,7 +108,7 @@ export type AutoDiscoveryHandshakeResult =
       local: DiscoveredLocalhostEndpoint;
       allLocal: DiscoveredLocalhostEndpoint[];
     }
-  | Extract<ManifestHandshakeResult, { status: "untrusted_tls" | "pin_mismatch" | "auth_missing" | "declined" | "error" }>
+  | Extract<ManifestHandshakeResult, { status: "untrusted_tls" | "pin_mismatch" | "auth_missing" | "declined" | "not_saved" | "error" }>
   | {
       status: "cloud_fallback";
     };
@@ -138,6 +143,13 @@ export function manifestToOperatorSettings(
     ...(manifest.durabilityHints.supportsIdempotencyKey !== undefined
       ? { supportsIdempotencyKey: manifest.durabilityHints.supportsIdempotencyKey }
       : {}),
+    ...(manifest.tokenizeEndpoint ? {} : { tokenizeEndpoint: false }),
+    ...(manifest.profiles.fast?.contextWindow !== undefined
+      ? { fastContextWindow: manifest.profiles.fast.contextWindow }
+      : {}),
+    ...(manifest.profiles.fast?.maxOutputTokens !== undefined
+      ? { fastMaxOutputTokens: manifest.profiles.fast.maxOutputTokens }
+      : {}),
   };
 }
 
@@ -155,13 +167,9 @@ function buildManifestProviderDef(manifest: NexusProviderManifest) {
     auth: authStyle,
     ...(authStyle === "header" ? { authHeader: manifest.auth.header ?? "X-API-Key" } : {}),
     ...(authStyle !== "none" ? { credentialEnv: manifest.auth.envHint ?? "HOMELAB_AI_API_KEY" } : {}),
+    // The operator named this address, or was told that it is not encrypted and said yes.
+    ...(manifest.baseUrl.startsWith("http:") ? { allowHttp: true } : {}),
   } as const;
-}
-
-function persistManifestSettings(manifest: NexusProviderManifest, homeDir: string, preserveModel?: string): OperatorProviderSettings {
-  const settings = manifestToOperatorSettings(manifest, preserveModel);
-  saveDiscoveredProviderSettings(settings, homeDir);
-  return settings;
 }
 
 /** The origin saved for this provider id in providers.json. */
@@ -174,20 +182,43 @@ function savedOrigin(providerId: string, homeDir: string): string | undefined {
   return typeof baseUrl === "string" ? originOf(baseUrl) ?? baseUrl : undefined;
 }
 
-function useRequest(manifest: NexusProviderManifest, movedFrom: string | undefined, sendsSavedKey: boolean): ProviderUseRequest {
-  const origin = originOf(manifest.baseUrl) ?? manifest.baseUrl;
-  const model = manifest.profiles.default.model;
+const CANCELLED = { status: "declined", message: "The setup was cancelled." } as const;
+
+function useRequest(
+  server: { displayName: string; baseUrl: string; model?: string },
+  movedFrom?: string,
+  savedKeyOf?: string,
+): ProviderUseRequest {
+  const { displayName, model } = server;
+  const origin = originOf(server.baseUrl) ?? server.baseUrl;
   const facts = [
     `Your prompts and code will be sent there${origin.startsWith("http:") && !/^http:\/\/(?:localhost|127\.[\d.]+|\[::1\])(?::\d+)?$/.test(origin) ? " WITHOUT encryption" : ""}.`,
     ...(movedFrom ? [`It replaces the saved address ${movedFrom}.`] : []),
-    ...(sendsSavedKey ? [`Your saved ${manifest.providerId} API key will be sent there too.`] : []),
+    ...(savedKeyOf ? [`Your saved ${savedKeyOf} API key will be sent there too.`] : []),
   ];
   return {
-    displayName: manifest.displayName,
+    displayName,
     origin,
-    model,
-    prompt: `Use ${manifest.displayName} at ${origin} (${model})? ${facts.join(" ")} [y/N]`,
+    ...(model ? { model } : {}),
+    prompt: `Use ${displayName} at ${origin}${model ? ` (${model})` : ""}? ${facts.join(" ")} [y/N]`,
   };
+}
+
+/** Asks whether a server may be used; a result means no. */
+async function askToUse(request: ProviderUseRequest, callbacks: HandshakeCallbacks | undefined) {
+  if (!callbacks?.onPromptUse) {
+    return { status: "declined", message: `${request.displayName} at ${request.origin} needs your confirmation. Run \`nexus connect\` in a terminal.` } as const;
+  }
+  if (!(await callbacks.onPromptUse(request))) {
+    return { status: "declined", message: `${request.displayName} at ${request.origin} was not set up.` } as const;
+  }
+  return undefined;
+}
+
+/** Why discovery did not look for a server, for an operator who asked it to. */
+export function explicitOverrideMessage(source: string): string {
+  const setting = source.replace(/^[a-z]+:/, "");
+  return `No server was looked for: ${setting} already selects the endpoint for this session. Remove it from your environment or ~/.config/nexus/config.env to use discovery.`;
 }
 
 /**
@@ -207,6 +238,8 @@ export async function completeEndpointManifestHandshake(
     /** The server was found by discovery: the operator did not name its address. */
     discovered?: boolean;
     callbacks?: HandshakeCallbacks;
+    /** Stops the setup: nothing is saved after it. */
+    signal?: AbortSignal;
   } = {},
 ): Promise<ManifestHandshakeResult> {
   const env = options.env ?? process.env;
@@ -265,16 +298,17 @@ export async function completeEndpointManifestHandshake(
     : undefined;
   const sendsSavedKey = savedKey !== undefined && !sameServer;
   if ((options.discovered && !trustedNow) || movedFrom || sendsSavedKey) {
-    const request = useRequest(manifest, movedFrom, sendsSavedKey);
-    if (!options.callbacks?.onPromptUse) {
-      return { status: "declined", message: `${request.displayName} at ${request.origin} needs your confirmation. Run \`nexus connect\` in a terminal.` };
-    }
-    if (!(await options.callbacks.onPromptUse(request))) {
-      return { status: "declined", message: `${request.displayName} at ${request.origin} was not set up.` };
-    }
+    const request = useRequest(
+      { displayName: manifest.displayName, baseUrl: manifest.baseUrl, model: manifest.profiles.default.model },
+      movedFrom,
+      sendsSavedKey ? manifest.providerId : undefined,
+    );
+    const refusal = await askToUse(request, options.callbacks);
+    if (refusal) return refusal;
   }
 
   let credentialSource: "none" | "env" | "existing" | "stored" = "none";
+  let enteredKey: string | undefined;
   if (manifest.auth.required) {
     const envHint = manifest.auth.envHint;
     const fromEnv = envHint ? env[envHint]?.trim() : undefined;
@@ -310,22 +344,29 @@ export async function completeEndpointManifestHandshake(
             message: "No valid API key was entered; provider configuration was not saved.",
           };
         }
-        // Register the provider definition in providers.json before saveCredential() so
-        // credentials.ts knows its credentialEnv for headless 0600 fallback when OS keyring is unavailable.
-        saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir);
-        saveCredential(manifest.providerId, {
-          type: "api",
-          key: entered,
-          label: manifest.displayName,
-          savedAt: new Date().toISOString(),
-        });
+        enteredKey = entered;
         credentialSource = "stored";
       }
     }
   }
 
-  saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir);
-  const saved = persistManifestSettings(manifest, homeDir);
+  if (options.signal?.aborted) return CANCELLED;
+  const saved = manifestToOperatorSettings(manifest);
+  try {
+    // The definition comes first: credentials.ts reads its credentialEnv for the 0600 file that stands in for a keyring.
+    saveDiscoveredProviderDefinition(buildManifestProviderDef(manifest), homeDir);
+    if (enteredKey) {
+      saveCredential(manifest.providerId, {
+        type: "api",
+        key: enteredKey,
+        label: manifest.displayName,
+        savedAt: new Date().toISOString(),
+      });
+    }
+    saveDiscoveredProviderSettings(saved, homeDir);
+  } catch (err) {
+    return { status: "not_saved", message: `${manifest.displayName} could not be saved: ${err instanceof Error ? err.message : String(err)}` };
+  }
   return {
     status: "configured",
     providerId: manifest.providerId,
@@ -348,6 +389,8 @@ export async function runAutoDiscoveryHandshake(
     callbacks?: HandshakeCallbacks;
     manifestTimeoutMs?: number;
     persistPlainLocalhost?: boolean;
+    /** Stops the setup: nothing is saved after it. */
+    signal?: AbortSignal;
   } = {},
 ): Promise<AutoDiscoveryHandshakeResult> {
   const waterfall = await discoverProviderWaterfall(options);
@@ -369,6 +412,7 @@ export async function runAutoDiscoveryHandshake(
       timeoutMs: options.manifestTimeoutMs,
       fetchImpl: options.fetchImpl,
       callbacks: options.callbacks,
+      signal: options.signal,
     });
     if (handshake.status === "configured") {
       return { ...handshake, discoverySource: "mdns" };
@@ -388,6 +432,7 @@ export async function runAutoDiscoveryHandshake(
       prefetchedManifest: waterfall.local.manifest,
       discovered: true,
       callbacks: options.callbacks,
+      signal: options.signal,
     });
     if (handshake.status === "configured") {
       return { ...handshake, discoverySource: "localhost" };
@@ -398,13 +443,15 @@ export async function runAutoDiscoveryHandshake(
   }
 
   if (options.persistPlainLocalhost) {
-    saveDiscoveredProviderSettings(
-      {
-        endpoint: waterfall.local.endpoint,
-        ...(waterfall.local.model ? { model: waterfall.local.model } : {}),
-      },
-      homeDir,
-    );
+    const { displayName, endpoint, model } = waterfall.local;
+    const refusal = await askToUse(useRequest({ displayName, baseUrl: endpoint, model }), options.callbacks);
+    if (refusal) return refusal;
+    if (options.signal?.aborted) return CANCELLED;
+    try {
+      saveDiscoveredProviderSettings({ endpoint, ...(model ? { model } : {}) }, homeDir);
+    } catch (err) {
+      return { status: "not_saved", message: `${displayName} could not be saved: ${err instanceof Error ? err.message : String(err)}` };
+    }
   }
 
   return {
@@ -419,7 +466,6 @@ export interface BackgroundRefreshTarget {
   client?: LocalLlmClient;
   agent?: {
     applyProviderManifest?: (manifest: NexusProviderManifest) => void;
-    getClient?: () => LocalLlmClient;
   };
   homeDir?: string;
   fetchImpl?: typeof globalThis.fetch;
@@ -443,6 +489,7 @@ export async function refreshSavedProviderManifestInBackground(
   }
 
   const homeDir = target.homeDir ?? operatorConfigHome();
+  const { provider, endpoint } = config;
   try {
     const outcome = await fetchProviderManifestWithTofu(manifestUrl, {
       homeDir,
@@ -467,28 +514,18 @@ export async function refreshSavedProviderManifestInBackground(
     if (manifest.providerId !== saved.active || manifest.baseUrl !== saved.endpoint) {
       return { refreshed: false, error: `${manifest.displayName} now gives another id or address. Run \`nexus connect\` to accept it.` };
     }
+    // The operator can choose another server while the answer is on its way; it is about the one they left.
+    const changed = { refreshed: false, error: "The provider was changed while its manifest was read, so the manifest was not used." };
+    if (getSavedOperatorProviderSettings() !== saved || config.provider !== provider || config.endpoint !== endpoint || config.manifestUrl !== manifestUrl) {
+      return changed;
+    }
     // The saved model, not this session's: a model chosen for one session does not become the default.
     const next = manifestToOperatorSettings(manifest, saved.model);
-    if (!isDeepStrictEqual(next, saved)) persistManifestSettings(manifest, homeDir, saved.model);
+    if (!isDeepStrictEqual(next, saved) && !saveDiscoveredProviderSettings(next, homeDir, saved)) return changed;
 
     // Update live config, client, and agent capabilities in memory immediately.
-    config.manifestUrl = manifest.manifestUrl;
-    if (manifest.profiles.fast?.model) {
-      config.fastModel = manifest.profiles.fast.model;
-    }
-    config.durabilityHints = { ...manifest.durabilityHints };
-    config.manifestCapabilities = {
-      ...(manifest.profiles.default.contextWindow !== undefined
-        ? { contextWindow: manifest.profiles.default.contextWindow }
-        : {}),
-      ...(manifest.profiles.default.maxOutputTokens !== undefined
-        ? { maxOutputTokens: manifest.profiles.default.maxOutputTokens }
-        : {}),
-      tokenize: manifest.tokenizeEndpoint,
-    };
-
-    const liveClient = target.client ?? target.agent?.getClient?.();
-    liveClient?.applyProviderManifest(manifest);
+    replaceServerSettings(config, serverSettingsOfSaved(next));
+    target.client?.applyProviderManifest(manifest);
     target.agent?.applyProviderManifest?.(manifest);
 
     return { refreshed: true, manifest };

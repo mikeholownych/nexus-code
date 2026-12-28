@@ -39,6 +39,8 @@ export interface ProviderDefinition {
   protocol: WireProtocol;
   /** Includes the provider's API path and version; nothing is appended except the operation path. */
   baseUrl?: string;
+  /** The operator accepted `baseUrl` on their own network without encryption (`allowHttp` in providers.json). */
+  allowHttp?: boolean;
   /** Environment variable holding this provider's key (none for sign-in-only providers). Sent only to the connection's own origin. */
   credentialEnv?: string;
   methods: ConnectMethod[];

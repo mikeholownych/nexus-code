@@ -8,6 +8,7 @@ import { acceptsToolChoice } from "./core/models_snapshot.js";
 import { parseAdmissionHeaders, parseAdvertisement, parseOllamaVersion, parseServerContext, parseTokenizeResponse, parseVllmVersion, manifestToAdvertisement, serverKindOf, type AdmissionReport, type Advertisement, type ManifestCapabilitySource, type RequestCount, type ServerKind } from "./core/provider_capabilities.js";
 import { hostPortKey, isTofuEligibleHost, lookupKnownHostPin, normalizeFingerprint256, pinnedHttpsFetch } from "./provider/known_hosts.js";
 import type { NexusProviderDurabilityHints } from "./provider/discovery.js";
+import { serverSettingsFor } from "./provider/server_settings.js";
 import { adaptToolDefinitionsForServer, constrainTextModeToolCall, isGrammarRejection, toolGrammarEnabled, stableToolDefinitions } from "./core/tool_grammar_provider.js";
 import { PromptPrefixTracker, type PrefixEvidence, type PrefixMeasurement } from "./core/stable_prompt_prefix.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
@@ -276,6 +277,9 @@ export function environmentCredential(operatorEndpoint: string): { apiKey: strin
 }
 
 export type StreamTokenCallback = (token: string) => void;
+
+/** The output allowance when neither the operator nor the server gives one. */
+const DEFAULT_OUTPUT_TOKENS = 8192;
 
 const DEFAULT_CLASSIFICATION: Record<InferenceFailureKind, ProviderClassification> = {
   http_error: { condition: "PERMANENT_FAILURE", execution: "UNKNOWN" },
@@ -881,7 +885,11 @@ export class LocalLlmClient {
   }
   private lastEffectiveModel?: string;
   private durabilityHints: NexusProviderDurabilityHints = {};
+  /** What the gateway's manifest says about its models, and what that means for the model in use. */
+  private manifest?: ManifestCapabilitySource;
   private manifestAdvertisement?: Advertisement;
+  /** The operator's own output limit; a manifest can lower it, not raise it. */
+  private readonly operatorOutputTokens?: number;
   private readonly explicitTlsPins = new Map<string, string>();
   private readonly idempotencyScope = new AsyncLocalStorage<{ key: string; externalRetryOwner: boolean }>();
 
@@ -955,27 +963,17 @@ export class LocalLlmClient {
     // Receipts go to <workspace>/.nexus; a --read-only session writes nothing into the workspace (USER_MANUAL).
     this.workspace = config.readOnly ? undefined : config.workspace;
     this.role = options?.role ?? (config.taskClass === "subagent" ? "subagent" : "main");
-    this.maxOutputTokens = config.completionReserveTokens ?? config.manifestCapabilities?.maxOutputTokens ?? 8192;
+    this.operatorOutputTokens = config.completionReserveTokens;
+    this.maxOutputTokens = config.completionReserveTokens ?? DEFAULT_OUTPUT_TOKENS;
+    if (config.manifestCapabilities) {
+      const { fast, tokenize, ...limits } = config.manifestCapabilities;
+      this.manifest = { tokenizeEndpoint: tokenize, profiles: { default: limits, ...(fast ? { fast } : {}) } };
+      this.useManifestLimits();
+    }
     this.reasoningEffort = config.reasoningEffort;
     this.thinkingBudget = config.anthropicThinkingBudget;
     if (config.durabilityHints) {
       this.durabilityHints = { ...config.durabilityHints };
-    }
-    if (
-      config.manifestCapabilities &&
-      (config.manifestCapabilities.contextWindow !== undefined || config.manifestCapabilities.maxOutputTokens !== undefined)
-    ) {
-      this.manifestAdvertisement = {
-        via: "aihost_gateway",
-        serverKind: "gateway",
-        ...(config.manifestCapabilities.contextWindow !== undefined
-          ? { contextLength: config.manifestCapabilities.contextWindow }
-          : {}),
-        ...(config.manifestCapabilities.maxOutputTokens !== undefined
-          ? { maxCompletionTokens: config.manifestCapabilities.maxOutputTokens }
-          : {}),
-        tokenize: config.manifestCapabilities.tokenize !== false,
-      };
     }
     if (config.tlsPinnedFingerprint256) {
       const normalizedPin = normalizeFingerprint256(config.tlsPinnedFingerprint256);
@@ -1020,16 +1018,22 @@ export class LocalLlmClient {
   /** Apply a parsed `/.well-known/nexus-provider.json` manifest to this live client instance. */
   public applyProviderManifest(
     manifest: ManifestCapabilitySource & { durabilityHints?: NexusProviderDurabilityHints },
-  ): Advertisement {
+  ): Advertisement | undefined {
     if (manifest.durabilityHints) {
       this.setDurabilityHints(manifest.durabilityHints);
     }
-    const ad = manifestToAdvertisement(manifest, this.model);
-    this.manifestAdvertisement = ad;
-    if (ad.maxCompletionTokens) {
-      this.setOutputAllowance(ad.maxCompletionTokens);
-    }
+    this.manifest = manifest;
+    const ad = this.useManifestLimits();
     LocalLlmClient.serverKindCache.set(this.kindKey(), "gateway");
+    return ad;
+  }
+
+  /** The limits of the model in use, from the manifest: the fast model has its own. */
+  private useManifestLimits(): Advertisement | undefined {
+    if (!this.manifest) return undefined;
+    const ad = manifestToAdvertisement(this.manifest, this.model);
+    this.manifestAdvertisement = ad;
+    this.maxOutputTokens = Math.min(ad.maxCompletionTokens ?? Infinity, this.operatorOutputTokens ?? ad.maxCompletionTokens ?? DEFAULT_OUTPUT_TOKENS);
     return ad;
   }
 
@@ -1064,6 +1068,8 @@ export class LocalLlmClient {
   private async withIdempotentTransientRetry<T>(
     signal: AbortSignal | undefined,
     run: () => Promise<T>,
+    /** False once output was handed on: a second attempt would show it twice. */
+    mayRepeat: () => boolean = () => true,
   ): Promise<T> {
     return this.withTurnIdempotencyKey(async () => {
       const store = this.idempotencyScope.getStore();
@@ -1077,7 +1083,7 @@ export class LocalLlmClient {
       try {
         return await run();
       } catch (err: unknown) {
-        if (signal?.aborted) throw err;
+        if (signal?.aborted || !mayRepeat()) throw err;
         const isTransient =
           err instanceof InferenceError &&
           err.kind !== "aborted" &&
@@ -1100,7 +1106,7 @@ export class LocalLlmClient {
    * `~/.config/nexus/known_hosts.json`), falling back to standard verified `fetch` otherwise.
    */
   private async transportFetch(url: string, init: RequestInit): Promise<Response> {
-    if (url.startsWith("https://")) {
+    if (new URL(url).protocol === "https:") {
       const key = hostPortKey(url);
       const explicitPin = key ? this.explicitTlsPins.get(key) : undefined;
       const storedPin =
@@ -1368,6 +1374,7 @@ export class LocalLlmClient {
     this.conn = connectionFor(this.conn.providerId, model);
     // Learned rejections belong to the previous model.
     this.unsupportedParams = this.initialUnsupportedParams();
+    this.useManifestLimits();
   }
 
   /** Endpoints that rejected the tool-call grammar, and until when they are sent requests without it. */
@@ -2436,12 +2443,20 @@ export class LocalLlmClient {
     signal?: AbortSignal,
   ): Promise<ChatMessage> {
     await this.reverifyExpiredKind(signal);
-    const response = await this.withIdempotentTransientRetry(signal, () =>
-      this.withReceipt(requestId, undefined, () =>
-        this.retryProviderRequestAfter401(this.endpoint, requestId, () =>
-          this.withParameterRetry(() => this.chatCompletionStreamOnce(messages, tools, onToken, requestId, signal)),
+    let emitted = false;
+    const emit: StreamTokenCallback | undefined = onToken && ((token) => {
+      emitted = true;
+      onToken(token);
+    });
+    const response = await this.withIdempotentTransientRetry(
+      signal,
+      () =>
+        this.withReceipt(requestId, undefined, () =>
+          this.retryProviderRequestAfter401(this.endpoint, requestId, () =>
+            this.withParameterRetry(() => this.chatCompletionStreamOnce(messages, tools, emit, requestId, signal)),
+          ),
         ),
-      ),
+      () => !emitted,
     );
     return this.askAgainForNativeCall(response, messages, tools, signal, onToken);
   }
@@ -3032,7 +3047,6 @@ export class LocalLlmClient {
 export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole): LocalLlmClient | undefined {
   const route = config.roleRoutes?.[role];
   if (!route) return undefined;
-  const sameOrigin = originOf(route.endpoint) !== undefined && originOf(route.endpoint) === originOf(config.endpoint);
   return new LocalLlmClient({
     ...config,
     provider: route.provider,
@@ -3042,12 +3056,6 @@ export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole):
     credentialOrigin: route.credentialOrigin,
     fallbackEndpoints: undefined,
     pinEndpoint: true,
-    ...(sameOrigin
-      ? {}
-      : {
-          durabilityHints: undefined,
-          manifestCapabilities: undefined,
-          tlsPinnedFingerprint256: undefined,
-        }),
+    ...serverSettingsFor(config, route.endpoint),
   }, { role });
 }

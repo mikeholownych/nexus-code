@@ -1,6 +1,7 @@
 import { firstChatModel } from "./model_catalog.js";
 import { parse as parseToml } from "smol-toml";
 import { createHash } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 import fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -8,13 +9,14 @@ import { fileURLToPath } from "node:url";
 import { config as loadDotenv, parse as parseDotenv } from "dotenv";
 import { credentialOriginOf, credentialStorageHome, environmentCredential, LocalLlmClient, operatorSetting, setCredentialAuthority, shellCredentialSetting } from "./client.js";
 import { vertexOrigin } from "./protocols/gcp_adc.js";
-import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders } from "./providers.js";
-import { readProvidersFile } from "./provider_file.js";
+import { baseUrlSetting, originOf, parseOriginList, providerDefinition, providerIds, setOperatorProviders, type ProviderDefinition } from "./providers.js";
+import { parseProvidersDocument, readProvidersFile } from "./provider_file.js";
+import { sameServer, serverSettingsOfSaved, withFastModelRoutes, type ServerSettings } from "./provider/server_settings.js";
 import { readApiKey } from "./keychain.js";
 import { parseLocalOrigins } from "./core/egress.js";
 import { providerApiKey } from "./credentials.js";
 import { validateBranchName } from "./worktrunk/paths.js";
-import { validateBaseUrl } from "./provider_safety.js";
+import { acceptedHttpOrigins, validateBaseUrl } from "./provider_safety.js";
 import { DEFAULT_OPERATION_POLICY } from "./core/operation.js";
 import { MAX_OPERATION_ACTIVE_MS, MAX_OPERATION_INFERENCE_SUBMISSIONS } from "./core/operation_schema.js";
 import { setSandboxNetworkFlag, setSandboxNetworkProfile } from "./sandbox_network.js";
@@ -149,12 +151,7 @@ export function loadEnvironment(): void {
   // The operator's own providers (~/.config/nexus/providers.json): operator home only, never a project file. An invalid
   // file is reported like an invalid config.json, and no provider is registered from it.
   try {
-    const configuredProviderOrigin = originOf(operatorJsonProviderSettings?.endpoint);
-    const localOrigins = [
-      ...parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS),
-      ...(configuredProviderOrigin ? [configuredProviderOrigin.toLowerCase()] : []),
-    ];
-    setOperatorProviders(readProvidersFile(path.join(operatorHome, ".config/nexus/providers.json"), localOrigins));
+    setOperatorProviders(readProvidersFile(path.join(operatorHome, ".config/nexus/providers.json"), parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS)));
   } catch (error) {
     setOperatorProviders([]);
     operatorJsonOperationPolicyError ??= error instanceof Error ? error : new Error("Unable to read operator providers.json.");
@@ -391,10 +388,9 @@ export function providerBaseUrl(id: string, flag?: string): string {
   if (!url || !originOf(url)) {
     throw new Error(`Provider '${id}' needs a base URL: pass --base-url or set ${baseUrlSetting(id)} in ~/.config/nexus/config.env${def?.auth === "gcp-adc" ? " (or set GOOGLE_CLOUD_LOCATION)" : ""}.`);
   }
-  const configuredProviderOrigin = originOf(operatorJsonProviderSettings?.endpoint);
   const localOrigins = [
     ...parseLocalOrigins(operatorSetting("NEXUS_LOCAL_ORIGINS") ?? process.env.NEXUS_LOCAL_ORIGINS),
-    ...(configuredProviderOrigin ? [configuredProviderOrigin.toLowerCase()] : []),
+    ...acceptedHttpOrigins(def?.baseUrl, def?.allowHttp),
   ];
   return validateBaseUrl(
     url,
@@ -665,29 +661,12 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
   if (coderProvider && !coderModel) throw new Error(`Coder provider '${coderProvider}' needs an explicit model: pass --coder-model or set CODER_LLM_MODEL.`);
   const plannerApiKey = plannerProvider ? providerKey(plannerProvider) : undefined;
   const coderApiKey = coderProvider ? providerKey(coderProvider) : undefined;
-  const roleRoutes = operatorRoleRoutes();
+  let roleRoutes = operatorRoleRoutes();
   // Operator-table routes are chosen by the operator. The routes synthesized below can carry a project .env endpoint,
   // so they are authorized only by the provenance checks further down.
   const operatorRouteEndpoints = Object.values(roleRoutes).map((route) => route?.endpoint);
-  const matchesSavedProvider = Boolean(
-    savedProvider &&
-    ((provider && provider === savedActiveProvider) || (!provider && savedProvider.endpoint && originOf(savedProvider.endpoint) === originOf(endpoint))),
-  );
-  const fastModel = matchesSavedProvider ? savedProvider?.fastModel : undefined;
-  if (fastModel) {
-    const fastRoles: readonly ModelRoutingRole[] = ["search", "memory", "shell_summary"];
-    for (const fastRole of fastRoles) {
-      if (!roleRoutes[fastRole]) {
-        roleRoutes[fastRole] = {
-          provider,
-          endpoint,
-          model: fastModel,
-          revision: createHash("sha256").update(`${provider ?? "discovered"}\0${endpoint}\0${fastModel}`).digest("hex").slice(0, 16),
-          ...(apiKey && apiKey !== "local" ? { apiKey, credentialOrigin: credentialOriginOf(endpoint) } : {}),
-        };
-      }
-    }
-  }
+  const serverSettings = savedProvider ? savedServerSettings(provider, endpoint) : undefined;
+  roleRoutes = withFastModelRoutes(roleRoutes, { provider, endpoint, apiKey, credentialOrigin }, serverSettings?.fastModel);
   // Explicit legacy per-role flags/environment retain precedence over the operator role table.
   const legacyRoute = (roleProvider: string | undefined, roleEndpoint: string | undefined, roleModel: string | undefined, roleKey: string | undefined): ModelRoute => {
     // An explicit endpoint without a provider speaks the OpenAI-compatible protocol; it never inherits the main provider's adapter.
@@ -807,33 +786,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy): Ha
     ...(Object.keys(operationPolicy).length ? { operationPolicy } : {}),
     ...(retainDeniedDiffs !== undefined ? { approval: { retainDeniedDiffs } } : {}),
     ...(options.step ? { step: true } : {}),
-    ...(fastModel ? { fastModel } : {}),
-    ...(matchesSavedProvider && savedProvider?.manifestUrl ? { manifestUrl: savedProvider.manifestUrl } : {}),
-    ...(matchesSavedProvider && savedProvider?.maxOutputTokens && !options.completionReserveTokens
-      ? { completionReserveTokens: savedProvider.maxOutputTokens }
-      : {}),
-    ...(matchesSavedProvider &&
-      (savedProvider?.contextWindow !== undefined || savedProvider?.maxOutputTokens !== undefined)
-      ? {
-          manifestCapabilities: {
-            ...(savedProvider?.contextWindow !== undefined ? { contextWindow: savedProvider.contextWindow } : {}),
-            ...(savedProvider?.maxOutputTokens !== undefined ? { maxOutputTokens: savedProvider.maxOutputTokens } : {}),
-            tokenize: true,
-          },
-        }
-      : {}),
-    ...(matchesSavedProvider &&
-      (savedProvider?.firstTokenTimeoutMs !== undefined ||
-        savedProvider?.streamIdleTimeoutMs !== undefined ||
-        savedProvider?.supportsIdempotencyKey !== undefined)
-      ? {
-          durabilityHints: {
-            ...(savedProvider?.firstTokenTimeoutMs !== undefined ? { firstTokenTimeoutMs: savedProvider.firstTokenTimeoutMs } : {}),
-            ...(savedProvider?.streamIdleTimeoutMs !== undefined ? { streamIdleTimeoutMs: savedProvider.streamIdleTimeoutMs } : {}),
-            ...(savedProvider?.supportsIdempotencyKey !== undefined ? { supportsIdempotencyKey: savedProvider.supportsIdempotencyKey } : {}),
-          },
-        }
-      : {}),
+    ...serverSettings,
   };
   targetProvenance.set(config, {
     provider: { value: provider, source: options.provider ? "command-line flag" : provider ? settingSource("NEXUS_PROVIDER", true) : "default" },
@@ -943,6 +896,11 @@ export interface OperatorProviderSettings {
   firstTokenTimeoutMs?: number;
   streamIdleTimeoutMs?: number;
   supportsIdempotencyKey?: boolean;
+  /** False when the gateway says that it cannot count tokens. */
+  tokenizeEndpoint?: boolean;
+  /** Limits of `fastModel`, where the gateway gives it its own. */
+  fastContextWindow?: number;
+  fastMaxOutputTokens?: number;
 }
 
 /** The validated operator `config.json`: the operation policy, optional discovered provider settings, plus the `worktree` block as written (its reader validates it). */
@@ -954,6 +912,13 @@ export interface OperatorConfigDocument {
 
 export function getSavedOperatorProviderSettings(): OperatorProviderSettings | undefined {
   return operatorJsonProviderSettings;
+}
+
+/** What the saved gateway's manifest said, when this connection is that gateway: another address has other limits. */
+export function savedServerSettings(provider: string | undefined, endpoint: string): ServerSettings | undefined {
+  const saved = operatorJsonProviderSettings;
+  if (!saved?.endpoint || (provider && saved.active !== provider) || !sameServer(saved.endpoint, endpoint)) return undefined;
+  return serverSettingsOfSaved(saved);
 }
 
 function parseOperatorProviderSettings(raw: unknown): OperatorProviderSettings | undefined {
@@ -973,6 +938,9 @@ function parseOperatorProviderSettings(raw: unknown): OperatorProviderSettings |
     "firstTokenTimeoutMs",
     "streamIdleTimeoutMs",
     "supportsIdempotencyKey",
+    "tokenizeEndpoint",
+    "fastContextWindow",
+    "fastMaxOutputTokens",
   ]);
   for (const key of Object.keys(obj)) {
     if (!allowed.has(key)) throw new Error(`Unsupported Nexus config.json provider field '${key}'.`);
@@ -1012,11 +980,15 @@ function parseOperatorProviderSettings(raw: unknown): OperatorProviderSettings |
   if (firstTokenTimeoutMs !== undefined) out.firstTokenTimeoutMs = firstTokenTimeoutMs;
   const streamIdleTimeoutMs = checkPosInt("streamIdleTimeoutMs", 50, 2_147_483_647);
   if (streamIdleTimeoutMs !== undefined) out.streamIdleTimeoutMs = streamIdleTimeoutMs;
-  if (obj.supportsIdempotencyKey !== undefined) {
-    if (typeof obj.supportsIdempotencyKey !== "boolean") {
-      throw new Error("Invalid Nexus config.json provider.supportsIdempotencyKey: expected a boolean.");
-    }
-    out.supportsIdempotencyKey = obj.supportsIdempotencyKey;
+  const fastContextWindow = checkPosInt("fastContextWindow", 256, 100_000_000);
+  if (fastContextWindow !== undefined) out.fastContextWindow = fastContextWindow;
+  const fastMaxOutputTokens = checkPosInt("fastMaxOutputTokens", 1, 10_000_000);
+  if (fastMaxOutputTokens !== undefined) out.fastMaxOutputTokens = fastMaxOutputTokens;
+  for (const key of ["supportsIdempotencyKey", "tokenizeEndpoint"] as const) {
+    const val = obj[key];
+    if (val === undefined) continue;
+    if (typeof val !== "boolean") throw new Error(`Invalid Nexus config.json provider.${key}: expected a boolean.`);
+    out[key] = val;
   }
   return Object.keys(out).length ? out : undefined;
 }
@@ -1086,11 +1058,15 @@ export function readOperatorConfigDocument(file: string): OperatorConfigDocument
   };
 }
 
-/** Changes one of the operator's JSON files under its lock, so that no other Nexus process loses its own change. */
+/**
+ * Changes one of the operator's JSON files under its lock, so that no other Nexus process loses its own change. When
+ * `next` gives nothing, the file is left as it is.
+ */
 function updateOperatorJson(file: string, next: () => unknown): void {
   withStoreLock(file, () => {
     if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === false) throw new Error(`Nexus ${path.basename(file)} must be a regular file.`);
-    writePrivateFile(file, `${JSON.stringify(next(), null, 2)}\n`, { durable: true });
+    const document = next();
+    if (document !== undefined) writePrivateFile(file, `${JSON.stringify(document, null, 2)}\n`, { durable: true });
   }, path.basename(file));
 }
 
@@ -1103,31 +1079,40 @@ export interface DiscoveredProviderDefinition {
   auth: "bearer" | "x-api-key" | "header" | "none";
   authHeader?: string;
   credentialEnv?: string;
+  allowHttp?: boolean;
 }
 
 /** Adds the provider to `~/.config/nexus/providers.json`, or replaces the entry of the same id. Other entries are kept. */
 export function saveDiscoveredProviderDefinition(def: DiscoveredProviderDefinition, homeDir: string = operatorConfigHome()): void {
   const file = path.join(path.resolve(homeDir), ".config", "nexus", "providers.json");
   const { id, ...entry } = def;
+  const localOrigins = parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS);
+  let defs: ProviderDefinition[] = [];
   updateOperatorJson(file, () => {
-    if (!fs.existsSync(file)) return { providers: { [id]: entry } };
-    const raw: unknown = JSON.parse(fs.readFileSync(file, "utf8"));
+    const raw: unknown = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, "utf8")) : {};
     const doc = raw && typeof raw === "object" && !Array.isArray(raw) ? raw as Record<string, unknown> : undefined;
     const providers = doc?.providers ?? {};
     if (!doc || typeof providers !== "object" || Array.isArray(providers)) throw new Error("Nexus providers.json is not a provider file; it was left unchanged.");
-    return { ...doc, providers: { ...providers, [id]: entry } };
+    const next = { ...doc, providers: { ...providers, [id]: entry } };
+    // The next start reads the whole file with these rules, so a file that they refuse is never written.
+    defs = parseProvidersDocument(next, localOrigins);
+    return next;
   });
-  if (path.resolve(homeDir) !== path.resolve(operatorConfigHome())) return;
-  const origin = originOf(def.baseUrl);
-  setOperatorProviders(readProvidersFile(file, [...parseLocalOrigins(process.env.NEXUS_LOCAL_ORIGINS), ...(origin ? [origin.toLowerCase()] : [])]));
+  if (path.resolve(homeDir) === path.resolve(operatorConfigHome())) setOperatorProviders(defs);
 }
 
-/** Saves the active provider in `~/.config/nexus/config.json`. Its operation policy and worktree settings are kept. */
-export function saveDiscoveredProviderSettings(settings: OperatorProviderSettings, homeDir: string = operatorConfigHome()): void {
+/**
+ * Saves the active provider in `~/.config/nexus/config.json`. Its operation policy and worktree settings are kept. With
+ * `expected`, nothing is saved and false is returned when the file holds another provider block by now.
+ */
+export function saveDiscoveredProviderSettings(settings: OperatorProviderSettings, homeDir: string = operatorConfigHome(), expected?: OperatorProviderSettings): boolean {
   const file = path.join(path.resolve(homeDir), ".config", "nexus", "config.json");
   const provider = parseOperatorProviderSettings(settings);
+  let saved = false;
   updateOperatorJson(file, () => {
     const existing = readOperatorConfigDocument(file);
+    if (expected && !isDeepStrictEqual(existing?.provider, expected)) return undefined;
+    saved = true;
     return {
       version: 1,
       ...(existing?.operationPolicy ? { operationPolicy: existing.operationPolicy } : {}),
@@ -1135,7 +1120,8 @@ export function saveDiscoveredProviderSettings(settings: OperatorProviderSetting
       ...(provider ? { provider } : {}),
     };
   });
-  if (path.resolve(homeDir) === path.resolve(operatorConfigHome())) operatorJsonProviderSettings = provider;
+  if (saved && path.resolve(homeDir) === path.resolve(operatorConfigHome())) operatorJsonProviderSettings = provider;
+  return saved;
 }
 
 function parseOperationPolicy(raw: unknown): HarnessConfig["operationPolicy"] {

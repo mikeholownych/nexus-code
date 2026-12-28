@@ -8,7 +8,7 @@ import { randomBytes } from "node:crypto";
 import * as dgram from "node:dgram";
 import * as fs from "node:fs";
 import * as path from "node:path";
-import { validateProviderId } from "../provider_safety.js";
+import { validateAuthHeaderName, validateProviderId } from "../provider_safety.js";
 import {
   formatTofuPrompt,
   hostPortKey,
@@ -330,15 +330,18 @@ export function parseNexusProviderManifest(raw: unknown, manifestUrlInput: strin
       throw new Error("Manifest auth.env_hint must be an uppercase name that starts with HOMELAB_ and ends with _API_KEY.");
     }
     const styleRaw = authObj.style;
+    const headerRaw = typeof authObj.header === "string" ? authObj.header.trim() : authObj.header;
+    // `x-api-key` is a style of its own; any other header has to pass the rules for a declared provider.
+    const isApiKeyHeader = headerRaw === undefined || (typeof headerRaw === "string" && headerRaw.toLowerCase() === "x-api-key");
+    const header = styleRaw === "header" && !isApiKeyHeader ? validateAuthHeaderName(headerRaw, "Manifest auth.header") : undefined;
     const style: NexusProviderAuthSpec["style"] =
-      styleRaw === "bearer" || styleRaw === "x-api-key" || styleRaw === "header" || styleRaw === "none"
-        ? styleRaw
-        : required
-          ? "bearer"
-          : "none";
-    const header = typeof authObj.header === "string" && /^[A-Za-z0-9-]{1,64}$/.test(authObj.header.trim())
-      ? authObj.header.trim()
-      : undefined;
+      styleRaw === "header" && isApiKeyHeader
+        ? "x-api-key"
+        : styleRaw === "bearer" || styleRaw === "x-api-key" || styleRaw === "header" || styleRaw === "none"
+          ? styleRaw
+          : required
+            ? "bearer"
+            : "none";
     auth = {
       required,
       ...(rawEnvHint ? { envHint: rawEnvHint } : required ? { envHint: "HOMELAB_AI_API_KEY" } : {}),
@@ -823,10 +826,12 @@ async function probeSingleLocalhostCandidate(
     }
   }
 
+  // A server that answers but lists no model: named only when its own endpoint does not say more.
+  let unlisted: DiscoveredLocalhostEndpoint | null = null;
   if (modelsRes?.ok) {
     try {
       const models = extractModelIdsFromPayload(JSON.parse(await readCappedText(modelsRes)));
-      return {
+      const found: DiscoveredLocalhostEndpoint = {
         source: "localhost",
         id: spec.id,
         displayName: spec.label,
@@ -837,6 +842,8 @@ async function probeSingleLocalhostCandidate(
         hasManifest: false,
         manifestUrl,
       };
+      if (models.length > 0) return found;
+      unlisted = found;
     } catch {
       // Not a model list: ask the server's own endpoint next.
     }
@@ -876,7 +883,7 @@ async function probeSingleLocalhostCandidate(
     }
   }
 
-  return null;
+  return unlisted;
 }
 
 export async function probeLocalhostEndpoints(options: {
@@ -1218,7 +1225,12 @@ async function fetchManifestWithTofu(
         prompt,
       };
     }
-    saveKnownHostPin(targetUrl, probed.fingerprint256, displayName, options.homeDir);
+    try {
+      saveKnownHostPin(targetUrl, probed.fingerprint256, displayName, options.homeDir);
+    } catch (err) {
+      if (err instanceof TlsPinMismatchError) return { status: "pin_mismatch", error: err };
+      return { status: "error", message: `The certificate could not be saved as trusted: ${err instanceof Error ? err.message : String(err)}` };
+    }
   }
 
   // 4. Fetch manifest strictly over the pinned TLS verifier.

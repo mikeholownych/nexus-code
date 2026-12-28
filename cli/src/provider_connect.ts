@@ -14,6 +14,7 @@ import type { AutonomousAgent } from "./agent.js";
 import { redactSecrets } from "./ui.js";
 import { formatTofuPrompt, isTofuRecoverableTlsError, lookupKnownHostPin, probeTlsLeafCertificate, saveKnownHostPin, TlsPinMismatchError } from "./provider/known_hosts.js";
 import type { TofuPromptContext } from "./provider/discovery.js";
+import { serverSettingsFor } from "./provider/server_settings.js";
 
 const describe = (err: unknown): string => {
   if (err instanceof InferenceError) {
@@ -103,6 +104,7 @@ function validatedEndpoint(input: string): { endpoint: string; origin: string } 
 function localEndpointConfig(base: HarnessConfig, endpoint: string, origin: string, key: string): HarnessConfig {
   return {
     ...base,
+    ...serverSettingsFor(base, endpoint),
     provider: undefined,
     endpoint,
     model: "local-model",
@@ -126,6 +128,7 @@ async function listEndpointModelsWithTofu(
   | { status: "ok"; models: string[] }
   | { status: "untrusted_tls"; message: string }
   | { status: "pin_mismatch"; message: string }
+  | { status: "pin_store"; message: string }
   | { status: "error" }
 > {
   try {
@@ -152,7 +155,12 @@ async function listEndpointModelsWithTofu(
     return { status: "error" };
   }
   const homeDir = credentialStorageHome();
-  const existingPin = lookupKnownHostPin(endpoint, homeDir);
+  let existingPin;
+  try {
+    existingPin = lookupKnownHostPin(endpoint, homeDir);
+  } catch (err) {
+    return { status: "pin_store", message: `The trusted certificates cannot be read, so nothing was connected: ${describe(err)}` };
+  }
   if (existingPin && existingPin.fingerprint256 !== probed.fingerprint256) {
     return {
       status: "pin_mismatch",
@@ -174,7 +182,11 @@ async function listEndpointModelsWithTofu(
     if (!trusted) {
       return { status: "untrusted_tls", message: `TLS certificate at ${probed.hostPort} was not trusted.` };
     }
-    saveKnownHostPin(endpoint, probed.fingerprint256, displayName, homeDir);
+    try {
+      saveKnownHostPin(endpoint, probed.fingerprint256, displayName, homeDir);
+    } catch (err) {
+      return { status: "pin_store", message: `The certificate could not be saved as trusted, so nothing was connected: ${describe(err)}` };
+    }
   }
 
   try {
@@ -211,7 +223,7 @@ export async function prepareLocalEndpoint(
       onPromptTrust,
     );
     if (request.cancelled || generation !== setupGeneration) return { ok: false, cancelled: true, message: "Local endpoint setup was cancelled." };
-    if (listed.status === "pin_mismatch" || listed.status === "untrusted_tls") {
+    if (listed.status === "pin_mismatch" || listed.status === "untrusted_tls" || listed.status === "pin_store") {
       return { ok: false, message: listed.message };
     }
     if (listed.status !== "ok") {
@@ -258,7 +270,7 @@ export async function connectLocalEndpoint(
   }
   const config = localEndpointConfig(base, endpoint, origin, key);
   const listed = await listEndpointModelsWithTofu(config, endpoint, onPromptTrust);
-  if (listed.status === "pin_mismatch" || listed.status === "untrusted_tls") {
+  if (listed.status === "pin_mismatch" || listed.status === "untrusted_tls" || listed.status === "pin_store") {
     return { ok: false, message: listed.message, models: [] };
   }
   if (listed.status !== "ok") {

@@ -45,8 +45,8 @@ llama.cpp on port 8080 and Ollama on port 11434 of this computer. Nothing is loo
 set, including by `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, or when `NEXUS_NO_AUTODETECT=1` is set at the first start.
 
 - **You are asked first.** Any device on a network can announce itself, so a server that was found is used only after a
-  yes. The question names the server, its address and its model, and says so when the connection is not encrypted. A server
-  without a manifest on this computer is offered in the usual list, or taken by `nexus connect`, which you started.
+  yes. The question names the server, its address and its model, and says so when the connection is not encrypted. At the first
+  start, a server on this computer that has no manifest is offered in the usual list instead.
 - **Self-signed certificates.** For an address on the local network, Nexus shows the certificate's SHA-256 fingerprint and
   asks whether to trust it. The answer is kept in `~/.config/nexus/known_hosts.json` (mode 0600), and only that
   certificate is accepted from then on. Compare the fingerprint with the one on the server. If the server gets a new
@@ -55,6 +55,9 @@ set, including by `NEXUS_BASE_URL` or `OPENAI_BASE_URL`, or when `NEXUS_NO_AUTOD
 - **What the server decides.** A gateway describes itself in `/.well-known/nexus-provider.json`: name, models, limits and
   timeouts. Its address has to be on the server that sent it, and it cannot take the id of a provider in the tables above. The
   variable it names for its key has to start with `HOMELAB_` and end with `_API_KEY`.
+- **Where its settings apply.** Limits, timeouts and the fast model belong to that gateway. A planner, coder or role on
+  another address does not get them, and neither does a session that moves to another provider. The fast model has its own
+  limits, and serves the search, memory and shell summary roles unless you route them yourself.
 - **Changes.** At the start of a session Nexus reads the description again and takes over models, limits and timeouts. A
   new id or address needs `nexus connect`, which asks before a saved address or key goes to another server.
 
@@ -90,6 +93,7 @@ names the field (for example `providers.azure-openai.authHeader`).
 | `label` | Short display name. |
 | `protocol` | `openai-chat` (default), `openai-responses`, `anthropic-messages`, `gemini-generate-content` or `bedrock-converse`. |
 | `baseUrl` | Optional (when omitted the operator supplies it through `NEXUS_<ID>_BASE_URL` or `--base-url`). Absolute URL; `{name}` placeholders are filled from `variables` (letters, digits, `.`, `_`, `-` only, so a value cannot change the host or path structure). `https` is required unless the destination is local (loopback, private network, or listed in `NEXUS_LOCAL_ORIGINS`). No credentials, fragment or other scheme. |
+| `allowHttp` | `true` allows `http` for this provider's own `baseUrl` when it is on this computer or the local network, such as a `.local` name. `nexus connect` sets it for an unencrypted address you accepted. |
 | `query` | Fixed query parameters added to every request URL. |
 | `headers` | Extra static headers. `Host`, framing headers, cookies, forwarding headers and credential headers are refused; values may not contain line breaks. |
 | `auth` | `bearer` (default), `x-api-key`, `header` (with `authHeader`, the header that carries the key) or `none`. |

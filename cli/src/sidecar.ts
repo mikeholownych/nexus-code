@@ -21,7 +21,7 @@ import { fileURLToPath } from "node:url";
 import { Command } from "commander";
 import type { AgentObserver } from "./agent.js";
 import type { StartupEndpointProblem } from "./core/provider_recovery.js";
-import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError } from "./config.js";
+import { autoDetectModel, buildConfig, loadEnvironment, operatorConfigLoadError, providerKey } from "./config.js";
 import { withDurableSync, writePrivateFile } from "./core/durable_file.js";
 import { auditCompactionsOnResume, type ApprovalDecisionContext } from "./core/agent_support.js";
 import { auditCompaction, fullTranscript, isCompactionRecord } from "./core/compaction_record.js";
@@ -145,8 +145,9 @@ import { routeSlash } from "./slash/router.js";
 import { sessionFiles, surfaceFacts } from "./surface_facts.js";
 import { buildCatalog } from "./model_catalog.js";
 import { cancelLocalEndpointSetup, clearLocalEndpointSetup, connectWithKey, disconnect, prepareLocalEndpoint, selectModel, startSignIn } from "./provider_connect.js";
-import { refreshSavedProviderManifestInBackground, runAutoDiscoveryHandshake } from "./provider/handshake.js";
-import type { TofuPromptContext } from "./provider/discovery.js";
+import { originOf } from "./providers.js";
+import { explicitOverrideMessage, refreshSavedProviderManifestInBackground, runAutoDiscoveryHandshake } from "./provider/handshake.js";
+import type { DiscoveryWaterfallOptions, TofuPromptContext } from "./provider/discovery.js";
 import { isHarnessNote, withHarnessProvenance } from "./harness_notes.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { clampAlwaysApproval } from "./core/managed_policy.js";
@@ -177,6 +178,8 @@ export interface SidecarOptions {
   historyFile?: string;
   /** Experimental features this sidecar offers; defaults to EXPERIMENTAL_FEATURES (tests inject a list). */
   experimentalFeatures?: readonly string[];
+  /** Where auto-discovery looks for servers, in place of the local network and the usual ports. */
+  discovery?: Pick<DiscoveryWaterfallOptions, "mdns" | "disableMdns" | "localhostCandidates">;
 }
 
 /** Drives one ApplicationCore from protocol commands and reports its activity as protocol events. */
@@ -243,6 +246,7 @@ export class SidecarServer {
   /** Title of the session record (the latest turn's prompt), kept by saves made outside a turn. */
   private sessionTitle?: string;
   private readonly startupProbeAbort = new AbortController();
+  private readonly discovery: SidecarOptions["discovery"];
   /** Why start-up found no usable provider (D-07); cleared when a later probe succeeds. A prompt re-checks it before a turn starts. */
   private providerProblem?: StartupEndpointProblem;
   /** The start-up probe in flight (at most 3 s); a prompt waits for it so it is gated like any later one. */
@@ -266,6 +270,7 @@ export class SidecarServer {
     this.app.getAgent().setApprovalMode(this.mode);
     this.onShutdown = options.onShutdown ?? (() => {});
     this.resume = options.resume;
+    this.discovery = options.discovery;
     this.fullHistoryReplay = options.fullHistoryReplay ?? false;
     this.sessionId = this.app.getSessionManager().generateSessionId();
     this.app.getAgent().bindSessionDiff(this.sessionId, this.app.getSessionManager().getSessionsDir());
@@ -505,6 +510,7 @@ export class SidecarServer {
         this.modelLists.get(command.id)?.abort();
         this.signIns.get(command.id)?.cancel();
         this.signIns.delete(command.id);
+        this.endpointSetups.get(command.id)?.abort();
         cancelLocalEndpointSetup(command.id);
         return;
       case "provider.local-cancel":
@@ -573,6 +579,9 @@ export class SidecarServer {
   /** Model-list fetches in flight, by request id: a new list, provider.cancel or shutdown stops them. */
   private modelLists = new Map<string, AbortController>();
 
+  /** Endpoint setups in progress, by request id: provider.cancel stops one, its open question included. */
+  private endpointSetups = new Map<string, AbortController>();
+
   private async modelsList(id: string): Promise<void> {
     // Only the newest list matters: the picker that asked for an older one is gone.
     for (const older of this.modelLists.values()) older.abort();
@@ -597,10 +606,10 @@ export class SidecarServer {
     if (r.ok) this.emitSessionState();
   }
 
-  private async promptTofuInSidecar(id: string, ctx: TofuPromptContext): Promise<boolean> {
-    return this.openApproval(
+  private async promptTofuInSidecar(id: string, ctx: TofuPromptContext, signal: AbortSignal): Promise<boolean> {
+    return this.requestApproval(
       `provider-tofu-${id}`,
-      this.startupProbeAbort.signal,
+      signal,
       DELIBERATE_APPROVAL,
       {
         action: ctx.prompt,
@@ -614,42 +623,44 @@ export class SidecarServer {
   private async providerConnect(id: string, provider: string, method: string, key?: string, endpoint?: string): Promise<void> {
     const result = (success: boolean, message: string) =>
       this.emit({ type: "provider.result", id, provider: provider, success, message: message });
+    const setup = new AbortController();
+    this.endpointSetups.set(id, setup);
+    const signal = AbortSignal.any([setup.signal, this.startupProbeAbort.signal]);
     try {
       if (method === "auto-discover") {
         const discovered = await runAutoDiscoveryHandshake({
+          ...this.discovery,
           ignoreSavedConfig: true,
           persistPlainLocalhost: true,
+          signal,
           callbacks: {
-            onPromptTrust: (ctx) => this.promptTofuInSidecar(id, ctx),
+            onPromptTrust: (ctx) => this.promptTofuInSidecar(id, ctx, signal),
             onPromptUse: (request) =>
-              this.openApproval(`provider-use-${id}`, this.startupProbeAbort.signal, DELIBERATE_APPROVAL, { action: request.prompt, host: request.origin }, true),
+              this.requestApproval(`provider-use-${id}`, signal, DELIBERATE_APPROVAL, { action: request.prompt, host: request.origin }, true),
             ...(key ? { onPromptApiKey: async () => key } : {}),
           },
         });
         if (discovered.status === "configured") {
-          this.app.getAgent().setInferenceTarget({
+          this.adoptEndpoint({
             provider: discovered.providerId,
             endpoint: discovered.endpoint,
             model: discovered.model,
+            apiKey: providerKey(discovered.providerId),
           });
-          this.emitSessionState();
           result(true, `${discovered.displayName} connected (${discovered.model}).`);
           return;
         }
         if (discovered.status === "configured_localhost") {
           const model = discovered.local.model ?? "local-model";
-          this.app.getAgent().setInferenceTarget({
-            provider: undefined,
-            endpoint: discovered.local.endpoint,
-            model,
-          });
-          this.emitSessionState();
+          this.adoptEndpoint({ endpoint: discovered.local.endpoint, model });
           result(true, `${discovered.local.displayName} connected (${model}).`);
           return;
         }
         const msg =
           "message" in discovered
             ? discovered.message
+            : discovered.status === "explicit_override"
+            ? explicitOverrideMessage(discovered.source)
             : discovered.status === "untrusted_tls"
               ? `TLS certificate at ${discovered.hostPort} was not trusted.`
               : "No LAN or localhost inference provider was discovered.";
@@ -666,7 +677,7 @@ export class SidecarServer {
           endpoint,
           key ?? "",
           id,
-          (ctx) => this.promptTofuInSidecar(id, ctx),
+          (ctx) => this.promptTofuInSidecar(id, ctx, signal),
         );
         if (!prepared.cancelled) result(prepared.ok, prepared.message);
         return;
@@ -696,7 +707,20 @@ export class SidecarServer {
     } catch (err) {
       this.signIns.delete(id);
       result(false, String((err as Error).message ?? err));
+    } finally {
+      this.endpointSetups.delete(id);
     }
+  }
+
+  /** Moves the session to an endpoint the operator just accepted: they allowed task content to go there. */
+  private adoptEndpoint(target: { provider?: string; endpoint: string; model: string; apiKey?: string }): void {
+    const origin = originOf(target.endpoint);
+    this.app.getAgent().setInferenceTarget({
+      ...target,
+      ...(target.apiKey && origin ? { credentialOrigin: origin } : {}),
+      authorizedDisclosureOrigins: [...new Set([...(this.app.getConfig().authorizedDisclosureOrigins ?? []), ...(origin ? [origin] : [])])],
+    });
+    this.emitSessionState();
   }
 
   private steerAck(id: string, status: SteerStatus, message: string, text?: string, attachment_ids?: string[]): void {
