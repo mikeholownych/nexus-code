@@ -346,6 +346,24 @@ test("audit export includes the recorded bypass posture", t => {
 });
 
 
+test("a Cargo target that leaves the workspace through a link is passed on as it is", { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {
+  const root = fixture(t);
+  const [workspace, elsewhere] = [path.join(root, "workspace"), path.join(root, "elsewhere", "deep")];
+  fs.mkdirSync(workspace);
+  fs.mkdirSync(elsewhere, { recursive: true });
+  fs.symlinkSync(elsewhere, path.join(workspace, "link"));
+  const target = `${workspace}/link/../out`; // the kernel reads elsewhere/out
+  const previous = process.env.CARGO_TARGET_DIR;
+  process.env.CARGO_TARGET_DIR = target;
+  let launch: ReturnType<typeof wrapSandboxedCommand>;
+  try { launch = wrapSandboxedCommand("true", workspace, { mode: "bwrap", network: false }); }
+  finally { if (previous === undefined) delete process.env.CARGO_TARGET_DIR; else process.env.CARGO_TARGET_DIR = previous; }
+  try {
+    assert.ok(launch.sandboxed, launch.warning);
+    assert.equal(launch.argv![launch.argv!.indexOf("CARGO_TARGET_DIR") + 1], target);
+  } finally { launch.cleanup?.(); }
+});
+
 test("relative Cargo target follows the command working directory", { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {
   const root = fixture(t);
   const crate = path.join(root, "crate");

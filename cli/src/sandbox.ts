@@ -1660,7 +1660,8 @@ export function wrapSandboxedCommand(
       const commandEnv = buildCommandEnvironment();
       // Resolve a workspace-local Cargo target through existing symlinks before passing it to the shell.
       const target = commandEnv.CARGO_TARGET_DIR;
-      if (target && path.isAbsolute(target)) {
+      // `..` after a link leads out of the link's target, which path.resolve does not follow.
+      if (target && path.isAbsolute(target) && !target.split(path.sep).includes("..")) {
         const absolute = path.resolve(target);
         let parent = absolute;
         const suffix: string[] = [];
