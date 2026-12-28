@@ -103,7 +103,7 @@ See [MANAGED_POLICY.md](MANAGED_POLICY.md) for the keys and the refusal text.
 
 Under Bubblewrap, a command in a linked worktree (`git worktree add`) can read its repository's Git directory, so `git status`, `git log`, `git diff` and `git worktree list` work. The directory is read-only, the worktree's own part included: `git add` and `git commit` fail there. Run them in your own terminal, or let Nexus commit for you.
 
-Git settings can hold credentials, so the command sees a configuration with the repository's format only. Per-worktree configuration, and the submodules of the main and other checkouts, are hidden. When the layout does not allow this (the configuration is not a plain file, for example), the Git directory is not added to the sandbox and Git may not work there; other commands do.
+Git settings can hold credentials, so the command sees a configuration with the repository's format only. Per-worktree configuration, and the submodules of the main and other checkouts, are hidden. When the layout does not allow this (the configuration is not a plain file, or names a repository extension Nexus does not know, for example), the Git directory is not added to the sandbox and Git may not work there; other commands do. The directory then gets no such replacement either: where `:workspace` or `:network` shows that part of the host read-only, commands can read the original configuration.
 
 On macOS a linked worktree's Git directory is not added to the sandbox.
 

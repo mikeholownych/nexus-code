@@ -1623,11 +1623,11 @@ export class AutonomousAgent {
 
     const state = recoveryResult.state;
     this.currentTaskId = state.taskId;
-    this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || state.sandbox_mode === "dangerously_bypassed");
-    this.bypassHistoryKnown = true;
     // Enter a validated binding before restoring the conversation: setWorkspace
     // resets messages, so the order is part of session recovery correctness.
     this.restoreSessionWorktree(recoveryResult);
+    this.hadDangerousBypass = Boolean(this.config.dangerouslyBypassApprovalsAndSandbox || state.sandbox_mode === "dangerously_bypassed");
+    this.bypassHistoryKnown = true;
     this.activePlan = state.activePlan || [];
     this.systemPromptSectionReferences = [];
     this.systemPromptSectionMessageDigest = undefined;

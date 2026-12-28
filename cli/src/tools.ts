@@ -842,8 +842,8 @@ interface WorkerChannel {
   refusal?: string;
   /** The Git settings the running sandboxed worker holds read-only (gitSettingsIdentity). */
   gitSettings?: string;
-  /** Names of the background services started in the running worker; they end with it. */
-  services: Set<string>;
+  /** The worker is being replaced because the Git settings changed; every request that needs the new one waits for it. */
+  replacing?: Promise<void>;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
@@ -865,7 +865,7 @@ function workerDigest(value: Record<string, unknown>): string | undefined {
   return typeof value.content_sha256 === "string" ? value.content_sha256 : undefined;
 }
 
-const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, services: new Set(), cleanupByProcess: new Map() });
+const newWorkerChannel = (): WorkerChannel => ({ process: null, retiring: null, retireTimer: null, pending: new Map(), buffer: "", handshakePromise: null, cleanupByProcess: new Map() });
 
 function signalWorkerTree(worker: ChildProcess, signal: NodeJS.Signals): void {
   if (process.platform !== "win32" && worker.pid !== undefined) {
@@ -1271,7 +1271,6 @@ export class RustCoreBridge {
     channel.pending.clear();
     channel.buffer = "";
     channel.handshakePromise = null;
-    channel.services.clear();
   }
 
   /**
@@ -1532,26 +1531,41 @@ export class RustCoreBridge {
     return sweep.promise;
   }
 
+  /** Ends a worker whose sandbox holds outdated Git settings, and notes for the next command which services end with it. */
+  private async replaceWorker(channel: WorkerChannel): Promise<void> {
+    const worker = channel.process;
+    const listed = await this.executeViaRpc("list_services", {}, { ignoreTurnSignal: true, channel });
+    let ended: string | undefined;
+    try {
+      const services: unknown = listed?.success ? JSON.parse(listed.output) : undefined;
+      if (Array.isArray(services)) ended = services.map((service) => String(service?.name)).join(", ");
+    } catch (error) {
+      if (!(error instanceof SyntaxError)) throw error;
+    }
+    if (ended !== "") {
+      this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${ended ?? "the old one did not say which"}. Start them again if they are still needed.`);
+    }
+    if (channel.process === worker) this.cleanupChannel(channel);
+  }
+
   private async executeViaRpc(toolName: string, args: Record<string, any>, options: { ignoreTurnSignal?: boolean; channel?: WorkerChannel } = {}): Promise<ExecutionResult | null> {
     const channel = options.channel ?? this.channelFor(toolName);
     const signal = options.ignoreTurnSignal ? undefined : this.turnSignal;
     if (signal?.aborted) {
       return { success: false, output: "", error: `'${toolName}' was not started: the turn was cancelled`, cancelled: true };
     }
-    if (channel.retiring) {
-      return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
-    }
     // Changed settings (the operator's `git config`, or a repository the last command created) need a new sandbox to be
     // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
     if (channel.process && channel.gitSettings !== undefined && !WORKER_CONTROL_METHODS.has(toolName) &&
         channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
-      if (channel.pending.size > 0) {
+      if (!channel.replacing && channel.pending.size > 0) {
         return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
       }
-      if (channel.services.size > 0) {
-        this.sandboxNotes.push(`The repository's Git settings changed, so the sandbox was started again, and background services started in the old one ended with it: ${[...channel.services].join(", ")}. Start them again if they are still needed.`);
-      }
-      this.cleanupChannel(channel);
+      channel.replacing ??= this.replaceWorker(channel).finally(() => { channel.replacing = undefined; });
+      await channel.replacing;
+    }
+    if (channel.retiring) {
+      return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
     }
     const daemon = this.ensureRpcDaemon(channel);
     if (!daemon || !daemon.stdin || daemon.stdin.destroyed) {
@@ -1630,8 +1644,6 @@ export class RustCoreBridge {
       const resolve = (result: ExecutionResult) => {
         signal?.removeEventListener("abort", onAbort);
         if (cancelTimer) clearTimeout(cancelTimer);
-        if (toolName === "run_command" && args.background && result.success) channel.services.add(String(args.service_name).trim());
-        if (toolName === "end_background" && result.success) channel.services.clear();
         outerResolve(signal?.aborted && toolName === "run_command" ? { ...result, cancelled: true } : result);
       };
       signal?.addEventListener("abort", onAbort, { once: true });

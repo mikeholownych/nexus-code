@@ -165,6 +165,22 @@ test("a worktree-bound task stays resumable after a resumed turn checkpoints", a
   }
 });
 
+test("a worktree-bound task that ran without the sandbox still says so after a resume with it", async () => {
+  const fixture = makeWorktreeTask();
+  try {
+    const resumed = new AutonomousAgent(fixture.newConfig());
+    const states = resumed.getStateManager();
+    states.saveTaskState({ ...states.loadTaskState(fixture.taskId), sandbox_mode: "dangerously_bypassed", approvals_bypassed: true });
+    await resumed.recoverFromTaskState(fixture.taskId);
+    const checkpoint = resumed.checkpointDurableState("resumed turn finished");
+    assert.equal(checkpoint.worktreeBinding?.worktreePath, fixture.worktreePath);
+    assert.deepEqual([checkpoint.sandbox_mode, checkpoint.approvals_bypassed], ["dangerously_bypassed", true]);
+    resumed.shutdown();
+  } finally {
+    fixture.restore();
+  }
+});
+
 test("discarding a recovered worktree returns to the primary workspace", async () => {
   const fixture = makeWorktreeTask();
   try {

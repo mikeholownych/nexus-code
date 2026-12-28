@@ -408,10 +408,17 @@ test("the next command says which services ended with the old sandbox", { skip: 
   try {
     assert.equal((await command("sleep 60", { background: true, service_name: "web" })).exit_code, 0);
     assert.deepEqual((await bridge.listServices()).map((service) => service.name), ["web"]);
+    // One that already exited is not reported, and a cancelled turn leaves services running.
+    await command("exit 7", { background: true, service_name: "gone" });
+    await bridge.endBackground();
     git(repo, "config", "user.name", "Operator");
-    const next = await command("echo '.git/config: Operation not permitted' >&2");
-    assert.match(next.sandbox_note, /ended with it: web\. Start them again/);
-    assert.doesNotMatch(next.sandbox_note, /read-only in the sandbox/, "a successful command can quote a refusal");
+    const [next, beside] = await Promise.all([command("echo '.git/config: Operation not permitted' >&2"), command("echo beside")]);
+    assert.equal(beside.stdout.trim(), "beside", "a command that comes while the sandbox is started again waits for it");
+    // Whichever of the two finishes first has the note, and only that one.
+    const notes = [next.sandbox_note, beside.sandbox_note].filter(Boolean);
+    assert.equal(notes.length, 1);
+    assert.match(notes[0], /ended with it: web\. Start them again/);
+    assert.doesNotMatch(notes[0], /read-only in the sandbox/, "a successful command can quote a refusal");
     assert.equal((await command("true")).sandbox_note, undefined, "told once");
     assert.match((await command("git config a.b c")).sandbox_note, /read-only in the sandbox/);
   } finally {

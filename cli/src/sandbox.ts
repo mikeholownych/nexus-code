@@ -447,6 +447,11 @@ export function linkedWorktreeMetadata(workspace: string): { common: string; git
 
 const MAX_LINKED_CONFIG_BYTES = 64 * 1024;
 
+/** The repository extensions Git defines. Another name could hold anything, so its value is not shown to a command. */
+const GIT_EXTENSIONS: ReadonlySet<string> = new Set([
+  "noop", "noop-v1", "partialclone", "preciousobjects", "worktreeconfig", "objectformat", "compatobjectformat", "refstorage", "relativeworktrees", "submodulepathconfig",
+]);
+
 /**
  * Bubblewrap mounts that let Git read a linked worktree: its repository's Git directory, read-only. Nothing in there may
  * be writable, a worktree's own part included: host Git trusts what lies outside the worktree, so a command could leave
@@ -468,14 +473,23 @@ function linkedGitMounts(workspace: string): { common: string; mounts: string[];
     });
     const lines = ["[core]", "\tbare = false"];
     const extensions = ["[extensions]"];
+    let version = "0";
+    let unknownExtension = false;
     for (const entry of listed.split("\0")) {
       const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
       const extension = /^extensions\.([a-z0-9-]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
+      if (extension !== undefined && !GIT_EXTENSIONS.has(extension.toLowerCase())) {
+        unknownExtension = true;
+        continue;
+      }
       if (!/^[\w.-]{1,100}$/.test(value)) return undefined;
       if (extension) extensions.push(`\t${extension} = ${value}`);
-      else lines.push(`\trepositoryformatversion = ${value}`);
+      else version = value;
     }
+    // Git ignores an unknown extension in format 0 and depends on it in a later one, which cannot be shown faithfully.
+    if (unknownExtension && version !== "0") return undefined;
+    lines.push(`\trepositoryformatversion = ${version}`);
     const hiddenFiles: string[] = [];
     const hiddenDirectories: string[] = [];
     const others = fs.readdirSync(path.join(common, "worktrees")).map((name) => path.join(common, "worktrees", name));

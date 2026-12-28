@@ -139,6 +139,32 @@ for (const parent of ["/tmp", "/var/tmp"]) for (const format of ["sha1", "sha256
   });
 }
 
+test("a linked worktree's command sees no setting that Git does not define", { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {
+  const root = fixture(t);
+  const [repo, linked] = [path.join(root, "repo"), path.join(root, "linked")];
+  fs.mkdirSync(repo);
+  git(repo, "init", "-q", "-b", "main");
+  git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init", "--allow-empty");
+  git(repo, "worktree", "add", "-qb", "topic", linked);
+  git(repo, "config", "extensions.privateKey", "fixture-secret");
+  git(repo, "config", "extensions.worktreeConfig", "true");
+  const launch = wrapSandboxedCommand("git status --porcelain && cat " + quoteForShell(path.join(repo, ".git", "config")), linked, { mode: "bwrap", network: false });
+  t.after(() => launch.cleanup?.());
+  assert.ok(launch.sandboxed, launch.warning);
+  const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
+    env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stdout, /worktreeconfig = true/i);
+  assert.doesNotMatch(result.stdout + result.stderr, /fixture-secret|privatekey/i);
+
+  // In a later format Git depends on it, so there is no faithful replacement and the directory is not mounted.
+  git(repo, "config", "core.repositoryFormatVersion", "1");
+  const refused = wrapSandboxedCommand("true", linked, { mode: "bwrap", network: false });
+  t.after(() => refused.cleanup?.());
+  assert.equal(refused.argv!.some((arg) => arg.includes("nexus-git-config-")), false);
+});
+
 test("bypass receipt MAC binds both posture fields and preserves legacy receipts", () => {
   const key = Buffer.alloc(32, 7);
   const base = { branch: "topic", head: "a", tree: "b", verifier: "test", recordedAt: "now" };
