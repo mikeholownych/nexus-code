@@ -270,6 +270,22 @@ test("a saved pin that cannot be read refuses its own host only, and stays when 
   }
 });
 
+test("an unreadable pin still refuses its host after another is saved, when a second spelling of the host can be read", (t) => {
+  const home = operatorHome(t);
+  const store = knownHostsPath(home);
+  fs.mkdirSync(path.dirname(store), { recursive: true });
+  const [damaged, readable] = [{ fingerprint256: "not-a-fingerprint" }, { fingerprint256: "ab".repeat(32) }];
+  for (const [lower, upper] of [[damaged, readable], [readable, damaged]]) {
+    const hosts = { "gateway.local:8443": lower, "GATEWAY.local:8443": upper };
+    fs.writeFileSync(store, JSON.stringify({ version: 1, hosts }));
+    saveKnownHostPin("https://192.168.7.21:8443", "cd".repeat(32), undefined, home);
+    assert.throws(() => lookupKnownHostPin("https://gateway.local:8443", home), /cannot be read/);
+    const { "192.168.7.21:8443": added, ...rest } = JSON.parse(fs.readFileSync(store, "utf8")).hosts;
+    assert.ok(added);
+    assert.deepEqual(rest, hosts);
+  }
+});
+
 test("pins saved by several processes at the same time are all kept", async (t) => {
   const home = operatorHome(t);
   const script = `import { saveKnownHostPin } from ${moduleUrl("provider/known_hosts.ts")};

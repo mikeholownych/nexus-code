@@ -253,7 +253,10 @@ export function readKnownHosts(homeDir?: string): KnownHostsFile {
   return { version: 1, hosts: readPinStore(homeDir).hosts };
 }
 
-/** The pins, and apart from them the entries of a host whose fingerprint cannot be read: they stay a refusal, not a gap. */
+/**
+ * The pins, and apart from them every entry, as written, of a host with a fingerprint that cannot be read: such a host
+ * stays a refusal, not a gap, even when another spelling of its name has a pin that can be read.
+ */
 function readPinStore(homeDir?: string): { hosts: Record<string, KnownHostRecord>; unreadable: Map<string, Record<string, unknown>> } {
   const file = knownHostsPath(homeDir);
   let pathStat: fs.Stats;
@@ -295,17 +298,19 @@ function readPinStore(homeDir?: string): { hosts: Record<string, KnownHostRecord
     throw new Error("Nexus known_hosts.json has an invalid schema.");
   }
   const hosts: Record<string, KnownHostRecord> = {};
-  const unreadable = new Map<string, Record<string, unknown>>();
+  const written = new Map<string, Record<string, unknown>>();
+  const refused = new Set<string>();
   for (const [rawKey, entry] of Object.entries(root.hosts as Record<string, unknown>)) {
     const key = hostPortKey(rawKey);
     if (!key) continue;
+    written.set(key, { ...written.get(key), [rawKey]: entry });
     const rec = (entry && typeof entry === "object" && !Array.isArray(entry) ? entry : {}) as Record<string, unknown>;
     const fp = normalizeFingerprint256(typeof rec.fingerprint256 === "string" ? rec.fingerprint256 : undefined);
     const pinnedAt = typeof rec.pinnedAt === "string" && !Number.isNaN(Date.parse(rec.pinnedAt))
       ? rec.pinnedAt
       : new Date(0).toISOString();
     if (!fp) {
-      unreadable.set(key, { ...unreadable.get(key), [rawKey]: entry });
+      refused.add(key);
       continue;
     }
     hosts[key] = {
@@ -316,7 +321,8 @@ function readPinStore(homeDir?: string): { hosts: Record<string, KnownHostRecord
       pinnedAt,
     };
   }
-  return { hosts, unreadable };
+  for (const key of refused) delete hosts[key];
+  return { hosts, unreadable: new Map([...written].filter(([key]) => refused.has(key))) };
 }
 
 /** The pin of `<host>:<port>`, if there is one. Throws when the store cannot be read: a pin that is there must not be passed over. */
