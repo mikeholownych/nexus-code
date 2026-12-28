@@ -22,6 +22,8 @@ export function validPreviousSubmission(category: string, state: Record<string, 
   const previous = state.previous_submission as Record<string, unknown> | undefined;
   if (!previous || typeof request.idempotency_key !== "string" ||
       previous.idempotency_key !== request.idempotency_key) return false;
+  if (typeof previous.content_digest !== "string" || previous.content_digest.length !== 71 ||
+      !/^sha256:[a-f0-9]{64}$/.test(previous.content_digest)) return false;
   const content = Object.fromEntries(Object.entries(request).filter(([key]) => contentFields.has(key)));
   const digest = "sha256:" + createHash("sha256").update(canonicalCandidate(content)).digest("hex");
   return (previous.content_digest === digest) === (category === "same_key_duplicate");

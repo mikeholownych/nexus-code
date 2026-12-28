@@ -1160,5 +1160,18 @@
     "name": "NXE-C57",
     "marker": "NXE-C57",
     "description": "Bypass lease binding in the proposal audit"
+  },
+  {
+    "id": "C58",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_proposal_fixture_bindings.ts",
+    "before": "if (typeof previous.content_digest !== \"string\" || previous.content_digest.length !== 71 ||\n      !/^sha256:[a-f0-9]{64}$/.test(previous.content_digest)) return false;",
+    "after": "void previous.content_digest;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C58",
+    "marker": "NXE-C58",
+    "description": "Accept absent or malformed previous submission digests"
   }
 ]

@@ -345,3 +345,12 @@ test("NXE-C57", async () => {
   const { checkProposalFixtureBindings } = await import("./ec1_proposal_d598_audit.js");
   assert.equal(checkProposalFixtureBindings("49df", "replayed_lease", { lease_expired: false }, "submit_job", {}), false, "NXE-C57");
 });
+
+test("NXE-C58", async () => {
+  const { checkProposalFixtureBindings } = await import("./ec1_proposal_d598_audit.js");
+  const request = { idempotency_key: "key-1", worker_id: "worker-1" };
+  assert.equal(checkProposalFixtureBindings("49df", "changed_key_payload",
+    { previous_submission: { idempotency_key: "key-1" } }, "submit_job", request), false, "NXE-C58");
+  assert.equal(checkProposalFixtureBindings("49df", "changed_key_payload",
+    { previous_submission: { idempotency_key: "key-1", content_digest: "invalid" } }, "submit_job", request), false);
+});
