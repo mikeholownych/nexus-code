@@ -189,6 +189,25 @@ test("a key is put back only while the one that replaced it is still there", (t)
   }
 });
 
+test("putting a key back says when config.env cannot be read", (t) => {
+  const home = operatorHome(t);
+  const key = (value: string, second: number) => ({ type: "api" as const, key: value, savedAt: new Date(second * 1000).toISOString() });
+  const file = path.join(home, ".config/nexus/config.env");
+  saveCredential("openai", key("first", 1));
+  const undo = replaceCredential("openai", key("second", 2));
+  fs.chmodSync(file, 0o644);
+  assert.throws(undo, /cannot be read, so it was left as it is: .*permissions/);
+  fs.chmodSync(file, 0o600);
+  assert.match(fs.readFileSync(file, "utf8"), /second/);
+  undo();
+  assert.match(fs.readFileSync(file, "utf8"), /first/);
+
+  const gone = replaceCredential("openai", key("second", 2));
+  fs.rmSync(file);
+  gone();
+  assert.equal(fs.existsSync(file), false, "a file that is gone holds no key to put back");
+});
+
 test("a refresh at startup that fails is told, with the reason", async (t) => {
   const home = operatorHome(t);
   let served: Record<string, unknown> | undefined = raw();

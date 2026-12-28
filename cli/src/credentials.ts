@@ -23,6 +23,7 @@ import {
   getKeychainSecret,
   keychainAccountFor,
   readConfigEnvSecret,
+  readConfigEnvSecretOrThrow,
   readApiKey,
   removeConfigEnvSecret,
   setKeychainSecret,
@@ -572,23 +573,26 @@ export function replaceCredential(providerId: string, credential: Extract<Stored
   });
 }
 
-function configEnvKey(providerId: string): string | undefined {
-  const envVar = providerDefinition(providerId)?.credentialEnv;
-  return envVar ? readConfigEnvSecret(envVar, credentialStorageHome()) : undefined;
-}
-
 /** What Nexus itself holds for the provider: its store, or config.env where no keychain is available. */
 function ownCredential(providerId: string): StoredCredential | undefined {
   const record = readStore().providers[providerId];
   if (record) return hydrateRecord(record, providerId)?.credential;
-  const key = configEnvKey(providerId);
+  const envVar = providerDefinition(providerId)?.credentialEnv;
+  const key = envVar && readConfigEnvSecret(envVar, credentialStorageHome());
   return key ? { type: "api", key, savedAt: now() } : undefined;
 }
 
-/** Whether `credential` is still the one held. Throws when a keychain does not give the key to compare. */
+/** Whether `credential` is still the one held. Throws when the keychain or config.env does not give the key to compare. */
 function holdsCredential(providerId: string, credential: Extract<StoredCredential, { type: "api" }>): boolean {
   const record = readStore().providers[providerId];
-  if (!record) return configEnvKey(providerId) === credential.key;
+  if (!record) {
+    const envVar = providerDefinition(providerId)?.credentialEnv;
+    try {
+      return envVar !== undefined && readConfigEnvSecretOrThrow(envVar, credentialStorageHome()) === credential.key;
+    } catch (error) {
+      throw new Error(`The saved key cannot be read, so it was left as it is: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   if (record.savedAt !== credential.savedAt) return false;
   const held = hydrateRecord(record, providerId)?.credential;
   if (!held) throw new Error("The saved key cannot be read, so it was left as it is.");

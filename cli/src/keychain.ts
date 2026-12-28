@@ -502,16 +502,19 @@ function writeCompleteConfigEnv(file: string, content: string, home: string): vo
 
 export function readConfigEnvSecret(envVar: string, home: string = defaultHome(process.env)): string | undefined {
   const key = validateEnvVarName(envVar);
-  const file = path.join(assertConfigEnvDirectory(home), "config.env");
+  assertConfigEnvDirectory(home);
   try {
-    const raw = readRegularConfigEnv(file, home);
-    if (raw === undefined) return undefined;
-    const parsed = parseDotenv(raw);
-    const value = parsed[key]?.trim();
-    return value || undefined;
+    return readConfigEnvSecretOrThrow(key, home);
   } catch {
     return undefined;
   }
+}
+
+/** Like readConfigEnvSecret, for a caller that must tell a file it cannot read from one without the key. */
+export function readConfigEnvSecretOrThrow(envVar: string, home: string): string | undefined {
+  const key = validateEnvVarName(envVar);
+  const raw = readRegularConfigEnv(path.join(assertConfigEnvDirectory(home), "config.env"), home);
+  return raw === undefined ? undefined : parseDotenv(raw)[key]?.trim() || undefined;
 }
 
 export function writeConfigEnvSecret(
