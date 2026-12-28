@@ -7,6 +7,7 @@ import { AgentWorkUnitExecutor, OperationLockedError, OperationStore, driveOpera
 import type { DurableOperationState, OperationEvent } from "./core/operation.js";
 import { CURRENT_STATE_SCHEMA_VERSION, DurableStateManager, type DurableTaskState } from "./core/state.js";
 import type { DurableLoopCondition, DurableLoopIteration, DurableLoopState, DurableLoopStatus } from "./core/state_schema.js";
+import { trustedGitArgs } from "./git.js";
 import { TeamOrchestrator } from "./team.js";
 import type { ResourceDescriptor } from "./core/resources.js";
 import type { HarnessConfig } from "./types.js";
@@ -62,10 +63,11 @@ function sha256(value: string | Buffer): string {
 /** Fingerprints objective workspace changes without storing their contents in the loop receipt. */
 export function workspaceFingerprint(workspace: string): string | undefined {
   try {
-    const root = execFileSync("git", ["-C", workspace, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5_000 }).trim();
-    const head = execFileSync("git", ["-C", root, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 5_000 }).trim();
-    const status = execFileSync("git", ["-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
-    const diff = execFileSync("git", ["-C", root, "diff", "--binary", "HEAD", "--"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
+    const pin = trustedGitArgs(workspace); // earlier iterations ran in this workspace
+    const root = execFileSync("git", [...pin, "-C", workspace, "rev-parse", "--show-toplevel"], { encoding: "utf8", timeout: 5_000 }).trim();
+    const head = execFileSync("git", [...pin, "-C", root, "rev-parse", "HEAD"], { encoding: "utf8", timeout: 5_000 }).trim();
+    const status = execFileSync("git", [...pin, "-C", root, "status", "--porcelain=v1", "-z", "--untracked-files=all"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
+    const diff = execFileSync("git", [...pin, "-C", root, "diff", "--binary", "HEAD", "--"], { encoding: "buffer", timeout: 10_000, maxBuffer: FINGERPRINT_MAX_BYTES });
     const digest = createHash("sha256").update(head).update(status).update(diff);
     const entries = status.toString("utf8").split("\0");
     for (const entry of entries) {

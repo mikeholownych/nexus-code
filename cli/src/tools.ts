@@ -1,3 +1,4 @@
+import { gitSettingsIdentity } from "./core/git_settings_lock.js";
 import { randomUUID } from "node:crypto";
 import { realpathAllowingMissing } from "./core/socket_files.js";
 import { isPathWithin } from "./path_within.js";
@@ -839,6 +840,8 @@ interface WorkerChannel {
   handshakePromise: Promise<{ version: string; protocol: number }> | null;
   /** Why the worker was not started (containment requested, not available); reported with the tool result. */
   refusal?: string;
+  /** The Git settings the running sandboxed worker holds read-only (gitSettingsIdentity). */
+  gitSettings?: string;
   cleanupByProcess: Map<ChildProcess, { cleanupSandbox?: () => void; afterExit: Array<() => void> }>;
 }
 
@@ -886,6 +889,24 @@ function cleanupWorkerResources(channel: WorkerChannel, worker: ChildProcess): v
   }
 }
 
+/** A command's result, with the reason added when the sandbox's Git settings lock refused a change: Git reports it as a busy device. */
+function withGitSettingsNote(result: ExecutionResult): ExecutionResult {
+  const refused = /\.git\/(?:modules\/.+\/)?(?:config|hooks)\b.*(?:Device or resource busy|Read-only file system|Operation not permitted)/;
+  if (!refused.test(result.output || "")) return result;
+  try {
+    const parsed = JSON.parse(result.output);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return result;
+    // Standard output can quote such a message (a log, a search result), so it counts only when the command failed.
+    if (!refused.test(String(parsed.stderr ?? "")) && (parsed.exit_code === 0 || !refused.test(String(parsed.stdout ?? "")))) return result;
+    parsed.sandbox_note = "Git's settings and hooks (.git/config, .git/hooks) are read-only in the sandbox, because Git runs programs they name. This change was not made and a retry will fail too. For one command use `git -c name=value`; for a lasting change the operator runs it in their own terminal.";
+    return { ...result, output: JSON.stringify(parsed) };
+  } catch {
+    return result; // not a command's JSON result
+  }
+}
+
+/** Requests about processes the current worker started: a new worker could not answer them. */
+const WORKER_CONTROL_METHODS: ReadonlySet<string> = new Set(["hello", "cancel", "end_background", "list_services"]);
 /** The methods that start, list or end a command. A files worker refuses them (`core/src/main.rs`, COMMAND_METHODS). */
 const WORKER_COMMAND_METHODS: ReadonlySet<string> = new Set(["run_command", "cancel", "end_background", "list_services"]);
 // Keep client outstanding requests below the worker's bounded response lanes.
@@ -1053,6 +1074,7 @@ export class RustCoreBridge {
         engines: this.workerEngines(),
         network: role === "files" ? false : undefined,
         hideDirectories: hideChildMemory,
+        readOnlyGitDirectory: this.readOnly,
         sandboxDependencies: this.sandboxCommandDependencies,
       });
       if (launch.sandboxed && launch.command && launch.args && launch.engine !== "none") {
@@ -1139,6 +1161,7 @@ export class RustCoreBridge {
       return channel.process;
     }
 
+    const gitSettings = this.workerSandboxMode() === "off" ? undefined : gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly });
     const launch = this.workerLaunch(["rpc"], this.roleOf(channel));
     if ("refused" in launch) {
       // Containment was requested and cannot be provided: do not start the worker outside the box. The caller reports it.
@@ -1157,6 +1180,7 @@ export class RustCoreBridge {
         stdio: launch.seccompFd === undefined ? ["pipe", "pipe", "pipe"] : ["pipe", "pipe", "pipe", launch.seccompFd],
       });
       channel.process = child;
+      channel.gitSettings = launch.sandboxed ? gitSettings : undefined;
       channel.cleanupByProcess.set(child, { cleanupSandbox: launch.cleanup, afterExit: [] });
       if (channel === this.channels.primary && launch.sandboxed) {
         const key = `${String(this.sandbox)}|${this.coreBinaryPath ?? ""}`;
@@ -1505,6 +1529,15 @@ export class RustCoreBridge {
     }
     if (channel.retiring) {
       return { success: false, output: "", error: `'${toolName}' was not started: the Rust core worker is shutting down after a timed-out request` };
+    }
+    // Changed settings (the operator's `git config`, or a repository the last command created) need a new sandbox to be
+    // locked in. A request still running keeps the worker, and nothing new starts beside it with the old lock.
+    if (channel.process && channel.gitSettings !== undefined && !WORKER_CONTROL_METHODS.has(toolName) &&
+        channel.gitSettings !== gitSettingsIdentity(this.workspace, { wholeGitDirectory: this.readOnly })) {
+      if (channel.pending.size > 0) {
+        return { success: false, output: "", error: `'${toolName}' was not started: the repository's Git settings changed while another request is still running. Try again when it has finished.` };
+      }
+      this.cleanupChannel(channel);
     }
     const daemon = this.ensureRpcDaemon(channel);
     if (!daemon || !daemon.stdin || daemon.stdin.destroyed) {
@@ -2124,6 +2157,7 @@ export class RustCoreBridge {
     // execute through the host shell environment.
     let clampedNotice = "";
     let commandSandboxCleanup: (() => void) | undefined;
+    let commandSandboxed = false;
     if (toolName === "run_command" && args.background &&
         (args.pty || typeof args.service_name !== "string" || !args.service_name.trim())) {
       return { success: false, output: "", error: "Background commands require a nonblank service_name and cannot use PTY." };
@@ -2276,6 +2310,7 @@ export class RustCoreBridge {
             sandboxDenial: { kind: "unavailable", category: "engine", reason: sandboxed.warning || "No supported sandbox engine is available." },
           };
         }
+        commandSandboxed = sandboxed.sandboxed;
         args.command = sandboxed.command;
         if (sandboxed.argv) {
           args.argv = sandboxed.argv;
@@ -2364,7 +2399,7 @@ export class RustCoreBridge {
       }
     }
 
-    const finalResult = applyNotice(rawResult);
+    const finalResult = applyNotice(commandSandboxed ? withGitSettingsNote(rawResult) : rawResult);
 
     const requestedPath = typeof args.path === "string" ? args.path : "";
     const trimmedRequestPath = requestedPath.trim();

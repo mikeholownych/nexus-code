@@ -99,6 +99,28 @@ See [MANAGED_POLICY.md](MANAGED_POLICY.md) for the keys and the refusal text.
 
 `nexus verify --sandbox` confines verification processes and accepts only `auto`, `bwrap`, `docker` or `none`. A profile there is a usage error (`--sandbox takes auto, bwrap, docker or none`). Verification keeps its own defaults and its own `--sandbox-network` rule (decision D-SB1-5).
 
+## Git settings and hooks
+
+Git runs programs that its configuration and hooks name, and Nexus runs Git on your behalf outside the sandbox. So a sandboxed command cannot change them:
+
+- `.git/config`, `.git/config.worktree`, `.git/hooks`, files the configuration includes from inside the workspace, and the same files of submodules and linked worktrees are read-only. Everything else in `.git` stays writable: commits, branches, merges and stashes work.
+- `git config`, `git remote add`, `git submodule add` and setting an upstream branch fail. The command's result carries a `sandbox_note` with the reason. Make the change in your own terminal; the next command sees it. For one command, `git -c name=value` works.
+- A repository that uses `extensions.worktreeConfig` also has `.git/worktrees` read-only, so `git worktree add` fails there.
+- A missing `.git/config` or `.git/hooks` is created empty, so that it can be held. A read-only session creates nothing and holds all of `.git`.
+- A command does not start when the lock cannot be made. The message names the cause: `.git/hooks`, `.git/modules` or `.git/worktrees` is or contains a symbolic link, the configuration includes a file inside the workspace that does not exist or that is reached through a link there, or `PATH` leads into the workspace and no `git` is installed elsewhere.
+- A command also does not start while another one is running in a workspace whose Git settings just changed. Run it again when the first has finished.
+- Nexus's own Git calls refuse a repository whose configuration was redirected, a submodule whose own settings name a program or that has a `post-index-change` hook, and, for a repository made during the session, any hook, conditional include or setting that names a program. The settings Git LFS writes are accepted. The refusal names the file.
+
+Limits:
+
+- A command that is already running when you change a setting yourself is no longer held to the lock; the next command is.
+- A command that makes a repository at the top of the workspace can also change its settings and hooks until it ends; the lock starts with the next command. Nexus's own Git calls check such a repository, but Git in your terminal does not: review its `.git/config` and `.git/hooks` before you use it there.
+- A repository whose Git directory lies elsewhere in the workspace (`git init --separate-git-dir`) is not locked: later commands can change its settings and hooks. Nexus's own Git calls refuse such a repository at the top of the workspace; do not count on that for a nested one. Its `.git` is a file that names the directory; review the `config` and `hooks` there before you use Git in it.
+- A repository nested below the workspace's own, other than a submodule kept in `.git/modules`, is not locked: every later command can change its settings and hooks too. An earlier review does not cover those changes, so review again before each use of Git there.
+- A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
+- Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
+- When `PATH` has a directory inside the workspace (an activated virtual environment, `node_modules/.bin`), or one of these programs on `PATH` is a link into it, Nexus takes `git`, `git-lfs`, `ssh` and `gpg` from elsewhere on `PATH`; one that is not installed elsewhere fails instead. Other programs that Nexus or your own shell starts by name can still come from the workspace.
+
 ## Residual holes
 
 What each profile does not protect against, as `nexus doctor` prints it. A sandbox here is a mount and network namespace, not a second account.
@@ -112,7 +134,7 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 **`:workspace` and `:network`**
 
 - broad host reads: `/` is bound read-only, so `/etc`, `/usr` and every other world-readable file outside `$HOME` can be read
-- the writable workspace includes `.git` (hooks, config) and ignored trees such as `node_modules`, which tools run later on the host may execute
+- the writable workspace includes the rest of `.git` (see [Git settings and hooks](#git-settings-and-hooks)) and ignored trees such as `node_modules`, which tools run later on the host may execute
 - toolchain directories under `$HOME` (`PATH` entries and the fixed list) are readable
 - under engine `auto` with no engine available the native worker runs unconfined, while commands are still refused
 

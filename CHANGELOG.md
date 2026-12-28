@@ -38,6 +38,12 @@ Detailed per-release documentation is maintained in [`docs/releases/`](docs/rele
 - Fixed: on macOS and Windows, a process that held the lock of an approval store for over 30 seconds, for example across a sleep, could lose the lock while still running. It now keeps the lock until it has finished or is gone.
 - Changed: a trusted-workspaces list that cannot be read is no longer replaced by the next `nexus trust`, which erased every other entry. `nexus trust` reports the problem and exits 1; the file is kept and nothing in it is trusted.
 
+### Security: Git settings in the sandbox
+
+- Fixed: a sandboxed command could change the workspace's Git settings, and Nexus's own Git calls outside the sandbox could then run a program those settings named. Git settings and hooks are now read-only in the sandbox on Bubblewrap, Docker and Seatbelt, and Nexus refuses repositories and submodules planted with such settings. A repository that a command creates at the top of the workspace is held from the next command on; one nested below it, or one whose Git directory lies elsewhere in the workspace, is not, but Nexus checks it before its own Git calls read it. v1.4.1 is affected.
+- Changed: `git config`, `git remote add` and `git submodule add` no longer work in a sandboxed command; commits, branches, merges and stashes do. The command's result says why in `sandbox_note`. See [Git settings and hooks](docs/SANDBOX_PROFILES.md#git-settings-and-hooks).
+- Fixed: on macOS every Git command in the sandbox failed, because Git stopped at your own Git configuration, which the sandbox hides. As on Linux, sandboxed commands now run without it.
+
 ### Stopping a quiet reply
 
 - Fixed: on Node 22, Ctrl-C, cancellation and the inference timeouts could fail to stop a model reply that had gone quiet, and the turn then waited until the server closed the connection. HTTP MCP calls had the same fault. Sign-in, Google token and `models.dev` requests are protected in the same way. A cancelled request now also closes its connection, so the server can stop working on it.

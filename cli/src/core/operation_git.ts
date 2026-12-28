@@ -497,13 +497,13 @@ export class OperationGit {
       acquired = true;
       const tree = this.candidateWorktreeTree(root);
       if (tree !== candidate.candidateTree) throw new Error("candidate worktree tree does not match the frozen candidate digest");
-      const trackedBefore = gitResult(root, ["status", "--porcelain", "--untracked-files=no"]);
+      const trackedBefore = this.candidateWorktreeStatus(root);
       if (!trackedBefore.ok || trackedBefore.stdout) throw new Error("candidate worktree has tracked changes before verification");
       const materialBefore = verificationMaterialDigest(root, [definition]);
       const verified = await this.verifyMerged(definition.command, definition, signal, root, "frozen candidate");
       const materialAfter = verificationMaterialDigest(root, [definition]);
       if (materialAfter !== materialBefore) throw new Error("verification changed a bound material input");
-      const trackedAfter = gitResult(root, ["status", "--porcelain", "--untracked-files=no"]);
+      const trackedAfter = this.candidateWorktreeStatus(root);
       if (!trackedAfter.ok || trackedAfter.stdout) throw new Error("verification changed tracked candidate files or index state");
       if (this.candidateWorktreeTree(root) !== candidate.candidateTree) throw new Error("verification changed the frozen candidate commit tree");
       const outcomeName: QualityCheckRun["outcome"] = verified.ok ? "PASSED"
@@ -587,6 +587,14 @@ export class OperationGit {
       cwd: worktree, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: GIT_TIMEOUT_MS,
       env: safeGitEnv(undefined), maxBuffer: 1024 * 1024,
     }).trim();
+  }
+
+  /**
+   * Tracked changes in a check worktree. The check that ran there is the candidate's own code: it may have pointed `.git`
+   * at a repository whose settings name a program, so the checkout is verified again (throws) each time, never remembered.
+   */
+  private candidateWorktreeStatus(worktree: string): ReturnType<typeof gitResult> {
+    return gitResult(worktree, [...trustedGitArgs(worktree), ...GIT_SAFE, "status", "--porcelain", "--untracked-files=no"]);
   }
 
   /** Return the complete, secret-filtered patch for the exact frozen candidate; oversized input fails closed. */

@@ -414,11 +414,11 @@ time.sleep(12)
     assert!(start.elapsed() < Duration::from_secs(9));
     for name in ["pipe", "terminal"] {
         let file = std::fs::File::open(dir.join(name)).unwrap();
-        assert_eq!(
-            unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) },
-            0,
-            "{name}"
-        );
+        // A killed process can still be closing its files when the worker exits. The script would hold the lock for 12 s.
+        while unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            assert!(start.elapsed() < Duration::from_secs(9), "{name}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
