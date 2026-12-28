@@ -115,7 +115,7 @@ Limits:
 
 - A command that is already running when you change a setting yourself is no longer held to the lock; the next command is.
 - A command that makes a repository at the top of the workspace can also change its settings and hooks until it ends; the lock starts with the next command. Nexus's own Git calls check such a repository, but Git in your terminal does not: review its `.git/config` and `.git/hooks` before you use it there.
-- A repository whose Git directory lies elsewhere in the workspace (`git init --separate-git-dir`) is not locked: later commands can change its settings and hooks. Nexus's own Git calls refuse it. Its `.git` is a file that names the directory; review the `config` and `hooks` there before you use Git in it.
+- A repository whose Git directory lies elsewhere in the workspace (`git init --separate-git-dir`) is not locked: later commands can change its settings and hooks. Nexus's own Git calls refuse such a repository at the top of the workspace; do not count on that for a nested one. Its `.git` is a file that names the directory; review the `config` and `hooks` there before you use Git in it.
 - A repository nested below the workspace's own, other than a submodule kept in `.git/modules`, is not locked: every later command can change its settings and hooks too. An earlier review does not cover those changes, so review again before each use of Git there.
 - A repository made during a session counts as yours once Nexus is restarted. Review its `.git/config` and `.git/hooks` first.
 - Hook scripts kept in the work tree (for example `.husky/`) are ordinary source files. A command can edit them, and they run when you commit.
