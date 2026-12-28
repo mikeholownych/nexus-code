@@ -239,3 +239,18 @@ test("EC1 synchronous cleanup preserves the original mismatch", () => {
     assert.equal(checkConsumerBundle(f.make(), adapter).status, "FAILED");
   }
 });
+
+test("EC1 synchronous checker observes rejected asynchronous responses", async () => {
+  const f = fixture();
+  let observed = 0;
+  const response = { then: (_resolve: unknown, reject: (error: Error) => void) => {
+    observed++; reject(Error("offline"));
+  } };
+  const result = checkConsumerBundle(f.make(), { ...f.adapters, openScenario: () => ({
+    invoke: () => response, snapshot: () => ({ state: {}, effects: [] }), close: () => {},
+  }) });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(result.reason, "async_response_unsupported");
+  assert.equal(observed, 1);
+});

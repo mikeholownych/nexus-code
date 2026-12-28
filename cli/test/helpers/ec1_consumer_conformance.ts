@@ -33,6 +33,14 @@ type Adapters = {
 
 class Unsupported extends Error {}
 class AsyncCleanupUnsupported extends Unsupported {}
+class AsyncResponseUnsupported extends Unsupported {}
+function requireSynchronous(value: unknown): void {
+  if (value !== null && (typeof value === "object" || typeof value === "function") &&
+      typeof (value as { then?: unknown }).then === "function") {
+    void Promise.resolve(value).catch(() => {});
+    throw new AsyncResponseUnsupported();
+  }
+}
 const hash = (data: Uint8Array) => createHash("sha256").update(data).digest("hex");
 const record = (v: unknown): v is RecordValue =>
   v !== null && typeof v === "object" && !Array.isArray(v);
@@ -204,12 +212,14 @@ function prepareConsumerBundle(bundle: Bundle, adapters: Pick<Adapters, "encodeC
 
 function bundleFailure(error: unknown): Result {
     if (error instanceof AsyncCleanupUnsupported) return { status: "BLOCKED", reason: "async_cleanup_unsupported" };
+    if (error instanceof AsyncResponseUnsupported) return { status: "BLOCKED", reason: "async_response_unsupported" };
     return error instanceof Unsupported
       ? { status: "BLOCKED", reason: "Unsupported schema or incomplete conformance coverage" }
       : { status: "FAILED", reason: "Invalid bundle or conformance mismatch" };
 }
 
-/** Offline fixture tooling only. Synthetic adapters qualify the harness alone. */
+/** Offline fixture tooling only. Synthetic adapters qualify the harness alone.
+ * Use checkConsumerBundleAsync for adapters that return promises. */
 export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result {
   try {
     if (!adapters.openScenario) throw new Unsupported();
@@ -221,9 +231,11 @@ export function checkConsumerBundle(bundle: Bundle, adapters: Adapters): Result 
       try {
         for (const step of s.steps as RecordValue[]) {
           const response = session.invoke(step.operation as string, structuredClone(step.input));
+          requireSynchronous(response);
           demand(isDeepStrictEqual(response, step.expected));
         }
         const observed = session.snapshot();
+        requireSynchronous(observed);
         demand(isDeepStrictEqual(observed.state, s.finalState) && isDeepStrictEqual(observed.effects, s.effects));
       } catch (error) { failed = true; failure = error; }
       let cleanupReason: string | undefined;

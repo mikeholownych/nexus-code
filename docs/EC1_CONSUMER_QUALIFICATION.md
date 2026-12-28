@@ -165,3 +165,13 @@ ambiguous identifiers. C29–C35 cover proposal digest, operation mapping,
 revision, intended negative validation, message identity, completeness and schema probes.
 C36–C37 cover the newer proposal's evidence and probe expectations.
 The historical C22–C24 controls remain required.
+
+The final remediation also covers asynchronous cleanup precedence, original
+schema-reference targets and synchronous response rejection with C38–C40.
+An XERJ lexical search of the OpenCode corpus located JSON pointer traversal.
+The independently inspected MIT revision
+`9c6b33783c7c2e5ed6ba04dd929b3e7360588070`,
+`packages/codemode/src/openapi/spec.ts:29-65`, follows references with a
+visited set. The index revision was not established. Nexus independently
+implements bounded resource-aware traversal and retains its stricter dialect
+checks. No source was copied.

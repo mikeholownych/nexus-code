@@ -172,3 +172,29 @@ test("NXE-C37", async () => {
     responseContainerAcceptsEmpty: true, artifactContainerAcceptsEmpty: true,
     receiptRejectsMissingFields: true }, "49df"), false, "NXE-C37");
 });
+
+test("NXE-C38", async () => {
+  const scenario = { id: "cleanup", initialState: null, fault: null,
+    steps: [{ operation: "read", input: null, expected: true }], finalState: true, effects: [] };
+  const open = (response: boolean) => () => ({
+    invoke: () => response, snapshot: () => ({ state: true, effects: [] }),
+    close: async () => { throw Error("cleanup"); },
+  });
+  const mismatch = await runObservedScenario(scenario, open(false));
+  assert.equal(mismatch.status, "FAILED", "NXE-C38");
+  assert.equal(mismatch.cleanupReason, "cleanup_failed");
+  assert.equal((await runObservedScenario(scenario, open(true))).status, "BLOCKED");
+});
+
+test("NXE-C39", () => {
+  const schema = { $defs: { text: { type: "string" } },
+    default: { $schema: "https://example.invalid/schema", $ref: "#/$defs/text" }, $ref: "#/default" };
+  assert.equal(rejected(() => compileConsumerSchemas(new Map([["schema.json", schema]])),
+    /Unsupported schema dialect/), true, "NXE-C39");
+});
+
+test("NXE-C40", () => {
+  const result = cleanupResult(() => {}, Promise.resolve(true));
+  assert.equal(result.status, "BLOCKED", "NXE-C40");
+  assert.equal(result.reason, "async_response_unsupported");
+});

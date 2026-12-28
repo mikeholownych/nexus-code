@@ -723,14 +723,14 @@
     "id": "C24",
     "critical": true,
     "file": "cli/test/helpers/ec1_schema_dialect.ts",
-    "before": "checkDialect(target.schema, ref, resolve, references, dynamicAnchors, resources, visited);",
-    "after": "void target;",
+    "before": "checkDialect(raw, base, resolve, references, dynamicAnchors, resources, visited, bases);",
+    "after": "if (raw !== null && typeof raw === \"object\" && \"$ref\" in raw) checkDialect(raw, base, resolve, references, dynamicAnchors, resources, visited, bases);",
     "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
     "cwd": "cli",
     "ts": true,
     "name": "NXE-C24",
     "marker": "NXE-C24",
-    "description": "Skip dialect validation of resolved reference targets"
+    "description": "Skip dialect validation of directly referenced non-reference schemas"
   },
   {
     "id": "C25",
@@ -900,5 +900,44 @@
     "name": "NXE-C37",
     "marker": "NXE-C37",
     "description": "Accept the wrong regex probe result for the newer proposal"
+  },
+  {
+    "id": "C38",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_observed_scenario.ts",
+    "before": "result = result.status === \"FAILED\" ? { ...result, cleanupReason } : { status: \"BLOCKED\", reason: cleanupReason };",
+    "after": "result = { status: \"BLOCKED\", reason: cleanupReason };",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C38",
+    "marker": "NXE-C38",
+    "description": "Mask an asynchronous observation mismatch with cleanup failure"
+  },
+  {
+    "id": "C39",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_schema_dialect.ts",
+    "before": "checkDialect(raw, base, resolve, references, dynamicAnchors, resources, visited, bases);",
+    "after": "if (!(raw !== null && typeof raw === \"object\" && \"$ref\" in raw)) checkDialect(raw, base, resolve, references, dynamicAnchors, resources, visited, bases);",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C39",
+    "marker": "NXE-C39",
+    "description": "Skip the original referenced schema before following its reference"
+  },
+  {
+    "id": "C40",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "requireSynchronous(response);",
+    "after": "void response;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C40",
+    "marker": "NXE-C40",
+    "description": "Treat an asynchronous response as a synchronous observation"
   }
 ]
