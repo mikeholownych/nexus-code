@@ -16,7 +16,8 @@ test("public feedback rejects synthetic private data and accepts fixed public fi
     assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\n${privateValue}`), /ready-to-run/);
     assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --text "${privateValue}"`), /ready-to-run/);
   }
-  assert.doesNotThrow(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --url https://github.com/example/project --text "not measured"`));
+  assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\nexample --url https://github.com/private-org/private-repo`), /ready-to-run/);
+  assert.throws(() => assertPublicFeedbackPreview(`${report}\n# Ready-to-run\ngh pr create --repo private-org/private-repo`), /ready-to-run/);
   assert.throws(() => assertPublicFeedbackPreview("unrecognized output"));
   assert.ok(publicFeedbackArgs.includes("--no-autofill"));
 });

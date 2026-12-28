@@ -312,16 +312,20 @@ export class OperationStore {
   saveGoalJournal(id: string, journal: GoalRecord): GoalRecord {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal journal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
-    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
-    this.migrateGoalDocument(state);
-    const previous = readGoalJournalField(state);
-    if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
-        || validated.record.revision < previous.revision
-        || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
-      throw new Error("Goal journal identity or revision changed");
-    writeGoalJournalField(state, validated.record);
-    this.manager.saveTaskState(state, [this.workspace]);
-    return validated.record;
+    // The operation lock does not cover remote journal writers. Hold the
+    // publication guard from the read through the write as ordinary saves do.
+    return this.remoteTransaction(() => {
+      const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+      this.migrateGoalDocument(state);
+      const previous = readGoalJournalField(state);
+      if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
+          || validated.record.revision < previous.revision
+          || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
+        throw new Error("Goal journal identity or revision changed");
+      writeGoalJournalField(state, validated.record);
+      this.manager.saveTaskState(state, [this.workspace]);
+      return validated.record;
+    });
   }
 
   /** The durable GOAL2 progress state for an operation, or undefined for a legacy goal. A corrupt state fails closed. */
@@ -338,29 +342,33 @@ export class OperationStore {
   saveGoalProgress(id: string, progress: GoalProgressState): GoalProgressState {
     const validated = validateGoalProgressState(progress);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal progress for '${id}': ${validated.reason}`);
-    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
-    this.migrateGoalDocument(state);
-    if (validated.state.goalId !== id) throw new Error("Goal progress identity mismatch");
-    writeGoalProgressField(state, validated.state);
-    this.manager.saveTaskState(state, [this.workspace]);
-    return validated.state;
+    return this.remoteTransaction(() => {
+      const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+      this.migrateGoalDocument(state);
+      if (validated.state.goalId !== id) throw new Error("Goal progress identity mismatch");
+      writeGoalProgressField(state, validated.state);
+      this.manager.saveTaskState(state, [this.workspace]);
+      return validated.state;
+    });
   }
 
   /** Atomically publish the sealed journal with the updated objective ledger in one task-state write. */
   saveGoalSeal(id: string, journal: GoalRecord, objective: NonNullable<DurableTaskState["objective"]>): GoalRecord {
     const validated = validateGoalRecord(journal);
     if (!validated.ok) throw new Error(`Refusing to persist invalid goal seal for '${id}': ${validated.errors[0]?.path ?? ""} ${validated.errors[0]?.message ?? "validation failed"}`.trim());
-    const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
-    state.objective = objective;
-    this.migrateGoalDocument(state);
-    const previous = readGoalJournalField(state);
-    if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
-        || validated.record.revision < previous.revision
-        || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
-      throw new Error("Goal journal identity or revision changed");
-    writeGoalJournalField(state, validated.record);
-    this.manager.saveTaskState(state, [this.workspace]);
-    return validated.record;
+    return this.remoteTransaction(() => {
+      const state = this.manager.loadTaskState(id, this.workspace.value, [this.workspace]);
+      state.objective = objective;
+      this.migrateGoalDocument(state);
+      const previous = readGoalJournalField(state);
+      if (previous && (previous.contract.goalId !== id || previous.contract.planDigest !== validated.record.contract.planDigest
+          || validated.record.revision < previous.revision
+          || (validated.record.revision === previous.revision && !isDeepStrictEqual(previous, validated.record))))
+        throw new Error("Goal journal identity or revision changed");
+      writeGoalJournalField(state, validated.record);
+      this.manager.saveTaskState(state, [this.workspace]);
+      return validated.record;
+    });
   }
 
   /**

@@ -57,7 +57,8 @@ export interface RemoteDispatchOptions {
   resumeUnclaimedIntent?: boolean;
   /** Must invoke the canonical authority and approval policy for this exact request. */
   authorize: (request: Readonly<RemoteRequest>, binding: Readonly<RemoteBinding>,
-    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">) => Promise<boolean>;
+    discovery: Omit<DiscoveryRequirements, "authenticatedEndpoint" | "nowMs" | "capability" | "profileDigest">,
+    signal: AbortSignal) => Promise<boolean>;
 }
 
 export type RemoteDispatchResult =
@@ -137,7 +138,7 @@ export async function dispatchRemoteRequest(options: RemoteDispatchOptions): Pro
     } catch { return false; }
   };
   // Authority can wait for an operator. Cancellation and the request deadline release the caller.
-  const authorize = () => boundedCall(() => options.authorize(request, binding, requirements),
+  const authorize = () => boundedCall(signal => options.authorize(request, binding, requirements, signal),
     request.deadlineMs - options.now(), options.signal);
   if (options.signal?.aborted || !currentApproval()) return denied("authority");
   let initiallyAuthorized = false;
