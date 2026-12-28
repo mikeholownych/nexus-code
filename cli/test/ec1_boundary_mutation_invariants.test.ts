@@ -239,3 +239,33 @@ test("NXE-C44", () => {
     type: "object", properties: { ["__proto__"]: { type: "string" } },
   }]])), /Unsupported schema map key/), true, "NXE-C44");
 });
+
+test("NXE-C45", async () => {
+  let closes = 0;
+  const session = Object.assign(() => {}, { close() { closes++; } });
+  const result = cleanupResult(() => {}, true, () => Promise.resolve(session));
+  assert.equal(result.status, "BLOCKED");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closes, 1, "NXE-C45");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closes, 1);
+});
+
+test("NXE-C46", async () => {
+  let settle!: (session: { invoke: () => unknown; snapshot: () => { state: unknown; effects: unknown }; close: () => void }) => void;
+  const opening = new Promise<Parameters<typeof settle>[0]>(resolve => { settle = resolve; });
+  let closes = 0, invokes = 0;
+  let signal!: AbortSignal;
+  const result = await runObservedScenario({ id: "late", initialState: null, fault: null,
+    steps: [{ operation: "read", input: null, expected: true }], finalState: true, effects: [] },
+  (_id, _state, _fault, abort) => { signal = abort; return opening; }, 30);
+  assert.equal(result.status, "BLOCKED");
+  assert.equal(signal.aborted, true);
+  settle({ invoke: () => { invokes++; return true; }, snapshot: () => ({ state: true, effects: [] }),
+    close: () => { closes++; } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closes, 1, "NXE-C46");
+  assert.equal(invokes, 0);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closes, 1);
+});

@@ -69,3 +69,16 @@ test("EC1 preserves behavioural failure when cleanup also fails", async () => {
     assert.match((result as typeof result & { cleanupReason?: string }).cleanupReason ?? "", /^cleanup_/);
   }
 });
+
+test("EC1 observes late close failures without publishing a second result", async () => {
+  let settle!: (session: { invoke: () => unknown; snapshot: () => { state: unknown; effects: unknown }; close: () => Promise<void> }) => void;
+  const opening = new Promise<Parameters<typeof settle>[0]>(resolve => { settle = resolve; });
+  let closes = 0;
+  const result = await runObservedScenario(scenario, () => opening, 30);
+  assert.deepEqual(result, { status: "BLOCKED", reason: "adapter_timeout_cleanup_unconfirmed" });
+  settle({ invoke: () => 1, snapshot: () => ({ state: {}, effects: [] }),
+    close: async () => { closes++; throw Error("late cleanup failed"); } });
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(closes, 1);
+  assert.deepEqual(result, { status: "BLOCKED", reason: "adapter_timeout_cleanup_unconfirmed" });
+});

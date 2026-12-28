@@ -991,5 +991,31 @@
     "name": "NXE-C44",
     "marker": "NXE-C44",
     "description": "Allow schema map keys silently ignored by Ajv"
+  },
+  {
+    "id": "C45",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_consumer_conformance.ts",
+    "before": "typeof opened === \"object\" || typeof opened === \"function\"",
+    "after": "typeof opened === \"object\"",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C45",
+    "marker": "NXE-C45",
+    "description": "Skip cleanup of callable late sessions"
+  },
+  {
+    "id": "C46",
+    "critical": true,
+    "file": "cli/test/helpers/ec1_observed_scenario.ts",
+    "before": "await opened.close();",
+    "after": "void opened;",
+    "test": "cli/test/ec1_boundary_mutation_invariants.test.ts",
+    "cwd": "cli",
+    "ts": true,
+    "name": "NXE-C46",
+    "marker": "NXE-C46",
+    "description": "Skip cleanup after an asynchronous opening times out"
   }
 ]

@@ -172,7 +172,9 @@ C41 rejects an asynchronous session opening through the synchronous checker.
 C42 covers cleanup of a late-opened session. Rejected openings are observed.
 C43 observes unsupported asynchronous canonical encoders. C44 rejects schema
 map prototype keys that the validator can silently ignore. Use the asynchronous
-checker for asynchronous adapters.
+checker for asynchronous scenario adapters. Canonical encoders remain synchronous.
+C45 covers callable late-session cleanup and C46 covers the asynchronous
+runner's late opening after timeout. See [review dispositions](EC1_REVIEW_DISPOSITIONS.md).
 An XERJ lexical search of the OpenCode corpus located JSON pointer traversal.
 The independently inspected MIT revision
 `9c6b33783c7c2e5ed6ba04dd929b3e7360588070`,

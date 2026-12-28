@@ -42,7 +42,8 @@ function requireSynchronous(value: unknown, onLateValue?: (value: unknown) => un
   }
 }
 function closeUnexpectedSession(opened: unknown): unknown {
-  if (opened !== null && typeof opened === "object" && typeof (opened as { close?: unknown }).close === "function")
+  if (opened !== null && (typeof opened === "object" || typeof opened === "function") &&
+      typeof (opened as { close?: unknown }).close === "function")
     return (opened as { close: () => unknown }).close();
   return undefined;
 }
