@@ -39,6 +39,14 @@ export function classify(baseline, mutant, restored, expected) {
   return "ERROR";
 }
 
+/** Record a separately reviewed equivalence claim. It never counts as a kill. */
+export function reviewEquivalent(result, review) {
+  if (result.classification !== "SURVIVED" || !/^[a-f0-9]{64}$/.test(result.mutationDigest ?? "") ||
+      review?.mutationDigest !== result.mutationDigest || typeof review.review !== "string" ||
+      !review.review.trim() || typeof review.rationale !== "string" || !review.rationale.trim()) return result;
+  return { ...result, classification: "EQUIVALENT", equivalenceReview: { review: review.review, rationale: review.rationale } };
+}
+
 /** Tests run with a read-only source mount and no host home, network or process namespace. */
 function execute(snapshot, spec, options) {
   if (!safePath(spec.test)) throw new Error("Invalid test path");
@@ -90,7 +98,7 @@ function execute(snapshot, spec, options) {
 
 /** Each run owns its temporary tree. The source tree is never written or mounted writable. */
 export async function runMutation(source, spec, options = {}) {
-  const result = { id: spec.id, classification: "ERROR" };
+  const result = { id: spec.id, classification: "ERROR", mutationDigest: digest(JSON.stringify([spec.file, spec.before, spec.after])) };
   const temp = fs.mkdtempSync(path.join(os.tmpdir(), "nexus-mutation-"));
   const snapshot = path.join(temp, "source");
   try {
@@ -145,5 +153,5 @@ export async function runMutation(source, spec, options = {}) {
     try { (options.cleanup ?? (p => fs.rmSync(p, { recursive: true, force: true })))(temp); }
     catch { result.classification = "ERROR"; }
   }
-  return result;
+  return spec.equivalenceReview ? reviewEquivalent(result, spec.equivalenceReview) : result;
 }

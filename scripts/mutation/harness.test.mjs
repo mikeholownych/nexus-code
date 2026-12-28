@@ -95,3 +95,11 @@ test("interrupted executions are blocked and cleaned up", async () => {
 test("replacement text is literal", () => {
   assert.equal(applyMutation("abc", "b", "$&"), "a$&c");
 });
+
+test("equivalence requires a reviewed disposition bound to the exact mutation", async () => {
+  const { reviewEquivalent } = await import("./engine.mjs");
+  const survived = { id: "CHECK-1", classification: "SURVIVED", mutationDigest: "a".repeat(64) };
+  assert.equal(reviewEquivalent(survived, { mutationDigest: "b".repeat(64), review: "review-1", rationale: "same behavior" }).classification, "SURVIVED");
+  assert.equal(reviewEquivalent(survived, { mutationDigest: "a".repeat(64), review: "review-1", rationale: "same behavior" }).classification, "EQUIVALENT");
+  assert.equal(reviewEquivalent({ ...survived, classification: "ERROR" }, { mutationDigest: "a".repeat(64), review: "review-1", rationale: "same behavior" }).classification, "ERROR");
+});

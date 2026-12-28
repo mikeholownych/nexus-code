@@ -71,10 +71,10 @@ try {
   if (!fs.statSync(dependencies).isDirectory()) throw Error("Install CLI dependencies first");
   const results = [];
   for (const row of rows) {
-    if (row.status === "future") { results.push({ id: row.id, classification: "BLOCKED", future: true }); continue; }
+    if (row.status === "future") { results.push({ id: row.id, critical: true, classification: "BLOCKED", future: true }); continue; }
     if (diagnostic && row.id !== diagnostic) continue;
     const result = await runMutation(temp, row, { files, dependencies, reporter, signal: controller.signal });
-    results.push(result);
+    results.push({ ...result, critical: true });
     if (controller.signal.aborted) break;
   }
   const passed = !diagnostic && !controller.signal.aborted &&

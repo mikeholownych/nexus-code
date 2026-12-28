@@ -30,6 +30,27 @@ export interface MutationRetrospectiveEvidence {
   results: Array<{ id: string; critical: boolean; classification: "KILLED" | "SURVIVED" | "INVALID" | "ERROR" | "EQUIVALENT" | "BLOCKED" }>;
 }
 
+/** Convert a bounded gate artifact for advisory retrospective use. */
+export function mutationEvidenceFromReport(report: unknown, expectedRegistrySha256: string): MutationRetrospectiveEvidence | undefined {
+  if (!report || typeof report !== "object" || !/^[a-f0-9]{64}$/.test(expectedRegistrySha256)) return undefined;
+  const r = report as Record<string, unknown>;
+  if (r.schema !== 1 || typeof r.commit !== "string" || !/^[a-f0-9]{40}$/.test(r.commit) ||
+      r.registrySha256 !== expectedRegistrySha256 || !Array.isArray(r.results) ||
+      !r.results.length || r.results.length > 1000) return undefined;
+  const kinds = ["KILLED", "SURVIVED", "INVALID", "ERROR", "EQUIVALENT", "BLOCKED"];
+  const ids = new Set<string>();
+  const results: MutationRetrospectiveEvidence["results"] = [];
+  for (const item of r.results) {
+    if (!item || typeof item !== "object" || typeof item.id !== "string" ||
+        !/^[A-Z][A-Z0-9_-]{1,63}$/.test(item.id) || ids.has(item.id) ||
+        item.critical !== true || !kinds.includes(item.classification) ||
+        (item.future !== undefined && (item.future !== true || item.classification !== "BLOCKED"))) return undefined;
+    ids.add(item.id);
+    if (!item.future) results.push({ id: item.id, critical: true, classification: item.classification });
+  }
+  return results.length ? { commit: r.commit, registrySha256: expectedRegistrySha256, results } : undefined;
+}
+
 /** Mutation reports inform proposals only and never confer acceptance authority. */
 function boundMutationEvidence(run: EngineeringOutcomeRunRecord, value: MutationRetrospectiveEvidence | undefined) {
   if (!value) return undefined;

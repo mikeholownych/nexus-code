@@ -32,3 +32,15 @@ test("unbound mutation evidence cannot establish qualification", () => {
   assert.ok(retro);
   assert.ok(retro.triggerReasons.includes("mutation_qualification_incomplete" as any));
 });
+
+test("commit-bound gate reports can be reviewed by the existing retrospective", async () => {
+  const { mutationEvidenceFromReport } = await import("../src/ceri/retrospective.js");
+  const report = { schema: 1, commit: "a".repeat(40), registrySha256: "b".repeat(64),
+    results: [{ id: "D01", critical: true, classification: "SURVIVED" },
+      { id: "E03", critical: true, classification: "BLOCKED", future: true }] };
+  assert.equal(mutationEvidenceFromReport(report, "c".repeat(64)), undefined);
+  const evidence = mutationEvidenceFromReport(report, "b".repeat(64));
+  assert.ok(evidence);
+  assert.equal(evidence.results.length, 1);
+  assert.ok(generateControlledRetrospective(run, { mutationEvidence: evidence })?.triggerReasons.includes("critical_mutation_survived"));
+});
