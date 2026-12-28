@@ -37,7 +37,7 @@ class AsyncResponseUnsupported extends Unsupported {}
 function requireSynchronous(value: unknown): void {
   if (value !== null && (typeof value === "object" || typeof value === "function") &&
       typeof (value as { then?: unknown }).then === "function") {
-    void Promise.resolve(value).catch(() => {});
+    void Promise.resolve(value).catch(error => bundleFailure(error));
     throw new AsyncResponseUnsupported();
   }
 }
