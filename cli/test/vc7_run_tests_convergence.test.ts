@@ -72,3 +72,39 @@ describe("VC-7 convergence on the run_tests path", () => {
     }
   });
 });
+
+test("Batch 2: a timed out run_tests receipt retains its status and partial output", async () => {
+  const { afterToolCall } = await import("../src/core/tool_pipeline.js");
+  const { createLedger } = await import("../src/core/objective.js");
+  const repo = makeRepo();
+  const objective = createLedger("Run checks");
+  const agent: any = {
+    objective, durable: true, config: { workspace: repo, shell: "bash", sandbox: false, verifierTimeoutSecs: 12 },
+    verifierState: () => ({ inputs: "candidate", epoch: "epoch", mutationSeq: 0, external: "env" }),
+    verificationBaselineInvalidated: false, modifiedFiles: new Set(), hasPendingModifications: false,
+    pluginManager: { notifyToolResult: async () => {} }, ui: { printToolResult: () => {}, stopSpinner: () => {} },
+    turnRemovedObservations: new Set(), observer: undefined, flightRecorder: undefined,
+    syncVerificationAttempts: () => {},
+  };
+  try {
+    const receipt: any = { success: false, output: JSON.stringify({ command: "verify", passed: false, timedOut: true, report: "partial output" }), error: "deadline" };
+    await afterToolCall(agent, { call: { id: "call", function: { arguments: "{}" } }, currentStep: 1,
+      toolName: "run_tests", args: {}, dispatch: 1, receipt } as any);
+    assert.equal(objective.verification.at(-1)?.status, "TIMED_OUT");
+    assert.match(objective.verification.at(-1)?.excerpt ?? "", /partial output/);
+    assert.ok(objective.verification.at(-1)?.deadlineSecs);
+    assert.equal(objective.validationChecks?.at(-1)?.outcome, "timed_out");
+    assert.equal(objective.validationChecks?.at(-1)?.outputExcerpt, "partial output");
+    receipt.output = JSON.stringify({ command: "verify", passed: false, exitCode: 1, report: "not ok 1" });
+    await afterToolCall(agent, { call: { id: "call2", function: { arguments: "{}" } }, currentStep: 2,
+      toolName: "run_tests", args: {}, dispatch: 2, receipt } as any);
+    assert.equal(objective.verification.at(-1)?.status, "FAILED");
+    assert.equal(objective.validationChecks?.at(-1)?.outcome, "failed");
+    receipt.success = true;
+    receipt.output = JSON.stringify({ command: "verify", passed: true, exitCode: 0, report: "ℹ tests 1\nℹ pass 1" });
+    await afterToolCall(agent, { call: { id: "call3", function: { arguments: "{}" } }, currentStep: 3,
+      toolName: "run_tests", args: {}, dispatch: 3, receipt } as any);
+    assert.equal(objective.validationChecks?.at(-1)?.outcome, "passed");
+    assert.ok(objective.correctionAttempts?.every(a => a.result === "resolved"));
+  } finally { fs.rmSync(repo, { recursive: true, force: true }); }
+});

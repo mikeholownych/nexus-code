@@ -384,6 +384,12 @@ export interface RuleSelection {
   readonly obligations: ReadonlyArray<{ readonly sourceId: string; readonly command: string }>;
 }
 
+/** A `--stage` value; anything else is an operator error, never a silent fall back to fewer obligations. */
+export function parseWorkflowStage(value: unknown): WorkflowStage {
+  if (value === "dev" || value === "test" || value === "release") return value;
+  throw new Error(`--stage must be dev, test or release (got ${JSON.stringify(value)})`);
+}
+
 const STAGE_INCLUDES: Record<WorkflowStage, readonly RuleStage[]> = {
   dev: ["dev", "always"],
   test: ["test", "always"],

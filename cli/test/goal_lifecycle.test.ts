@@ -103,7 +103,8 @@ test("a full goal uses the existing team DAG, waits for verification before inde
     assert.match(result.id, /^goal-/);
     assert.equal(result.operation.units.find((unit) => unit.id === "review")?.dependsOn.includes("verify"), true);
     assert.equal(result.operation.units.find((unit) => unit.id === "review")?.requires.independentOf?.includes("implement"), true);
-    assert.equal(result.operation.status, "COMPLETE");
+    assert.equal(result.schedulerStatus, "COMPLETE");
+    assert.equal(result.operation.status, "BLOCKED");
     assert.equal(result.status, "BLOCKED", "a successful scheduler outcome alone must not close the goal ledger");
     assert.match(result.reason ?? "", /Requirements remain open/);
     const task = f.store.manager.loadTaskState(result.id, f.workspace);
@@ -589,7 +590,8 @@ test("pause and resume preserve the same goal record and objective ledger", asyn
     const paused = await orchestrator.pause(operation.id);
     assert.equal(paused.operation.status, "PAUSED");
     const resumed = await orchestrator.resume(operation.id);
-    assert.equal(resumed.operation.status, "COMPLETE");
+    assert.equal(resumed.schedulerStatus, "COMPLETE");
+    assert.equal(resumed.operation.status, "BLOCKED");
     assert.equal(f.store.manager.loadTaskState(operation.id, f.workspace).objective?.objective, operation.objective);
   } finally {
     f.cleanup();
@@ -710,7 +712,8 @@ test("a stale goal from an earlier host boot resumes paused with a visible reaso
 
     const resumed = await orchestrator.resume(operation.id);
     // Completion still requires ledger closure/review/verifier; stale pause must not be silently auto-resumed.
-    assert.equal(resumed.operation.status, "COMPLETE");
+    assert.equal(resumed.schedulerStatus, "COMPLETE");
+    assert.equal(resumed.operation.status, "BLOCKED");
     assert.equal(resumed.status, "BLOCKED");
     assert.match(resumed.reason ?? "", /Requirements remain open/);
     const saved = f.store.load(operation.id);
@@ -742,7 +745,8 @@ test("a stale goal from an earlier same-boot process resumes paused with a visib
     assert.match(listed?.reason ?? "", /no longer running/);
 
     const resumed = await orchestrator.resume(operation.id);
-    assert.equal(resumed.operation.status, "COMPLETE");
+    assert.equal(resumed.schedulerStatus, "COMPLETE");
+    assert.equal(resumed.operation.status, "BLOCKED");
     assert.equal(resumed.status, "BLOCKED");
     assert.match(resumed.reason ?? "", /Requirements remain open/);
     const saved = f.store.load(operation.id);

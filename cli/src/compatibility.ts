@@ -101,15 +101,15 @@ export function validateCompatibilityMetadata(data: any): { valid: boolean; erro
   if (data.product !== "nexus-code") {
     errors.push(`Invalid product '${data.product}', expected 'nexus-code'`);
   }
-  if (typeof data.version !== "string" || !parseSemver(data.version)) {
+  if (typeof data.version !== "string" || data.version !== data.version.trim() || /^[vV]/.test(data.version) || !parseSemver(data.version)) {
     errors.push("Missing or invalid SemVer 'version'");
   }
   if (data.schemaVersion !== COMPATIBILITY_SCHEMA_VERSION) {
     errors.push(`Unsupported 'schemaVersion' ${data.schemaVersion}; expected ${COMPATIBILITY_SCHEMA_VERSION}`);
   }
-  if (typeof data.revision !== "string" || !data.revision.trim()) errors.push("Missing or invalid 'revision'");
+  if (typeof data.revision !== "string" || !/^[a-f0-9]{7,64}$/i.test(data.revision)) errors.push("Missing or invalid 'revision'");
   if (typeof data.builtAt !== "string" || Number.isNaN(Date.parse(data.builtAt))) errors.push("Missing or invalid 'builtAt'");
-  if (data.minimumUpdaterVersion !== undefined && (typeof data.minimumUpdaterVersion !== "string" || !parseSemver(data.minimumUpdaterVersion))) {
+  if (data.minimumUpdaterVersion !== undefined && (typeof data.minimumUpdaterVersion !== "string" || data.minimumUpdaterVersion !== data.minimumUpdaterVersion.trim() || /^[vV]/.test(data.minimumUpdaterVersion) || !parseSemver(data.minimumUpdaterVersion))) {
     errors.push("Invalid SemVer 'minimumUpdaterVersion'");
   }
   if (!data.compatibility || typeof data.compatibility !== "object") {
@@ -131,7 +131,7 @@ export function validateCompatibilityMetadata(data: any): { valid: boolean; erro
     errors.push("Missing 'components' section");
   } else {
     for (const name of ["cli", "core", "tui", "harness"] as const) {
-      if (typeof data.components[name] !== "string" || !parseSemver(data.components[name])) errors.push(`Missing or invalid SemVer 'components.${name}'`);
+      if (typeof data.components[name] !== "string" || data.components[name] !== data.components[name].trim() || /^[vV]/.test(data.components[name]) || !parseSemver(data.components[name])) errors.push(`Missing or invalid SemVer 'components.${name}'`);
       else if (data.components[name] !== data.version) errors.push(`Component '${name}' version must match release version '${data.version}'`);
     }
   }
@@ -143,13 +143,23 @@ export function validateCompatibilityMetadata(data: any): { valid: boolean; erro
         errors.push(`Invalid platform asset '${key}'`);
         continue;
       }
+      const platforms: Record<string, [string, string]> = {
+        "linux-x86_64": ["linux", "x86_64"], "linux-arm64": ["linux", "arm64"], "macos-arm64": ["darwin", "arm64"],
+      };
+      const expected = platforms[key];
+      if (!expected || asset.os !== expected[0] || asset.arch !== expected[1]) {
+        errors.push(`Invalid platform identity '${key}'`);
+      } else if (asset.archive !== `nexus-${asset.os}-${asset.arch}-v${data.version}.tar.gz` &&
+                 asset.archive !== `nexus-code-v${data.version}-${key}.tar.gz`) {
+        errors.push(`Invalid archive for platform '${key}'`);
+      }
       for (const field of ["archive", "os", "arch"] as const) {
         if (typeof asset[field] !== "string" || !asset[field].trim()) errors.push(`Missing or invalid 'platforms.${key}.${field}'`);
       }
       if (asset.sha256 !== undefined && (typeof asset.sha256 !== "string" || !/^[a-f0-9]{64}$/i.test(asset.sha256))) {
         errors.push(`Invalid SHA-256 digest 'platforms.${key}.sha256'`);
       }
-      if (asset.libc !== undefined && typeof asset.libc !== "string") errors.push(`Invalid 'platforms.${key}.libc'`);
+      if (asset.libc !== undefined && (typeof asset.libc !== "string" || !asset.libc.trim())) errors.push(`Invalid 'platforms.${key}.libc'`);
     }
   }
   return { valid: errors.length === 0, errors };
@@ -213,15 +223,20 @@ export function validateCompatibilityAssetBinding(
   const embeddedAsset = embedded?.platforms?.[platformKey];
   if (!externalAsset || externalAsset.archive !== expectedArchive) errors.push(`external metadata does not name expected archive '${expectedArchive}'`);
   if (!embeddedAsset || embeddedAsset.archive !== expectedArchive) errors.push(`embedded metadata does not name expected archive '${expectedArchive}'`);
-  if (externalAsset?.sha256?.toLowerCase() !== actualArchiveSha256.toLowerCase()) errors.push("external metadata archive digest does not match downloaded archive");
+  if (typeof externalAsset?.sha256 !== "string" || typeof actualArchiveSha256 !== "string" ||
+      !/^[a-f0-9]{64}$/i.test(actualArchiveSha256) || externalAsset.sha256.toLowerCase() !== actualArchiveSha256.toLowerCase()) {
+    errors.push("external metadata archive digest does not match downloaded archive");
+  }
   if (external?.version !== expectedVersion.replace(/^[vV]/, "") || embedded?.version !== expectedVersion.replace(/^[vV]/, "")) {
     errors.push("compatibility metadata version does not match release tag");
   }
   if (external && embedded) {
     const externalComparable = JSON.parse(JSON.stringify(external));
     const embeddedComparable = JSON.parse(JSON.stringify(embedded));
-    for (const data of [externalComparable, embeddedComparable]) {
-      for (const asset of Object.values(data.platforms ?? {}) as any[]) delete asset.sha256;
+    // Only the detached selected archive may add its verified digest.
+    if (externalComparable.platforms?.[platformKey] && embeddedComparable.platforms?.[platformKey] &&
+        embeddedComparable.platforms[platformKey].sha256 === undefined) {
+      delete externalComparable.platforms[platformKey].sha256;
     }
     if (canonicalJson(externalComparable) !== canonicalJson(embeddedComparable)) errors.push("external metadata does not match metadata embedded in the verified archive");
   }

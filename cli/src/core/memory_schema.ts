@@ -115,10 +115,22 @@ const working = record({
   session_id: session, active_goal: nullable(text), modified_files: list(relative, 15),
   verified_invariants: list(id), failed_attempts: list(text, 5, false), next_step: nullable(text), tokens: uint,
 });
-const digest = record({
+const digestFields = {
   session_id: session, timestamp, branch: nullable(text), summary: text,
   touched_paths: list(relative), promoted_fact_ids: list(id), tokens: uint,
-});
+};
+const legacyDigest = record(digestFields);
+const boundDigest = record({ ...digestFields, store_id: (value: unknown) => {
+  const s = text(value);
+  check(/^[a-f0-9]{64}$/.test(s));
+  return s;
+} });
+const digest = (input: unknown): ReturnType<typeof legacyDigest> & { store_id?: string } => {
+  if (input !== null && typeof input === "object" && !Array.isArray(input) && Object.hasOwn(input, "store_id")) {
+    return boundDigest(input);
+  }
+  return legacyDigest(input);
+};
 const candidate = record({
   child_id: id, attempt_id: id, snapshot_id: id, category, scope_paths: scopes,
   statement, evidence_ref: text, confidence,

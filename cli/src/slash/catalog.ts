@@ -19,6 +19,7 @@ export interface SlashSpec {
 
 /** What the sidecar lets a command read and change. */
 export interface SlashHost {
+  onGoalProgress?: (record: import("../goal_reducer.js").GoalRecord) => void;
   onDelegate?: import("../core/operation_runner.js").OperationRunnerOptions["onDelegate"];
   readonly app: ApplicationCore;
   mode(): ApprovalMode;
@@ -27,7 +28,7 @@ export interface SlashHost {
   setSessionId(id: string): void;
   checkpoints(): CheckpointManager;
   setWorkspace(dir: string): void;
-  saveSession(title?: string): void;
+  saveSession(title?: string): boolean | void;
   resumeSession(id?: string): { ok: boolean; message: string };
   /** Earlier prompts, oldest first: the REPL history file, then this session's prompts. */
   history(): string[];
@@ -105,7 +106,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "cd", usage: "/cd [path]", summary: "Show or change the workspace directory" },
   { name: "tokens", usage: "/tokens", summary: "Context window use and session token totals", aliases: ["cost"] },
   { name: "context", usage: "/context inspect [--json] [--record] [--budget-ms <1..30000>] [--max-items <1..500>] | maturity [--json] [--budget-ms <1..30000>] [--max-items <1..500>] | discover <query> [--json] [--max-tokens <n>] | map [--json] | refresh [--json]", summary: "Inspect context provenance/maturity or run repository-grounded context discovery and evidence maps" },
-  { name: "diff", usage: "/diff [session|turn|working|base|review <path>|revert <path>|hunk <comment|reject|withdraw|preview|apply|undo> <id> [reason]|--json]", summary: "Diff review (session, turn, working, base), mark reviewed, or revert session edits" },
+  { name: "diff", usage: "/diff [session|turn|working|base|review <path>|revert <path>|hunk <comment|reject|withdraw|preview|apply|undo> <id> [reason]|--json]", summary: "Diff review (session, turn, working, base), mark reviewed, or revert session edits", cancellable: true },
   { name: "review", usage: "/review [session|turn|working|base|files <path...>|status|show <finding-id>|mark <finding-id> <addressed|accepted_as_risk|unresolved> [reason]] [--model <m>] [--required] [--force] [--json]", summary: "Run or inspect a bounded, read-only independent engineering review", cancellable: true },
   { name: "git", usage: "/git", summary: "Short git status" },
   { name: "stage", usage: "/stage [reset]", summary: "Unstaged hunks, or unstage everything" },
@@ -128,7 +129,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
   { name: "fork", usage: "/fork [message-count]", summary: "Continue in a copy of this session (optionally only its first N messages); the original stays as it is" },
   { name: "history", usage: "/history [query|run <n>]", summary: "Search earlier prompts or run one again", cancellable: true },
   { name: "export", usage: "/export [md|json]", summary: "Write the session transcript into the workspace" },
-  { name: "init", usage: "/init", summary: "Create a project rules file" },
+  { name: "init", usage: "/init [--preview | --rules]", summary: "Preview or create project rule files" },
   { name: "rules", usage: "/rules [list [--json] | show <id> | explain <path> [--stage dev|test|release] [--json]]", summary: "Inspect Markdown rules, scope matching, check obligations and budget" },
   { name: "memory", usage: "/memory [list [global|project|session] [--json] | show <id> | add <category> \"<statement>\" [--global] [--path <glob>]... [--supersedes <id>] [--pinned] [--confirm <digest>] [--dry-run] [--json] | pin <id> [--confirm <digest>] [--dry-run] [--json] | unpin <id> [--confirm <digest>] [--dry-run] [--json] | delete <id> [--confirm <digest>] [--dry-run] [--json] | prune [global|project] [--confirm <digest>] [--dry-run] [--json]]", summary: "Inspect and control bounded durable memory facts, pins, working state and budgets" },
   { name: "onboard", usage: "/onboard", summary: "Scan the workspace and write a tailored AGENTS.md" },
@@ -160,6 +161,7 @@ export const SLASH_COMMANDS: SlashSpec[] = [
 
 export function secondaryWorkflowReadOnlyAllowed(name: string, args: string): boolean {
   if (name === "advisor" || name === "simplify" || name === "btw") return true;
+  if (name === "batch") return /^(?:status|list|validate|results|plan\s+show)(?:\s|$)/i.test(args.trim());
   return name === "poll" && /^(?:list|status(?:\s+\S+)?)$/i.test(args.trim());
 }
 

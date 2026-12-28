@@ -7,9 +7,11 @@ import { stdin as input, stdout as output } from "node:process";
 import * as path from "node:path";
 import * as fs from "node:fs";
 import * as os from "node:os";
+import { randomUUID } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import pc from "picocolors";
 import { AutonomousAgent } from "./agent.js";
+import type { AgentObserver } from "./core/agent_support.js";
 import { withDurableSync } from "./core/durable_file.js";
 import { ApplicationCore, createAdmittedApplicationCore } from "./core/app.js";
 import { LocalLlmClient } from "./client.js";
@@ -19,7 +21,8 @@ import { isNexusDirPermissive } from "./doctor.js";
 import { sandboxPostureText } from "./sandbox_profile.js";
 import { sandboxPostureInputFromConfig } from "./sandbox.js";
 import { surfaceFacts } from "./surface_facts.js";
-import { getGitInfo, scaffoldProjectRules, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
+import { executeInitCommand } from "./rules/init.js";
+import { getGitInfo, generateConventionalCommit, commitChanges, trustedGitArgs, workspaceStatus } from "./git.js";
 import { SessionManager, SessionData } from "./session.js";
 import { formatDiagnosticForOutput } from "./ui.js";
 import { safeOperatorText } from "./protocol.js";
@@ -45,6 +48,7 @@ import { SensitivePersistenceError } from "./core/persistence_protection.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { executeBatchCommand } from "./batch_command.js";
 import { executeGoalCommand } from "./goal_command.js";
+import { sessionGoalAttachment } from "./goal.js";
 import { isKnowledgeSuggestionCommand } from "./knowledge_command.js";
 import { executeLoopCommand } from "./loop_command.js";
 import { routeSlash } from "./slash/router.js";
@@ -118,7 +122,6 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   }
   if (name === "skill") return !value || !/^init(?:\s|$)/.test(value);
   if (name === "theme") return !value;
-  if (name === "batch") return /^(?:status|list|validate|results)(?:\s|$)/.test(value) || /^plan\s+show(?:\s|$)/.test(value);
   if (name === "goal") {
     if (/^requirements\s+(?:accept|descope)(?:\s|$)/.test(value)) return false;
     return /^(?:status(?:\s|$)|list$|show\s+\S|requirements(?:\s|$)|evidence(?:\s|$))/.test(value);
@@ -126,6 +129,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
   if (name === "loop") return /^(?:status(?:\s|$)|list$)/.test(value);
   if (name === "doctor") return !/(^|\s)--fix(?:=|\s|$)/.test(value);
   if (name === "rules") return true;
+  if (name === "init") return value === "--preview";
   if (name === "memory") return !value || /^(?:list|show|prune\s+--dry-run)(?:\s|$)/.test(value) || /(?:^|\s)--dry-run(?:\s|$)/.test(value);
   if (name === "context") return /^(?:inspect(?:\s+--json)?|maturity(?:\s+--json)?|map(?:\s+--json)?|discover(?:\s+.+)?)$/.test(value);
   return false;
@@ -134,6 +138,7 @@ export function replReadOnlyAllowed(command: string, args: string): boolean {
 export class InteractiveRepl {
   private app: ApplicationCore;
   private agent: AutonomousAgent;
+  private activeTurnCheckpoint?: { id: string; turnId: string };
   private config: HarnessConfig;
   private rl: readline.Interface | null = null;
   private knownModels: string[] = [];
@@ -143,6 +148,7 @@ export class InteractiveRepl {
   private sessionManager: SessionManager;
   private currentSessionId: string;
   private resumeSessionId?: string;
+  private restoredGoalSession?: SessionData;
   private themeManager: ThemeManager = new ThemeManager();
   private exitResolve?: () => void;
   /** Cancels a running durable /team, /batch, or /goal operation (Ctrl-C). */
@@ -198,6 +204,7 @@ export class InteractiveRepl {
       this.agent.setWorkspace(session.workspace);
     }
     this.currentSessionId = session.id;
+    this.restoredGoalSession = session;
     this.agent.bindSessionDiff(session.id, this.sessionManager.getSessionsDir());
     const archiveNotice = this.agent.restoreConversation(session, (committed) => this.sessionManager.readArchivedHistory(session.id, committed));
     if (Array.isArray(session.activePlan)) this.agent.setActivePlan(session.activePlan);
@@ -234,12 +241,31 @@ export class InteractiveRepl {
   private async runInteractiveTurn(prompt: string | any[], titlePrompt?: string, options?: { step?: boolean; resume?: boolean }): Promise<TurnResult> {
     const label = titlePrompt ?? (typeof prompt === "string" && prompt ? prompt : "[step]");
     let result: TurnResult;
+    const previousObserver = this.agent.getObserver();
+    const checkpoint = this.activeTurnCheckpoint;
+    if (checkpoint) {
+      const priorFileChange = previousObserver?.onFileChange;
+      const observer: AgentObserver = {
+        ...previousObserver,
+        onFileChange: (event) => {
+          try {
+            this.app.getCheckpointManager().recordTurnPaths(checkpoint.id, checkpoint.turnId, [event.path]);
+          } catch (error) {
+            previousObserver?.onNotice?.(`Could not record the turn checkpoint path: ${formatDiagnosticForOutput(error)}`);
+          }
+          priorFileChange?.(event);
+        },
+      };
+      this.agent.setObserver(observer);
+    }
     // Work done so far, and changes still awaiting verification, survive the process ending mid-turn.
     this.agent.setProgressListener(() => this.saveCurrentSession(label));
     try {
       result = await this.agent.runTurn(prompt, (tool, args, question, confirmOptions) => this.confirmAction(tool, args, question, confirmOptions), options);
     } finally {
       this.agent.setProgressListener(undefined);
+      if (checkpoint) this.agent.setObserver(previousObserver);
+      this.activeTurnCheckpoint = undefined;
       // Persist even if the turn threw, so the transcript of work done so far is not lost (synced: the turn ended).
       withDurableSync(() => this.saveCurrentSession(label, this.agent.getLastTurnResult()));
     }
@@ -257,7 +283,12 @@ export class InteractiveRepl {
     let allowSensitive = false;
     while (true) {
       try {
-        this.app.getCheckpointManager().createCheckpoint(name, allowSensitive ? { allowSensitive: true } : undefined);
+        const turnId = randomUUID();
+        const checkpoint = this.app.getCheckpointManager().createCheckpoint(
+          name,
+          { turnId, ...(allowSensitive ? { allowSensitive: true } : {}) },
+        );
+        this.activeTurnCheckpoint = { id: checkpoint.id, turnId };
         this.agent.setCheckpointReadOnlyFallback(false);
         return true;
       } catch (error) {
@@ -344,6 +375,7 @@ export class InteractiveRepl {
       model: this.config.model,
       ...(durableState.sandbox_mode === "dangerously_bypassed" || this.config.dangerouslyBypassApprovalsAndSandbox ? { sandbox_mode: "dangerously_bypassed" as const, approvals_bypassed: true } : {}),
       endpoint: persistableEndpoint(this.config.endpoint),
+      settledTurns: this.agent.getSettledTurns(),
       messages,
       ...(typeof this.agent.getInferenceContextManifests === "function" ? { inferenceContextManifests: this.agent.getInferenceContextManifests() } : {}),
       unverifiedChangesPending: this.agent.hasUnverifiedChanges(),
@@ -351,6 +383,7 @@ export class InteractiveRepl {
       activePlan: this.agent.getActivePlan(),
       objective: this.agent.getObjective() ?? null,
       findings: this.agent.getFindings(),
+      ...(durableState.workingSet ? { workingSet: durableState.workingSet } : {}),
       history: this.agent.getHistoryCompleteness(),
       providerRecovery: durableState.providerRecovery,
       operation: durableState.operation,
@@ -485,7 +518,7 @@ export class InteractiveRepl {
     console.log(`  ${pc.bold(pc.yellow("/audit [count]"))}       View recent tool execution history and metrics`);
     console.log(`  ${pc.bold(pc.yellow("/export [md|json]"))}    Export session transcript to file in workspace`);
     console.log(`  ${pc.bold(pc.yellow("/tokens"))}             Show context message count and token usage`);
-    console.log(`  ${pc.bold(pc.yellow("/init"))}               Scaffold AGENTS.md rules file in workspace`);
+    console.log(`  ${pc.bold(pc.yellow("/init [--preview | --rules]"))} Create project rule files; --preview shows them first`);
     console.log(`  ${pc.bold(pc.yellow("/rules [list | show <id> | explain <path>]"))} Inspect Markdown rules, scopes and checks`);
     console.log(`  ${pc.bold(pc.yellow("/model [name]"))}       View or switch loaded model`);
     console.log(`  ${pc.bold(pc.yellow("/shell [bash|zsh]"))}   Switch Linux execution shell`);
@@ -741,6 +774,22 @@ export class InteractiveRepl {
       this.resumeSessionId = undefined;
     }
     this.printWelcome();
+    if (this.restoredGoalSession) {
+      try {
+        const attachment = sessionGoalAttachment(this.config, this.restoredGoalSession);
+        if (attachment.message) console.log(pc.yellow(formatDiagnosticForOutput(attachment.message)));
+        if (attachment.continueId && !this.config.readOnly && this.agent.getApprovalMode() !== "read-only") {
+          this.operationAbort = new AbortController();
+          const onSignal = () => this.operationAbort?.abort();
+          process.on("SIGINT", onSignal);
+          try {
+            const result = await executeGoalCommand(`resume ${attachment.continueId}`, this.config, this.operationAbort.signal, undefined, { sessionId: this.currentSessionId });
+            console.log(formatDiagnosticForOutput(result.output));
+          } finally { process.off("SIGINT", onSignal); this.operationAbort = undefined; }
+        }
+      } catch (error) { console.log(pc.yellow(formatDiagnosticForOutput(error))); }
+      this.restoredGoalSession = undefined;
+    }
     const startupWarning = await this.agent.probeStartupEndpoint();
     if (startupWarning) {
       console.log(pc.yellow(`⚠️  ${startupWarning}\n`));
@@ -1507,8 +1556,11 @@ export class InteractiveRepl {
             }
             continue;
           } else if (cmd === "init") {
-            const file = scaffoldProjectRules(this.config.workspace);
-            console.log(pc.green(`✔ Project instructions file ready at: ${file}\n`));
+            const result = executeInitCommand(arg, {
+              workspace: this.config.workspace, trusted: isWorkspaceTrusted(this.config.workspace),
+              readOnly: Boolean(this.config.readOnly) || this.agent.getApprovalMode() === "read-only",
+            });
+            console.log(`${result.success ? result.output : pc.red(result.output)}\n`);
             continue;
           } else if (cmd === "skills") {
             const skills = this.agent.getSkillManager().listSkills();
@@ -1911,7 +1963,7 @@ export class InteractiveRepl {
               const events: Array<{ type: string; message: string }> = [];
               const result = await executeGoalCommand(arg, this.config, this.operationAbort.signal, (event) => {
                 if (events.length < 200) events.push(event);
-              });
+              }, { sessionId: this.currentSessionId });
               for (const event of events) {
                 const color = event.type.startsWith("RESOURCE_") ? pc.dim : pc.cyan;
                 console.log(color(`◆ ${formatDiagnosticForOutput(event.message)}`));
@@ -2183,8 +2235,14 @@ export class InteractiveRepl {
           } else if (cmd === "cd") {
             if (arg) {
               const newPath = path.resolve(this.config.workspace, arg);
-              this.config.workspace = newPath;
-              this.agent.setWorkspace(newPath);
+              if (path.resolve(newPath) !== path.resolve(this.config.workspace)) {
+                this.saveCurrentSession("Snapshot");
+                this.agent.setWorkspace(newPath);
+                this.currentSessionId = this.sessionManager.generateSessionId();
+                this.config.workspace = newPath;
+                this.agent.bindSessionDiff(this.currentSessionId, this.sessionManager.getSessionsDir());
+                this.saveCurrentSession("Workspace changed");
+              }
               console.log(pc.green(`✔ Workspace changed to ${newPath}\n`));
             } else {
               console.log(`Current workspace: ${pc.cyan(this.config.workspace)}\n`);

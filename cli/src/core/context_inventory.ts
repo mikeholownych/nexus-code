@@ -54,6 +54,7 @@ export interface ContextSourceMeasurement {
 
 export interface ContextInventorySnapshot {
   schemaVersion: 1;
+  settledTurns?: number;
   capturedAt: string;
   sessionId?: string;
   taskId?: string;
@@ -246,6 +247,7 @@ export interface ContextSourceItemInput {
 }
 
 export interface ContextInventoryInput {
+  settledTurns?: number;
   capturedAt?: string;
   /** End-to-end time spent collecting and assembling inventory sources. */
   assemblyDurationMs?: number;
@@ -360,6 +362,7 @@ export function buildContextInventory(input: ContextInventoryInput): ContextInve
   return {
     schemaVersion: 1,
     capturedAt,
+    ...(Number.isSafeInteger(input.settledTurns) && input.settledTurns! >= 0 ? { settledTurns: input.settledTurns } : {}),
     ...(input.sessionId ? { sessionId: input.sessionId } : {}),
     ...(input.taskId ? { taskId: input.taskId } : {}),
     ...(input.workspace ? { workspace: input.workspace } : {}),
@@ -474,6 +477,7 @@ export function inventorySourcesFromMessagesBounded(messages: readonly any[], op
 /** Build content-free provenance from durable session fields and an optional archive read. */
 export function buildSessionContextInventory(session: {
   id: string;
+  settledTurns?: number;
   sessionId?: string;
   taskId?: string;
   workspace?: string;
@@ -498,6 +502,7 @@ export function buildSessionContextInventory(session: {
   const tokenAccounting = session.lastTurn?.tokenAccounting;
   return buildContextInventory({
     capturedAt,
+    settledTurns: session.settledTurns,
     durationsMeasured,
     sessionId: session.sessionId ?? session.id,
     taskId: session.taskId ?? session.id,
@@ -584,6 +589,7 @@ export function isContextInventorySnapshot(value: unknown): value is ContextInve
   const trust = ["operator_input_untrusted", "model_generated_unverified", "tool_output_unverified", "persisted_unverified", "system_instruction", "verified_evidence"];
   const workspaceComparisons = ["changed", "unchanged", "no_previous_capture", "previous_capture_unversioned", "unavailable"];
   return snapshot.schemaVersion === 1 &&
+    (snapshot.settledTurns === undefined || (Number.isSafeInteger(snapshot.settledTurns) && snapshot.settledTurns >= 0)) &&
     safeText(snapshot.capturedAt, 80) &&
     (snapshot.sessionId === undefined || safeText(snapshot.sessionId, 200)) &&
     (snapshot.taskId === undefined || safeText(snapshot.taskId, 200)) &&

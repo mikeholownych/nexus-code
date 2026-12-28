@@ -2,7 +2,7 @@
  * OpenAI Responses API: request projection from Nexus history and assembly of streamed/non-streamed responses.
  *
  * Requests are stateless (`store: false`); history is replayed in full. Function calls are taken only from completed
- * output items of a response that reached response.completed. With a reasoning effort configured, encrypted
+ * output items of a response that reached response.completed; only a "completed" status (or that event) completes one. With a reasoning effort configured, encrypted
  * reasoning items are requested and kept as provider_state owned by "openai:<model>", replayed only to that owner.
  */
 import type { ChatMessage, ToolCall } from "../types.js";
@@ -104,9 +104,14 @@ function assemble(output: any[], status: string | undefined, incompleteReason: s
       opaque.push({ type: "reasoning", id: item.id, encrypted_content: item.encrypted_content, summary: item.summary ?? [] });
     }
   }
-  let finish: NativeFinish = toolCalls.length ? "tool_calls" : refused ? "refusal" : "stop";
+  // Queued, in progress, cancelled, unknown and absent statuses are no evidence that the answer is complete.
+  let finish: NativeFinish = "incomplete";
+  // A refusal part decides the outcome for a completed or incomplete response: it beats tool calls, stop and length.
+  if (refused && (status === "completed" || status === "incomplete")) finish = "refusal";
+  else if (status === "completed") finish = toolCalls.length ? "tool_calls" : "stop";
   // A content filter stopping the response is a refusal, not an interrupted stream to retry (PRV-16).
-  if (status === "incomplete") finish = incompleteReason === "max_output_tokens" ? "length" : incompleteReason === "content_filter" ? "refusal" : "incomplete";
+  else if (status === "incomplete" && incompleteReason === "content_filter") finish = "refusal";
+  else if (status === "incomplete" && incompleteReason === "max_output_tokens") finish = "length";
   const message: ChatMessage = {
     role: "assistant",
     content: text || null,
@@ -116,20 +121,77 @@ function assemble(output: any[], status: string | undefined, incompleteReason: s
   return { message, finish, usage, providerRequestId: id, effectiveModel: model, text };
 }
 
+/** A failure report wins over any status; "completed" with incomplete details contradicts itself. */
+function checkTerminal(response: { status?: string; error?: { message?: string; code?: string } | null; incomplete_details?: unknown }, completed: boolean, text: string): void {
+  if (response.status === "failed" || response.error) {
+    throw new ProviderStreamError(`Response failed: ${response.error?.message ?? "unknown error"}`, response.error?.code, text);
+  }
+  if (completed && ((response.status ?? "completed") !== "completed" || response.incomplete_details)) {
+    throw new ProviderStreamError("Responses terminal data is inconsistent: completion reported with an unfinished status or incomplete details", undefined, text, true);
+  }
+}
+
 export function parseResponsesResponse(data: any, owner: string, keepReasoning: boolean): NativeResult {
   if (!data || !Array.isArray(data.output)) throw new ProviderStreamError("Responses payload has no output array", undefined, "", true);
-  if (data.status === "failed") throw new ProviderStreamError(`Response failed: ${data.error?.message ?? "unknown error"}`, data.error?.code, "");
+  checkTerminal(data, data.status === "completed", "");
   return assemble(data.output, data.status, data.incomplete_details?.reason, owner, keepReasoning, usageOf(data.usage), data.id, data.model);
+}
+
+interface RefusalPart { type?: string; refusal?: unknown }
+
+/** The fields of a Responses stream event that can state a refusal. */
+interface RefusalEvent {
+  type?: string;
+  delta?: unknown;
+  refusal?: unknown;
+  part?: RefusalPart;
+  item?: { type?: string; content?: RefusalPart[] };
+  response?: { incomplete_details?: { reason?: string }; output?: Array<RefusalEvent["item"]> };
+}
+
+/** The text of the refusal a stream event carries ("" when it names none), or undefined when it carries no refusal. */
+function refusalOf(ev: RefusalEvent | null | undefined): string | undefined {
+  const inParts = (parts: unknown): string | undefined => {
+    const part = Array.isArray(parts) ? (parts as Array<RefusalPart | null>).find((p) => p?.type === "refusal") : undefined;
+    return part ? String(part.refusal ?? "") : undefined;
+  };
+  switch (ev?.type) {
+    case "response.refusal.delta": return String(ev.delta ?? "");
+    case "response.refusal.done": return String(ev.refusal ?? "");
+    case "response.content_part.done": return inParts([ev.part]);
+    case "response.output_item.done": return ev.item?.type === "message" ? inParts(ev.item.content) : undefined;
+    default: return undefined;
+  }
+}
+
+/** A refusal said by any event of a stream, including a terminal payload that states one. */
+export function responsesRefusal(_name: string | undefined, data: unknown): boolean {
+  const ev = data as RefusalEvent | null;
+  if (refusalOf(ev) !== undefined) return true;
+  if (ev?.type !== "response.completed" && ev?.type !== "response.incomplete") return false;
+  if (ev.response?.incomplete_details?.reason === "content_filter") return true;
+  return Array.isArray(ev.response?.output) && ev.response.output.some((item) => refusalOf({ type: "response.output_item.done", item }) !== undefined);
 }
 
 export function responsesStreamParser(owner: string, keepReasoning: boolean, onToken?: (t: string) => void): StreamParser {
   const done: any[] = [];
   let final: any;
   let text = "";
+  // Refusal text is evidence, never user-facing output: it is buffered apart from `text`, so no token callback,
+  // abort/partial-text path or progress observer ever sees it unredacted. Only the sanitized terminal error carries it.
+  let refused = false;
+  let refusal = "";
   return {
     text: () => text,
     event(_name, ev) {
       if (final) throw new ProviderStreamError("Received stream event after the response terminal event", undefined, text, true);
+      // Deltas accumulate; every other refusal event repeats the whole text, so the longest wins.
+      const said = refusalOf(ev);
+      if (said !== undefined) {
+        refused = true;
+        if (ev.type === "response.refusal.delta") refusal += said;
+        else if (said.length >= refusal.length) refusal = said;
+      }
       switch (ev?.type) {
         case "response.output_text.delta":
           text += ev.delta ?? "";
@@ -139,9 +201,13 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
           if (ev.item) done[ev.output_index ?? done.length] = ev.item;
           return;
         case "response.completed":
-        case "response.incomplete":
-          final = ev.response ?? {};
+        case "response.incomplete": {
+          const completed = ev.type === "response.completed";
+          checkTerminal(ev.response ?? {}, completed, text);
+          // The event is the terminal evidence: a missing or conflicting nested status never upgrades an incomplete one.
+          final = { ...ev.response, status: completed ? "completed" : "incomplete" };
           return;
+        }
         case "response.failed":
           throw new ProviderStreamError(`Response failed: ${ev.response?.error?.message ?? "unknown error"}`, ev.response?.error?.code, text);
         case "error":
@@ -151,9 +217,14 @@ export function responsesStreamParser(owner: string, keepReasoning: boolean, onT
       }
     },
     result() {
-      if (!final) return { message: { role: "assistant", content: text || null }, finish: "incomplete", text };
-      const output = Array.isArray(final.output) && final.output.length ? final.output : done.filter(Boolean);
-      return assemble(output, final.status, final.incomplete_details?.reason, owner, keepReasoning, usageOf(final.usage), final.id, final.model);
+      const base: NativeResult = final
+        ? assemble(Array.isArray(final.output) && final.output.length ? final.output : done.filter(Boolean), final.status, final.incomplete_details?.reason, owner, keepReasoning, usageOf(final.usage), final.id, final.model)
+        : { message: { role: "assistant", content: text || null }, finish: "incomplete", text };
+      // Refusal seen while streaming wins over whatever the terminal payload says (tool calls, length, stop): no tool
+      // call, retry or completed receipt may come from a refused response.
+      if (!refused) return base;
+      const said = refusal || (base.finish === "refusal" ? base.text : "");
+      return { ...base, message: { role: "assistant", content: said || null, refusal: said || undefined }, finish: "refusal", text: said };
     },
   };
 }

@@ -3,6 +3,7 @@ import { firstChatModel } from "./model_catalog.js";
 import { parseOperatorAnswers } from "./core/needs_input.js";
 import { forkStartError, forkStartNotice, startFork } from "./core/fork_start.js";
 import type { StartupSessionOptions } from "./core/startup_gc.js";
+import { latestWorkspaceSessionId } from "./session.js";
 import { Command } from "commander";
 import * as path from "node:path";
 import * as fs from "node:fs";
@@ -297,7 +298,7 @@ async function startRepl(options: any): Promise<void> {
     exitAfterFlush(2);
     return;
   }
-  await runStartupGc(options);
+  await runStartupGc({ ...options, workspace: config.workspace });
   // A resumed or forked start takes the model from the session record (or detects it after the resumed wait): no request now.
   if (!config.provider && config.model === "local-model" && !options.resume && options.forkSession === undefined) {
     try {
@@ -315,6 +316,7 @@ async function startRepl(options: any): Promise<void> {
   if (config.provider || config.plannerProvider || config.coderProvider) console.error(pc.dim(describeTarget(config)));
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
+  if (options.continue) resumeId = latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__";
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {
@@ -364,7 +366,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    await runStartupGc(options);
+    await runStartupGc({ ...options, workspace: buildConfig(options).workspace });
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -380,7 +382,7 @@ async function runDefault(options: any): Promise<void> {
       exitAfterFlush(2);
       return;
     }
-    await runStartupGc(options);
+    await runStartupGc({ ...options, workspace: buildConfig(options).workspace });
     spawnTui(tuiBin, sidecarScript);
     return;
   }
@@ -409,6 +411,7 @@ function commandOptions(cmd: Command): Record<string, any> {
       }
     }
   }
+  if (options.continue && options.resume !== undefined) throw new Error("--continue and --resume are mutually exclusive");
   if (options.continue) options.resume ??= true;
   return options;
 }
@@ -461,6 +464,7 @@ program
   .option("--context-limit <tokens>", "Context window limit in tokens; below the provider's advertised capacity it is kept, above it the advertised capacity applies (default: advertised capacity, else 65536)")
   .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
   .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
+  .option("--stage <stage>", "Workflow stage for Markdown rules: dev, test or release (default: dev)")
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
   .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")
   .option("--sandbox-network", "With --sandbox: let sandboxed commands and the sandboxed native worker use the network (off by default; also NEXUS_SANDBOX_NETWORK=1 in the operator environment)")
@@ -507,6 +511,7 @@ program
   .option("--context-limit <tokens>", "Context window limit in tokens; below the provider's advertised capacity it is kept, above it the advertised capacity applies (default: advertised capacity, else 65536)")
   .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
   .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
+  .option("--stage <stage>", "Workflow stage for Markdown rules: dev, test or release (default: dev)")
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
   .option("--read-only", "Reject all mutating tool executions and commands")
   .option("--sandbox [mode]", "Isolate command execution (auto|bwrap|docker|seatbelt|none or [engine]:workspace|:read-only|:network; default: bwrap on Linux, seatbelt on macOS)")
@@ -562,6 +567,7 @@ program
   .option("--context-limit <tokens>", "Context window limit in tokens; below the provider's advertised capacity it is kept, above it the advertised capacity applies (default: advertised capacity, else 65536)")
   .option("--rules-max-bytes <bytes>", "Maximum rendered Markdown rules bytes (1-262144; default 32768)")
   .option("--rules-max-tokens <tokens>", "Maximum estimated Markdown rules tokens (1-32768; default 4096)")
+  .option("--stage <stage>", "Workflow stage for Markdown rules: dev, test or release (default: dev)")
   .option("--dry-run", "Simulate file modifications without writing changes to disk")
   .option("--read-only", "Reject all mutating tool executions and commands")
   .option("-y, --yes", "Run non-interactively without approval prompts (forces auto mode)")
@@ -640,6 +646,7 @@ program
     // The event sink writes through the real stdout.write, captured before runTask intercepts stdout for machine output.
     const realStdoutWrite = process.stdout.write.bind(process.stdout);
     const emitEvent = isStream ? streamEventSink((chunk) => realStdoutWrite(chunk)) : undefined;
+    const live = emitEvent ? streamObserver(emitEvent) : undefined;
     const isJson = outputFormat !== "text";
 
     // Auto-detect loaded model if model is 'local-model' (not on a resume: the task record supplies it, or the first
@@ -727,7 +734,7 @@ program
       emitEvent?.("start", { model: config.model, ...(config.provider ? { provider: config.provider } : {}) });
       const result = await app.runTask(prompt, {
         json: isJson,
-        ...(emitEvent ? { observer: streamObserver(emitEvent) } : {}),
+        ...(live ? { observer: live } : {}),
         resumeTaskId,
         ...(answers?.decisions.size ? { answers: answers.decisions } : {}),
         ...(answers?.replies.size ? { replies: answers.replies } : {}),
@@ -740,15 +747,21 @@ program
         emitEvent("result", { ...runJsonResult(result, cloud) });
       } else if (isJson) {
         console.log(JSON.stringify(runJsonResult(result, cloud), null, 2));
-      } else if (cloud.requests) {
-        console.error(pc.dim(UsageLedger.global().summary()!));
+      } else {
+        // `error` is what a thrown failure left behind; no turn output reports it, so plain text would exit silently.
+        if (result.error) console.error(pc.red(`Task failed: ${formatDiagnosticForOutput(result.error)}`));
+        if (cloud.requests) console.error(pc.dim(UsageLedger.global().summary()!));
       }
 
       app.shutdown();
       exitAfterFlush(result.exitCode);
-    } catch (err: any) {
+    } catch (err) {
       if (emitEvent) {
-        emitEvent("error", { taskId: app.getTaskId(), message: redactDiagnosticForOutput(String(err?.message ?? err)) });
+        emitEvent("error", {
+          taskId: app.getTaskId(),
+          message: redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)),
+          ...(live?.incomplete() ? { partial: true } : {}),
+        });
       } else if (isJson) {
         console.log(JSON.stringify({
           schema_version: RUN_RESULT_SCHEMA_VERSION,
@@ -762,12 +775,12 @@ program
           validationReceipts: [],
           tokenStats: { prompt: 0, completion: 0, total: 0 },
           durationMs: 0,
-          error: redactDiagnosticForOutput(String(err?.message ?? err)),
+          error: redactDiagnosticForOutput(err instanceof Error ? err.message : String(err)),
         }, null, 2));
       } else {
         console.error(pc.red(`\nTask failed: ${formatDiagnosticForOutput(err)}`));
       }
-      const exitCode = runExitCode((err instanceof TaskStateNotFoundError || err?.name === "TaskStateNotFoundError") ? "task_not_found" : "failed");
+      const exitCode = runExitCode((err instanceof Error && (err instanceof TaskStateNotFoundError || err.name === "TaskStateNotFoundError")) ? "task_not_found" : "failed");
       app.shutdown();
       exitAfterFlush(exitCode);
     }
@@ -788,6 +801,10 @@ program
   .option("--timeout-secs <n>", "Deadline of each verifier run, and of each side's type-checks, in seconds (default: NEXUS_VERIFIER_TIMEOUT_SECS, else 300)")
   .option("--sandbox [engine]", "Confine every process verify starts on repository code: auto, bwrap, docker, seatbelt, none, or [engine]:workspace|:read-only|:network (default: auto)")
   .option("--sandbox-network", "Let sandboxed verification processes use the network (off by default; incompatible with --sandbox none)")
+  .option("--ci", "Also run the rest of the interactive gate without a prompt or a model: the checks project rules require, and any mandatory review")
+  .option("--stage <stage>", "With --ci: the rule stage to certify, test or release (default: test)")
+  .option("--approve-rule-checks", "With --ci: approve the commands project rules require (--yes also does)")
+  .option("--require-review", "With --ci: block unless this machine holds an authenticated accepted review of exactly this change")
   .option("--receipt <file>", "Also write the result document (the receipt) to this file")
   .option("-j, --json", "Print the result as one JSON document on stdout (see the manual: nexus verify)")
   .action(async (_options: any, cmd: Command) => {
@@ -807,6 +824,8 @@ program
     if (options.verifier !== undefined && !String(options.verifier).trim()) return fail("usage", "--verifier needs a command");
     if (options.approveVerifier !== undefined && !/^[0-9a-fA-F]{64}$/.test(String(options.approveVerifier).trim())) return fail("usage", "--approve-verifier needs the 64-character sha256 digest printed when approval is needed");
     if (options.verifier !== undefined && (options.yes || options.approveVerifier !== undefined)) return fail("usage", "--verifier is your own command and needs no approval: do not combine it with --yes or --approve-verifier");
+    if (!options.ci && (options.stage !== undefined || options.approveRuleChecks || options.requireReview)) return fail("usage", "--stage, --approve-rule-checks and --require-review need --ci");
+    if (options.stage !== undefined && options.stage !== "test" && options.stage !== "release") return fail("usage", "--stage must be test or release");
     // Verification executes repository code, so confinement is the default. `none` is an explicit opt-out.
     let sandbox: VerifySandboxRequest | undefined;
     let sandboxProfile: ":workspace" | ":read-only" | ":network" | undefined;
@@ -835,7 +854,7 @@ program
     }
     if (options.sandboxNetwork && sandbox?.engine === "none") return fail("usage", "--sandbox-network cannot be used with --sandbox none");
     // GV-1: verify builds no session configuration, so managed policy meets its flags here; a refusal names its source.
-    const policyRefusal = verifyFlagRefusal(managedPolicy(), { yes: Boolean(options.yes), sandboxNone: sandbox?.engine === "none", sandboxNetwork: Boolean(options.sandboxNetwork) });
+    const policyRefusal = verifyFlagRefusal(managedPolicy(), { yes: Boolean(options.yes), approveRuleChecks: Boolean(options.approveRuleChecks), sandboxNone: sandbox?.engine === "none", sandboxNetwork: Boolean(options.sandboxNetwork) });
     if (policyRefusal) return fail("usage", policyRefusal);
 
     // The first signal stops verification once the running verifier process ends; a second one exits at once.
@@ -858,6 +877,7 @@ program
           approvedVerificationEdits: options.approveVerificationEdit ?? [],
           timeoutSecs,
           sandbox,
+          ...(options.ci ? { ci: { stage: options.stage === "release" ? "release" as const : "test" as const, approveRuleChecks: Boolean(options.yes || options.approveRuleChecks), requireReview: Boolean(options.requireReview) } } : {}),
           signal: abort.signal,
           onProgress: isJson ? undefined : (message) => console.error(pc.dim(message)),
         },
@@ -1370,9 +1390,19 @@ program
   .option("--list", "List trusted workspaces")
   .action(async (target: string | undefined, options: any) => {
     const { listTrustedWorkspaces, setWorkspaceTrusted } = await import("./workspace_trust.js");
+    // A list that cannot be read or written is the operator's to fix: the reason, not a stack trace.
+    const attempt = <T>(action: () => T): T | undefined => {
+      try {
+        return action();
+      } catch (error) {
+        console.error(pc.red(`Error: ${formatDiagnosticForOutput(error)}`));
+        process.exitCode = 1;
+        return undefined;
+      }
+    };
     if (options.list) {
-      const list = listTrustedWorkspaces();
-      console.log(list.length ? list.join("\n") : "No trusted workspaces.");
+      const list = attempt(listTrustedWorkspaces);
+      if (list) console.log(list.length ? list.join("\n") : "No trusted workspaces.");
       return;
     }
     const ws = path.resolve(target ?? process.cwd());
@@ -1381,7 +1411,8 @@ program
       process.exitCode = 1;
       return;
     }
-    const real = setWorkspaceTrusted(ws, !options.remove);
+    const real = attempt(() => setWorkspaceTrusted(ws, !options.remove));
+    if (real === undefined) return;
     console.log(options.remove ? `No longer trusted: ${real}` : `Trusted: ${real}\nIts .mcp.json servers and plugins will be loaded (they run code from this workspace). Undo with \`nexus trust --remove\`.`);
   });
 

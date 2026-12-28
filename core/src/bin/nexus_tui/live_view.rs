@@ -136,7 +136,19 @@ impl LivePresentation {
                 }
                 return (true, None);
             } else {
-                let action = self.inspector.handle_key(key, width, file_count);
+                let action = self.inspector.handle_key_with_children(
+                    key,
+                    width,
+                    file_count,
+                    state.children.len(),
+                );
+                if let Some(InspectorAction::OpenChild(index)) = action {
+                    if let Some(child) = state.children.get(index) {
+                        let key = child.key.clone();
+                        return (true, state.open_inspector_child(&key));
+                    }
+                    return (true, None);
+                }
                 if let Some(InspectorAction::JumpToDiff(file_index)) = action {
                     if let Some(snapshot) = &state.session_files {
                         let path = snapshot.files[file_index].path.clone();
@@ -659,7 +671,16 @@ fn render_live_inner(
             })
             .collect();
         let posture = format_posture_summary(state);
+        let connected = matches!(state.link, crate::live_state::Link::Ready);
         let data = InspectorData {
+            settled_turns: state.session.settled_turns,
+            children: &state.children,
+            goal: state.goal.as_ref(),
+            // After a restart the retained goal belongs to the previous process until the first session snapshot.
+            goal_stale: state.connecting() || !matches!(state.link, crate::live_state::Link::Ready),
+            // Unlike a goal, these describe only the live connection: a detached one shows nothing.
+            rules: connected.then_some(state.rules.as_ref()).flatten(),
+            memory: connected.then_some(state.memory.as_ref()).flatten(),
             plan: &plan,
             files: &files,
             gate: &state.gate,
@@ -906,6 +927,9 @@ fn render_checkpoint_choice(
     frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
     usize::from(inner.height)
 }
+
+/// Open requests and comments shown in the fixed heading of a session review.
+const MAX_FEEDBACK_ROWS: usize = 3;
 
 /// The complete diff of one operation (or the cumulative workspace diff), with hunk and file/edit navigation,
 /// vertical and horizontal scrolling and a wrap toggle. Returns the body rows, the largest useful `top` and the
@@ -1254,20 +1278,32 @@ fn render_review(
                         inner_width,
                     ));
                 }
-                for item in &session.hunk.feedback {
-                    if item["state"] == "open" || item["kind"] == "comment" {
-                        let msg = format!(
-                            "{} hunk {} {} {}",
-                            item["path"].as_str().unwrap_or(""),
-                            item["index"].as_u64().unwrap_or(0) + 1,
-                            item["kind"].as_str().unwrap_or(""),
-                            item["message"].as_str().unwrap_or("")
-                        );
-                        head.extend(wrap_line(
-                            Line::from(Span::styled(diff_view::safe_text(&msg), muted)),
-                            inner_width,
-                        ));
-                    }
+                // One row each and a few at most: the heading does not scroll, and the diff needs the space.
+                let shown: Vec<_> = session
+                    .hunk
+                    .feedback
+                    .iter()
+                    .filter(|item| item["state"] == "open" || item["kind"] == "comment")
+                    .collect();
+                let earlier = shown.len().saturating_sub(MAX_FEEDBACK_ROWS);
+                if earlier > 0 {
+                    head.push(Line::from(Span::styled(
+                        format!("{earlier} earlier · full text: /diff --json"),
+                        muted,
+                    )));
+                }
+                for item in &shown[earlier..] {
+                    let msg = format!(
+                        "{} hunk {} {} {}",
+                        item["path"].as_str().unwrap_or(""),
+                        item["index"].as_u64().unwrap_or(0) + 1,
+                        item["kind"].as_str().unwrap_or(""),
+                        item["message"].as_str().unwrap_or("")
+                    );
+                    head.push(Line::from(Span::styled(
+                        crate::cards::truncate_label(&diff_view::safe_text(&msg), inner_width),
+                        muted,
+                    )));
                 }
                 if let Some((tone, msg)) = &session.banner {
                     let tone_color = match tone {
@@ -2519,7 +2555,7 @@ fn duration(ms: u64) -> String {
     }
 }
 
-/// Draws a tool call's full record; returns the rows available to it and the largest useful scroll.
+/// Draws one delegate's live history and, once it has settled, its recorded report; returns the rows available to it and the largest useful scroll.
 fn render_child_detail(
     frame: &mut Frame,
     area: Rect,
@@ -2548,7 +2584,7 @@ fn render_child_detail(
             format!(
                 "Delegate · {} · {}",
                 diff_view::safe_text(&detail.subject),
-                diff_view::safe_text(decision("status"))
+                diff_view::safe_text(cards::delegate_state(decision("status")).2)
             ),
             Style::default().add_modifier(Modifier::BOLD),
         ),
@@ -2561,10 +2597,20 @@ fn render_child_detail(
             muted,
         ),
         Line::styled(
-            if child.lost {
-                "History gap · earlier events omitted"
+            if let Some(input) = &child.steer_input {
+                format!("Steer: {input}▏ · Enter sends · Esc closes")
             } else {
-                "Live delegate history"
+                let steer = if child.child_id.is_some() {
+                    "s to steer · "
+                } else {
+                    ""
+                };
+                let history = if child.lost {
+                    "History gap"
+                } else {
+                    "live delegate history"
+                };
+                format!("{steer}{history}")
             },
             muted,
         ),
@@ -2597,6 +2643,23 @@ fn render_child_detail(
                 diff_view::safe_text(&event.text)
             )));
         }
+    }
+    if let Loaded::Ready(record) = &detail.record {
+        lines.push(Line::default());
+        lines.push(Line::styled(
+            match record.status.as_str() {
+                "cancelled" | "deadline" => "Cancellation reason",
+                "failed" | "invalid" => "Failure reason",
+                _ => "Report",
+            },
+            Style::default().add_modifier(Modifier::BOLD),
+        ));
+        lines.extend(
+            record
+                .output
+                .lines()
+                .map(|row| Line::raw(diff_view::safe_text(row))),
+        );
     }
     scroll_body(frame, body, lines, detail.scroll)
 }
@@ -3109,6 +3172,14 @@ fn render_frontier_header(
         .filter(|(_, limit)| *limit > 0)
         .map(|(used, limit)| format!("{} / {}", compact_tokens(used), compact_tokens(limit)));
     let pill = "[Inspector ^B]";
+    let bypassed = s.posture.as_ref().is_some_and(|p| {
+        p.approvals_bypassed || p.sandbox_mode.as_deref() == Some("dangerously_bypassed")
+    });
+    let badge = "DANGEROUS BYPASS";
+    // The warning matters more than the token count: where both do not fit, the count goes.
+    let tokens = tokens.filter(|t| {
+        !bypassed || usize::from(area.width) > badge.width() + t.width() + pill.width() + 6
+    });
     let right_text = match &tokens {
         Some(t) => format!("{t}  {pill}"),
         None => pill.to_string(),
@@ -3134,13 +3205,20 @@ fn render_frontier_header(
     } else {
         "nexus".to_string()
     };
+    let left_label =
+        if !inspector_visible && state.goal.as_ref().is_some_and(|g| g.pause_line.is_some()) {
+            format!("{left_label} · Goal paused · /goal")
+        } else if !inspector_visible
+            && matches!(state.link, crate::live_state::Link::Ready)
+            && state.rules.as_ref().is_some_and(|r| r.needs_attention())
+        {
+            format!("{left_label} · Rules ! · /rules")
+        } else {
+            left_label
+        };
     let left_room = usize::from(cols[0].width.saturating_sub(3));
-    let bypassed = s.posture.as_ref().is_some_and(|p| {
-        p.approvals_bypassed || p.sandbox_mode.as_deref() == Some("dangerously_bypassed")
-    });
     let mut left_spans = vec![Span::raw("  ")];
     let label_room = if bypassed {
-        let badge = "DANGEROUS BYPASS";
         left_spans.push(Span::styled(
             badge,
             Style::default()
@@ -3992,6 +4070,14 @@ fn quiet_block(
     out
 }
 
+/// Shown under transcript output that the sidecar cut at its limit.
+fn output_limit_notice() -> Line<'static> {
+    Line::from(Span::styled(
+        "  Output limit reached; inspect the workspace for the rest.",
+        Style::default().fg(theme::MUTED),
+    ))
+}
+
 /// Lines for one transcript entry. Entries that open with a blank separator drop it when they come first.
 fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
     let white = Style::default().fg(Color::Reset);
@@ -4038,14 +4124,18 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             success: true,
             text,
             diff: true,
+            truncated,
         } => {
-            if let Some(lines) = diff_view::workspace_lines(
+            if let Some(mut lines) = diff_view::workspace_lines(
                 text,
                 ctx.pal,
                 width,
                 ctx.selected.then_some(highlight),
                 ctx.review_hint,
             ) {
+                if *truncated {
+                    lines.push(output_limit_notice());
+                }
                 return lines;
             }
             lines.extend(text.split('\n').map(|row| {
@@ -4054,6 +4144,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                     line_style(diff_row_kind(row)),
                 ))
             }));
+            if *truncated {
+                lines.push(output_limit_notice());
+            }
         }
         Entry::User(text) => {
             lines.push(Line::default());
@@ -4420,6 +4513,7 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
             success,
             text,
             diff,
+            truncated,
         } => {
             let base = if *success {
                 white
@@ -4434,6 +4528,9 @@ fn entry_lines<'a>(entry: &'a Entry, ctx: &EntryContext<'_>) -> Vec<Line<'a>> {
                 };
                 Line::from(Span::styled(format!("  {}", expand_tabs(row)), style))
             }));
+            if *truncated {
+                lines.push(output_limit_notice());
+            }
         }
         Entry::Info(text) | Entry::Status { text, .. } => lines.push(Line::from(Span::styled(
             format!("  · {}", one_line(text)),
@@ -4740,6 +4837,66 @@ mod tests {
     fn feed(state: &mut LiveState, lines: &[&str]) {
         for line in lines {
             state.apply(parse_event(line).unwrap());
+        }
+    }
+
+    #[test]
+    fn rules_and_memory_show_only_for_the_live_connection() {
+        let mut state = LiveState::new();
+        let slot = serde_json::json!({"used_tokens":1,"limit_tokens":2000,"omitted":0});
+        let session = serde_json::json!({
+            "v":1, "type":"session.state", "workspace":"/w", "workspace_name":"w", "model":"m", "mode":"auto",
+            "git":null, "busy":false, "session":"session-fixture",
+            "rules":{"session":"session-fixture","sequence":1,"generation":"g","stage":"dev","active":3,
+                "estimated_tokens":920,"warnings":1,"omitted":0,"budget":"ok"},
+            "memory":{"session_id":"session-fixture","revision":1,"estimated":true,"prefix":slot,"recall":slot,
+                "working":slot,"subagent":null,"total_tokens":3,"limit_tokens":6000,"total_bytes":3,"warnings":0}
+        })
+        .to_string();
+        feed(
+            &mut state,
+            &[
+                r#"{"v":1,"type":"hello","protocol":1,"version":"x","workspace":"/w","session":"s","commands":[],"capabilities":["memory_v1","rules.summary"]}"#,
+                r#"{"v":1,"type":"initialized","id":"tui-goal-initialize","protocol":1,"capabilities":["memory_v1","rules.summary"],"experimental":[]}"#,
+                &session,
+            ],
+        );
+        let header = "Rules ! · /rules";
+        let mut closed_ui = LivePresentation::default();
+        let mut open_ui = LivePresentation::default();
+        open_ui.on_key(
+            &mut state,
+            140,
+            KeyEvent::new(KeyCode::Char('b'), KeyModifiers::CONTROL),
+        );
+        let mut screens = |state: &LiveState| {
+            assert!(!closed_ui.inspector.is_visible(140) && open_ui.inspector.is_visible(140));
+            (
+                draw_with_presentation(state, &mut closed_ui, 140, 40),
+                draw_with_presentation(state, &mut open_ui, 140, 40),
+            )
+        };
+        let (closed, open) = screens(&state);
+        assert!(
+            closed.contains(header) && !closed.contains("Memory ~3"),
+            "{closed}"
+        );
+        assert!(
+            open.contains("Rules 3") && open.contains("Memory ~3/6,000") && !open.contains(header),
+            "{open}"
+        );
+        state.link = Link::Crashed {
+            code: None,
+            reason: "stopped".to_string(),
+            stderr: Vec::new(),
+        };
+        let (closed, open) = screens(&state);
+        assert!(open.contains("Modified Files"), "{open}");
+        for gone in [closed, open] {
+            assert!(
+                !gone.contains(header) && !gone.contains("Rules 3") && !gone.contains("Memory ~3"),
+                "{gone}"
+            );
         }
     }
 
@@ -5065,6 +5222,10 @@ mod tests {
             ("key_unavailable", "Unavailable"),
             ("registry_unreadable", "Unavailable"),
             ("not_a_worktree", "N/A"),
+            ("hunk_feedback_open", "Pending verification"),
+            ("rules_proof_missing", "Pending verification"),
+            ("rules_stale", "Stale receipt"),
+            ("proof_invalid", "Invalid signature"),
         ] {
             let id = request(&mut state);
             let mut invalid = status.clone();
@@ -5372,13 +5533,19 @@ mod tests {
             trusted: true,
             profile: Some("unconfined".into()),
         });
-        let mut terminal = Terminal::new(TestBackend::new(100, 2)).unwrap();
-        terminal
-            .draw(|frame| {
-                render_frontier_header(frame, frame.area(), &state, false, false);
-            })
-            .unwrap();
-        assert!(terminal.backend().to_string().contains("DANGEROUS BYPASS"));
+        state.session.context_tokens = Some(35_842);
+        state.session.context_limit = Some(131_072);
+        for width in [100, 40] {
+            let mut terminal = Terminal::new(TestBackend::new(width, 2)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_frontier_header(frame, frame.area(), &state, false, false);
+                })
+                .unwrap();
+            let shown = terminal.backend().to_string();
+            assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
+            assert!(shown.contains("[Inspector ^B]"), "{shown}");
+        }
         assert!(format_posture_summary(&state).contains("DANGEROUS BYPASS"));
     }
 
@@ -7019,6 +7186,45 @@ mod tests {
     }
 
     #[test]
+    fn clipped_output_shows_one_limit_notice_and_literal_markers_show_none() {
+        let notice = "Output limit reached; inspect the workspace for the rest.";
+        let shown = |text: &str, diff: bool, truncated: bool| {
+            let mut state = ready();
+            state.transcript = vec![Entry::Output {
+                success: true,
+                text: text.into(),
+                diff,
+                truncated,
+            }];
+            let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live(frame, &state);
+                })
+                .unwrap();
+            terminal.backend().to_string().matches(notice).count()
+        };
+        let diff = "diff --git a/x b/x\n@@ -0,0 +1,9 @@\n+one\n+two\n";
+        assert_eq!(shown(diff, true, true), 1, "clipped workspace diff");
+        assert_eq!(
+            shown("external tool text\n", true, true),
+            1,
+            "clipped diff without file headers"
+        );
+        assert_eq!(
+            shown("plain output", false, true),
+            1,
+            "clipped ordinary output"
+        );
+        let literal = "diff --git a/x b/x\n@@ -0,0 +1 @@\n+\u{2026}[truncated 42 chars]";
+        assert_eq!(
+            shown(literal, true, false),
+            0,
+            "a literal marker is not a cut"
+        );
+    }
+
+    #[test]
     fn commands_replies_and_info_render_in_the_transcript() {
         let mut state = ready();
         state.transcript = vec![
@@ -7027,11 +7233,13 @@ mod tests {
                 success: true,
                 text: "diff --git a/x b/x\n@@ -1 +1 @@\n-old\n+new".into(),
                 diff: true,
+                truncated: false,
             },
             Entry::Output {
                 success: false,
                 text: "Commit failed: nothing staged".into(),
                 diff: false,
+                truncated: false,
             },
             Entry::Info("Resumed session a.".into()),
         ];
@@ -8898,6 +9106,7 @@ mod diff_tests {
             success: true,
             text: long.clone(),
             diff: true,
+            truncated: false,
         });
         let rows = screen(&draw(&mut state, 60, 16));
         let added = rows
@@ -10037,6 +10246,7 @@ mod surface_tests {
             success: true,
             text: "diff --git a/x b/x\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b".into(),
             diff: true,
+            truncated: false,
         });
         state.last_reviewable = Some(state.transcript.len() - 1);
         assert_eq!(

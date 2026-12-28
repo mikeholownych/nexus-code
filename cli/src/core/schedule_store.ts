@@ -16,8 +16,8 @@ import { randomBytes } from "node:crypto";
 import { ensurePrivateDir } from "./durable_file.js";
 import { acquireFileGuard, releaseFileGuard, type FileGuard } from "./file_guard.js";
 import {
-  assertPrivateDir, integer, JOB_POLICIES, oneOf, parseJobBudgets, readPrivateJson, RunnerStoreError, strictObject, text, timestamp, writePrivateJson,
-  type JobBudgets, type JobPolicy, type JobProvider, type RunnerPaths,
+  assertPrivateDir, integer, SCHEDULE_INSTANCE_ID, JOB_POLICIES, oneOf, parseJobBudgets, readPrivateJson, RunnerStoreError, strictObject, text, timestamp, writePrivateJson,
+  type JobBudgets, type JobPolicy, type JobProvider, type JobRecord, type RunnerPaths,
 } from "./runner_store.js";
 import { ScheduleSpecError, validateTrigger, type ScheduleTrigger } from "./schedule.js";
 
@@ -94,6 +94,8 @@ export interface ScheduleRecord {
   format: "nexus-schedule";
   version: typeof SCHEDULE_FILE_VERSION;
   id: string;
+  /** Durable identity of this record: jobs it makes carry it, so a name removed and added again is another schedule. Absent on records made before it existed. */
+  instanceId?: string;
   createdAt: string;
   enabled: boolean;
   /** Real path of the repository, fixed at creation; it must be listed as trusted by the operator. */
@@ -283,11 +285,12 @@ function parseTrigger(label: string, value: unknown): ScheduleTrigger {
 }
 
 const RECORD_KEYS = ["format", "version", "id", "createdAt", "enabled", "workspace", "trigger", "task", "policy", "verifier", "deliverables", "provider", "budgets", "remainingRuns", "onMissed", "state"];
+const RECORD_OPTIONAL_KEYS = ["instanceId"];
 
 /** A stored schedule, validated in full. Throws `RunnerStoreError` naming the first field that is wrong. */
 export function parseScheduleRecord(value: unknown): ScheduleRecord {
   const label = "schedule";
-  const r = strictObject(label, value, RECORD_KEYS);
+  const r = strictObject(label, value, RECORD_KEYS, RECORD_OPTIONAL_KEYS);
   if (r.format !== "nexus-schedule") throw new RunnerStoreError(`${label}: format must be nexus-schedule.`);
   if ((r.version !== 1 && r.version !== 2 && r.version !== SCHEDULE_FILE_VERSION)) throw new RunnerStoreError(`${label}: unsupported version ${JSON.stringify(r.version)} (this build reads version ${SCHEDULE_FILE_VERSION}).`);
   if (typeof r.enabled !== "boolean") throw new RunnerStoreError(`${label}.enabled must be true or false.`);
@@ -300,6 +303,7 @@ export function parseScheduleRecord(value: unknown): ScheduleRecord {
     format: "nexus-schedule",
     version: SCHEDULE_FILE_VERSION,
     id: text(`${label}.id`, r.id, 40, SCHEDULE_ID),
+    ...(r.instanceId === undefined ? {} : { instanceId: text(`${label}.instanceId`, r.instanceId, 16, SCHEDULE_INSTANCE_ID) }),
     createdAt: timestamp(`${label}.createdAt`, r.createdAt),
     enabled: r.enabled,
     workspace,
@@ -361,6 +365,31 @@ export interface ScheduleReadOptions {
   owner?: number;
 }
 
+/**
+ * What makes jobs siblings: the schedule's id, its workspace and its instance. A removed schedule leaves its jobs behind
+ * under its id, and a schedule added later under that name is another schedule: a record has a durable `instanceId`
+ * and the jobs it makes carry it, so no clock decides. Records and jobs from before instance ids existed share the
+ * unnamed instance, which is the best that can be said of them. Undefined for a job that no schedule made.
+ */
+export function scheduleSiblingKey(job: Pick<JobRecord, "origin" | "workspace">, record: Pick<ScheduleRecord, "instanceId"> | undefined): string | undefined {
+  if (job.origin.kind !== "schedule") return undefined;
+  const recordInstance = record?.instanceId;
+  const instance = job.origin.instanceId;
+  // A job of the record's own instance, or (neither knows an instance) of the one unnamed instance; anything else is earlier.
+  const current = record !== undefined && instance === recordInstance;
+  return `${job.origin.scheduleId}\0${job.workspace}\0${current ? "current" : `earlier:${instance ?? ""}`}`;
+}
+
+/** True when the job was made by this very schedule record rather than by an earlier one of the same name. */
+export const jobBelongsToSchedule = (job: Pick<JobRecord, "origin" | "workspace">, record: ScheduleRecord): boolean =>
+  scheduleSiblingKey(job, record) === `${record.id}\0${record.workspace}\0current`;
+
+/** True when the record on disk is still the very instance `record` was read as (under the schedule lock). */
+export function sameScheduleInstance(paths: SchedulePaths, record: ScheduleRecord): boolean {
+  const now = readSchedule(paths, record.id);
+  return now !== undefined && now.instanceId === record.instanceId && now.createdAt === record.createdAt && now.workspace === record.workspace;
+}
+
 export function readSchedule(paths: SchedulePaths, id: string, options: ScheduleReadOptions = {}): ScheduleRecord | undefined {
   const value = readPrivateJson(paths.record(id), { label: "Schedule", limit: SCHEDULE_JSON_LIMIT, owner: options.owner });
   if (value === undefined) return undefined;
@@ -417,6 +446,11 @@ export function listSchedules(paths: SchedulePaths, options: ScheduleReadOptions
 }
 
 /** A new, unused schedule id for `--name` left out. */
+/** The durable identity a new schedule record is given. */
+export function newScheduleInstanceId(): string {
+  return randomBytes(8).toString("hex");
+}
+
 export function newScheduleId(): string {
   return `sch-${randomBytes(4).toString("hex")}`;
 }

@@ -1,5 +1,7 @@
 # v1.4.2 validation and release gates
 
+**Scope change · owner decision, 26 December 2026** — Nexus Desktop moves out of v1.4.2 to a later release. The [installed scenarios](#installed-scenarios) T01–T08 and the platform cells in [READINESS_DESKTOP.csv](READINESS_DESKTOP.csv) no longer gate v1.4.2.
+
 [READINESS.csv](READINESS.csv) is the initial register. **Every row starts NOT READY.** Proposed Desktop script names describe interfaces to implement. No Desktop runner or artifact exists in this planning slice. Replace roles with named custodians, placeholders with measured commands and exact inputs, and planned paths with real evidence before marking READY. Follow [release process](../RELEASE_PROCESS.md#validation-readiness-before-release-freeze) at kickoff and freeze.
 
 ## Execution rules
@@ -32,6 +34,7 @@ Run [G01–G10](../GOAL_REDESIGN_V1_4_2.md#7-g4--regression-and-qualification-ma
 - GOAL1–2 require isolated scripted runs with exact call counts, failure controls and archive/reload checks on Node 22 and 24.
 - GOAL3 requires dual-entry restart fixtures, signed linked-worktree tests, Rust inspector tests and an installed PTY. Verify historical acceptance separately from current freshness.
 - GOAL4 requires a clean combined rerun, compatible prior records and peers, operator documentation review and an installed CLI/TUI/worker run from the RC. Reconcile DR139–142 evidence per ID. A successful synthetic receipt test cannot qualify the installed gate.
+- Candidate results and remaining qualification work are recorded in [GOAL4](../evidence/v1.4.2/GOAL4/bc0e82e/REPORT.md) and [REL01](../evidence/v1.4.2/REL01/bc0e82e/REPORT.md). These records do not grant promotion authority.
 
 ## Rules qualification
 
@@ -68,8 +71,8 @@ Start with these existing suites under `cli/test/` and add integrated fixtures f
 
 ## Promotion checklist
 
-1. All DSK, GOAL, RULES and all 13 priority rows and every [D ID](DEFECTS.csv) have matching evidence. Qualify user-facing fixes on the installed CLI and Rust worker as well as Desktop where exposed. Test-only fixes need reviewed fixture and scorer evidence. Preserve unavailable historical evidence. A requirement-specific owner exception records residual impact and cannot be counted as a passing run.
-2. For each slice targeting `release/v1.4.2`, obtain independent review and follow [the active maintainer review policy](../../AGENTS.md#second-review-coderabbit). The release branch currently defers CodeRabbit to the landing PR into `main`. Request manual full review there and refresh it after later pushes. Resolve findings including review-body items with written dispositions and reviewed SHA. Check test-matrix (22), test-matrix (24), linux-x86_64 and new Desktop checks against the current merge SHA. Serialize merges per subsystem and wait for fresh target CI. Verify actual checked-out commits when the base changes.
+1. All GOAL, RULES and all 13 priority rows and every [D ID](DEFECTS.csv) have matching evidence. Qualify user-facing fixes on the installed CLI and Rust worker. Test-only fixes need reviewed fixture and scorer evidence. Preserve unavailable historical evidence. A requirement-specific owner exception records residual impact and cannot be counted as a passing run.
+2. For each slice targeting `release/v1.4.2`, obtain independent review and follow [the active maintainer review policy](../../AGENTS.md#second-review-coderabbit). The release branch currently defers CodeRabbit to the landing PR into `main`, except for security-boundary changes: [CONTRIBUTING.md](../../CONTRIBUTING.md#review) requires a CodeRabbit review of their current head before any merge. Automatic CodeRabbit reviews are off for release base branches, but a review the maintainer requests by comment runs there: for a security-boundary slice, post `@coderabbitai full review`, then `@coderabbitai review` after any later push. If no review of the current head can be obtained, the slice waits. Resolve findings including review-body items with written dispositions and reviewed SHA. Check test-matrix (22), test-matrix (24) and linux-x86_64 against the current merge SHA. Serialize merges per subsystem and wait for fresh target CI. Verify actual checked-out commits when the base changes.
 3. Confirm exact candidate provenance, signatures, archive contents, runtime hashes, platform signing reports, SBOM and downstream installs. Record the candidate decision against these artifact digests. Replacement builds invalidate affected evidence. Keep signed credentials off untrusted runners.
 4. Only on owner instruction create the stable version-only change from the accepted RC. Reconcile Desktop manifests with version-only policy before RC freeze. Run `node scripts/check-version-only-diff.mjs <rc-ref> <stable-ref>`. Use a merge-commit PR into main, check current main CI and ancestry before any tag. Never replace an existing tag.
 5. Verify the exact stable artifacts and distinguish draft creation, owner-authorized publication and actual availability. Recheck download/install paths, registry versions and signatures. Follow [post-release documentation](../RELEASE_PROCESS.md#after-the-stable-tag) for LATEST, README, quickstart and CHANGELOG, then run `node scripts/check_doc_versions.mjs`. Do not advertise unsupported host combinations or external qualification.

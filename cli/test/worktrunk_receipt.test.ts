@@ -184,7 +184,7 @@ test("a dirty verification receipt is still bound to the exact HEAD", () => {
     const verified = captureVerificationState(f.dir);
     assert.ok(verified?.dirty);
     assert.ok(reg.verifications?.[0]);
-    assert.equal(hasVerification(reg, "feat/r", { ...verified, head: "0".repeat(40) }, f.home), false,
+    assert.equal(hasVerification(reg, "feat/r", { ...verified, head: "0".repeat(40) }, f.home, f.dir), false,
       "a matching working tree must not authorize a different HEAD");
   } finally { f.cleanup(); }
 });

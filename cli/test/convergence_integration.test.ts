@@ -137,7 +137,7 @@ describe("convergence scheduling with real agent turns", () => {
       counts.set(unit ?? "", count);
       if (unit === "impl" && count === 1) return {
         kind: "tools",
-        calls: [{ name: "edit_file", args: {
+        calls: [{ name: "read_file", args: { path: "math.mjs" } }, { name: "edit_file", args: {
           path: "math.mjs",
           old_content: "export const add = (a, b) => a - b;\n",
           new_content: "export const add = (a, b) => a + b;\n",

@@ -26,7 +26,7 @@
 
 Powered by a native Rust Ratatui terminal UI, sandboxed Rust workspace tools, Git worktree isolation, and universal LLM support (Ollama, vLLM, llama.cpp, LM Studio, Anthropic Claude, OpenAI, Gemini, Bedrock, and MCP).
 
-> **Release status:** the latest stable release is [v1.4.0](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.0). See [`docs/releases/v1.4.0.md`](docs/releases/v1.4.0.md) for qualification evidence and known limits.
+> **Release status:** the latest stable release is [v1.4.1](https://github.com/mikeholownych/nexus-code/releases/tag/v1.4.1). See [`docs/releases/v1.4.1.md`](docs/releases/v1.4.1.md) for qualification evidence and known limits.
 
 <details>
 <summary><strong>Table of Contents</strong></summary>
@@ -75,7 +75,7 @@ Nexus makes three commitments for supported workflows:
 | Mid-operation / mid-stream `SIGKILL` | Durable state recovery with zero silent side-effect replay; uncertain in-flight actions reconcile before resuming | [`docs/RUNNER.md`](docs/RUNNER.md) |
 | Unverified merge attempt | Blocked unless a passing HMAC-SHA256 verification receipt matches the exact Git tree; the signature resists sandboxed sessions only (`nexus worktree merge`) | [`docs/WORKTREES.md`](docs/WORKTREES.md) |
 | Fault-injection suite (T4) | 45/45 exact-artifact pass (9 fault classes × 5 runs), 0 false `VERIFIED` claims | [`docs/releases/v1.3.1.md`](docs/releases/v1.3.1.md) |
-| Untrusted command / egress | Opt-in `bwrap` / Docker sandbox (no network by default) + files-only worker + `--read-only` egress & mutation denial | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
+| Untrusted command / egress | `bwrap` sandbox on Linux and Seatbelt on macOS by default, Docker on request (no network by default) + files-only worker + `--read-only` egress & mutation denial | [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) |
 
 ---
 
@@ -90,7 +90,13 @@ On Linux x86-64 (glibc 2.35+ and Node.js 22+):
 curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | sh
 ```
 
-Use the release installer for v1.4.0. The npm registry still serves an earlier release.
+Use the release installer, not npm: the npm registry still serves an earlier release.
+
+Linux also needs [Bubblewrap](https://github.com/containers/bubblewrap), the default sandbox Nexus runs commands in. Without it a session does not start, unless you choose Docker with `--sandbox docker` or run commands unconfined with `--sandbox none` (see [Linux sandbox setup](docs/SANDBOX_PROFILES.md#linux-setup)). The installer offers to install it, and on Ubuntu to load the AppArmor profile it needs. It shows the commands and asks first; both need `sudo`. To install it yourself:
+
+```sh
+sudo apt-get update && sudo apt-get install -y bubblewrap
+```
 
 The release installer verifies SHA-256 checksums, installs the package into `~/.local/lib/nexus`, and creates a symlink at `~/.local/bin/nexus`. Ensure `~/.local/bin` is in your `PATH`:
 
@@ -108,7 +114,7 @@ export PATH="$HOME/.local/bin:$PATH"
 > [!NOTE]
 > To pin a release or install a prerelease, set `NEXUS_VERSION` to a tag from [GitHub Releases](https://github.com/mikeholownych/nexus-code/releases):
 > ```sh
-> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.0 sh
+> curl -fsSL https://raw.githubusercontent.com/mikeholownych/nexus-code/main/install.sh | NEXUS_VERSION=v1.4.1 sh
 > ```
 
 ### 2. Inference Setup
@@ -161,7 +167,7 @@ graph TD
 
     Sidecar <-->|CLI / NDJSON| CoreTools[harness-core\nRust Native Engine]
 
-    subgraph Workspace ["Workspace (opt-in sandbox / worktree)"]
+    subgraph Workspace ["Workspace (sandbox / opt-in worktree)"]
         CoreTools --> Disk[(Project Workspace)]
         CoreTools -.->|--sandbox| Sandbox[Linux bwrap / Docker]
         Sandbox -.-> Disk
@@ -206,7 +212,7 @@ Approval prompts still apply unless you choose `--mode auto` or `--yes`; see the
 Run a verified Nexus task directly in GitHub Actions using [`action/action.yml`](action/action.yml) — the job fails unless the task completes and passes your `authoritative-verifier`:
 
 ```yaml
-- uses: mikeholownych/nexus-code/action@v1.4.0
+- uses: mikeholownych/nexus-code/action@v1.4.1
   with:
     prompt: Fix the failing tests without changing the tests.
     authoritative-verifier: npm test
@@ -224,8 +230,8 @@ See [`examples/`](examples/README.md) for runnable workflows (verified completio
 
 ### Defense-in-Depth Sandboxing
 - **Workspace path jail:** the Rust file tools reject paths outside the workspace, including `..` and symlink escapes.
-- **Opt-in command sandbox:** `--sandbox` runs commands under Bubblewrap (`bwrap`) or Docker. Write-mode `bwrap` masks `$HOME` (`~/.ssh`, `~/.aws`, `~/.config/nexus`), binds only toolchain directories read-only (extend with `NEXUS_SANDBOX_HOME_READONLY`), has no network unless you pass `--sandbox-network` (`--yes` does not enable it) and kills commands with the runner. With `bwrap` the native worker (`harness-core`) itself runs inside the same box, so a bug in it has the same limits as a command (`--sandbox bwrap` refuses to start it outside the box; plain `--sandbox` keeps today's behaviour when `bwrap` is missing). Docker runs a digest-pinned image as your uid with all capabilities dropped, a read-only root and no network by default; on Linux the worker runs inside that container too (its commands then run there with the image's `sh`, and `--sandbox docker` refuses to start it outside one). With a sandboxed worker, file tools use a second, files-only worker that refuses to run commands and has no network even with `--sandbox-network`. Files outside `$HOME` stay readable under the sandbox. Without `--sandbox`, host commands run as your user with your filesystem access; `--read-only` masks `$HOME` when `bwrap` is available.
-- **Scrubbed command environment:** `run_command` does not inherit provider keys, tokens or `config.env` values. Pass a named variable through with `NEXUS_COMMAND_ENV_PASSTHROUGH` (operator only). Without `--sandbox` a command can still read your files and its parent processes' environment.
+- **Command sandbox, on by default:** commands run under Bubblewrap (`bwrap`) on Linux and Seatbelt on macOS; `--sandbox docker` selects Docker. If the engine is missing or unusable, a session refuses to start and says how to fix it; it never falls back to running unconfined. `--sandbox none` turns the sandbox off explicitly. Write-mode `bwrap` masks `$HOME` (`~/.ssh`, `~/.aws`, `~/.config/nexus`), binds only toolchain directories read-only (extend with `NEXUS_SANDBOX_HOME_READONLY`), has no network unless you pass `--sandbox-network` (`--yes` does not enable it) and kills commands with the runner. With `bwrap` the native worker (`harness-core`) itself runs inside the same box, so a bug in it has the same limits as a command (Nexus refuses to start it outside the box). Docker runs a digest-pinned image as your uid with all capabilities dropped, a read-only root and no network by default; on Linux the worker runs inside that container too (its commands then run there with the image's `sh`, and `--sandbox docker` refuses to start it outside one). With a sandboxed worker, file tools use a second, files-only worker that refuses to run commands and has no network even with `--sandbox-network`. Files outside `$HOME` stay readable under the sandbox. With `--sandbox none`, host commands run as your user with your filesystem access; `--read-only` masks `$HOME` when `bwrap` is available.
+- **Scrubbed command environment:** `run_command` does not inherit provider keys, tokens or `config.env` values. Pass a named variable through with `NEXUS_COMMAND_ENV_PASSTHROUGH` (operator only). With `--sandbox none` a command can still read your files and its parent processes' environment.
 - **Egress approval:** the network tools (`fetch_web`, `search_web`, `browser_*`) ask on first use of each origin, except under `--yes`. Shell commands are not covered; the sandbox's network setting is what limits them.
 
 [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) lists each guarantee and its limits.

@@ -12,7 +12,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
-import { PassThrough } from "node:stream";
+import { PassThrough, Writable } from "node:stream";
 import { SidecarClient, SidecarClientError, spawnSidecar, type SidecarChild, type SidecarExit } from "../src/lib.js";
 import { hasDiscardedLine } from "../src/sidecar_client.js";
 import type { SidecarEvent } from "../src/protocol.js";
@@ -123,6 +123,33 @@ test("prompt resolves on its own turn.result, ignores another id, and writes one
   await tick();
   await fake.say(turnResult("lib-2"));
   assert.equal((await second).turn_id, "lib-2");
+});
+
+test("a synchronous protocol failure wins over a terminal result delivered by the prompt write", async () => {
+  const stdout = new PassThrough();
+  const stderr = new PassThrough();
+  const process_ = new EventEmitter();
+  let written = "";
+  const child = {
+    pid: 4242,
+    stdin: new Writable({
+      write(chunk, _encoding, callback) {
+        written += chunk.toString();
+        const command = JSON.parse(chunk.toString());
+        if (command.type === "prompt.submit") {
+          stdout.write(`not json\n${JSON.stringify({ v: 1, ...turnResult(command.id) })}\n`);
+        }
+        callback();
+      },
+    }),
+    stdout,
+    stderr,
+    kill: () => true,
+    once: (event: string, listener: (...args: any[]) => void) => process_.once(event, listener),
+  } as unknown as SidecarChild;
+  const client = new SidecarClient(child);
+  await assert.rejects(client.prompt("one"), isClientError("PROTOCOL_ERROR"));
+  assert.ok(written.split("\n").filter(Boolean).map((line) => JSON.parse(line).type).includes("prompt.submit"));
 });
 
 test("an error event with the prompt's id rejects it with the sidecar's code", async () => {

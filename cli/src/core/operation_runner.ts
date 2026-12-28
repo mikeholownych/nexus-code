@@ -1,3 +1,4 @@
+import { isGoalOperation } from "./goal_operation_identity.js";
 import { flushChildFindings } from "./child_memory.js";
 import { debuggerInputs } from "./specialist_inputs.js";
 import type { DelegateResult } from "./delegation_preflight.js";
@@ -758,6 +759,18 @@ export class OperationRunner {
           return this.state;
         }
         const requiredUnits = new Set(this.state.units.filter((unit) => !unit.dropped && unit.required !== false).map((unit) => unit.id));
+        const finalFailure = await this.git?.verifyFinalChecks(this.state.integrations ?? [], requiredUnits, signal);
+        if (signal?.aborted) return this.stopForAbort();
+        if (finalFailure) {
+          const { reason, unitId, checks, binding } = finalFailure;
+          if (unitId && binding) {
+            this.scheduler.emit("INTEGRATION_REJECTED", `The integrated tree was not accepted: ${reason.split("\n")[0]}`, {
+              unitId, detail: { unitId, conflictWith: [], checks, verificationBinding: binding },
+            });
+          }
+          this.blockOnGit(reason, "Correct the cause, then resume to run the final checks again.");
+          return this.state;
+        }
         const verificationProblem = this.git?.completionVerificationProblem(this.state.integrations ?? [], requiredUnits);
         if (verificationProblem) {
           this.blockOnGit(verificationProblem);
@@ -933,11 +946,12 @@ export class OperationRunner {
     }
     const ctx: UnitRunContext = {
       signal,
-      onDelegateDetail: (kind, text) => {
+      // Left out when nobody follows the units: collecting the details starts a gate inspection after every tool call.
+      ...(this.opts.onDelegate ? { onDelegateDetail: (kind, text) => {
         if (!unit.role) return;
         try { this.opts.onDelegate?.({ unitId: unit.id, profile: unit.role, detail: { kind, text } }); }
         catch { reportOperationDiagnostic(this.opts.onDiagnostic, "scheduler", "event_callback_failed"); }
-      },
+      } } : {}),
       operationId: this.state.id,
       memoryBatch,
       memoryWorkspace: this.opts.workspace ?? this.state.git?.repoRoot,
@@ -1062,7 +1076,7 @@ export class OperationRunner {
             objective: this.state.objective,
             unit,
             repositoryRoot: this.state.git!.repoRoot,
-            candidate: frozenCandidate,
+            candidate: this.git.reviewCandidate(frozenCandidate),
             checkConfiguration: {
               verificationChecks: this.state.git!.verificationChecks ?? [],
               integrationVerifiers: this.state.git!.integrationVerifiers ?? [],
@@ -1596,7 +1610,7 @@ export class OperationRunner {
       candidate.binding.sourceUnitId === unit.id && candidate.binding.candidateRevision === frozenCandidate.candidateRevision);
     if (!record) return this.qualityReviewFailure(unit, "the frozen candidate has no durable quality record");
     const definitions = this.state.git?.verificationChecks ?? [];
-    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? []);
+    const checks = requiredQualityChecks(definitions, record.binding.changedPaths ?? [], unit.id);
     if (!checks.length) return this.qualityReviewFailure(unit, "no mandatory trusted typed verification checks are configured");
 
     for (const required of checks) {
@@ -1679,7 +1693,7 @@ export class OperationRunner {
     let diff: ReturnType<OperationGit["qualityReviewDiff"]>;
     let baseInstructions: ReturnType<typeof materializeQualityBaseInstructions>;
     try {
-      diff = this.git!.qualityReviewDiff(unit.id, frozenCandidate);
+      diff = this.git!.qualityReviewDiff(unit.id, this.git!.reviewCandidate(frozenCandidate));
       baseInstructions = materializeQualityBaseInstructions(this.state.git!.repoRoot, binding);
     } catch (error: any) {
       return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${String(error?.message ?? error)})`);
@@ -2026,7 +2040,7 @@ export class OperationRunner {
     const previouslyUsedInvocationIds = new Set(this.state.qualityChanges
       .filter((candidate) => candidate.binding.changeId !== binding.changeId)
       .flatMap((candidate) => candidate.reviewRuns.map((run) => run.invocationId)));
-    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? []);
+    const requiredChecks = requiredQualityChecks(this.state.git?.verificationChecks ?? [], binding.changedPaths ?? [], unit.id);
     const expectedCheckConfigDigest = qualityCheckConfigurationSha256({
       verificationChecks: this.state.git?.verificationChecks ?? [],
       integrationVerifiers: this.state.git?.integrationVerifiers ?? [],
@@ -2064,7 +2078,20 @@ export class OperationRunner {
 
   /** Merges one completed unit into the operation branch and records the receipt, or returns the blocking decision. */
   private async integrateUnit(unit: WorkUnit, result: Extract<UnitRunResult, { kind: "completed" }>, frozenCandidate: FrozenOperationCandidate, signal?: AbortSignal): Promise<UnitRunResult> {
-    if (frozenCandidate.changedPaths.length > 0 && this.qualityGateRequired()) {
+    let covered: FrozenOperationCandidate | undefined;
+    if (this.qualityGateRequired()) {
+      try {
+        covered = this.git!.reviewCandidate(frozenCandidate);
+      } catch (error: unknown) {
+        return this.qualityReviewFailure(unit, `the frozen review packet could not be materialized (${error instanceof Error ? error.message : String(error)})`);
+      }
+    }
+    if (covered && covered.changedPaths.length > 0) {
+      const record = this.state.qualityChanges.find((change) =>
+        change.binding.sourceUnitId === unit.id && change.binding.candidateRevision === frozenCandidate.candidateRevision);
+      if (record && record.binding.baseRevision !== covered.baseRevision) {
+        return this.qualityReviewFailure(unit, "the recorded quality evidence covers only part of the unit's commits and cannot accept it");
+      }
       const checkFailure = await this.runQualityChecks(unit, frozenCandidate, signal);
       if (checkFailure) return checkFailure;
       const qualityFailure = await this.runQualityReviews(unit, result, frozenCandidate, signal);
@@ -2247,6 +2274,7 @@ export class OperationRunner {
         completedAt: receipt.mergedAt,
         resourceId: unit.assignment?.resourceId ?? "unknown",
         outcome: receipt.outcome,
+        ...(receipt.tests ? { verification: { ...receipt.tests } } : {}),
       };
       this.git?.disposeUnit(unit.id);
       this.scheduler.emit("WORK_COMPLETED", `${unit.id} completed before the restart and is already integrated.`, {
@@ -2287,20 +2315,20 @@ export class OperationRunner {
     for (const entry of this.git?.preservedWorktrees(unitIds) ?? []) {
       this.scheduler.emit(
         "WORKTREE_RETAINED",
-        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.reason === "dirty" ? "uncommitted changes" : "ignored files only"}).`,
+        `${entry.unitId}: kept its isolated worktree at ${entry.worktree} (${entry.detail ?? (entry.reason === "dirty" ? "uncommitted changes" : "ignored files only")}).`,
         { unitId: entry.unitId, detail: { worktree: entry.worktree, reason: entry.reason } },
       );
     }
   }
 
-  private blockOnGit(reason: string): void {
+  private blockOnGit(reason: string, remedy = "Restore the integration branch/worktree, then resume."): void {
     this.scheduler.finish({
       kind: "blocked",
       decisions: [{
         id: "operation#git",
         unitId: "*",
         cause: "INTEGRATION_FAILED",
-        question: `${reason} Restore the integration branch/worktree, then resume.`,
+        question: `${reason} ${remedy}`,
         options: [{ id: "1", label: "resume after fixing the integration state", action: { kind: "keep_waiting" } }],
       }],
     });
@@ -2348,6 +2376,8 @@ export class OperationExistsError extends Error {
 export interface DriveOptions extends Omit<OperationRunnerOptions, "persist"> {
   store: OperationStore;
   signal?: AbortSignal;
+  /** Set by the goal lifecycle driver after goal-specific validation. */
+  goalDriver?: boolean;
   /**
    * How the passed `state` relates to the stored record, decided under the driver lock. Omitted: the
    * caller manages the record itself (library callers that hold an authoritative in-memory state).
@@ -2366,6 +2396,23 @@ export interface DriveOptions extends Omit<OperationRunnerOptions, "persist"> {
 export function currentBootId(): string | undefined {
   try { return fs.readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() || undefined; }
   catch { return undefined; }
+}
+
+/** Runs the entry's preparation. An accepted plan that is refused before its admission stays paused with the reason. */
+function prepareOrHold(state: DurableOperationState, store: OperationStore, prepare?: (state: DurableOperationState) => void): void {
+  try {
+    prepare?.(state);
+    if (state.git?.admissionPending) throw new Error(`The approved plan of ${state.id} was never admitted. Resume it with: /batch resume ${state.id}`);
+  } catch (error) {
+    // Nothing was dispatched. Saying RUNNING here would let a later resume skip the refused checks.
+    if (state.git?.admissionPending) {
+      state.status = "PAUSED";
+      state.pauseReason = `Not started: ${error instanceof Error ? error.message : String(error)}`;
+      state.updatedAt = new Date().toISOString();
+      store.save(state);
+    }
+    throw error;
+  }
 }
 
 /** Persists the stale-driver verdict (pause with its reason and an event) when the recorded driver is not provably alive. */
@@ -2548,12 +2595,18 @@ function verifyPersistedOperationPolicy(
   }
 }
 
+function assertGoalDriver(state: DurableOperationState, goalDriver?: boolean): void {
+  if (!goalDriver && isGoalOperation(state))
+    throw new Error("Goal operations must be resumed through the goal lifecycle");
+}
+
 export async function driveOperation(state: DurableOperationState, opts: DriveOptions): Promise<DurableOperationState> {
-  const { store, signal, entry, prepare, resumeAfterDecision, ...runnerOpts } = opts;
+  const { store, signal, entry, prepare, resumeAfterDecision, goalDriver, ...runnerOpts } = opts;
   const release = store.acquire(state.id);
   try {
     if (entry === "new" && store.has(state.id)) throw new OperationExistsError(state.id);
     if (entry === "existing") state = store.load(state.id);
+    assertGoalDriver(state, goalDriver);
     const reconciled = entry === "existing" ? reconcileExistingDriver(state, store, resumeAfterDecision, runnerOpts) : undefined;
     if (reconciled) return reconciled;
     // Admission is a durability barrier: persist the complete objective and effective policy before `prepare` can
@@ -2564,7 +2617,7 @@ export async function driveOperation(state: DurableOperationState, opts: DriveOp
       const readBack = store.load(state.id);
       verifyPersistedOperationPolicy(state.policy, readBack.policy, state.id);
     }
-    prepare?.(state);
+    prepareOrHold(state, store, prepare);
     if (hasStaleDriverPause(state)) {
       store.save(state);
       return state;

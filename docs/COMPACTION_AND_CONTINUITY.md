@@ -76,6 +76,14 @@ its report, when it shows no progress, when the shared step budget is exhausted,
 Each model response can request at most 16 tool calls; Nexus rejects a larger batch before executing any of it. This
 caps single-response fan-out and works alongside the objective-wide step budget.
 
+### A final answer that leaves edits unchecked
+
+Only `task_completed` runs the verifier. When the model ends a turn that changed the workspace with plain text instead,
+and a verifier exists, Nexus asks it once to call `task_completed` if the task is done, or to repeat its message if it is
+blocked or needs you. The usual approval, verifier and repair steps then apply. If the model answers with text again, the
+turn ends `UNVERIFIED` (`VERIFICATION_NOT_RUN`). Nexus does not ask when the model already called `task_completed` in the
+turn, when an acceptance requirement is blocked, or in a delegated helper, a dry run or a read-only session.
+
 ### A reply cut off at the output limit
 
 One reply can hold at most the output allowance (`max_tokens`: the provider's advertised `max_completion_tokens`,
@@ -337,7 +345,7 @@ after inference compares it with the gateway's admitted count and worker (`worke
   - `continuation`: segments, cumulative steps, demonstrated loops, state uncertainty;
   - `tokenAccounting`;
   - `persistence` (only when a write failed).
-- Logs (non-TTY, or `NEXUS_DEBUG=1`): `[provider_capabilities]`, `[context_admission]`, `[token_count]`,
+- Logs (the `logs` of a `--json` result, or any run with `NEXUS_DEBUG=1`; plain-text output omits them otherwise): `[provider_capabilities]`, `[context_admission]`, `[token_count]`,
   `[context_findings]`.
 
 ## Developer reference

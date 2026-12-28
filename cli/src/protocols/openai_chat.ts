@@ -8,7 +8,7 @@
  */
 import type { ChatMessage, ToolCall } from "../types.js";
 import type { UsageReport } from "../usage.js";
-import { drainStreamAfterProviderError, num, ProviderStreamError, withSystemNotice, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
+import { cancelOnAbort, drainStreamAfterProviderError, num, ProviderStreamError, withSystemNotice, type NativeRequest, type NativeRequestInput, type NativeResult, type StreamParser } from "./common.js";
 
 /** Chat Completions usage (OpenRouter adds `cost`). */
 export function chatUsage(u: any): UsageReport | undefined {
@@ -281,6 +281,7 @@ export async function readChatStream(
   signal?: AbortSignal,
 ): Promise<void> {
   const reader = body.getReader();
+  const stopCancelling = cancelOnAbort(reader, signal);
   const decoder = new TextDecoder("utf-8");
   let buffer = "";
   const throwIfAborted = () => {
@@ -311,5 +312,7 @@ export async function readChatStream(
       try { await reader.cancel(); } catch {}
     }
     throw err;
+  } finally {
+    stopCancelling();
   }
 }

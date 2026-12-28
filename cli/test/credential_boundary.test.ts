@@ -11,6 +11,7 @@ import path from "node:path";
 import { AutonomousAgent } from "../src/agent.js";
 import { buildConfig } from "../src/config.js";
 import { LocalLlmClient } from "../src/client.js";
+import { setKeychainEnvironmentForTests, writeConfigEnvSecret } from "../src/keychain.js";
 import type { HarnessConfig } from "../src/types.js";
 import { startGateway, type Reply } from "./helpers/provider_fixture.js";
 
@@ -27,7 +28,7 @@ async function withStoredCredential<T>(gatewayUrl: string, fn: () => Promise<T>)
   for (const k of keys) delete process.env[k];
   process.env.HOME = home;
   fs.mkdirSync(path.join(home, ".config/nexus"), { recursive: true });
-  fs.writeFileSync(path.join(home, ".config/nexus/config.env"), `LOCAL_LLM_ENDPOINT=${gatewayUrl}\nLOCAL_LLM_MODEL=engineering/lead\n`);
+  fs.writeFileSync(path.join(home, ".config/nexus/config.env"), `LOCAL_LLM_ENDPOINT=${gatewayUrl}\nLOCAL_LLM_MODEL=engineering/lead\n`, { mode: 0o600 });
   fs.writeFileSync(path.join(home, ".config/nexus/gateway-token"), `${TOKEN}\n`, { mode: 0o600 });
   try {
     return await fn();
@@ -113,6 +114,59 @@ describe("provider credential boundary", () => {
     } finally {
       await aihost.close();
       await foreign.close();
+    }
+  });
+});
+
+// #1640: a rejected request has to say that the keychain kept the key back, or the user only sees "401".
+test("an authentication failure names the keychain problem only when that key was the one to send", async (t) => {
+  const gateway = await startGateway(() => unauthorized);
+  const foreign = await startGateway(() => unauthorized);
+  t.after(async () => { setKeychainEnvironmentForTests(undefined); await gateway.close(); await foreign.close(); });
+
+  await withStoredCredential(gateway.url, async () => {
+    const home = process.env.HOME!;
+    const tokenFile = path.join(home, ".config/nexus/gateway-token");
+    const token = fs.readFileSync(tokenFile);
+    fs.rmSync(tokenFile);
+    writeConfigEnvSecret("LOCAL_LLM_API_KEY", "sk-behind-a-locked-keychain", home);
+    setKeychainEnvironmentForTests({ platform: "darwin", env: {}, home, hasExecutable: () => true,
+      runner: () => ({ status: 36, stdout: "", stderr: "The keychain is locked." }) });
+    const failure = async (config: HarnessConfig) => {
+      let message = "";
+      await assert.rejects(chat(new LocalLlmClient(config), "r9"), (error: Error) => { message = error.message; return true; });
+      assert.match(message, /HTTP 401/);
+      assert.doesNotMatch(message, /sk-behind/);
+      return message;
+    };
+
+    assert.match(await failure(cfg(gateway.url)), /LOCAL_LLM_API_KEY was not sent/);
+    assert.deepEqual(gateway.authorizations, ["Bearer not-needed"], "the key was withheld");
+
+    const other = /LOCAL_LLM_API_KEY/;
+    assert.doesNotMatch(await failure(cfg(gateway.url, { apiKey: FOREIGN_KEY })), other, "an explicit key was sent instead");
+    assert.doesNotMatch(await failure(cfg(foreign.url)), other, "the stored key does not belong to this endpoint");
+    fs.writeFileSync(tokenFile, token, { mode: 0o600 });
+    assert.doesNotMatch(await failure(cfg(gateway.url)), other, "the gateway token was sent instead");
+    assert.equal(gateway.authorizations.at(-1), `Bearer ${TOKEN}`);
+  });
+});
+
+test("a provider request without a credential says that the keychain kept it back", async (t) => {
+  t.after(() => setKeychainEnvironmentForTests(undefined));
+  await withStoredCredential("http://127.0.0.1:9/v1", async () => {
+    const home = process.env.HOME!;
+    writeConfigEnvSecret("OPENAI_API_KEY", "sk-behind-a-locked-keychain", home);
+    setKeychainEnvironmentForTests({ platform: "darwin", env: {}, home, hasExecutable: () => true,
+      runner: () => ({ status: 36, stdout: "", stderr: "The keychain is locked." }) });
+    const saved = process.env.OPENAI_API_KEY;
+    delete process.env.OPENAI_API_KEY;
+    try {
+      await assert.rejects(chat(new LocalLlmClient(buildConfig({ provider: "openai", model: "gpt-5" })), "r10"),
+        (error: Error) => /No credential for provider 'openai'/.test(error.message) && /OPENAI_API_KEY was not sent/.test(error.message)
+          && !error.message.includes("sk-behind"));
+    } finally {
+      if (saved !== undefined) process.env.OPENAI_API_KEY = saved;
     }
   });
 });

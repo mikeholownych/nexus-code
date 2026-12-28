@@ -25,6 +25,7 @@ import { resolveRepeatedCallSettings } from "./core/repeated_calls.js";
 import { defaultSandboxEngineForPlatform, expandSandboxProfile } from "./sandbox_profile.js";
 import { isWorkspaceTrusted } from "./workspace_trust.js";
 import { loadRulesConfig, parseRulesFlags, RulesConfigError } from "./rules/config.js";
+import { parseWorkflowStage } from "./rules/scope.js";
 import { assertValidContinuationBudget, ContinuationBudget, DEFAULT_CONTINUATION, DEFAULT_CONVERGENCE_ATTEMPTS, MAX_INFERENCE_SUBMISSIONS, MAX_TOOL_INVOCATIONS, HarnessConfig, ApprovalMode, ModelRoute, ModelRoutingRole } from "./types.js";
 
 /** A project `.env` larger than this is ignored (it is repository-controlled). */
@@ -642,16 +643,25 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
   const plannerApiKey = plannerProvider ? providerKey(plannerProvider) : undefined;
   const coderApiKey = coderProvider ? providerKey(coderProvider) : undefined;
   const roleRoutes = operatorRoleRoutes();
+  // Operator-table routes are chosen by the operator. The routes synthesized below can carry a project .env endpoint,
+  // so they are authorized only by the provenance checks further down.
+  const operatorRouteEndpoints = Object.values(roleRoutes).map((route) => route?.endpoint);
   // Explicit legacy per-role flags/environment retain precedence over the operator role table.
+  const legacyRoute = (roleProvider: string | undefined, roleEndpoint: string | undefined, roleModel: string | undefined, roleKey: string | undefined): ModelRoute => {
+    // An explicit endpoint without a provider speaks the OpenAI-compatible protocol; it never inherits the main provider's adapter.
+    const routeProvider = roleProvider ?? (roleEndpoint ? undefined : provider);
+    const routeEndpoint = roleEndpoint || endpoint;
+    const routeModel = roleModel || model;
+    return { provider: routeProvider, endpoint: routeEndpoint, model: routeModel,
+      revision: createHash("sha256").update(`${routeProvider ?? "legacy"}\0${routeEndpoint}\0${routeModel}\0${JSON.stringify(providerDefinition(routeProvider))}`).digest("hex").slice(0, 16),
+      // An inherited key stays bound to the origin it was configured for, so it is not sent to a different role endpoint.
+      ...(roleKey ? { apiKey: roleKey, credentialOrigin: credentialOriginOf(routeEndpoint) } : apiKey ? { apiKey, credentialOrigin: credentialOrigin ?? credentialOriginOf(endpoint) } : {}) };
+  };
   if (plannerModel || plannerEndpoint || plannerProvider) {
-    roleRoutes.planning = { provider: plannerProvider ?? provider, endpoint: plannerEndpoint || endpoint, model: plannerModel || model,
-      revision: createHash("sha256").update(`${plannerProvider ?? provider ?? "legacy"}\0${plannerEndpoint || endpoint}\0${plannerModel || model}\0${JSON.stringify(providerDefinition(plannerProvider ?? provider))}`).digest("hex").slice(0, 16),
-      ...((plannerApiKey || apiKey) ? { apiKey: plannerApiKey || apiKey, credentialOrigin: credentialOriginOf(plannerEndpoint || endpoint) } : {}) };
+    roleRoutes.planning = legacyRoute(plannerProvider, plannerEndpoint, plannerModel, plannerApiKey);
   }
   if (coderModel || coderEndpoint || coderProvider) {
-    roleRoutes.coding = { provider: coderProvider ?? provider, endpoint: coderEndpoint || endpoint, model: coderModel || model,
-      revision: createHash("sha256").update(`${coderProvider ?? provider ?? "legacy"}\0${coderEndpoint || endpoint}\0${coderModel || model}\0${JSON.stringify(providerDefinition(coderProvider ?? provider))}`).digest("hex").slice(0, 16),
-      ...((coderApiKey || apiKey) ? { apiKey: coderApiKey || apiKey, credentialOrigin: credentialOriginOf(coderEndpoint || endpoint) } : {}) };
+    roleRoutes.coding = legacyRoute(coderProvider, coderEndpoint, coderModel, coderApiKey);
   }
   const operationPolicy = { ...configuredOperationPolicy() };
   // configuredOperationPolicy returns only what the operator set, never a default, so each value here is an opt-in.
@@ -673,7 +683,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
   if (provider || options.endpoint || operatorChose("LOCAL_LLM_ENDPOINT")) authorize(endpoint);
   if (plannerProvider || options.plannerEndpoint || operatorChose("PLANNER_LLM_ENDPOINT")) authorize(plannerEndpoint);
   if (coderProvider || options.coderEndpoint || operatorChose("CODER_LLM_ENDPOINT")) authorize(coderEndpoint);
-  for (const route of Object.values(roleRoutes)) authorize(route?.endpoint);
+  for (const routeEndpoint of operatorRouteEndpoints) authorize(routeEndpoint);
   const cloudRoutedOrigins = parseOriginList(operatorSetting("NEXUS_CLOUD_ROUTED_ORIGINS"));
   const reasoningEffort = effectiveSetting("NEXUS_REASONING_EFFORT")?.trim() || undefined;
   const thinkingRaw = Number(process.env.NEXUS_ANTHROPIC_THINKING_BUDGET);
@@ -683,6 +693,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
   const verifierTimeoutSecs = Number.isFinite(verifierTimeoutRaw) && verifierTimeoutRaw > 0 ? verifierTimeoutRaw : undefined;
   const retainDeniedDiffs = configuredRetainDeniedDiffs(options);
   const rulesFlags = parseRulesFlags({ maxBytes: options.rulesMaxBytes, maxTokens: options.rulesMaxTokens });
+  const rulesStage = options.stage === undefined ? undefined : parseWorkflowStage(options.stage);
   let rules: HarnessConfig["rules"];
   let rulesConfigError: HarnessConfig["rulesConfigError"];
   try {
@@ -726,6 +737,7 @@ export function buildConfigWithPolicy(options: any, policy: EffectivePolicy, ope
     ...(dangerousBypass ? { dangerouslyBypassApprovalsAndSandbox: true } : {}),
     ...(rules ? { rules } : {}),
     rulesFlags,
+    ...(rulesStage ? { rulesStage } : {}),
     ...(rulesConfigError ? { rulesConfigError } : {}),
     sandbox,
     ...(expanded.profile ? { sandboxProfile: expanded.profile } : {}),

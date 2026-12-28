@@ -1,4 +1,5 @@
 import "./helpers/leak_guard.js";
+import "./helpers/throwaway_home.js";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -89,9 +90,24 @@ for (const parent of ["/tmp", "/var/tmp"]) for (const format of ["sha1", "sha256
     fs.writeFileSync(path.join(linked, "b"), "b");
     assert.equal(linkedWorktreeMetadata(linked)?.common, path.join(fs.realpathSync(repo), ".git"));
     const masked = "! grep -q fixture-secret " + quoteForShell(path.join(repo, ".git", "config")) + " 2>/dev/null";
-    const command = "git add b && git status --porcelain && git worktree list --porcelain && " + masked + " && ! touch " +
+    fs.writeFileSync(path.join(repo, ".git", "config.worktree"), "[test]\n\tprivate = fixture-secret\n");
+    const sibling = path.join(root, "sibling");
+    git(repo, "worktree", "add", "-qb", "other", sibling);
+    const registry = path.join(repo, ".git", "worktrees");
+    fs.writeFileSync(path.join(registry, "sibling", "config.worktree"), "[test]\n\tprivate = fixture-secret\n");
+    fs.mkdirSync(path.join(repo, ".git", "modules", "dep"), { recursive: true });
+    fs.writeFileSync(path.join(repo, ".git", "modules", "dep", "config"), "[test]\n\tprivate = fixture-secret\n");
+    // Directories Nexus hides stay hidden when they lie in the Git directory the sandbox now shows.
+    const hideDirectories = [path.join(repo, ".git", "private-state")];
+    fs.mkdirSync(hideDirectories[0]);
+    fs.writeFileSync(path.join(hideDirectories[0], "state"), "fixture-secret\n");
+    const hidden = "! grep -rq fixture-secret " + quoteForShell(path.join(repo, ".git")) + " 2>/dev/null";
+    // Nothing outside the worktree is writable: host Git trusts what lies there.
+    const readOnlyPlaces = [path.join(repo, ".git", "objects"), path.join(registry, "linked"), path.join(repo, ".git")]
+      .map((dir) => "! touch " + quoteForShell(path.join(dir, "planted")) + " 2>/dev/null").join(" && ");
+    const command = "! git add b 2>/dev/null && " + hidden + " && " + readOnlyPlaces + " && git status --porcelain && git worktree list --porcelain && " + masked + " && ! touch " +
       JSON.stringify(path.join(repo, ".git", "refs", "heads", "main.lock"));
-    const launch = wrapSandboxedCommand(command, linked, { mode: "bwrap", network: false });
+    const launch = wrapSandboxedCommand(command, linked, { mode: "bwrap", network: false, hideDirectories });
     t.after(() => launch.cleanup?.());
     assert.ok(launch.sandboxed, launch.warning);
     const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
@@ -99,16 +115,16 @@ for (const parent of ["/tmp", "/var/tmp"]) for (const format of ["sha1", "sha256
       stdio: ["ignore", "pipe", "pipe", launch.seccompFd!],
     });
     assert.equal(result.status, 0, result.stderr);
-    assert.match(result.stdout, /A  b/);
+    assert.match(result.stdout, /\?\? b/);
     assert.ok(result.stdout.includes(fs.realpathSync(repo)));
     assert.ok(result.stdout.includes(fs.realpathSync(linked)));
     assert.ok(result.stdout.includes("HEAD " + git(repo, "rev-parse", "HEAD")));
     assert.equal(fs.existsSync(path.join(repo, ".git", "refs", "heads", "main.lock")), false);
-    assert.equal(git(linked, "diff", "--cached", "--name-only"), "b");
+    assert.equal(git(linked, "diff", "--cached", "--name-only"), "");
     const fd = fs.openSync(linked, "r");
     try {
-      const readOnly = wrapSandboxedCommand("GIT_OPTIONAL_LOCKS=0 git status --porcelain && " + masked, linked,
-        { mode: "bwrap", network: false, readOnlyHost: true, workspaceFd: 3 });
+      const readOnly = wrapSandboxedCommand("GIT_OPTIONAL_LOCKS=0 git status --porcelain && " + masked + " && " + hidden, linked,
+        { mode: "bwrap", network: false, readOnlyHost: true, workspaceFd: 3, hideDirectories });
       try {
         assert.ok(readOnly.sandboxed, readOnly.warning);
         const probe = spawnSync(readOnly.argv![0], readOnly.argv!.slice(1), {
@@ -241,7 +257,7 @@ test("saving a resumed fork preserves bypass provenance", t => {
   const identity = WorkspacePath.fromSelectedWorkspace(root);
   const manager = new SessionManager(path.join(root, "sessions"), () => identity);
   manager.saveSession({ id: "fork", workspace: root, model: "test", sandbox_mode: "dangerously_bypassed", approvals_bypassed: true,
-    forkedFrom: { sessionId: "source", atMessage: 1, at: "now", sourceBypass: true } });
+    forkedFrom: { sessionId: "source", atMessage: 1, at: "2026-12-27T00:00:00.000Z", sourceBypass: true } });
   manager.saveSession({ id: "fork", workspace: root, model: "test" });
   const saved = manager.loadSession("fork");
   assert.equal(saved?.sandbox_mode, "dangerously_bypassed");

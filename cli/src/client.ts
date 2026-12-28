@@ -33,14 +33,14 @@ import {
   type ProviderClassification,
 } from "./core/provider_recovery.js";
 import { redactSecrets } from "./ui.js";
-import { readApiKey } from "./keychain.js";
+import { keychainNotice, readApiKey } from "./keychain.js";
 import { classifyLocality, setLocalityAuthorityResolver } from "./core/egress.js";
 import { connectionFor, disclosureClass, promptCacheEnabled, operatorSettingKeyForAuth, type ResolvedConnection } from "./providers.js";
-import { ProviderStreamError, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
+import { ProviderStreamError, readResponseBodyWithSignal, readSse, type NativeRequestInput, type NativeResult } from "./protocols/common.js";
 import { serializedOutputTokenLimit, wireProtocol } from "./protocols/index.js";
 import { GcpAuthError, gcpTokenSource, resolveVertexTarget, vertexPath } from "./protocols/gcp_adc.js";
 import { buildChatRequest, chatStreamParser, chatUsage, ChatErrorFrame, parseChatResponse, readChatStream } from "./protocols/openai_chat.js";
-import { UsageLedger, type UsageReport } from "./usage.js";
+import { UsageLedger, reportedTokens, type EarlierSend, type UsageReport } from "./usage.js";
 import { hasAnyUnavailableLocalEndpointCredential, hasUnavailableLocalEndpointCredential, localEndpointCredential, localEndpointCredentials, resolveCredential, type StoredCredential } from "./credentials.js";
 import { COPILOT_HEADERS, copilotToken } from "./oauth.js";
 import { refreshStoredSignIn } from "./oauth_shared_refresh.js";
@@ -48,6 +48,8 @@ import { providerDefinition } from "./providers.js";
 import { ServerKindCache } from "./core/server_kind_cache.js";
 import { persistableEndpoint } from "./core/endpoint_identity.js";
 import { beginCurrentInferenceSubmission, currentInferenceOutputTokenLimitRequired, InferenceAdmissionPersistenceError, markCurrentInferenceSubmissionDispatched, OperationInferenceAdmissionError, settleCurrentInferenceSubmission } from "./core/inference_admission.js";
+import { printable } from "./core/printable.js";
+import { AsyncLocalStorage } from "node:async_hooks";
 
 
 /** Longest a request waits for an expired server identity to be re-read before proceeding without it. */
@@ -208,6 +210,17 @@ export function storedCredentialFor(endpoint: string): string | null {
   return null;
 }
 
+/**
+ * Why the config.env key for `endpoint` was held back or is not in the keychain. Nothing when that key does not belong
+ * to the endpoint, or when `sent` is another credential.
+ */
+function storedKeyNotice(endpoint: string, sent: string | undefined): string | undefined {
+  const target = originOf(endpoint);
+  const homes = storedCredentialHomes();
+  if (!target || (target !== homes.gateway && !homes.listed.has(target))) return undefined;
+  return sent === undefined || sent === homes.configuredKey ? keychainNotice("LOCAL_LLM_API_KEY") : undefined;
+}
+
 /** True when `value` is one of the locally stored credentials (token file, config.env key, operator env key). */
 function isStoredCredential(value: string): boolean {
   const homes = storedCredentialHomes();
@@ -277,6 +290,23 @@ const DEFAULT_CLASSIFICATION: Record<InferenceFailureKind, ProviderClassificatio
   configuration_error: { condition: "REQUEST_REJECTED", execution: "NOT_EXECUTED" },
 };
 
+/**
+ * One receipt's usage over several sends. `latest` is what the last send reported; `lastUnreported` says that send
+ * went out and reported nothing, so it may have been billed and no cost is known. A cost counts as known only when
+ * every send that went out reported one.
+ */
+function receiptUsage(earlier: UsageReport | undefined, latest: UsageReport | undefined, lastUnreported: boolean): UsageReport | undefined {
+  if (!earlier) return latest;
+  if (!latest) {
+    if (!lastUnreported) return earlier;
+    const { costUsd: _unknown, ...tokens } = earlier;
+    return tokens;
+  }
+  const total = sumUsage([earlier, latest]);
+  if (total && (earlier.costUsd === undefined || latest.costUsd === undefined)) delete total.costUsd;
+  return total;
+}
+
 /** The sum of what several requests of one logical call reported; a field none of them reported stays absent. */
 function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport | undefined {
   const total: UsageReport = {};
@@ -290,7 +320,25 @@ function sumUsage(reports: ReadonlyArray<UsageReport | undefined>): UsageReport 
 }
 
 /** What the provider reported about the request in progress (for its receipt). */
-interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effectiveModel?: string; endpoint?: string; executions?: number }
+interface PendingRequest { usage?: UsageReport; providerRequestId?: string; effectiveModel?: string; endpoint?: string }
+
+/**
+ * State owned by one logical request, from admission to its receipt. Concurrent requests on one client share nothing
+ * here, and the ledger key is ours: two callers may pass the same request id.
+ */
+interface RequestScope {
+  readonly reservation: string;
+  pending?: PendingRequest;
+  /** POSTs sent so far, resends included. */
+  submissions: number;
+  /** A sent POST was accepted, so it may be billed whatever happens to the request afterwards. */
+  billable: boolean;
+  /** What an accepted earlier send reported (an empty stream), added to the answering send's usage on the receipt. */
+  earlierUsage?: UsageReport;
+  prefix?: PrefixAttempt;
+}
+
+interface PrefixAttempt { evidence: PrefixEvidence; started?: number; firstToken?: number }
 
 /** Model ids from a `/models` answer: OpenAI-style `data[].id`, or the ChatGPT backend's listed `models[].slug`. */
 type ModelListEntry = { id?: unknown; slug?: unknown; name?: unknown; visibility?: unknown; supportedGenerationMethods?: unknown };
@@ -406,32 +454,6 @@ const MAX_TIMER_MS = 2_147_483_647;
 /** Whole-inference deadline, including streams that continue sending chunks and never become idle. */
 export const DEFAULT_INFERENCE_TOTAL_TIMEOUT_MS = 900_000;
 export const MAX_INFERENCE_TOTAL_TIMEOUT_MS = 3_600_000;
-
-/** Read a Fetch Response body while enforcing an AbortSignal bound even if the runtime stream stalls on abort. */
-async function readResponseBodyWithSignal<T>(res: Response, read: () => Promise<T>, signal: AbortSignal): Promise<T> {
-  const abortError = () => signal.reason ?? new DOMException("The operation was aborted.", "AbortError");
-  if (signal.aborted) {
-    res.body?.cancel(abortError()).catch(() => {});
-    throw abortError();
-  }
-  let onAbort: (() => void) | undefined;
-  const aborted = new Promise<never>((_resolve, reject) => {
-    onAbort = () => {
-      const reason = abortError();
-      res.body?.cancel(reason).catch(() => {});
-      reject(reason);
-    };
-    signal.addEventListener("abort", onAbort, { once: true });
-  });
-  const pending = read();
-  // Prevent unhandled rejection if the abort promise settles first and `read()` rejects later.
-  pending.catch(() => {});
-  try {
-    return await Promise.race([pending, aborted]);
-  } finally {
-    if (onAbort) signal.removeEventListener("abort", onAbort);
-  }
-}
 
 export function inferenceTotalTimeoutMs(raw: string | undefined = process.env.LOCAL_LLM_TIMEOUT_MS): number {
   const configured = raw === undefined || raw === "" ? Number.NaN : Number(raw);
@@ -745,7 +767,6 @@ export class LocalLlmClient {
   private readonly prefixReadOnly: boolean;
   private readonly prefixRouteRevision?: string;
   private prefixSourceRevision?: string;
-  private prefixAttempt?: { evidence: PrefixEvidence; started?: number; firstToken?: number };
 
   public setPromptSourceRevision(revision: string, workspace?: string): void {
     this.prefixSourceRevision = revision;
@@ -755,7 +776,7 @@ export class LocalLlmClient {
 
   private serializePrefix(body: Record<string, unknown>, messages: ChatMessage[], tools: ToolDefinition[], endpoint: string): string {
     const credential = this.credentialFor(endpoint);
-    const principal = JSON.stringify([process.getuid?.() ?? os.userInfo().username, credential ? accountMarker(credential) : null, this.oauthAccountId ?? null]);
+    const principal = JSON.stringify([process.getuid?.() ?? os.userInfo().username, credential ? accountMarker(credential) : null, this.oauthAccountId ? accountMarker(this.oauthAccountId) : null]);
     const prepared = this.prefixTracker.prepare(body, messages, {
       host: os.hostname(), workspace: this.prefixWorkspace, principal, endpoint,
       adapter: `${this.conn.providerId ?? "local"}:${this.conn.protocol}`, model: this.model,
@@ -771,8 +792,7 @@ export class LocalLlmClient {
     if (this.prefixAttempt) this.prefixAttempt.started = performance.now();
   }
 
-  private completePrefixAttempt(usage?: UsageReport): void {
-    const attempt = this.prefixAttempt;
+  private completePrefixAttempt(attempt: PrefixAttempt | undefined, usage?: UsageReport): void {
     if (attempt?.started !== undefined) {
       this.prefixTracker.complete(attempt.evidence, performance.now() - attempt.started,
         attempt.firstToken === undefined ? undefined : attempt.firstToken - attempt.started, usage);
@@ -841,9 +861,23 @@ export class LocalLlmClient {
   private readonly askedAgain = new WeakSet<ChatMessage>();
   /** A bounded warning when this connection keeps returning tool-call-shaped text after a required-call request. */
   private warnedToolCallTextOnly = false;
-  private pending?: PendingRequest;
-  /** Ledger reservations taken by the request in progress (released when its receipt is recorded). */
-  private reservations: string[] = [];
+  private readonly scope = new AsyncLocalStorage<RequestScope>();
+  /** What the request running in this async context has learned from the provider. */
+  private get pending(): PendingRequest | undefined {
+    return this.scope.getStore()?.pending;
+  }
+  private set pending(value: PendingRequest | undefined) {
+    const scope = this.scope.getStore();
+    if (scope) scope.pending = value;
+  }
+  private get prefixAttempt(): PrefixAttempt | undefined {
+    return this.scope.getStore()?.prefix;
+  }
+  private set prefixAttempt(value: PrefixAttempt | undefined) {
+    const scope = this.scope.getStore();
+    if (scope) scope.prefix = value;
+  }
+  private lastEffectiveModel?: string;
 
   constructor(
     config: HarnessConfig,
@@ -932,7 +966,7 @@ export class LocalLlmClient {
 
   /** Model identifier reported by the provider for the most recent request, when supplied. */
   public getLastEffectiveModel(): string | undefined {
-    return this.pending?.effectiveModel;
+    return this.lastEffectiveModel;
   }
 
   /** Whether the connection supports native tool calling (Responses, Anthropic, or OpenAI-compatible accepting tools). */
@@ -981,7 +1015,8 @@ export class LocalLlmClient {
       }
       if (this.conn.auth !== "none" && this.conn.auth !== "sigv4" && !this.credentialFor(url) && !this.declaredAuthless()) {
         const variable = operatorSettingKeyForAuth(this.conn.providerId);
-        throw new InferenceError("configuration_error", "client", `No credential for provider '${this.conn.providerId}': set ${variable}. Nexus never substitutes another provider's or the appliance's credential.`, {
+        const withheld = keychainNotice(variable);
+        throw new InferenceError("configuration_error", "client", `No credential for provider '${this.conn.providerId}': set ${variable}. Nexus never substitutes another provider's or the appliance's credential.${withheld ? ` ${withheld}` : ""}`, {
           requestId,
           failoverEligible: false,
           condition: "AUTH_FAILURE",
@@ -991,8 +1026,12 @@ export class LocalLlmClient {
     if (this.disclosureOf(url) !== "cloud") return;
     // Spending limits cover provider connections, whose requests are recorded; the legacy endpoint path has no receipts.
     if (this.conn.providerId) {
-      this.reservations.push(requestId);
-      const reason = UsageLedger.global().admit(requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model);
+      const scope = this.scope.getStore();
+      // An accepted earlier send (an empty stream) stays committed beside this send's estimate.
+      const earlier: EarlierSend | undefined = scope?.earlierUsage
+        ? { tokens: reportedTokens(this.conn.protocol, scope.earlierUsage), costUsd: scope.earlierUsage.costUsd }
+        : undefined;
+      const reason = UsageLedger.global().admit(scope?.reservation ?? requestId, Math.ceil(payloadChars / 4) + this.maxOutputTokens, this.conn.usage === "openrouter", this.conn.providerId, this.model, scope?.submissions, earlier);
       if (reason) throw new InferenceError("policy_denied", "client", `Cloud spending limit: ${reason}.`, { requestId, failoverEligible: false });
     }
     const origin = originOf(url) ?? url;
@@ -1008,14 +1047,26 @@ export class LocalLlmClient {
     return this.conn.providerId === "compatible" && authoritySetting("NEXUS_COMPATIBLE_AUTH") === "none";
   }
 
+  /** Counts a POST as it leaves: each one is a request to the provider, whatever its outcome. */
+  private countSubmission(): void {
+    const scope = this.scope.getStore();
+    if (scope) scope.submissions++;
+  }
+
   /** Records a receipt for an inference request (local endpoint or provider connection). */
   private async withReceipt<T>(requestId: string, purpose: string | undefined, run: () => Promise<T>): Promise<T> {
-    this.pending = undefined;
-    this.prefixAttempt = undefined;
-    this.reservations = [];
-    const pending = (): PendingRequest | undefined => this.pending;
-    const base = () => {
+    const scope: RequestScope = { reservation: randomUUID(), submissions: 0, billable: false };
+    const pending = (): PendingRequest | undefined => scope.pending;
+    const refused = (err: unknown) => err instanceof InferenceError && (err.kind === "policy_denied" || err.kind === "configuration_error");
+    let reported = false;
+    const base = (afterRefusal = false) => {
+      this.lastEffectiveModel = pending()?.effectiveModel;
       const p = pending();
+      // After a failed re-request `pending` still holds the first send's report: only another report is the second's.
+      const latest = p?.usage !== scope.earlierUsage ? p?.usage : undefined;
+      const lastUnreported = scope.earlierUsage !== undefined && scope.submissions > 1 && latest === undefined;
+      const usage = receiptUsage(scope.earlierUsage, latest, lastUnreported);
+      reported = latest !== undefined || (scope.earlierUsage !== undefined && !lastUnreported);
       const ep = p?.endpoint ?? this.endpoint;
       const disclosure = this.disclosureOf(ep);
       return {
@@ -1029,33 +1080,32 @@ export class LocalLlmClient {
         protocol: this.conn.protocol,
         disclosure,
         origin_class: (disclosure === "cloud" ? "cloud" : "local") as "local" | "cloud",
-        ...(p?.executions ? { executions: p.executions } : {}),
+        // Recorded when one send is not what the outcome implies: resends, or a refusal that followed a send.
+        ...(scope.submissions > 1 || (afterRefusal && scope.submissions) ? { executions: scope.submissions } : {}),
         ...(p?.providerRequestId ? { providerRequestId: p.providerRequestId } : {}),
-        ...(p?.usage ? { usage: p.usage } : {}),
-        costConfidence: p?.usage?.costUsd !== undefined ? ("provider-reported" as const) : ("unknown" as const),
+        ...(usage ? { usage } : {}),
+        costConfidence: usage?.costUsd !== undefined ? ("provider-reported" as const) : ("unknown" as const),
       };
     };
-    const releaseAll = () => {
-      for (const id of this.reservations) UsageLedger.global().release(id);
-      this.reservations = [];
-    };
+    const releaseAll = () => UsageLedger.global().release(scope.reservation);
     try {
-      const result = await run();
+      const result = await this.scope.run(scope, run);
       releaseAll();
       this.markSucceeded(pending()?.endpoint ?? this.endpoint);
       this.lastUsageReport = pending()?.usage;
-      this.completePrefixAttempt(pending()?.usage);
-      UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: pending()?.usage ? "provider" : "uncertain" }, this.workspace);
+      this.completePrefixAttempt(scope.prefix, pending()?.usage);
+      UsageLedger.global().record({ ...base(), outcome: "completed", usageConfidence: reported ? "provider" : "uncertain" }, this.workspace);
       return result;
     } catch (err: any) {
       releaseAll();
-      const notSent = err instanceof InferenceError && (err.kind === "policy_denied" || err.kind === "configuration_error");
+      // A refusal of a later attempt does not unsend the earlier ones.
+      const notSent = refused(err) && scope.submissions === 0;
       const maybeBilled = !(err instanceof InferenceError) || err.execution !== "NOT_EXECUTED";
       UsageLedger.global().record({
-        ...base(),
+        ...base(refused(err)),
         outcome: err instanceof InferenceError && err.kind === "aborted" ? "aborted" : "failed",
         failureKind: err instanceof InferenceError ? err.kind : "error",
-        usageConfidence: pending()?.usage ? "provider" : notSent || !maybeBilled ? "none" : "uncertain",
+        usageConfidence: reported ? "provider" : scope.billable || (!notSent && maybeBilled) ? "uncertain" : "none",
       }, notSent ? undefined : this.workspace);
       throw err;
     }
@@ -1500,15 +1550,15 @@ export class LocalLlmClient {
           signal: retrySignal,
           ...this.fetchPolicy(),
         });
-        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, () => retryRes.json(), retrySignal));
+        if (retryRes.ok) return modelIds(await readResponseBodyWithSignal(retryRes, "json", retrySignal));
       }
 
       if (!res.ok) {
-        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
+        const text = await readResponseBodyWithSignal(res, "text", reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
 
-      return modelIds(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
+      return modelIds(await readResponseBodyWithSignal(res, "json", reqSignal));
     });
   }
 
@@ -1518,10 +1568,10 @@ export class LocalLlmClient {
       const reqSignal = metadataSignal(signal);
       const res = await fetch(this.endpointUrl(currentEp, "/models"), { headers: this.authorization(currentEp), signal: reqSignal, ...this.fetchPolicy() });
       if (!res.ok) {
-        const text = await readResponseBodyWithSignal(res, () => res.text(), reqSignal).catch(() => "");
+        const text = await readResponseBodyWithSignal(res, "text", reqSignal).catch(() => "");
         throw new Error(`Server returned HTTP ${res.status}: ${boundedProviderText(text || res.statusText)}`);
       }
-      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, "json", reqSignal)) as { data?: Awaited<ReturnType<LocalLlmClient["listModelCatalog"]>> };
       return Array.isArray(data.data) ? data.data : [];
     });
   }
@@ -1604,7 +1654,7 @@ export class LocalLlmClient {
       if (!res.ok) {
         return { state: "unavailable", detail: `HTTP ${res.status}` };
       }
-      const data = (await readResponseBodyWithSignal(res, () => res.json(), reqSignal)) as { data?: Array<Record<string, any>> };
+      const data = (await readResponseBodyWithSignal(res, "json", reqSignal)) as { data?: Array<Record<string, any>> };
       const entry = Array.isArray(data?.data) ? data.data.find((e) => e?.id === this.model) : undefined;
       // A catalog that cannot identify this model provides no contradictory identity evidence.
       if (!entry) {
@@ -1710,7 +1760,7 @@ export class LocalLlmClient {
         ...this.fetchPolicy(),
       });
       if (!res.ok) return undefined;
-      return parseVllmVersion(await readResponseBodyWithSignal(res, () => res.json(), reqSignal));
+      return parseVllmVersion(await readResponseBodyWithSignal(res, "json", reqSignal));
     } catch (err: any) {
       if (signal?.aborted) throw abortedError(randomUUID());
       return undefined;
@@ -1730,7 +1780,7 @@ export class LocalLlmClient {
         signal: versionSignal,
         ...this.fetchPolicy(),
       });
-      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, () => versionResponse.json(), versionSignal))) return false;
+      if (!versionResponse.ok || !parseOllamaVersion(await readResponseBodyWithSignal(versionResponse, "json", versionSignal))) return false;
       const showSignal = signal ? AbortSignal.any([signal, AbortSignal.timeout(2_000)]) : AbortSignal.timeout(2_000);
       const showResponse = await fetch(showUrl, {
         method: "POST",
@@ -1740,7 +1790,7 @@ export class LocalLlmClient {
         ...this.fetchPolicy(),
       });
       if (!showResponse.ok) return false;
-      const show = await readResponseBodyWithSignal(showResponse, () => showResponse.json(), showSignal);
+      const show = await readResponseBodyWithSignal(showResponse, "json", showSignal);
       if (!show || typeof show !== "object" || Array.isArray(show)) return false;
       const showRecord = show as Record<string, unknown>;
       if (typeof showRecord.model === "string" && showRecord.model !== this.model) return false;
@@ -1785,7 +1835,7 @@ export class LocalLlmClient {
           ...this.fetchPolicy(),
         });
         if (!res.ok) continue;
-        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, () => res.json(), reqSignal), this.model);
+        const found = parseServerContext(probe.kind, await readResponseBodyWithSignal(res, "json", reqSignal), this.model);
         if (found) {
           LocalLlmClient.serverContextCache.set(cacheKey, found);
           return found;
@@ -1823,7 +1873,7 @@ export class LocalLlmClient {
     try {
       await this.prepareCredential(ep, requestId);
       this.preflight(ep, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
-      body = this.outboundChatBody(ep, requestId, messages, tools);
+      body = this.outboundChatBody(ep, requestId, messages, tools).payload;
     } catch (err: any) {
       throw new TokenCountError("denied", boundedProviderText(String(err?.message ?? err)).slice(0, 200));
     }
@@ -1848,7 +1898,7 @@ export class LocalLlmClient {
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
       }
       try {
-        text = await readResponseBodyWithSignal(res, () => res!.text(), requestSignal);
+        text = await readResponseBodyWithSignal(res, "text", requestSignal);
       } catch (err: any) {
         if (signal?.aborted) throw new TokenCountError("aborted", "cancelled");
         throw new TokenCountError("unavailable", boundedProviderText(String(err?.message ?? err)).slice(0, 160));
@@ -1916,7 +1966,7 @@ export class LocalLlmClient {
         signal: reqSignal,
         ...this.fetchPolicy(),
       });
-      const body = await readResponseBodyWithSignal(res, () => res.text(), reqSignal);
+      const body = await readResponseBodyWithSignal(res, "text", reqSignal);
       if (res.status < 500 && res.status !== 429 && res.status !== 408) {
         return { available: true, condition: "AVAILABLE", httpStatus: res.status };
       }
@@ -2081,6 +2131,7 @@ export class LocalLlmClient {
         try {
           markCurrentInferenceSubmissionDispatched(outputLimit.lease);
           dispatchMarked = true;
+          this.countSubmission();
           // The dispatch marker is a durability barrier and may be slow on a loaded filesystem. Start the
           // provider request deadline only after it is saved, so checkpoint latency cannot expire an unsent request.
           watchdog = this.createWatchdog(signal, currentEp);
@@ -2106,11 +2157,11 @@ export class LocalLlmClient {
             watchdog.done();
             retryAfter401 = true;
           } else if (!res.ok) {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), watchdog.signal);
-            throw this.httpError(res.status, errText, requestId, res.headers);
+            const errText = await readResponseBodyWithSignal(res, "text", watchdog.signal);
+            throw this.httpError(url, res.status, errText, requestId, res.headers);
           } else {
             parsingSuccessfulJsonBody = true;
-            data = await readResponseBodyWithSignal(res, () => res.json(), watchdog.signal);
+            data = await readResponseBodyWithSignal(res, "json", watchdog.signal);
             parsingSuccessfulJsonBody = false;
           }
         } catch (err: any) {
@@ -2130,13 +2181,11 @@ export class LocalLlmClient {
           await this.reverifyExpiredKind(signal);
           return this.chatCompletionOnce(messages, tools, requestId, signal, toolChoice);
         }
-        const executions = this.pending?.executions;
         this.pending = {
           usage: chatUsage(data.usage),
           providerRequestId: data.id,
           effectiveModel: (data as any).model,
           endpoint: currentEp,
-          ...(executions !== undefined ? { executions } : {}),
         };
         if (!data.choices || data.choices.length === 0) {
           throw new InferenceError("protocol_error", "provider", "Model returned empty choices array", { requestId, failoverEligible: false });
@@ -2215,7 +2264,7 @@ export class LocalLlmClient {
    * (max_tokens on local endpoints) and streaming options. Inference and request counting both send this body, so a
    * count is of the request that is actually sent. Throws when the information-flow boundary denies the egress.
    */
-  private outboundChatBody(currentEp: string, requestId: string, messages: ChatMessage[], tools: ToolDefinition[], outputLimit?: { required: boolean; maxOutputTokens: number }): any {
+  private outboundChatBody(currentEp: string, requestId: string, messages: ChatMessage[], tools: ToolDefinition[], outputLimit?: { required: boolean; maxOutputTokens: number }): { payload: Record<string, unknown>; messages: ChatMessage[]; tools: ToolDefinition[] } {
     // 1. Egress Interception & Quarantine (DISC-001..003, CTX-006, FAIL-003)
     const egressEvaluation = this.boundary.evaluateEgress(
       messages,
@@ -2266,7 +2315,7 @@ export class LocalLlmClient {
     this.omitUnsupported(payload);
     if (outputLimit) this.requireSerializedOutputTokenLimit(payload, requestId, outputLimit.required, outputLimit.maxOutputTokens);
     this.applyToolGrammar(currentEp, requestId, payload, outboundTools);
-    return payload;
+    return { payload, messages: outboundMessages, tools: outboundTools };
   }
 
   private async chatCompletionStreamOnce(
@@ -2292,16 +2341,18 @@ export class LocalLlmClient {
         await this.prepareCredential(currentEp, requestId);
         this.preflight(currentEp, requestId, JSON.stringify(messages).length + JSON.stringify(tools).length);
 
-        const payload = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
+        const outbound = this.outboundChatBody(currentEp, requestId, messages, tools, outputLimit);
+        const payload = outbound.payload;
 
         let watchdog: StreamWatchdog | undefined;
         let res: Response;
         try {
           markCurrentInferenceSubmissionDispatched(outputLimit.lease);
           dispatchMarked = true;
+          this.countSubmission();
           // Do not charge the durable dispatch-marker write against the provider's response deadline.
           watchdog = this.createWatchdog(signal, currentEp, true);
-          const wirePayload = this.serializePrefix(payload, messages, tools, currentEp);
+          const wirePayload = this.serializePrefix(payload, outbound.messages, outbound.tools, currentEp);
           this.startPrefixAttempt();
           res = await this.fetchResendingStale(url, {
             method: "POST",
@@ -2339,11 +2390,11 @@ export class LocalLlmClient {
 
         if (!res.ok || !res.body) {
           try {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
-            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
+            const failure = this.httpError(url, res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
-          } catch (err: any) {
+          } catch (err: unknown) {
             if (err instanceof InferenceAdmissionPersistenceError || err instanceof InferenceError) throw err;
             const classified = classifyTransportError(err, signal, requestId, "stream");
             settleLease(failureAdmissionOutcome(classified, dispatchMarked));
@@ -2354,7 +2405,7 @@ export class LocalLlmClient {
         }
 
         this.lastAdmission = parseAdmissionHeaders((name) => res.headers.get(name));
-        this.pending = { endpoint: currentEp, executions: this.pending?.executions };
+        this.pending = { endpoint: currentEp };
         let parser!: ReturnType<typeof chatStreamParser>;
         parser = chatStreamParser(guardedStreamTokenCallback(this.measuredTokenCallback(onToken), signal, requestId, () => parser.text()));
         const syncReported = () => {
@@ -2399,13 +2450,13 @@ export class LocalLlmClient {
         // The stream completed with nothing in it; the non-streaming re-request is a new operation with its own
         // X-Request-ID so the provider's records never show two executions under one request ID.
         if (!result.text && !(result.message as any).reasoning_content && !result.message.tool_calls?.length) {
-          if (this.pending) this.pending.executions = 2;
-          else this.pending = { endpoint: currentEp, executions: 2 };
+          const attempt = this.scope.getStore();
+          if (attempt) {
+            attempt.billable = true;
+            attempt.earlierUsage = result.usage ?? {};
+          }
           this.emitDiagnostic("error", pc.dim(`[nexus] Empty stream from ${this.conn.label}; re-requesting non-streaming completion (executions: 2).`));
-          const res = await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
-          if (this.pending) this.pending.executions = 2;
-          else this.pending = { endpoint: currentEp, executions: 2 };
-          return res;
+          return await this.chatCompletionOnce(messages, tools, randomUUID(), signal);
         }
 
         return result.message;
@@ -2561,6 +2612,7 @@ export class LocalLlmClient {
         try {
           markCurrentInferenceSubmissionDispatched(outputLimit.lease);
           dispatchMarked = true;
+          this.countSubmission();
           // The durable dispatch marker must be saved before starting the per-request deadline.
           watchdog = this.createWatchdog(signal, currentEp, stream);
           this.startPrefixAttempt();
@@ -2584,8 +2636,8 @@ export class LocalLlmClient {
         const requestWatchdog = watchdog!;
         if (!res.ok || (stream && !res.body)) {
           try {
-            const errText = await readResponseBodyWithSignal(res, () => res.text(), requestWatchdog.signal);
-            const failure = this.httpError(res.status, errText, requestId, res.headers);
+            const errText = await readResponseBodyWithSignal(res, "text", requestWatchdog.signal);
+            const failure = this.httpError(url, res.status, errText, requestId, res.headers);
             settleLease(failureAdmissionOutcome(failure, dispatchMarked));
             throw failure;
           } catch (err: any) {
@@ -2602,7 +2654,7 @@ export class LocalLlmClient {
         if (!stream) {
           let data: any;
           try {
-            data = await readResponseBodyWithSignal(res, () => res.json(), requestWatchdog.signal);
+            data = await readResponseBodyWithSignal(res, "json", requestWatchdog.signal);
             settleLease("response_received");
           } catch (err: any) {
             if (err instanceof InferenceAdmissionPersistenceError) throw err;
@@ -2652,11 +2704,11 @@ export class LocalLlmClient {
             throw e instanceof ProviderStreamError ? this.fromStreamError(e, requestId) : e;
           }
         }
-        this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel, executions: this.pending?.executions };
+        this.pending = { endpoint: currentEp, usage: result.usage, providerRequestId: result.providerRequestId, effectiveModel: result.effectiveModel };
         if (result.finish === "incomplete") {
-          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended before the provider's terminal event; response is incomplete and no tool call from it runs.", {
+          throw new InferenceError("stream_incomplete", "transport", "Inference stream ended without a completed response from the provider (no terminal event, or an unfinished status); response is incomplete and no tool call from it runs.", {
             requestId,
-            partialText: result.text,
+            partialText: redactSecrets(result.text),
           });
         }
         if (result.finish === "length") {
@@ -2666,7 +2718,18 @@ export class LocalLlmClient {
             result.message.tool_calls?.length
               ? "Model output was truncated (max output tokens) inside a tool call; refusing to run partial arguments."
               : "Model output was truncated (max output tokens); refusing to treat it as a complete answer.",
-            { requestId, partialText: result.text, failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
+            { requestId, partialText: redactSecrets(result.text), failoverEligible: false, truncatedCalls: truncatedCalls(result.message.tool_calls ?? []) },
+          );
+        }
+        if (result.finish === "refusal") {
+          // As finish_reason=content_filter on Chat Completions: not a complete answer, and asking again or elsewhere
+          // would only repeat the question. No tool call from it runs; its text is shown redacted, bounded and escaped.
+          const refusal = redactSecrets(result.text);
+          throw new InferenceError(
+            "protocol_error",
+            "provider",
+            `Provider refused the request or withheld the answer; refusing to treat it as a complete answer.${refusal ? ` Provider text: ${printable(refusal, 500)}` : ""}`,
+            { requestId, partialText: refusal, failoverEligible: false },
           );
         }
         return result.message;
@@ -2681,7 +2744,7 @@ export class LocalLlmClient {
   }
 
   /** HTTP 5xx/429/408 are provider-side; other 4xx are request faults (client origin). */
-  private httpError(status: number, body: string, requestId: string, headers?: Headers): InferenceError {
+  private httpError(url: string, status: number, body: string, requestId: string, headers?: Headers): InferenceError {
     const providerSide = status >= 500 || status === 429 || status === 408;
     const hints = providerHints(headers, body);
     const shown = boundedProviderText(body);
@@ -2689,7 +2752,9 @@ export class LocalLlmClient {
     const ceiling = classification.condition === "CAPACITY_REJECTED"
       ? parseContextCeilingRejection(body, headers)
       : undefined;
-    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}`, {
+    // A rejected credential may be one the keychain kept back; the user sees only this message.
+    const withheld = (status === 401 || status === 403) && !this.conn.providerId ? storedKeyNotice(url, this.credentialFor(url)) : undefined;
+    return new InferenceError("http_error", providerSide ? "provider" : "client", `Inference error (HTTP ${status}): ${shown}${withheld ? ` ${withheld}` : ""}`, {
       httpStatus: status,
       requestId,
       hints,
@@ -2753,13 +2818,13 @@ export class LocalLlmClient {
       });
 
       if (!res.ok) {
-        const responseText = await readResponseBodyWithSignal(res, () => res.text(), requestSignal);
+        const responseText = await readResponseBodyWithSignal(res, "text", requestSignal);
         const message = `Embedding request failed (${res.status}): ${boundedProviderText(responseText)}`;
         if (res.status === 404 || res.status === 501) this.embeddingsUnsupported = `${message} (embeddings are off for this session)`;
         throw new Error(message);
       }
 
-      const data: any = await readResponseBodyWithSignal(res, () => res.json(), requestSignal);
+      const data = (await readResponseBodyWithSignal(res, "json", requestSignal)) as { data?: Array<{ embedding?: number[] }> };
       if (data.data && Array.isArray(data.data) && data.data[0]?.embedding) {
         return data.data[0].embedding;
       }
@@ -2780,5 +2845,6 @@ export function createRoleClient(config: HarnessConfig, role: ModelRoutingRole):
     apiKey: route.apiKey,
     credentialOrigin: route.credentialOrigin,
     fallbackEndpoints: undefined,
+    pinEndpoint: true,
   }, { role });
 }

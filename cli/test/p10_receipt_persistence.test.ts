@@ -40,7 +40,7 @@ test("candidate receipt persistence failure cannot yield verified acceptance", {
   const gateway = await startGateway((n) => ({
     kind: "tools",
     calls: n === 1
-      ? [{ name: "write_file", args: { path: "math.js", content: "exports.add = (a, b) => a + b;\n", overwrite: true } }]
+      ? [{ name: "read_file", args: { path: "math.js" } }, { name: "write_file", args: { path: "math.js", content: "exports.add = (a, b) => a + b;\n", overwrite: true } }]
       : [{ name: "task_completed", args: { summary: "Implemented and verified addition." } }],
   }));
   const oldHome = process.env.HOME;
@@ -138,6 +138,7 @@ test("candidate receipt construction failure cannot yield verified acceptance", 
   const gateway = await startGateway(() => ({
     kind: "tools",
     calls: [
+      { name: "read_file", args: { path: "math.js" } },
       { name: "write_file", args: { path: "math.js", content: "exports.add = (a, b) => a + b;\n", overwrite: true } },
       { name: "task_completed", args: { summary: "Implemented and verified addition." } },
     ],

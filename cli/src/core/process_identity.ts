@@ -154,13 +154,16 @@ export const startedAt = processStartTicks;
 export class ProcessTreeMemory {
   private readonly seen = new Map<number, string>();
 
+  /** The host reader by default: without a start time nothing is remembered, and macOS has no `/proc` to read one from. */
+  constructor(private readonly reader: Pick<ProcessIdentityReader, "startTicks"> = hostProcessIdentity) {}
+
   /** Lists what is below `root` (when it is still ours to search) and below everything remembered, and remembers it. */
   remember(root: number | undefined): void {
     const roots = [...(root === undefined ? [] : [root]), ...this.survivors()];
     if (!roots.length) return;
     for (const pid of descendants(roots)) {
       if (this.seen.has(pid)) continue;
-      const started = startedAt(pid);
+      const started = this.reader.startTicks(pid);
       if (started !== undefined) this.seen.set(pid, started);
     }
   }
@@ -171,14 +174,14 @@ export class ProcessTreeMemory {
     for (const line of (listing.stdout ?? "").split("\n")) {
       const [pid, group] = line.trim().split(/\s+/).map(Number);
       if (group !== pgid || !(pid > 0) || this.seen.has(pid)) continue;
-      const started = startedAt(pid);
+      const started = this.reader.startTicks(pid);
       if (started !== undefined) this.seen.set(pid, started);
     }
   }
 
   /** The remembered processes that are still the same processes. */
   survivors(): number[] {
-    return [...this.seen].filter(([pid, started]) => startedAt(pid) === started).map(([pid]) => pid);
+    return [...this.seen].filter(([pid, started]) => this.reader.startTicks(pid) === started).map(([pid]) => pid);
   }
 
   /** Signals every remembered process that is still the same process. */
