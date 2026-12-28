@@ -326,8 +326,10 @@ export class SidecarServer {
         this.emit({ type: "notice", ...noProviderNotice(problem) });
       }
     }).catch(() => {});
-    void refreshSavedProviderManifestAtStart(this.app.getConfig(), { agent: this.app.getAgent() }, (text) => {
+    void refreshSavedProviderManifestAtStart(this.app.getAgent(), {}, (text) => {
       if (!this.shutdownPromise) this.emit({ type: "notice", text });
+    }).then((refreshed) => {
+      if (refreshed && !this.shutdownPromise) this.emitSessionState();
     });
   }
 

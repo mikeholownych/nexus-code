@@ -318,7 +318,7 @@ async function startRepl(options: any): Promise<void> {
   config.surface = "repl";
   const app = createAdmittedApplicationCore(config);
   if (options.continue) resumeId = latestWorkspaceSessionId(app.getSessionManager(), config.workspace) ?? "__no_workspace_session__";
-  void refreshSavedProviderManifestAtStart(config, { agent: app.getAgent() }, (text) => console.error(pc.dim(text)));
+  void refreshSavedProviderManifestAtStart(app.getAgent(), {}, (text) => console.error(pc.dim(text)));
   if (!options.resume && options.forkSession === undefined) await app.getAgent().discoverStartupContext();
   if (options.forkSession !== undefined) {
     try {

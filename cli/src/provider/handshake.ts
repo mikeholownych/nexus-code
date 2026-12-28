@@ -552,17 +552,23 @@ export async function refreshSavedProviderManifestInBackground(
   }
 }
 
-/** The same refresh at the start of a session. A failure is told through `report`; the saved settings stay in use. */
+/**
+ * The same refresh at the start of a session, for the settings that its agent works with: a server chosen in the
+ * meantime changes those, and not the ones the session was started from. A failure is told through `report`; the saved
+ * settings stay in use. Returns whether the manifest was taken over.
+ */
 export async function refreshSavedProviderManifestAtStart(
-  config: HarnessConfig,
-  target: BackgroundRefreshTarget,
+  agent: NonNullable<BackgroundRefreshTarget["agent"]> & { getConfig(): HarnessConfig },
+  target: Omit<BackgroundRefreshTarget, "agent">,
   report: (text: string) => void,
-): Promise<void> {
+): Promise<boolean> {
+  let refreshed = false;
   let error: string | undefined;
   try {
-    ({ error } = await refreshSavedProviderManifestInBackground(config, target));
+    ({ refreshed, error } = await refreshSavedProviderManifestInBackground(agent.getConfig(), { ...target, agent }));
   } catch (err) {
     error = describe(err);
   }
   if (error) report(`The settings of the saved model gateway were not refreshed, so the saved ones stay in use: ${redactDiagnosticForOutput(error)}`);
+  return refreshed;
 }

@@ -200,16 +200,38 @@ test("a refresh at startup that fails is told, with the reason", async (t) => {
   loadEnvironment();
   const config = buildConfig({ workspace: home, sandbox: "none" });
   const told: string[] = [];
-  const refresh = () => refreshSavedProviderManifestAtStart(config, { homeDir: home }, (text) => told.push(text));
-  await refresh();
-  assert.deepEqual(told, []);
+  let applied = 0;
+  const agent = { getConfig: () => config, applyProviderManifest: () => { applied += 1; } };
+  const refresh = () => refreshSavedProviderManifestAtStart(agent, { homeDir: home }, (text) => told.push(text));
+  assert.equal(await refresh(), true);
+  assert.deepEqual([told, applied], [[], 1]);
   served = raw({ provider_id: "another-gateway" });
-  await refresh();
+  assert.equal(await refresh(), false);
   served = undefined;
-  await refresh();
-  assert.equal(told.length, 2);
+  assert.equal(await refresh(), false);
+  assert.deepEqual([told.length, applied], [2, 1]);
   assert.match(told[0], /saved ones stay in use: Homelab AI now gives another id or address\. Run `nexus connect`/);
   assert.match(told[1], /saved ones stay in use: it does not describe itself any more/);
+});
+
+test("a refresh at startup is not applied to a server that the session moved to in the meantime", async (t) => {
+  const home = operatorHome(t);
+  let whileRead = () => {};
+  const origin = await serve(t, (_req, res) => {
+    whileRead();
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(raw({ profiles: { default: { model: "coder-32b", context_window: 1024 }, fast: { model: "coder-7b" } } })));
+  });
+  assert.equal((await completeEndpointManifestHandshake(origin, { homeDir: home, env: {}, prefetchedManifest: manifestAt(origin) })).status, "configured");
+  loadEnvironment();
+  const app = new ApplicationCore(buildConfig({ workspace: home, sandbox: "none" }));
+  t.after(() => app.shutdown());
+  const agent = app.getAgent();
+  whileRead = () => agent.setInferenceTarget({ endpoint: "http://127.0.0.1:9/v1", model: "other-model" });
+  const told: string[] = [];
+  assert.equal(await refreshSavedProviderManifestAtStart(agent, { homeDir: home }, (text) => told.push(text)), false);
+  assert.match(told.join(), /provider was changed while its manifest was read/);
+  assert.deepEqual([agent.getConfig().endpoint, agent.getConfig().fastModel, agent.getConfig().contextWindow], ["http://127.0.0.1:9/v1", undefined, undefined]);
 });
 
 test("the refresh at startup takes limits over, but no other id, address or key name", async (t) => {
