@@ -12,7 +12,7 @@ import { ApplicationCore } from "../src/core/app.js";
 import { SidecarServer } from "../src/sidecar.js";
 import { InteractiveRepl } from "../src/repl.js";
 import { compileSeccompFilter, seccompRulesForArchitecture } from "../src/seccomp.js";
-import { linkedWorktreeMetadata, isBwrapAvailable, wrapSandboxedCommand, quoteForShell } from "../src/sandbox.js";
+import { hideDirectoryFromSandbox, linkedWorktreeMetadata, isBwrapAvailable, wrapSandboxedCommand, quoteForShell } from "../src/sandbox.js";
 import { buildCommandEnvironment } from "../src/command_env.js";
 import { isSafeReadOnlyCommand } from "../src/core/authority.js";
 import { SessionManager } from "../src/session.js";
@@ -179,6 +179,45 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   assert.match(refused.stdout, /repositoryformatversion = 1/);
   assert.doesNotMatch(refused.stdout + refused.stderr, /fixture-secret|privatekey/i);
 });
+
+for (const parent of ["/tmp", "/var/tmp"]) {
+  test(`a hidden directory above a linked worktree's Git directory stays hidden under ${parent}`, { skip: process.platform !== "linux" || !isBwrapAvailable() }, t => {
+    const root = fixture(t, parent);
+    const checkout = (name: string) => {
+      const [hidden, linked] = [path.join(root, name), path.join(root, `${name}-linked`)];
+      const repo = path.join(hidden, "repo");
+      fs.mkdirSync(repo, { recursive: true });
+      git(repo, "init", "-q", "-b", "main");
+      git(repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false", "commit", "-qm", "init", "--allow-empty");
+      git(repo, "worktree", "add", "-qb", "topic", linked);
+      return { hidden, linked, head: path.join(repo, ".git", "HEAD") };
+    };
+    const shown = ({ linked, head }: ReturnType<typeof checkout>, readOnlyHost: boolean, hideDirectories: string[] = []) => {
+      const fd = fs.openSync(linked, "r");
+      const launch = wrapSandboxedCommand(`test -e ${quoteForShell(head)} && echo shown || echo hidden`, linked, {
+        mode: "bwrap", network: false, hideDirectories, ...(readOnlyHost ? { readOnlyHost, workspaceFd: 3 } : {}),
+      });
+      try {
+        assert.ok(launch.sandboxed, launch.warning);
+        const result = spawnSync(launch.argv![0], launch.argv!.slice(1), {
+          env: buildCommandEnvironment(), encoding: "utf8", timeout: 15000, stdio: ["ignore", "pipe", "pipe", ...(readOnlyHost ? [fd] : []), launch.seccompFd!],
+        });
+        return result.stdout.trim() || result.stderr;
+      } finally {
+        launch.cleanup?.();
+        fs.closeSync(fd);
+      }
+    };
+    const [registered, passed] = [checkout("registered"), checkout("passed")];
+    for (const readOnlyHost of [false, true]) assert.equal(shown(registered, readOnlyHost), "shown");
+    hideDirectoryFromSandbox(registered.hidden);
+    for (const readOnlyHost of [false, true]) {
+      assert.equal(shown(registered, readOnlyHost), "hidden", `registered, read-only: ${readOnlyHost}`);
+      assert.equal(shown(passed, readOnlyHost), "shown");
+      assert.equal(shown(passed, readOnlyHost, [passed.hidden]), "hidden", `passed, read-only: ${readOnlyHost}`);
+    }
+  });
+}
 
 for (const [layout, spoil] of [
   ["a configuration over the size limit", (dir: string) => fs.appendFileSync(path.join(dir, "config"), `# ${"x".repeat(64 * 1024)}\n`)],

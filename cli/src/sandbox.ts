@@ -1594,6 +1594,8 @@ export function wrapSandboxedCommand(
       // Git directory of a linked worktree.
       for (const dir of directoriesToHide(state.root, options.hideDirectories)) {
         if (isPathWithin(dir, absWorkspace) || (homeIsUsable && isPathWithin(dir, userHome)) || (linked && isPathWithin(dir, linked.common))) bwrapArgs.push("--tmpfs", dir);
+        // Of a hidden directory above the Git directory, that is the only part this root shows.
+        else if (linked && isPathWithin(linked.common, dir)) bwrapArgs.push("--tmpfs", linked.common);
       }
       bwrapArgs.push("--clearenv");
       bwrapArgs.push("--setenv", "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
