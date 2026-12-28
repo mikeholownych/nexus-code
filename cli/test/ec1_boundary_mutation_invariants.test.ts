@@ -269,3 +269,79 @@ test("NXE-C46", async () => {
   await new Promise(resolve => setImmediate(resolve));
   assert.equal(closes, 1);
 });
+
+test("NXE-C47", async () => {
+  const { validArtifactContent } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  const request = { content_base64url: "Zml4dHVyZQ", size_bytes: 7,
+    content_digest: "sha256:f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d" };
+  assert.equal(validArtifactContent(request), true);
+  assert.equal(validArtifactContent({ ...request, content_digest: "sha256:" + "a".repeat(64) }), false, "NXE-C47");
+});
+
+test("NXE-C48", async () => {
+  const { validArtifactContent } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  const request = { content_base64url: "Zml4dHVyZQ", size_bytes: 7,
+    content_digest: "sha256:f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d" };
+  assert.equal(validArtifactContent({ ...request, size_bytes: 8 }), false, "NXE-C48");
+});
+
+test("NXE-C49", async () => {
+  const { validArtifactContent } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  const request = { content_base64url: "Zml4dHVyZR", size_bytes: 7,
+    content_digest: "sha256:f16d05ec6b29248d2c61adb1e9263f78e4f7bace1b955014a2d17872cfe4064d" };
+  assert.equal(validArtifactContent(request), false, "NXE-C49");
+});
+
+test("NXE-C50", async () => {
+  const { validPreviousSubmission } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  const state = { previous_submission: { idempotency_key: "key-1",
+    content_digest: "sha256:49eea6ba58ad58f2c85b41fc995c44f1f2be7739a2bda9ff38a5b621ca8b2c0a" } };
+  const request = { idempotency_key: "key-1", worker_id: "worker-1", operation: "run" };
+  assert.equal(validPreviousSubmission("same_key_duplicate", state, request), true);
+  assert.equal(validPreviousSubmission("same_key_duplicate", state, { ...request, idempotency_key: "key-2" }), false, "NXE-C50");
+});
+
+test("NXE-C51", async () => {
+  const { validPreviousSubmission } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  const state = { previous_submission: { idempotency_key: "key-1", content_digest: "sha256:" + "a".repeat(64) } };
+  const request = { idempotency_key: "key-1", worker_id: "worker-1", operation: "run" };
+  assert.equal(validPreviousSubmission("changed_key_payload", state, request), true, "NXE-C51");
+  assert.equal(validPreviousSubmission("same_key_duplicate", state, request), false, "NXE-C51");
+});
+
+test("NXE-C52", async () => {
+  const { validLeaseFixture } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  const request = { admission_fence: { lease_epoch: 1 } };
+  const state = { lease_expired: false, lease_consumed: false, current_lease_epoch: 2 };
+  assert.equal(validLeaseFixture("stale_lease_epoch", state, request), true);
+  assert.equal(validLeaseFixture("stale_lease_epoch", { ...state, current_lease_epoch: 1 }, request), false, "NXE-C52");
+});
+
+test("NXE-C53", async () => {
+  const { validLeaseFixture } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  assert.equal(validLeaseFixture("replayed_lease", { lease_expired: false, lease_consumed: true }, {}), true);
+  assert.equal(validLeaseFixture("replayed_lease", { lease_expired: false, lease_consumed: false }, {}), false, "NXE-C53");
+});
+
+test("NXE-C54", async () => {
+  const { validLeaseFixture } = await import("./helpers/ec1_proposal_fixture_bindings.js");
+  assert.equal(validLeaseFixture("expired_lease", { lease_expired: true }, {}), true);
+  assert.equal(validLeaseFixture("expired_lease", { lease_expired: false }, {}), false, "NXE-C54");
+});
+
+
+test("NXE-C55", async () => {
+  const { checkProposalFixtureBindings } = await import("./ec1_proposal_d598_audit.js");
+  assert.equal(checkProposalFixtureBindings("49df", "artifact", {}, "write_artifact",
+    { content_base64url: "Zml4dHVyZQ", size_bytes: 7, content_digest: "wrong" }), false, "NXE-C55");
+});
+
+test("NXE-C56", async () => {
+  const { checkProposalFixtureBindings } = await import("./ec1_proposal_d598_audit.js");
+  assert.equal(checkProposalFixtureBindings("49df", "same_key_duplicate", {}, "submit_job", {}), false, "NXE-C56");
+});
+
+test("NXE-C57", async () => {
+  const { checkProposalFixtureBindings } = await import("./ec1_proposal_d598_audit.js");
+  assert.equal(checkProposalFixtureBindings("49df", "replayed_lease", { lease_expired: false }, "submit_job", {}), false, "NXE-C57");
+});

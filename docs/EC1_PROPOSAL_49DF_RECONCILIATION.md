@@ -62,3 +62,11 @@ revision and digest.
 The proposal-specific completeness and probe expectations are covered by
 mutations C36 and C37 alongside the existing catalogue. No remote routing is
 enabled.
+
+The 49df audit also checks the supplied write-artifact bytes, canonical
+base64url, length and digest, idempotency identity and content comparison, and
+the distinct expired, consumed and stale lease fixture preconditions.
+C47–C54 exercise these offline fixture checks. C55–C57 exercise their
+dispatch through the audit. They qualify the audit's
+interpretation of the examples, not artifact application, provider admission,
+lease enforcement or authenticated receipt validation.
