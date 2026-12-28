@@ -15,7 +15,7 @@ const required = [
   ...Array.from({ length: 9 }, (_, i) => "A" + String(i + 1).padStart(2, "0")),
   ...Array.from({ length: 6 }, (_, i) => "R" + String(i + 1).padStart(2, "0")),
   "A11", "E01", "E02", "E04",
-  ...Array.from({ length: 28 }, (_, i) => "C" + String(i + 1).padStart(2, "0")),
+  ...Array.from({ length: 35 }, (_, i) => "C" + String(i + 1).padStart(2, "0")),
 ];
 const future = ["A10", "E03", "E05"];
 function git(...args) { return execFileSync("git", args, { cwd: root, encoding: "utf8", maxBuffer: 16 * 1024 * 1024 }).trim(); }

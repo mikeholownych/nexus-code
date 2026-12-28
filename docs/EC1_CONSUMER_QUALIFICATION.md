@@ -152,3 +152,13 @@ node scripts/mutation/run.mjs
 CI runs the independent Python vector check with the hash-pinned requirement
 and uploads commit-bound mutation evidence. Exact final commit and hosted
 results are recorded in the draft PR.
+
+## Current remediation and proposal audit
+
+[The d598 reconciliation](EC1_PROPOSAL_D598_RECONCILIATION.md) supersedes
+the historical 66fe proposal findings for the current provider revision.
+It does not establish joint agreement. C25–C28 cover cleanup failure
+precedence, rejection observation, relative resource identity and
+ambiguous identifiers. C29–C35 cover proposal digest, operation mapping,
+revision, intended negative validation, message identity, completeness and schema probes.
+The historical C22–C24 controls remain required.

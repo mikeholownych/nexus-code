@@ -267,3 +267,10 @@ See the [qualification record](EC1_CONSUMER_QUALIFICATION.md) for the
 proposed contract inventory, consumer tests, mutation traceability and
 remaining provider-dependent gates. No runtime route or accepted wire pin
 is enabled by this work.
+
+## Offline EC-1 proposal reconciliation
+
+The [d598 proposal audit](EC1_PROPOSAL_D598_RECONCILIATION.md) records the
+independent inventory and schema checks and outstanding provider decisions.
+The proposal remains unaccepted. Remote routing and provider-dependent
+controls A10, E03 and E05 remain disabled or blocked.

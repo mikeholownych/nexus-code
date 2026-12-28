@@ -112,3 +112,49 @@ test("NXE-C24", () => {
   const schema = { default: { $schema: "https://example.invalid/schema", type: "string" }, $ref: "#/default" };
   assert.equal(rejected(() => compileConsumerSchemas(new Map([["schema.json", schema]])), /Unsupported schema dialect/), true, "NXE-C24");
 });
+
+test("NXE-C29", async () => {
+  const { verifyContractProposal } = await import("./helpers/ec1_contract_proposal.js");
+  const hash = (b: string) => createHash("sha256").update(b).digest("hex");
+  const file = { path: "a.json", sha256: hash("[]") };
+  const digest = "sha256:" + hash('{"files":[{"path":"a.json","sha256":"' + hash("{}") + '"}],"format":"EC-1-byte-inventory-v1"}');
+  const source = { repository: "github.com/example/worker", revision: "a".repeat(40) };
+  assert.equal(verifyContractProposal({ format: "EC-1-byte-inventory-v1", digest, files: [file] },
+    new Map([["a.json", Buffer.from("[]")]]), source, { ...source, digest }), false, "NXE-C29");
+});
+
+test("NXE-C31", async () => {
+  const { verifyContractProposal } = await import("./helpers/ec1_contract_proposal.js");
+  const source = { repository: "github.com/example/worker", revision: "a".repeat(40) };
+  const digest = "sha256:" + createHash("sha256").update('{"files":[{"path":"a.json","sha256":"' +
+    createHash("sha256").update("{}").digest("hex") + '"}],"format":"EC-1-byte-inventory-v1"}').digest("hex");
+  const file = { path: "a.json", sha256: createHash("sha256").update("{}").digest("hex") };
+  assert.equal(verifyContractProposal({ format: "EC-1-byte-inventory-v1", digest, files: [file] },
+    new Map([["a.json", Buffer.from("{}")]]), { ...source, revision: "b".repeat(40) }, { ...source, digest }), false, "NXE-C31");
+});
+
+test("NXE-C30", async () => {
+  const { requestSchemaFor } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(requestSchemaFor("verify_receipt"), "artifact-receipt.schema.json#/$defs/verify_receipt", "NXE-C30");
+});
+
+test("NXE-C32", async () => {
+  const { expectedSchemaResult } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(expectedSchemaResult(false, [{ instancePath: "/worker_id", keyword: "required" }], true), false, "NXE-C32");
+});
+
+test("NXE-C33", async () => {
+  const { matchingOperation } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(matchingOperation("submit_job", { message_type: "cancel_job" }), false, "NXE-C33");
+});
+
+test("NXE-C34", async () => {
+  const { completeProposalEvidence } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(completeProposalEvidence({ fixtures: 0, requests: 0, vectors: 0, operations: ["a"], exercised: ["a"] }), false, "NXE-C34");
+});
+
+test("NXE-C35", async () => {
+  const { expectedProposalProbes } = await import("./helpers/ec1_contract_proposal.js");
+  assert.equal(expectedProposalProbes({ javascriptRegex: false, pythonRegex: true,
+    responseContainerAcceptsEmpty: true, artifactContainerAcceptsEmpty: true, receiptRejectsMissingFields: false }), false, "NXE-C35");
+});
