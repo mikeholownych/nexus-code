@@ -40,6 +40,8 @@ export const UNIT_FILES = [
   "test/test_shards.test.ts",
   "test/capabilities.test.ts",
   "test/sandbox_profiles.test.ts",
+  "test/sandbox_git_settings.test.ts",
+  "test/host_git_trust.test.ts",
   "test/keychain.test.ts",
   "test/sandbox_network_allowlist.test.ts",
   "test/rules_discovery.test.ts",

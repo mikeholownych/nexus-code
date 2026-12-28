@@ -9,6 +9,7 @@ import {
   ValidationReceipt,
   CandidateIdentity,
 } from "./core/candidate.js";
+import { untrustedCheckoutReason } from "./core/checkout_trust.js";
 import { ensureGitExclude } from "./core/git_exclude.js";
 import { isLinkedWorktreeDir, isNamedWorktreePath } from "./core/persistence_protection.js";
 import { WORKTREE_BINDING_VERSION, type WorktreeDestination } from "./core/state_schema.js";
@@ -170,6 +171,9 @@ export class WorktreeManager {
     if (!this.isGitRepo()) {
       throw new Error(`Cannot create worktree: ${this.workspace} is not a valid git repository.`);
     }
+
+    const untrusted = untrustedCheckoutReason(this.checkoutRoot); // a new worktree runs the repository's filters and hooks
+    if (untrusted) throw new Error(`Cannot create worktree: ${this.checkoutRoot} is not a trusted checkout (${printable(untrusted)}).`);
 
     // Starting a Nexus session is read-only with respect to Git metadata. Enforce
     // the exclusion immediately before creating workspace state, where failure

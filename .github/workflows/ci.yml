@@ -25,7 +25,7 @@ concurrency:
 # coverage (`diff-coverage`), and the macOS arm64 Rust plus CLI unit tier. cli/test/release_workflow_parity.test.ts pins this structure.
 # Runner placement. The Linux jobs run on self-hosted runners, selected by their full label set (a bare `self-hosted` would
 # match any of them). macos-arm64 runs on GitHub-hosted runners, because no self-hosted Mac is available. A pull request from a fork runs on a
-# GitHub-hosted runner instead, so a contributor's code never reaches a self-hosted host. This is a public repository, and
+# GitHub-hosted runner instead, so an unchanged workflow never sends a contributor's code to a self-hosted host (a pull request that edits this file can: review it before approving the run). This is a public repository, and
 # the first_time_contributors approval policy lets anyone with a merged change run workflows without approval. The Linux
 # jobs install packages with sudo, replace /usr/bin/node and mount a tmpfs, so they need a dedicated runner host that
 # tolerates that, and one runner at a time: two runners on one host would overwrite each other's Node version and mount.
@@ -150,7 +150,7 @@ jobs:
         with:
           fetch-depth: 0 # full history, as the suite has always had
           persist-credentials: false
-      - run: sudo apt-get update && sudo apt-get install --yes acl make bubblewrap build-essential meson ninja-build pkg-config libcap-dev
+      - run: sudo apt-get update && sudo apt-get install --yes acl make bubblewrap build-essential meson ninja-build pkg-config libcap-dev zsh fish python3-pytest
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version: '1.22.12'
@@ -194,6 +194,8 @@ jobs:
           sudo ln -sfn /usr/lib/nexus-ci/npm/bin/npm-cli.js /usr/bin/npm
           test "$(/usr/bin/node --version)" = "$(node --version)"
           test "$(env PATH=/usr/bin:/bin /usr/bin/npm --version)" = "$(npm --version)"
+      - name: Install the tools the tests need
+        run: bash scripts/install-test-prerequisites.sh
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
       # Every leg builds the same release core. The dependency build is restored from a cache that only a push run
@@ -529,6 +531,13 @@ jobs:
           node-version: 22
           cache: npm
           cache-dependency-path: cli/package-lock.json
+      - run: sudo apt-get update && sudo apt-get install --yes zsh fish python3-pytest
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: '1.22.12'
+          cache: false
+      - name: Install the tools the tests need
+        run: bash scripts/install-test-prerequisites.sh
       - run: npm ci --prefix cli
       - run: npm --prefix cli run build
       - run: cargo build --locked --release --manifest-path core/Cargo.toml --bin harness-core

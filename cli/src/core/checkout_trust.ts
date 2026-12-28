@@ -4,6 +4,7 @@
  * to, so a planted one is a way to run a command on the host. Pure file-system checks, shared by the worktree Git helper
  * (`worktrunk/git.ts`), the session's own Git helpers and the checkpoint manager; no dependency on any of them.
  */
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -32,6 +33,11 @@ export function parseGitfilePointer(content: string): string | undefined {
  * `lstat` says it is a plain file of at most `maxBytes`, and it is opened non-blocking without following links.
  */
 export function readSmallFile(file: string, maxBytes: number): string | undefined {
+  return readPlainFile(file, maxBytes)?.toString("utf8");
+}
+
+/** The bytes of such a file (see `readSmallFile`), or undefined. */
+export function readPlainFile(file: string, maxBytes: number): Buffer | undefined {
   try {
     const stat = fs.lstatSync(file);
     if (stat.isSymbolicLink() || !stat.isFile() || stat.size > maxBytes) return undefined;
@@ -39,7 +45,10 @@ export function readSmallFile(file: string, maxBytes: number): string | undefine
     try {
       const opened = fs.fstatSync(fd);
       if (!opened.isFile() || opened.size > maxBytes) return undefined;
-      return fs.readFileSync(fd, "utf8");
+      const bytes = Buffer.allocUnsafe(opened.size + 1); // one more than expected: filling it means the file is growing
+      let length = 0;
+      for (let read = -1; read !== 0 && length < bytes.length; length += read) read = fs.readSync(fd, bytes, length, bytes.length - length, null);
+      return length > opened.size ? undefined : bytes.subarray(0, length);
     } finally { fs.closeSync(fd); }
   } catch { return undefined; }
 }
@@ -133,6 +142,10 @@ export function verifyCheckout(cwd: string): { reason?: string; gitDir?: string;
       const replaced = replacedWorktreeReason(root);
       if (replaced) return { reason: replaced };
     }
+    if (directories[0] !== undefined) {
+      const reason = plainRepositoryReason(directories[0]);
+      if (reason) return { reason };
+    }
     // A registered linked worktree whose `.git` was DELETED has no `.git` at all: Git would find the enclosing repository
     // and act on it. Every directory between here and that repository is a candidate root.
     for (let dir = start; dir !== directories[0] && path.dirname(dir) !== dir; dir = path.dirname(dir)) {
@@ -170,6 +183,83 @@ export function verifyCheckout(cwd: string): { reason?: string; gitDir?: string;
     }
   }
   return pinned ?? {};
+}
+
+/**
+ * Keys whose value Git (or git-lfs) runs, and conditional includes: whether Git reads one depends on the branch or the
+ * directory it runs in, so what it holds cannot be judged here. `core.fsmonitor` may also be a boolean, which runs nothing.
+ */
+const PROGRAM_KEYS = `^(${[
+  "includeif\\..*\\.path",
+  "hook\\..*\\.command",
+  "filter\\..*\\.(clean|smudge|process)",
+  "core\\.(fsmonitor|hookspath|sshcommand|gitproxy|askpass|alternaterefscommand)",
+  "diff\\.external", "diff\\..*\\.(command|textconv)", "merge\\..*\\.driver",
+  "gpg\\.(.*\\.)?(program|defaultkeycommand)", "credential\\.(.*\\.)?helper",
+  "remote\\..*\\.(uploadpack|receivepack|vcs)", "protocol\\.(ext\\.)?allow", "submodule\\..*\\.update",
+  "lfs\\.(customtransfer\\..*\\.path|extension\\..*\\.(clean|smudge))",
+].join("|")})$`;
+/** What `git lfs install` writes: it names the operator's own git-lfs, not a program of the repository's. */
+const GIT_LFS_SETTINGS: Readonly<Record<string, string>> = {
+  "filter.lfs.clean": "git-lfs clean -- %f", "filter.lfs.smudge": "git-lfs smudge -- %f", "filter.lfs.process": "git-lfs filter-process",
+};
+
+/**
+ * The setting in a repository's own configuration (included files and `config.worktree` too) that names a program, or
+ * undefined. For repositories a sandboxed command could have written; reading a file with `git config --file` runs nothing.
+ */
+export function programSettingReason(gitDir: string): string | undefined {
+  for (const name of ["config", "config.worktree"]) {
+    const file = path.join(gitDir, name);
+    if (!fs.existsSync(file)) continue;
+    if (readSmallFile(file, MAX_CONFIG_BYTES) === undefined) return `${file} is not a plain file`;
+    let listed: string;
+    try {
+      listed = execFileSync("git", ["config", "--file", file, "--includes", "-z", "--get-regexp", PROGRAM_KEYS],
+        { cwd: path.parse(file).root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"], timeout: 5_000 });
+    } catch (error) {
+      if ((error as { status?: number }).status === 1) continue; // no such key
+      return `${file} could not be read`;
+    }
+    for (const entry of listed.split("\0").filter(Boolean)) {
+      const at = entry.indexOf("\n");
+      const key = at < 0 ? entry : entry.slice(0, at);
+      const value = at < 0 ? "true" : entry.slice(at + 1);
+      if (value === "" || GIT_LFS_SETTINGS[key] === value) continue;
+      if (key.startsWith("submodule.") && !value.startsWith("!")) continue; // a mode such as "rebase", not a command
+      if (key === "core.fsmonitor" && /^(true|false|yes|no|on|off|0|1)$/i.test(value)) continue;
+      if (key.startsWith("includeif.")) return `${file} includes ${value} only under a condition, so what it sets cannot be checked`;
+      return `${file} sets ${key}, which names a program for Git to run`;
+    }
+  }
+  return undefined;
+}
+
+/** Whether each workspace (by its real path) had a repository before any sandboxed command of this process ran there. */
+const repositoryAtStart = new Map<string, boolean>();
+/** Record it now, before the first sandboxed command; later calls change nothing. */
+export function rememberRepositoryPresence(workspace: string): void {
+  if (!fs.existsSync(workspace)) return; // no sandboxed command can start there yet
+  const root = fs.realpathSync(workspace);
+  if (!repositoryAtStart.has(root)) repositoryAtStart.set(root, fs.existsSync(path.join(root, ".git")));
+}
+
+/**
+ * Why the repository with a real `.git` directory at `root` is not one to run Git in. Its settings are read-only to
+ * sandboxed commands (git_settings_lock.ts), which leaves what a command can still add beside them.
+ */
+function plainRepositoryReason(root: string): string | undefined {
+  const gitDir = path.join(root, ".git");
+  // Git writes `commondir` only in a linked worktree's directory; here it would replace the configuration.
+  if (fs.lstatSync(path.join(gitDir, "commondir"), { throwIfNoEntry: false })) return `${path.join(gitDir, "commondir")} redirects the repository's configuration`;
+  if (repositoryAtStart.get(root) === false) {
+    const setting = programSettingReason(gitDir);
+    if (setting) return `the repository was created during this session and ${setting}`;
+    const hooks = path.join(gitDir, "hooks");
+    const hook = fs.existsSync(hooks) ? fs.readdirSync(hooks).find((name) => !name.endsWith(".sample")) : undefined;
+    if (hook) return `the repository was created during this session and has the Git hook ${path.join(hooks, hook)}`;
+  }
+  return undefined;
 }
 
 /** `git submodule status` lines as {path, initialised}; a path may contain spaces. */

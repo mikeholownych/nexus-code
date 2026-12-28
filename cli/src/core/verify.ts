@@ -29,7 +29,7 @@ import { spawnSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { getBuildIdentity } from "../build_identity.js";
 import { trustedGitArgs } from "../git.js";
-import { isSandboxAvailable, quoteForShell, sandboxModesForAuto, wrapSandboxedCommand, type SandboxCommandDependencies, type SandboxMode } from "../sandbox.js";
+import { isSandboxAvailable, quoteForShell, sandboxModesForAuto, seatbeltGitEnvironment, wrapSandboxedCommand, type SandboxCommandDependencies, type SandboxMode } from "../sandbox.js";
 import { sandboxDenialEvent } from "../sandbox_events.js";
 import { SecurityManager, conditionalConfigChanged, isConditionalConfig, neutersTests } from "../security.js";
 import {
@@ -709,7 +709,8 @@ export function sandboxedVerifierCommand(
       readOnlyDirectories: box.readOnlyDirs,
     }, options.sandboxDependencies);
     if (!wrapped.sandboxed || wrapped.engine !== "seatbelt" || !wrapped.argv?.length) return { unavailable: wrapped.warning ?? "the Seatbelt profile could not be built" };
-    const childEnvironment = { ...wrappedEnvironment, TMPDIR: wrapped.cleanupPath ?? "/tmp" };
+    const temp = wrapped.cleanupPath ?? "/tmp";
+    const childEnvironment = { ...wrappedEnvironment, TMPDIR: temp, ...seatbeltGitEnvironment(temp) };
     const assignments = Object.entries(childEnvironment).map(([name, value]) => `${name}=${quoteForShell(value)}`).join(" ");
     const commandIndex = wrapped.argv.length - 1;
     wrapped.argv[commandIndex] = `exec /usr/bin/env -i ${assignments} /bin/sh -c ${quoteForShell(command)}`;

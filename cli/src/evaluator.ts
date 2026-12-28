@@ -6,9 +6,11 @@ import { randomUUID } from "node:crypto";
 import { AutonomousAgent } from "./agent.js";
 import { HarnessConfig, MAX_CONTINUATION_STEPS } from "./types.js";
 import { hasExecutedTests, runTestSuiteWithExecutor, verifierTimeoutSecs } from "./tester.js";
+import { trustedGitArgs } from "./git.js";
 import { WorktreeManager, WorktreeCreateResult } from "./worktree.js";
 import pc from "picocolors";
 import { redactDiagnosticForOutput } from "./core/persistence_protection.js";
+import { verifyCheckout } from "./core/checkout_trust.js";
 import {
   CandidateTracker,
   CandidateIdentity,
@@ -90,11 +92,13 @@ export function recordEvaluationReceiptIfIdentified(
 }
 
 /** Capture the final pre-test tree without staging anything in the agent's
- * index. Starting from its index retains forced additions and staged deletes. */
+ * index. Starting from its index retains forced additions and staged deletes.
+ * The agent has finished here, so the checkout and any repository nested in it are verified before Git reads them. */
 function evaluationPatch(cwd: string, base: string): string {
   const dir = fs.mkdtempSync(path.join(tmpdir(), "eval-index-"));
   try {
-    const index = execFileSync("git", ["rev-parse", "--path-format=absolute", "--git-path", "index"],
+    const pin = trustedGitArgs(cwd);
+    const index = execFileSync("git", [...pin, "rev-parse", "--path-format=absolute", "--git-path", "index"],
       { cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trimEnd();
     const env = { ...process.env, GIT_INDEX_FILE: path.join(dir, "index") };
     fs.copyFileSync(index, env.GIT_INDEX_FILE);
@@ -102,8 +106,8 @@ function evaluationPatch(cwd: string, base: string): string {
     const paths = ["--", ".", ":(top,exclude).nexus"];
     // A literal .nexus prefix makes git add reject the ignored directory.
     // Start with a glob so Git prunes state without an explicit ignored path.
-    execFileSync("git", ["add", "-A", "--", ".", ":(top,exclude,glob)[.]nexus/**"], options);
-    const patch = execFileSync("git", ["diff", "--cached", "--binary", "--full-index",
+    execFileSync("git", [...pin, "add", "-A", "--", ".", ":(top,exclude,glob)[.]nexus/**"], options);
+    const patch = execFileSync("git", [...pin, "diff", "--cached", "--binary", "--full-index",
       "--no-color", "--no-ext-diff", "--no-textconv", "--src-prefix=a/", "--dst-prefix=b/",
       base, ...paths], options);
     return new TextDecoder("utf-8", { fatal: true }).decode(patch);
@@ -215,16 +219,27 @@ export class BenchmarkEvaluator {
     const git = (cwd: string, ...args: string[]) => execFileSync("git", args, {
       cwd, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"],
     }).trim();
-    const checkBinding = (checkout: WorktreeCreateResult) => {
+    // Returns the arguments that pin later Git calls to the verified checkout. The agent can rewrite the worktree's
+    // `.git` to a directory of its own that still names the same branch, root and common directory, with settings that
+    // name a program; verifyCheckout refuses that.
+    const checkBinding = (checkout: WorktreeCreateResult): string[] => {
       if (!manager || !checkout.created || checkout.taskId !== taskId || checkout.branch !== "nexus/" + taskId ||
           checkout.worktreePath !== path.join(manager.getWorktreesBaseDir(), taskId) ||
-          fs.lstatSync(checkout.worktreePath).isSymbolicLink() ||
-          git(checkout.worktreePath, "symbolic-ref", "HEAD") !== "refs/heads/" + checkout.branch ||
-          fs.realpathSync(git(checkout.worktreePath, "rev-parse", "--show-toplevel")) !== fs.realpathSync(checkout.worktreePath) ||
-          git(checkout.worktreePath, "rev-parse", "--path-format=absolute", "--git-common-dir") !==
+          fs.lstatSync(checkout.worktreePath).isSymbolicLink()) {
+        throw new Error("Evaluation worktree ownership could not be established");
+      }
+      const verified = verifyCheckout(checkout.worktreePath);
+      if (verified.reason || !verified.gitDir) {
+        throw new Error("Evaluation worktree ownership could not be established" + (verified.reason ? ": " + verified.reason : ""));
+      }
+      const pin = ["--git-dir", verified.gitDir, "--work-tree", verified.workTree!];
+      if (git(checkout.worktreePath, ...pin, "symbolic-ref", "HEAD") !== "refs/heads/" + checkout.branch ||
+          fs.realpathSync(git(checkout.worktreePath, ...pin, "rev-parse", "--show-toplevel")) !== fs.realpathSync(checkout.worktreePath) ||
+          git(checkout.worktreePath, ...pin, "rev-parse", "--path-format=absolute", "--git-common-dir") !==
             git(this.workspace, "rev-parse", "--path-format=absolute", "--git-common-dir")) {
         throw new Error("Evaluation worktree ownership could not be established");
       }
+      return pin;
     };
 
     try {
@@ -272,18 +287,18 @@ export class BenchmarkEvaluator {
       }
 
       // 3. Freeze the complete candidate before injecting benchmark tests.
-      checkBinding(wt);
+      const pin = checkBinding(wt);
       const patchDiff = evaluationPatch(evalWorkspace, diffBase);
 
       // 4. If gold test patch exists, apply test patch to verify fix
       if (instance.test_patch) {
         try {
-          execFileSync("git", ["apply", "--check", "-"], {
+          execFileSync("git", [...pin, "apply", "--check", "-"], {
             cwd: evalWorkspace,
             input: instance.test_patch,
             stdio: ["pipe", "ignore", "ignore"],
           });
-          execFileSync("git", ["apply", "-"], {
+          execFileSync("git", [...pin, "apply", "-"], {
             cwd: evalWorkspace,
             input: instance.test_patch,
             stdio: ["pipe", "ignore", "ignore"],
