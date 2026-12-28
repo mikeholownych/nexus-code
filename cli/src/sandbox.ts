@@ -447,9 +447,16 @@ export function linkedWorktreeMetadata(workspace: string): { common: string; git
 
 const MAX_LINKED_CONFIG_BYTES = 64 * 1024;
 
-/** The repository extensions Git defines. Another name could hold anything, so its value is not shown to a command. */
-const GIT_EXTENSIONS: ReadonlySet<string> = new Set([
-  "noop", "noop-v1", "partialclone", "preciousobjects", "worktreeconfig", "objectformat", "compatobjectformat", "refstorage", "relativeworktrees", "submodulepathconfig",
+const GIT_BOOLEAN = /^(?:true|false|yes|no|on|off|\d{1,3})$/i;
+const GIT_OBJECT_FORMAT = /^sha(?:1|256)$/;
+/**
+ * The repository extensions Git defines, with the values each can have. Another name or value could hold anything, so it
+ * is not shown to a command. `partialclone` names a remote, as the refs that a command can read do.
+ */
+const GIT_EXTENSIONS: ReadonlyMap<string, RegExp> = new Map([
+  ["noop", GIT_BOOLEAN], ["noop-v1", GIT_BOOLEAN], ["partialclone", /^[\w.-]{1,100}$/], ["preciousobjects", GIT_BOOLEAN],
+  ["worktreeconfig", GIT_BOOLEAN], ["objectformat", GIT_OBJECT_FORMAT], ["compatobjectformat", GIT_OBJECT_FORMAT],
+  ["refstorage", /^(?:files|reftable)$/], ["relativeworktrees", GIT_BOOLEAN], ["submodulepathconfig", GIT_BOOLEAN],
 ]);
 
 /**
@@ -482,15 +489,14 @@ function readableLinkedGitMounts({ common, gitDir }: { common: string; gitDir: s
       const [, key, value = "true"] = /^([^\n]*)(?:\n([^]*))?$/.exec(entry)!;
       const extension = /^extensions\.([^]+)$/i.exec(key)?.[1];
       if (extension === undefined && key !== "core.repositoryformatversion") continue;
-      const plain = /^[\w.-]{1,100}$/.test(value);
       // Git ignores an unknown extension in format 0 and refuses the repository in a later one. So it does with this name.
-      if (extension !== undefined && !(plain && GIT_EXTENSIONS.has(extension.toLowerCase()))) {
+      if (extension !== undefined && !GIT_EXTENSIONS.get(extension.toLowerCase())?.test(value)) {
         extensions.push("\tunknown-to-nexus = true");
         continue;
       }
-      if (!plain) return undefined;
       if (extension) extensions.push(`\t${extension} = ${value}`);
-      else version = value;
+      else if (/^\d{1,3}$/.test(value)) version = value;
+      else return undefined;
     }
     lines.push(`\trepositoryformatversion = ${version}`);
     const hiddenFiles: string[] = [];

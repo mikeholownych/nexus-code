@@ -163,8 +163,9 @@ test("a linked worktree's command sees no setting that Git does not define", { s
   assert.match(result.stdout, /worktreeconfig = true/i);
   assert.doesNotMatch(result.stdout + result.stderr, /fixture-secret|privatekey/i);
 
-  // The value of an extension Git defines is hidden too when it is not a plain word.
+  // The value of an extension Git defines is hidden too when it is not one that Git gives it.
   git(repo, "config", "extensions.partialClone", "https://user:fixture-secret@example.invalid/repo");
+  git(repo, "config", "extensions.noop", "fixture-secret");
   const remote = run(`cat ${config}`);
   assert.equal(remote.status, 0, remote.stderr);
   assert.doesNotMatch(remote.stdout, /fixture-secret|partialclone/i);
