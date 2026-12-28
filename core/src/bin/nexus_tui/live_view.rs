@@ -5557,6 +5557,19 @@ mod tests {
             let shown = terminal.backend().to_string();
             assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
         }
+        // An open window must not cover the warning.
+        state.overlay = Some(crate::live_state::Overlay::Help { scroll: 0 });
+        for (width, height) in [(40, 10), (40, 24), (100, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| {
+                    render_live_with_presentation(frame, &state, &mut LivePresentation::default());
+                })
+                .unwrap();
+            let shown = terminal.backend().to_string();
+            assert!(shown.contains("esc close help"), "{shown}");
+            assert!(shown.contains("DANGEROUS BYPASS"), "{shown}");
+        }
         assert!(format_posture_summary(&state).contains("DANGEROUS BYPASS"));
     }
 
