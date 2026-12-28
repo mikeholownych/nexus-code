@@ -135,7 +135,7 @@ What each profile does not protect against, as `nexus doctor` prints it. A sandb
 
 **All profiles**
 
-- Bubblewrap uses namespaces and the Nexus seccomp filter, which blocks a fixed list of system calls; the rest stay reachable. macOS uses Seatbelt policy
+- Bubblewrap uses namespaces and the Nexus seccomp filter, which blocks a fixed list of system calls; the rest stay reachable. macOS uses Seatbelt policy, which limits files, network and signals to other processes but gives commands no namespaces of their own
 - commands run as the operator's own user: the sandbox is a mount and network namespace, not a second account
 - MCP servers and plugins are not sandboxed
 

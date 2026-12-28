@@ -48,7 +48,7 @@ export function parseSandboxValue(raw: string | true | undefined): { engine?: Sa
 }
 
 const SHARED_RESIDUAL = [
-  "Bubblewrap uses namespaces and the Nexus seccomp filter; macOS uses Seatbelt policy",
+  "Bubblewrap uses namespaces and the Nexus seccomp filter; macOS uses Seatbelt policy, which limits files, network and signals to other processes but gives commands no namespaces of their own",
   "sandboxed commands still run as the operator's user, not a separate account",
   "MCP servers and plugins are not sandboxed",
 ] as const;
